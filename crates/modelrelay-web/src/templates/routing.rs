@@ -61,26 +61,31 @@ pub fn render_routing_panel(config: &RoutingPanelConfig) -> RoutingPanelAssets {
 }
 
 const ROUTING_WORKERS_CARD_HTML: &str = r#"
-  <div class="mr-rt-card" style="margin-bottom:18px;">
+  <div class="mr-rt-surface mr-rt-fleet-surface">
     <div class="mr-rt-head">
-      <div>
-        <h2><span class="mr-rt-dot"></span> Connected Machines &amp; Cache Telemetry</h2>
-        <p class="mr-rt-sub">Live load, average time-to-first-token (EWMA), and active warm prefix nodes per worker.</p>
+      <div class="mr-rt-head-title">
+        <div class="mr-rt-title-row">
+          <h2><span class="mr-rt-live-dot" aria-hidden="true"></span> Connected Machines &amp; Cache Telemetry</h2>
+          <span class="mr-rt-count-pill" id="mr-rt-workers-count">&mdash;</span>
+        </div>
+        <p class="mr-rt-sub">Live slot occupancy, EWMA time-to-first-token, and warm KV prefix nodes per GPU box.</p>
       </div>
-      <a href="/setup" class="btn btn-sm btn-secondary">+ Connect Machine</a>
     </div>
     <div id="mr-rt-workers-body"><div class="mr-rt-empty">Loading connected machines&hellip;</div></div>
   </div>
 "#;
 
-const ROUTING_HTML: &str = r#"
+const ROUTING_HTML: &str = r##"
 <section class="mr-rt-section" id="smart-routing-section" aria-label="Smart Multi-Worker Routing">
   <!--WORKERS_CARD-->
-  <div class="mr-rt-card">
+  <div class="mr-rt-surface">
     <div class="mr-rt-head">
-      <div>
-        <h2>Smart Multi-Worker Routing</h2>
-        <p class="mr-rt-sub">Prefix-aware caching keeps sequential turns warm and spills concurrent bursts to idle machines automatically.</p>
+      <div class="mr-rt-head-title">
+        <div class="mr-rt-title-row">
+          <h2>Smart Multi-Worker Routing</h2>
+          <span id="mr-rt-multi-banner" class="mr-rt-active-pill" hidden></span>
+        </div>
+        <p class="mr-rt-sub">Keeps sequential turns warm in KV cache and spills concurrent bursts to idle machines.</p>
       </div>
       <div class="mr-rt-head-actions">
         <button type="button" class="btn btn-sm btn-secondary" id="mr-rt-edit-default-btn">Edit Default Policy</button>
@@ -89,59 +94,91 @@ const ROUTING_HTML: &str = r#"
     </div>
 
     <div id="mr-rt-toast" class="mr-rt-toast" role="status" aria-live="polite" hidden></div>
-    <div id="mr-rt-multi-banner" class="mr-rt-banner" hidden></div>
 
     <div class="mr-rt-telemetry" id="mr-rt-telemetry">
+      <div class="mr-rt-kpi mr-rt-kpi--ring">
+        <div class="mr-rt-kpi-main">
+          <div class="mr-rt-kpi-label">Verified Cache Hit</div>
+          <div class="mr-rt-kpi-val" id="mr-rt-kpi-verified">&mdash;</div>
+          <div class="mr-rt-kpi-sub" id="mr-rt-kpi-verified-sub">awaiting token usage</div>
+        </div>
+        <div class="mr-rt-ring-wrap" aria-hidden="true">
+          <svg class="mr-rt-ring" viewBox="0 0 48 48">
+            <defs>
+              <linearGradient id="mr-rt-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#34d399"/>
+                <stop offset="100%" stop-color="#38bdf8"/>
+              </linearGradient>
+            </defs>
+            <circle class="mr-rt-ring-bg" cx="24" cy="24" r="19"></circle>
+            <circle class="mr-rt-ring-fg" id="mr-rt-verified-arc" cx="24" cy="24" r="19" stroke-dasharray="119.38" stroke-dashoffset="119.38"></circle>
+          </svg>
+        </div>
+      </div>
+
       <div class="mr-rt-kpi">
         <div class="mr-rt-kpi-label">Prefix Hit Rate</div>
         <div class="mr-rt-kpi-val" id="mr-rt-kpi-hitrate">&mdash;</div>
+        <div class="mr-rt-comp-bar" id="mr-rt-hit-bar" aria-hidden="true">
+          <span class="mr-rt-comp-seg mr-rt-comp-hits" id="mr-rt-seg-hits" style="width:0%"></span>
+          <span class="mr-rt-comp-seg mr-rt-comp-spills" id="mr-rt-seg-spills" style="width:0%"></span>
+          <span class="mr-rt-comp-seg mr-rt-comp-cold" id="mr-rt-seg-cold" style="width:0%"></span>
+        </div>
         <div class="mr-rt-kpi-sub" id="mr-rt-kpi-hitrate-sub">0 routed</div>
       </div>
+
       <div class="mr-rt-kpi">
         <div class="mr-rt-kpi-label">Avg Matched Prefix</div>
         <div class="mr-rt-kpi-val" id="mr-rt-kpi-avgmatch">&mdash;</div>
         <div class="mr-rt-kpi-sub" id="mr-rt-kpi-avgmatch-sub">0 tracked nodes</div>
       </div>
+
       <div class="mr-rt-kpi">
         <div class="mr-rt-kpi-label">Concurrent Spillovers</div>
         <div class="mr-rt-kpi-val" id="mr-rt-kpi-spills">0</div>
-        <div class="mr-rt-kpi-sub">parallel bursts farmed to idle peers</div>
-      </div>
-      <div class="mr-rt-kpi">
-        <div class="mr-rt-kpi-label">Verified Cache Hit</div>
-        <div class="mr-rt-kpi-val" id="mr-rt-kpi-verified">&mdash;</div>
-        <div class="mr-rt-kpi-sub" id="mr-rt-kpi-verified-sub">awaiting backend token usage</div>
+        <div class="mr-rt-kpi-sub" id="mr-rt-kpi-spills-sub">bursts fanned to peers</div>
       </div>
     </div>
 
     <div class="mr-rt-toolbar">
-      <div class="mr-rt-default-pill">
-        <span class="mr-rt-muted">Default policy:</span>
+      <button type="button" class="mr-rt-default-pill" id="mr-rt-default-trigger" title="Click to edit default routing policy">
+        <span class="mr-rt-toolbar-tag">Default Policy</span>
         <strong id="mr-rt-default-summary">Prefix-Aware &middot; Spill on Busy</strong>
-      </div>
-      <label class="mr-rt-toggle-label">
+      </button>
+      <label class="mr-rt-switch" for="mr-rt-debug-headers">
         <input type="checkbox" id="mr-rt-debug-headers">
-        <span>Expose <code>X-ModelRelay-*</code> routing debug headers</span>
+        <span class="mr-rt-switch-track" aria-hidden="true"><span class="mr-rt-switch-thumb"></span></span>
+        <span class="mr-rt-switch-text">Expose <code>X-ModelRelay-*</code> debug headers</span>
       </label>
     </div>
 
-    <div class="mr-rt-subhead">
-      <h3>Exact Models &amp; Unified Pools</h3>
-      <span class="mr-rt-muted" style="font-size:0.8rem;">Exact model IDs are grouped automatically; click Configure to customize any model.</span>
+    <div class="mr-rt-block">
+      <div class="mr-rt-subhead">
+        <div class="mr-rt-subhead-left">
+          <h3>Exact Models &amp; Unified Pools</h3>
+          <span class="mr-rt-count-pill" id="mr-rt-models-count">0</span>
+        </div>
+        <span class="mr-rt-subhead-hint">Exact model IDs group automatically; click Configure to override policy per model.</span>
+      </div>
+      <div id="mr-rt-models-body"><div class="mr-rt-empty">Loading live models&hellip;</div></div>
     </div>
-    <div id="mr-rt-models-body"><div class="mr-rt-empty">Loading live models&hellip;</div></div>
 
-    <div class="mr-rt-subhead" style="margin-top:22px;">
-      <h3>Custom Model Groups</h3>
-      <span class="mr-rt-muted" style="font-size:0.8rem;">Tie exact models together visually &mdash; share one policy or pool differently-named models under one ID.</span>
+    <div class="mr-rt-block mr-rt-block--groups">
+      <div class="mr-rt-subhead">
+        <div class="mr-rt-subhead-left">
+          <h3>Custom Model Groups</h3>
+          <span class="mr-rt-count-pill" id="mr-rt-groups-count">0</span>
+        </div>
+        <span class="mr-rt-subhead-hint">Share one policy across models or pool differently-named backends under a single model ID.</span>
+      </div>
+      <div id="mr-rt-groups-body"><div class="mr-rt-empty">No custom groups configured yet.</div></div>
     </div>
-    <div id="mr-rt-groups-body"><div class="mr-rt-empty">No custom groups configured yet.</div></div>
   </div>
 
   <div class="mr-rt-backdrop" id="mr-rt-modal-backdrop" hidden>
     <div class="mr-rt-modal" role="dialog" aria-modal="true" aria-labelledby="mr-rt-modal-title">
       <div class="mr-rt-modal-head">
-        <div>
+        <div style="min-width:0;">
           <h3 id="mr-rt-modal-title">Configure Routing</h3>
           <p id="mr-rt-modal-subtitle" class="mr-rt-sub"></p>
         </div>
@@ -153,30 +190,108 @@ const ROUTING_HTML: &str = r#"
     </div>
   </div>
 </section>
-"#;
+"##;
 
-const ROUTING_CSS: &str = r"
-    .mr-rt-section { margin-bottom: 24px; }
-    .mr-rt-card {
-      background: var(--bg-surface); border: 1px solid var(--border);
-      border-radius: var(--radius-lg); padding: 24px; box-shadow: var(--shadow-card);
+#[allow(clippy::too_many_lines)]
+const ROUTING_CSS: &str = r#"
+    .mr-rt-section,
+    .mr-node-grid {
+      --mr-surface: #0d1018;
+      --mr-surface-border: rgba(255, 255, 255, 0.08);
+      --mr-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      --mr-well: rgba(255, 255, 255, 0.024);
+      --mr-well-strong: rgba(255, 255, 255, 0.048);
+      --mr-hairline: rgba(148, 163, 184, 0.12);
+      --mr-ring-track: rgba(148, 163, 184, 0.16);
+      --mr-pip-empty: rgba(148, 163, 184, 0.18);
+      --mr-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.24);
     }
+    .mr-rt-section { margin-bottom: 0; }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) .mr-rt-section,
+      :root:not([data-theme="dark"]) .mr-node-grid {
+        --mr-surface: #ffffff;
+        --mr-surface-border: rgba(15, 23, 42, 0.085);
+        --mr-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+        --mr-well: #f7f5f0;
+        --mr-well-strong: #efece4;
+        --mr-hairline: rgba(15, 23, 42, 0.085);
+        --mr-ring-track: rgba(15, 23, 42, 0.1);
+        --mr-pip-empty: rgba(15, 23, 42, 0.13);
+        --mr-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 22px rgba(15, 23, 42, 0.04);
+      }
+    }
+    :root[data-theme="light"] .mr-rt-section,
+    :root[data-theme="light"] .mr-node-grid {
+      --mr-surface: #ffffff;
+      --mr-surface-border: rgba(15, 23, 42, 0.085);
+      --mr-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --mr-well: #f7f5f0;
+      --mr-well-strong: #efece4;
+      --mr-hairline: rgba(15, 23, 42, 0.085);
+      --mr-ring-track: rgba(15, 23, 42, 0.1);
+      --mr-pip-empty: rgba(15, 23, 42, 0.13);
+      --mr-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 22px rgba(15, 23, 42, 0.04);
+    }
+
+    .mr-rt-section [hidden],
+    .mr-rt-backdrop[hidden],
+    .mr-rt-modal [hidden] {
+      display: none !important;
+    }
+
+    .mr-rt-surface {
+      background: var(--mr-surface);
+      border: 1px solid var(--mr-surface-border);
+      border-radius: 15px;
+      padding: 20px 22px;
+      box-shadow: var(--mr-surface-sheen), var(--mr-shadow);
+    }
+    .mr-rt-fleet-surface { margin-bottom: 18px; }
+
     .mr-rt-head {
       display: flex; justify-content: space-between; align-items: flex-start;
-      gap: 14px; flex-wrap: wrap; margin-bottom: 16px;
+      gap: 14px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .mr-rt-head-title { min-width: 0; flex: 1 1 320px; }
+    .mr-rt-title-row {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 3px;
     }
     .mr-rt-head h2 {
-      font-size: 1.08rem; font-weight: 700; margin: 0 0 4px; color: var(--text-strong);
-      display: flex; align-items: center; gap: 8px;
+      font-size: 1.04rem; font-weight: 700; letter-spacing: -0.02em;
+      margin: 0; color: var(--text-strong);
+      display: inline-flex; align-items: center; gap: 9px;
     }
-    .mr-rt-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); display: inline-block; }
-    .mr-rt-sub { font-size: 0.85rem; color: var(--text-secondary); margin: 0; }
+    .mr-rt-live-dot {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--success);
+      box-shadow: 0 0 0 3px var(--success-soft); display: inline-block; flex-shrink: 0;
+      animation: mr-live-pulse 2.6s ease-in-out infinite;
+    }
+    .mr-rt-live-dot.is-idle {
+      background: var(--warning);
+      box-shadow: 0 0 0 3px var(--warning-soft);
+      animation: none;
+    }
+    @keyframes mr-live-pulse {
+      0%, 100% { box-shadow: 0 0 0 3px var(--success-soft); }
+      50% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0.06); }
+    }
+    .mr-rt-active-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 10px; border-radius: 999px;
+      background: var(--accent-soft); border: 1px solid var(--accent-border);
+      color: var(--accent-fg); font-size: 0.73rem; font-weight: 600;
+    }
+    .mr-rt-active-pill::before {
+      content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-bright);
+    }
+    .mr-rt-sub { font-size: 0.84rem; color: var(--text-secondary); margin: 0; line-height: 1.48; }
     .mr-rt-muted { color: var(--text-muted); }
-    .mr-rt-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .mr-rt-head-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
 
     .mr-rt-toast {
-      margin-bottom: 14px; padding: 10px 14px; border-radius: var(--radius-md);
-      font-size: 0.85rem; font-weight: 600;
+      margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+      font-size: 0.84rem; font-weight: 600;
       background: var(--success-soft); color: var(--success-fg);
       border: 1px solid rgba(5, 150, 105, 0.35);
     }
@@ -184,227 +299,502 @@ const ROUTING_CSS: &str = r"
       background: var(--danger-soft); color: var(--danger-fg);
       border-color: rgba(220, 38, 38, 0.35);
     }
-    .mr-rt-banner {
-      margin-bottom: 16px; padding: 11px 15px; border-radius: var(--radius-md);
-      background: var(--accent-soft); border: 1px solid var(--accent-border);
-      color: var(--accent-fg); font-size: 0.86rem; line-height: 1.45;
-    }
 
+    /* ── Borderless Hairline Telemetry Ribbon ── */
     .mr-rt-telemetry {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px;
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      background: var(--mr-well);
+      border: 1px solid var(--mr-hairline);
+      border-radius: 12px;
+      margin-bottom: 12px;
+      overflow: hidden;
     }
     .mr-rt-kpi {
-      background: var(--bg-subtle); border: 1px solid var(--border);
-      border-radius: var(--radius-md); padding: 12px 14px;
+      padding: 14px 16px;
+      position: relative;
+      display: flex; flex-direction: column; justify-content: center;
+      min-width: 0;
     }
+    .mr-rt-kpi + .mr-rt-kpi { border-left: 1px solid var(--mr-hairline); }
+    .mr-rt-kpi--ring {
+      flex-direction: row; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .mr-rt-kpi-main { min-width: 0; }
     .mr-rt-kpi-label {
       font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.08em; color: var(--text-muted);
+      letter-spacing: 0.07em; color: var(--text-muted);
     }
     .mr-rt-kpi-val {
-      font-size: 1.3rem; font-weight: 700; color: var(--text-strong);
-      margin-top: 4px; font-variant-numeric: tabular-nums;
+      font-size: 1.45rem; font-weight: 750; letter-spacing: -0.03em; line-height: 1.15;
+      color: var(--text-strong); margin-top: 4px; font-variant-numeric: tabular-nums;
     }
-    .mr-rt-kpi-sub { font-size: 0.75rem; color: var(--text-muted); margin-top: 2px; }
+    .mr-rt-kpi-val.is-great { color: var(--success); }
+    .mr-rt-kpi-sub {
+      font-size: 0.75rem; color: var(--text-muted); margin-top: 4px; line-height: 1.32;
+      font-variant-numeric: tabular-nums;
+    }
+    .mr-rt-ring-wrap { width: 46px; height: 46px; flex-shrink: 0; }
+    .mr-rt-ring { width: 46px; height: 46px; transform: rotate(-90deg); display: block; }
+    .mr-rt-ring-bg { fill: none; stroke: var(--mr-ring-track); stroke-width: 4.2; }
+    .mr-rt-ring-fg {
+      fill: none; stroke: url(#mr-rt-ring-grad); stroke-width: 4.2; stroke-linecap: round;
+      transition: stroke-dashoffset 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .mr-rt-comp-bar {
+      display: flex; gap: 2px; height: 5px; border-radius: 999px;
+      background: var(--mr-ring-track); overflow: hidden; margin-top: 6px; max-width: 148px;
+    }
+    .mr-rt-comp-seg { display: block; height: 100%; transition: width 0.35s ease; }
+    .mr-rt-comp-hits { background: var(--success); }
+    .mr-rt-comp-spills { background: var(--cyan); }
+    .mr-rt-comp-cold { background: var(--accent-bright); opacity: 0.65; }
 
+    /* ── Policy Toolbar + Modern Toggle Switch ── */
     .mr-rt-toolbar {
       display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-      padding: 11px 14px; border-radius: var(--radius-md);
-      background: var(--bg-subtle); border: 1px solid var(--border); margin-bottom: 18px;
-      font-size: 0.84rem;
+      padding: 9px 14px; border-radius: 10px;
+      background: var(--mr-well); border: 1px solid var(--mr-hairline);
+      margin-bottom: 18px; font-size: 0.81rem;
     }
-    .mr-rt-default-pill { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .mr-rt-toggle-label {
-      display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
-      color: var(--text-secondary); font-size: 0.82rem; user-select: none;
+    .mr-rt-default-pill {
+      display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      color: var(--text-primary); background: transparent; border: none; padding: 0;
+      font-family: inherit; font-size: inherit; cursor: pointer; text-align: left;
     }
-    .mr-rt-toggle-label input { accent-color: var(--accent); cursor: pointer; }
+    .mr-rt-default-pill:hover strong { color: var(--accent-bright); }
+    .mr-rt-toolbar-tag {
+      font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--text-muted); padding: 2px 7px; border-radius: 5px;
+      background: var(--mr-well-strong); border: 1px solid var(--mr-hairline);
+    }
+    .mr-rt-switch {
+      display: inline-flex; align-items: center; gap: 9px; cursor: pointer;
+      user-select: none; color: var(--text-secondary); font-size: 0.8rem; position: relative;
+    }
+    .mr-rt-switch input {
+      position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none;
+    }
+    .mr-rt-switch-track {
+      width: 34px; height: 19px; border-radius: 999px;
+      background: var(--mr-ring-track); border: 1px solid var(--border-strong);
+      position: relative; flex-shrink: 0; transition: background 0.18s ease, border-color 0.18s ease;
+    }
+    .mr-rt-switch-thumb {
+      position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%;
+      background: var(--text-secondary); transition: transform 0.18s ease, background 0.18s ease;
+    }
+    .mr-rt-switch input:checked + .mr-rt-switch-track {
+      background: var(--accent); border-color: var(--accent);
+    }
+    .mr-rt-switch input:checked + .mr-rt-switch-track .mr-rt-switch-thumb {
+      transform: translateX(15px); background: #ffffff;
+    }
+    .mr-rt-switch input:focus-visible + .mr-rt-switch-track {
+      outline: 2px solid var(--accent-bright); outline-offset: 2px;
+    }
+    .mr-rt-switch-text code { font-size: 0.77rem; }
 
+    /* ── Subsections ── */
+    .mr-rt-block { margin-top: 2px; }
+    .mr-rt-block--groups { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--mr-hairline); }
     .mr-rt-subhead {
       display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
       flex-wrap: wrap; margin-bottom: 10px;
     }
+    .mr-rt-subhead-left { display: inline-flex; align-items: center; gap: 8px; }
     .mr-rt-subhead h3 {
-      font-size: 0.84rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.07em; color: var(--text-muted); margin: 0;
+      font-size: 0.76rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.07em; color: var(--text-secondary); margin: 0;
+    }
+    .mr-rt-count-pill {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 20px; height: 19px; padding: 0 6px; border-radius: 999px;
+      background: var(--mr-well-strong); border: 1px solid var(--mr-hairline);
+      font-size: 0.72rem; font-weight: 700; color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .mr-rt-subhead-hint { font-size: 0.78rem; color: var(--text-muted); }
+
+    .mr-rt-empty {
+      color: var(--text-muted); text-align: center; padding: 22px 16px;
+      font-size: 0.86rem; background: var(--mr-well);
+      border: 1px dashed var(--border-strong); border-radius: 12px;
     }
 
-    .mr-rt-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    .mr-rt-table th {
-      text-align: left; font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.07em; color: var(--text-muted);
-      padding: 8px 10px 9px 0; border-bottom: 1px solid var(--border);
+    /* ── Connected Machine Hardware Node Cards (Shared across Admin, Subscriber, OSS) ── */
+    .mr-node-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;
     }
-    .mr-rt-table td {
-      padding: 11px 10px 11px 0; border-bottom: 1px solid var(--border);
-      color: var(--text-primary); vertical-align: top;
+    .mr-node-card {
+      background: var(--mr-well); border: 1px solid var(--mr-hairline);
+      border-radius: 12px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 11px;
+      transition: border-color 0.15s ease, background 0.15s ease;
     }
-    .mr-rt-table tr:last-child td { border-bottom: none; }
-    .mr-rt-empty { color: var(--text-muted); text-align: center; padding: 18px 0; font-size: 0.88rem; }
+    .mr-node-card:hover { border-color: var(--border-strong); background: var(--mr-well-strong); }
+    .mr-node-top {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .mr-node-id { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .mr-node-led {
+      width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+      background: var(--success); box-shadow: 0 0 0 3px var(--success-soft);
+    }
+    .mr-node-led.busy { background: var(--warning); box-shadow: 0 0 0 3px var(--warning-soft); }
+    .mr-node-led.draining { background: var(--warning); box-shadow: 0 0 0 3px var(--warning-soft); }
+    .mr-node-name {
+      font-size: 0.94rem; font-weight: 700; color: var(--text-strong);
+      letter-spacing: -0.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mr-node-prov {
+      font-family: var(--font-mono); font-size: 0.69rem; color: var(--text-muted);
+      padding: 1px 6px; border-radius: 4px; background: var(--bg-hover);
+      border: 1px solid var(--mr-hairline); flex-shrink: 0;
+    }
+    .mr-node-slots { display: flex; align-items: center; gap: 10px; }
+    .mr-slot-pips { display: flex; gap: 5px; flex: 1; }
+    .mr-slot-pip {
+      display: block; flex: 1; height: 6px; border-radius: 999px;
+      background: var(--mr-pip-empty); transition: background 0.2s ease;
+    }
+    .mr-slot-pip.filled { background: linear-gradient(90deg, var(--accent), var(--cyan)); }
+    .mr-slot-pip.saturated { background: var(--warning); }
+    .mr-slot-bar {
+      flex: 1; height: 6px; border-radius: 999px; background: var(--mr-pip-empty); overflow: hidden;
+    }
+    .mr-slot-bar-fill {
+      display: block; height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--cyan));
+    }
+    .mr-slot-bar-fill.saturated { background: var(--warning); }
+    .mr-slot-num {
+      font-family: var(--font-mono); font-size: 0.75rem; font-weight: 600;
+      color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .mr-node-stats {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+      padding: 9px 12px; border-radius: 9px;
+      background: var(--mr-surface); border: 1px solid var(--mr-hairline);
+    }
+    .mr-node-stat-lbl {
+      font-size: 0.64rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-muted); white-space: nowrap;
+    }
+    .mr-node-stat-val {
+      font-size: 0.89rem; font-weight: 700; color: var(--text-strong);
+      font-variant-numeric: tabular-nums; margin-top: 2px;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .mr-warm-dot {
+      width: 6px; height: 6px; border-radius: 50%; background: var(--success); display: inline-block;
+    }
+    .mr-node-models { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
-    .mr-rt-model-cell { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
+    /* ── Exact Models & Unified Pools Route Cards ── */
+    .mr-rt-model-list {
+      display: flex; flex-direction: column;
+      border: 1px solid var(--mr-hairline); border-radius: 12px; overflow: hidden;
+      background: var(--mr-well);
+    }
+    .mr-rt-model-row {
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+      transition: background 0.14s ease;
+    }
+    .mr-rt-model-row--pool {
+      box-shadow: inset 3px 0 0 var(--cyan);
+    }
+    .mr-rt-model-row + .mr-rt-model-row { border-top: 1px solid var(--mr-hairline); }
+    .mr-rt-model-row:hover { background: var(--mr-well-strong); }
+
+    .mr-rt-model-top {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    .mr-rt-model-ident {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+    }
     .mr-rt-model-id {
-      font-family: var(--font-mono); font-size: 0.84rem; font-weight: 600;
-      color: var(--text-strong); word-break: break-all;
+      font-family: var(--font-mono); font-size: 0.91rem; font-weight: 700;
+      color: var(--text-strong); letter-spacing: -0.01em; overflow-wrap: break-word;
     }
-    .mr-rt-badges { display: flex; gap: 5px; flex-wrap: wrap; }
-
-    .mr-rt-worker-list { display: flex; flex-wrap: wrap; gap: 6px; }
-    .mr-rt-chip {
-      display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
-      padding: 4px 9px; border-radius: 7px;
-      background: var(--bg-elevated); border: 1px solid var(--border);
-      font-size: 0.78rem; color: var(--text-primary); line-height: 1.3;
+    .mr-rt-pool-label {
+      font-size: 0.78rem; color: var(--text-muted); font-weight: 500;
     }
-    .mr-rt-chip.err { border-color: rgba(220, 38, 38, 0.45); }
-    .mr-rt-chip-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-muted); }
-    .mr-rt-chip-dot.loaded { background: var(--success); }
-    .mr-rt-chip-dot.unloaded { background: var(--warning); }
-    .mr-rt-chip-name { font-weight: 600; color: var(--text-strong); }
-    .mr-rt-chip-meta { color: var(--text-secondary); font-family: var(--font-mono); font-size: 0.73rem; }
+    .mr-rt-copy-mini {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 24px; border-radius: 6px;
+      background: transparent; border: 1px solid transparent;
+      color: var(--text-muted); cursor: pointer; padding: 0;
+      transition: color 0.15s, background 0.15s, border-color 0.15s;
+    }
+    .mr-rt-copy-mini:hover {
+      color: var(--text-strong); background: var(--bg-hover); border-color: var(--mr-hairline);
+    }
+    .mr-rt-copy-mini.copied { color: var(--success); border-color: rgba(5, 150, 105, 0.35); background: var(--success-soft); }
 
-    .mr-rt-strat-name { font-weight: 600; color: var(--text-strong); font-size: 0.84rem; }
-    .mr-rt-strat-sub { font-size: 0.76rem; color: var(--text-muted); margin-top: 2px; }
+    .mr-rt-model-right {
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-left: auto;
+    }
+    .mr-rt-policy-meta {
+      text-align: right; line-height: 1.3;
+    }
+    .mr-rt-strat-name { font-weight: 600; color: var(--text-strong); font-size: 0.81rem; }
+    .mr-rt-strat-sub { font-size: 0.73rem; color: var(--text-muted); }
+    .mr-rt-cfg-btn { white-space: nowrap; flex-shrink: 0; }
 
-    .mr-rt-group-list { display: flex; flex-direction: column; gap: 10px; }
+    /* Worker Routing Lanes inside each Model Row */
+    .mr-rt-lane-list { display: flex; flex-direction: column; gap: 6px; }
+    .mr-rt-lane {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 8px 12px; border-radius: 9px;
+      background: var(--mr-surface); border: 1px solid var(--mr-hairline);
+    }
+    .mr-rt-lane.err { border-color: rgba(220, 38, 38, 0.45); }
+    .mr-rt-lane-left {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+    }
+    .mr-rt-chip-dot {
+      width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-muted);
+    }
+    .mr-rt-chip-dot.loaded { background: var(--success); box-shadow: 0 0 0 3px var(--success-soft); }
+    .mr-rt-chip-dot.unloaded { background: var(--warning); box-shadow: 0 0 0 3px var(--warning-soft); }
+    .mr-rt-chip-name { font-weight: 650; font-size: 0.83rem; color: var(--text-strong); }
+    .mr-rt-native-map {
+      font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary);
+      padding: 1px 7px; border-radius: 5px; background: var(--mr-well);
+      border: 1px solid var(--mr-hairline);
+    }
+    .mr-rt-lane-metrics {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .mr-rt-stat {
+      font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .mr-rt-stat.muted { color: var(--text-muted); }
+    .mr-rt-stat-sep {
+      width: 3px; height: 3px; border-radius: 50%; background: var(--border-strong); flex-shrink: 0;
+    }
+    .mr-rt-metric {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 6px;
+      background: var(--mr-well); border: 1px solid var(--mr-hairline);
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .mr-rt-metric.ok { background: var(--success-soft); border-color: rgba(5, 150, 105, 0.28); color: var(--success-fg); }
+    .mr-rt-metric.warn { background: var(--warning-soft); border-color: rgba(217, 119, 6, 0.28); color: var(--warning-fg); }
+    .mr-rt-metric.accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-fg); }
+    .mr-rt-metric.err { background: var(--danger-soft); border-color: rgba(220, 38, 38, 0.35); color: var(--danger-fg); }
+    .mr-rt-metric.muted { color: var(--text-muted); font-weight: 500; }
+
+    /* ── Custom Model Groups (Compact Architectural Row) ── */
+    .mr-rt-group-list {
+      display: flex; flex-direction: column;
+      border: 1px solid var(--mr-hairline); border-radius: 12px; overflow: hidden;
+      background: var(--mr-well);
+    }
     .mr-rt-group-card {
-      display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap;
-      padding: 13px 15px; border-radius: var(--radius-md);
-      background: var(--bg-subtle); border: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding: 11px 15px;
+      transition: background 0.14s ease;
     }
-    .mr-rt-group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
-    .mr-rt-group-title strong { color: var(--text-strong); font-size: 0.92rem; }
-    .mr-rt-group-targets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .mr-rt-group-card + .mr-rt-group-card { border-top: 1px solid var(--mr-hairline); }
+    .mr-rt-group-card:hover { background: var(--mr-well-strong); }
+    .mr-rt-group-info { min-width: 0; flex: 1 1 320px; display: flex; flex-direction: column; gap: 6px; }
+    .mr-rt-group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .mr-rt-group-title strong { color: var(--text-strong); font-size: 0.88rem; letter-spacing: -0.01em; }
+    .mr-rt-group-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .mr-rt-group-targets { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
     .mr-rt-target-pill {
-      display: inline-block; padding: 2px 8px; border-radius: 5px;
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 6px;
       background: var(--accent-soft); border: 1px solid var(--accent-border);
-      font-family: var(--font-mono); font-size: 0.75rem; color: var(--accent-fg);
+      font-family: var(--font-mono); font-size: 0.73rem; color: var(--accent-fg);
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
+    .mr-rt-target-pill--copy { cursor: pointer; transition: background 0.14s, color 0.14s; }
+    .mr-rt-target-pill--copy:hover { background: var(--accent); color: #ffffff; border-color: var(--accent); }
     .mr-rt-group-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
-    .mr-rt-load-wrap { display: inline-flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; font-size: 0.82rem; }
-    .mr-rt-load-track { width: 54px; height: 6px; border-radius: 999px; background: var(--bg-elevated); overflow: hidden; }
-    .mr-rt-load-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--cyan)); border-radius: 999px; }
-
-    /* Modal */
+    /* ── Modal ── */
     .mr-rt-backdrop {
       position: fixed; inset: 0; z-index: 500;
-      background: rgba(6, 8, 13, 0.72); backdrop-filter: blur(4px);
+      background: rgba(5, 7, 12, 0.76); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
       display: flex; align-items: center; justify-content: center; padding: 20px;
     }
-    .mr-rt-backdrop[hidden] { display: none; }
     .mr-rt-modal {
-      width: 100%; max-width: 640px; max-height: 90vh;
+      width: 100%; max-width: 700px; max-height: 90vh;
       display: flex; flex-direction: column;
       background: var(--bg-surface); border: 1px solid var(--border-strong);
-      border-radius: var(--radius-xl); box-shadow: var(--shadow-hero); overflow: hidden;
+      border-radius: 18px; box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); overflow: hidden;
     }
     .mr-rt-modal-head {
       display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
       padding: 18px 22px 14px; border-bottom: 1px solid var(--border);
     }
-    .mr-rt-modal-head h3 { font-size: 1.08rem; font-weight: 700; color: var(--text-strong); margin: 0 0 3px; }
+    .mr-rt-modal-head h3 { font-size: 1.08rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-strong); margin: 0 0 3px; }
     .mr-rt-close {
-      background: transparent; border: 1px solid var(--border); border-radius: 7px;
+      background: transparent; border: 1px solid var(--border); border-radius: 8px;
       color: var(--text-secondary); font-size: 1.25rem; line-height: 1;
-      width: 30px; height: 30px; cursor: pointer; flex-shrink: 0;
+      width: 32px; height: 32px; cursor: pointer; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
     }
     .mr-rt-close:hover { background: var(--bg-hover); color: var(--text-strong); }
     .mr-rt-error {
-      margin: 12px 22px 0; padding: 10px 13px; border-radius: var(--radius-md);
+      margin: 12px 22px 0; padding: 10px 14px; border-radius: 10px;
       background: var(--danger-soft); border: 1px solid rgba(220, 38, 38, 0.35);
       color: var(--danger-fg); font-size: 0.84rem;
     }
-    .mr-rt-modal-body { padding: 18px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 15px; }
+    .mr-rt-modal-body {
+      padding: 18px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+    }
+    .mr-rt-modal-divider {
+      height: 1px; background: var(--border); margin: 2px 0;
+    }
     .mr-rt-modal-foot {
       display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
-      padding: 14px 22px; border-top: 1px solid var(--border); background: var(--bg-subtle);
+      padding: 13px 22px; border-top: 1px solid var(--border); background: var(--bg-subtle);
     }
     .mr-rt-foot-right { display: flex; gap: 8px; margin-left: auto; }
 
     .mr-rt-field { display: flex; flex-direction: column; gap: 6px; }
     .mr-rt-field label, .mr-rt-field-label {
-      font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);
+      font-size: 0.77rem; font-weight: 650; color: var(--text-secondary);
     }
     .mr-rt-input, .mr-rt-select {
-      width: 100%; padding: 9px 12px; border-radius: 8px;
+      width: 100%; padding: 8px 11px; border-radius: 9px;
       background: var(--bg-input); border: 1px solid var(--border-strong);
-      color: var(--text-primary); font-size: 0.88rem; font-family: inherit;
+      color: var(--text-primary); font-size: 0.86rem; font-family: inherit;
+      transition: border-color 0.15s, box-shadow 0.15s;
     }
     .mr-rt-input:focus, .mr-rt-select:focus {
       border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none;
     }
-    .mr-rt-help { font-size: 0.77rem; color: var(--text-muted); line-height: 1.4; }
+    .mr-rt-help { font-size: 0.75rem; color: var(--text-muted); line-height: 1.42; }
     .mr-rt-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .mr-rt-row-2--auto { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .mr-rt-row-2--auto.is-split { grid-template-columns: 1fr 1fr; }
+
+    /* Visual 2x2 Strategy Cards & Segmented Spillover Picker */
+    .mr-rt-strat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .mr-rt-strat-card {
+      padding: 9px 12px; border-radius: 10px; cursor: pointer;
+      border: 1px solid var(--border-strong); background: var(--bg-subtle);
+      display: flex; flex-direction: column; gap: 2px; text-align: left; font-family: inherit;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+    }
+    .mr-rt-strat-card:hover { border-color: var(--accent-border); background: var(--bg-hover); }
+    .mr-rt-strat-card.active {
+      border-color: var(--accent); background: var(--accent-soft);
+      box-shadow: 0 0 0 1px var(--accent-border);
+    }
+    .mr-rt-strat-card strong { font-size: 0.83rem; color: var(--text-strong); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .mr-rt-strat-card span { font-size: 0.73rem; color: var(--text-secondary); line-height: 1.35; }
+
+    .mr-rt-seg-group {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+      padding: 4px; border-radius: 10px;
+      background: var(--bg-input); border: 1px solid var(--border);
+    }
+    .mr-rt-seg-btn {
+      padding: 6px 10px; border-radius: 7px; border: 1px solid transparent;
+      background: transparent; color: var(--text-secondary);
+      font-size: 0.79rem; font-weight: 600; font-family: inherit; cursor: pointer;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .mr-rt-seg-btn:hover { color: var(--text-strong); }
+    .mr-rt-seg-btn.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-fg);
+    }
 
     .mr-rt-mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .mr-rt-mode-card {
-      padding: 12px; border-radius: var(--radius-md); cursor: pointer;
+      padding: 11px 13px; border-radius: 10px; cursor: pointer;
       border: 1px solid var(--border-strong); background: var(--bg-subtle);
       display: flex; align-items: flex-start; gap: 9px; text-align: left;
+      transition: border-color 0.15s, background 0.15s;
     }
+    .mr-rt-mode-card:hover { border-color: var(--accent-border); }
     .mr-rt-mode-card.active {
       border-color: var(--accent); background: var(--accent-soft);
+      box-shadow: 0 0 0 1px var(--accent-border);
     }
     .mr-rt-mode-card input { margin-top: 3px; accent-color: var(--accent); }
-    .mr-rt-mode-card strong { display: block; font-size: 0.86rem; color: var(--text-strong); margin-bottom: 2px; }
-    .mr-rt-mode-card span { display: block; font-size: 0.76rem; color: var(--text-secondary); line-height: 1.35; }
+    .mr-rt-mode-card strong { display: block; font-size: 0.85rem; color: var(--text-strong); margin-bottom: 2px; }
+    .mr-rt-mode-card span { display: block; font-size: 0.74rem; color: var(--text-secondary); line-height: 1.35; }
 
     .mr-rt-check-box {
-      border: 1px solid var(--border); border-radius: var(--radius-md);
+      border: 1px solid var(--border); border-radius: 10px;
       background: var(--bg-subtle); padding: 10px 12px;
-      max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+      max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
     }
     .mr-rt-check-group-label {
-      font-size: 0.73rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.06em; color: var(--text-muted); margin-top: 4px;
+      font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-muted); margin-top: 3px;
     }
     .mr-rt-check-item {
-      display: flex; align-items: center; gap: 8px; font-size: 0.84rem;
+      display: flex; align-items: center; gap: 8px; font-size: 0.83rem;
       color: var(--text-primary); cursor: pointer;
     }
     .mr-rt-check-item input { accent-color: var(--accent); cursor: pointer; }
-    .mr-rt-check-item code { font-size: 0.8rem; }
+    .mr-rt-check-item code { font-size: 0.79rem; }
     .mr-rt-manual-add { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 4px; }
     .mr-rt-manual-add .mr-rt-input { flex: 1; min-width: 140px; padding: 7px 10px; font-size: 0.82rem; }
 
     .mr-rt-prio-list { display: flex; flex-direction: column; gap: 6px; }
     .mr-rt-prio-item {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 7px 10px; border-radius: 7px;
-      background: var(--bg-elevated); border: 1px solid var(--border); font-size: 0.84rem;
+      padding: 7px 10px; border-radius: 8px;
+      background: var(--bg-elevated); border: 1px solid var(--border); font-size: 0.83rem;
     }
     .mr-rt-prio-rank {
-      font-size: 0.74rem; font-weight: 700; color: var(--accent-fg);
-      min-width: 22px; font-family: var(--font-mono);
+      font-size: 0.73rem; font-weight: 700; color: var(--accent-fg);
+      min-width: 24px; font-family: var(--font-mono);
     }
     .mr-rt-prio-btns { display: inline-flex; gap: 4px; }
     .mr-rt-icon-btn {
-      padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border-strong);
+      padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border-strong);
       background: var(--bg-surface); color: var(--text-secondary);
-      font-size: 0.76rem; cursor: pointer;
+      font-size: 0.75rem; cursor: pointer;
     }
     .mr-rt-icon-btn:hover { background: var(--bg-hover); color: var(--text-strong); }
 
     .mr-rt-details {
-      border: 1px solid var(--border); border-radius: var(--radius-md);
+      border: 1px solid var(--border); border-radius: 10px;
       padding: 10px 13px; background: var(--bg-subtle);
     }
     .mr-rt-details summary {
-      cursor: pointer; font-size: 0.82rem; font-weight: 600; color: var(--text-secondary);
+      cursor: pointer; font-size: 0.81rem; font-weight: 600; color: var(--text-secondary);
     }
-    .mr-rt-details-body { display: flex; flex-direction: column; gap: 9px; margin-top: 11px; }
+    .mr-rt-details-body { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; }
 
-    @media (max-width: 820px) {
-      .mr-rt-telemetry { grid-template-columns: repeat(2, 1fr); }
-      .mr-rt-table { display: block; overflow-x: auto; }
-      .mr-rt-mode-grid, .mr-rt-row-2 { grid-template-columns: 1fr; }
+    @media (max-width: 900px) {
+      .mr-rt-telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .mr-rt-kpi + .mr-rt-kpi { border-left: none; }
+      .mr-rt-kpi:nth-child(2n) { border-left: 1px solid var(--mr-hairline); }
+      .mr-rt-kpi:nth-child(n+3) { border-top: 1px solid var(--mr-hairline); }
+      .mr-rt-mode-grid, .mr-rt-row-2, .mr-rt-row-2--auto.is-split, .mr-rt-strat-grid { grid-template-columns: 1fr; }
     }
-    @media (max-width: 520px) {
-      .mr-rt-telemetry { grid-template-columns: 1fr; }
-      .mr-rt-card { padding: 18px; }
+    @media (max-width: 640px) {
+      .mr-rt-surface { padding: 16px 14px; border-radius: 14px; }
+      .mr-node-grid { grid-template-columns: 1fr; }
+      .mr-rt-model-right { width: 100%; justify-content: space-between; margin-left: 0; }
+      .mr-rt-policy-meta { text-align: left; }
+      .mr-rt-seg-group { grid-template-columns: 1fr; }
+      .mr-rt-backdrop { padding: 10px; align-items: flex-end; }
+      .mr-rt-modal { max-height: 92vh; border-radius: 16px; }
+      .mr-rt-modal-head, .mr-rt-modal-body, .mr-rt-modal-foot { padding-left: 16px; padding-right: 16px; }
     }
-";
+    @media (max-width: 460px) {
+      .mr-rt-kpi { padding: 12px 12px; }
+      .mr-rt-kpi--ring { gap: 8px; align-items: flex-start; }
+      .mr-rt-kpi-val { font-size: 1.24rem; }
+      .mr-rt-kpi-sub { font-size: 0.71rem; }
+      .mr-rt-ring-wrap { width: 34px; height: 34px; margin-top: 2px; }
+      .mr-rt-ring { width: 34px; height: 34px; }
+    }
+"#;
 
 #[allow(clippy::too_many_lines)]
 const ROUTING_JS: &str = r#"
@@ -413,6 +803,7 @@ const ROUTING_JS: &str = r#"
   if (!cfg) return;
 
   var POLL_MS = 5000;
+  var RING_CIRC = 119.381;
   var lastState = null;
   var toastTimer = null;
 
@@ -450,6 +841,29 @@ const ROUTING_JS: &str = r#"
     return out;
   }
 
+  function formatCompact(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+    if (n >= 1e4) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+    return n.toLocaleString();
+  }
+
+  function formatTtft(ms) {
+    if (ms === null || ms === undefined) return '\u2014';
+    var n = Number(ms);
+    if (!isFinite(n)) return '\u2014';
+    if (n >= 1000) return (n / 1000).toFixed(2) + 's';
+    return Math.round(n) + 'ms';
+  }
+
+  function formatTtl(secs) {
+    secs = Number(secs) || 900;
+    if (secs >= 3600 && secs % 3600 === 0) return (secs / 3600) + 'h';
+    if (secs >= 60 && secs % 60 === 0) return (secs / 60) + 'm';
+    return secs + 's';
+  }
+
   function formatStrategyLabel(policy) {
     var p = mergePolicy(policy);
     switch (p.strategy) {
@@ -473,7 +887,7 @@ const ROUTING_JS: &str = r#"
   function formatStrategySub(policy) {
     var p = mergePolicy(policy);
     if (p.strategy === 'prefix_aware') {
-      return formatSpilloverLabel(p.spillover_mode) + ' \u00b7 TTL ' + p.prefix_ttl_secs + 's';
+      return formatSpilloverLabel(p.spillover_mode) + ' \u00b7 ' + formatTtl(p.prefix_ttl_secs) + ' TTL';
     }
     if (p.strategy === 'priority_failover') {
       if (p.worker_priority.length > 0) {
@@ -491,6 +905,155 @@ const ROUTING_JS: &str = r#"
     if (ctx >= 1000) return Math.round(ctx / 1024) + 'K ctx';
     return ctx + ' ctx';
   }
+
+  function makeCopyIconBtn(textToCopy, ariaLabel) {
+    var btn = el('button', 'mr-rt-copy-mini');
+    btn.type = 'button';
+    btn.title = ariaLabel || 'Copy';
+    btn.setAttribute('aria-label', ariaLabel || 'Copy');
+    btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    btn.addEventListener('click', function(e) {
+      e.stopPropagation();
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(textToCopy).then(function() {
+        btn.classList.add('copied');
+        btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+        setTimeout(function() {
+          btn.classList.remove('copied');
+          btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+        }, 1500);
+      });
+    });
+    return btn;
+  }
+
+  function renderWorkerCardsInto(container, workers, opts) {
+    if (!container) return;
+    opts = opts || {};
+    container.textContent = '';
+    var surface = container.closest('.dash-surface, .mr-rt-surface, .panel');
+    var liveDot = surface ? surface.querySelector('.mr-rt-live-dot, .dot') : null;
+    if (liveDot) liveDot.classList.toggle('is-idle', !workers || !workers.length);
+    if (!workers || !workers.length) {
+      var empty = el('div', 'mr-rt-empty');
+      empty.appendChild(el('div', null, opts.emptyText || 'No GPU machines connected right now. Launch ModelRelay Desktop or modelrelay-worker on your GPU boxes.'));
+      if (opts.emptyCtaHref) {
+        var cta = el('a', 'btn btn-sm', opts.emptyCtaLabel || 'Connect a Machine \u2192');
+        cta.href = opts.emptyCtaHref;
+        cta.style.marginTop = '12px';
+        empty.appendChild(cta);
+      }
+      container.appendChild(empty);
+      return;
+    }
+
+    var grid = el('div', 'mr-node-grid');
+    workers.forEach(function(w) {
+      var inflight = Number(w.in_flight_count) || 0;
+      var maxc = Number(w.max_concurrent) || 0;
+      var saturated = maxc > 0 && inflight >= maxc;
+      var activeLoad = inflight > 0;
+      var pct = maxc > 0 ? Math.min(100, Math.round((inflight / maxc) * 100)) : 0;
+
+      var card = el('div', 'mr-node-card');
+
+      // Header row
+      var top = el('div', 'mr-node-top');
+      var idWrap = el('div', 'mr-node-id');
+      var ledClass = 'mr-node-led' + (w.is_draining ? ' draining' : (saturated ? ' busy' : ''));
+      idWrap.appendChild(el('span', ledClass));
+      idWrap.appendChild(el('span', 'mr-node-name', w.worker_name || w.worker_id || 'worker'));
+      if (w.provider) {
+        idWrap.appendChild(el('span', 'mr-node-prov', w.provider));
+      }
+      top.appendChild(idWrap);
+
+      var badgeCls = 'badge badge-active';
+      var badgeTxt = 'Ready';
+      if (w.is_draining) { badgeCls = 'badge badge-warn'; badgeTxt = 'Draining'; }
+      else if (saturated) { badgeCls = 'badge badge-warn'; badgeTxt = 'Busy'; }
+      else if (activeLoad) { badgeCls = 'badge badge-cyan'; badgeTxt = 'Active'; }
+      top.appendChild(el('span', badgeCls, badgeTxt));
+      card.appendChild(top);
+
+      // Slot utilization pips / bar
+      var slotsRow = el('div', 'mr-node-slots');
+      if (maxc > 0 && maxc <= 8) {
+        var pips = el('div', 'mr-slot-pips');
+        pips.title = inflight + ' of ' + maxc + ' concurrent slots in use';
+        for (var i = 0; i < maxc; i++) {
+          var pCls = 'mr-slot-pip';
+          if (i < inflight) pCls += saturated ? ' saturated' : ' filled';
+          pips.appendChild(el('span', pCls));
+        }
+        slotsRow.appendChild(pips);
+      } else {
+        var bar = el('div', 'mr-slot-bar');
+        var fill = el('span', 'mr-slot-bar-fill' + (saturated ? ' saturated' : ''));
+        fill.style.width = pct + '%';
+        bar.appendChild(fill);
+        slotsRow.appendChild(bar);
+      }
+      slotsRow.appendChild(el('span', 'mr-slot-num', inflight + ' / ' + maxc + ' slots'));
+      card.appendChild(slotsRow);
+
+      // 3-stat telemetry well
+      var stats = el('div', 'mr-node-stats');
+
+      var sTtft = el('div');
+      sTtft.appendChild(el('div', 'mr-node-stat-lbl', 'Avg TTFT'));
+      sTtft.appendChild(el('div', 'mr-node-stat-val', formatTtft(w.avg_ttft_ms)));
+      stats.appendChild(sTtft);
+
+      var sWarm = el('div');
+      sWarm.appendChild(el('div', 'mr-node-stat-lbl', 'Warm Cache'));
+      var warmVal = el('div', 'mr-node-stat-val');
+      var warmCount = w.warm_prefix_count;
+      if (warmCount !== undefined && warmCount !== null) {
+        if (Number(warmCount) > 0) warmVal.appendChild(el('span', 'mr-warm-dot'));
+        warmVal.appendChild(document.createTextNode(formatCompact(warmCount)));
+      } else {
+        warmVal.textContent = '\u2014';
+      }
+      sWarm.appendChild(warmVal);
+      stats.appendChild(sWarm);
+
+      var sModels = el('div');
+      sModels.appendChild(el('div', 'mr-node-stat-lbl', 'Models'));
+      var mList = w.models || [];
+      sModels.appendChild(el('div', 'mr-node-stat-val', mList.length ? String(mList.length) : '0'));
+      stats.appendChild(sModels);
+
+      card.appendChild(stats);
+
+      // Model pills footer
+      if (mList.length) {
+        var mRow = el('div', 'mr-node-models');
+        mList.forEach(function(m) {
+          var isWild = m === '*';
+          var pill = el('span', isWild ? 'mr-rt-target-pill' : 'mr-rt-target-pill mr-rt-target-pill--copy', isWild ? 'All models' : m);
+          if (!isWild) {
+            pill.title = 'Click to copy model ID';
+            pill.addEventListener('click', function() {
+              if (!navigator.clipboard) return;
+              navigator.clipboard.writeText(m).then(function() {
+                var orig = pill.textContent;
+                pill.textContent = 'Copied!';
+                setTimeout(function() { pill.textContent = orig; }, 1200);
+              });
+            });
+          }
+          mRow.appendChild(pill);
+        });
+        card.appendChild(mRow);
+      }
+
+      grid.appendChild(card);
+    });
+    container.appendChild(grid);
+  }
+
+  window.__mrRenderWorkerCards = renderWorkerCardsInto;
 
   function showToast(msg, isError) {
     var node = document.getElementById('mr-rt-toast');
@@ -570,103 +1133,86 @@ const ROUTING_JS: &str = r#"
     var hits = (Number(t.prefix_hits) || 0) + (Number(t.session_hits) || 0);
     var spills = Number(t.concurrent_spillovers) || 0;
     var stickies = Number(t.warm_busy_stickies) || 0;
+    var colds = Number(t.cold_spreads) || 0;
     var matchedReqs = (Number(t.prefix_hits) || 0) + spills + stickies;
     var totalMatchedBytes = Number(t.total_matched_prefix_bytes) || 0;
     var trackedNodes = Number(t.tracked_prefix_nodes) || 0;
     var vPrompt = Number(t.verified_prompt_tokens) || 0;
     var vCached = Number(t.verified_cached_prompt_tokens) || 0;
 
+    // Verified Cache Hit + SVG ring
+    var vf = document.getElementById('mr-rt-kpi-verified');
+    var vfSub = document.getElementById('mr-rt-kpi-verified-sub');
+    var arc = document.getElementById('mr-rt-verified-arc');
+    var vPct = vPrompt > 0 ? Math.min(100, Math.round((vCached / vPrompt) * 100)) : null;
+    if (vf) {
+      vf.textContent = vPct !== null ? (vPct + '%') : '\u2014';
+      vf.className = 'mr-rt-kpi-val' + (vPct !== null && vPct >= 50 ? ' is-great' : '');
+    }
+    if (vfSub) {
+      vfSub.textContent = vPrompt > 0
+        ? (formatCompact(vCached) + ' / ' + formatCompact(vPrompt) + ' tok')
+        : 'awaiting token usage';
+      vfSub.title = vPrompt > 0 ? (vCached.toLocaleString() + ' / ' + vPrompt.toLocaleString() + ' prompt tokens') : '';
+    }
+    if (arc) {
+      var ratio = vPrompt > 0 ? Math.min(1, vCached / vPrompt) : 0;
+      arc.setAttribute('stroke-dashoffset', (RING_CIRC * (1 - ratio)).toFixed(2));
+    }
+
+    // Prefix Hit Rate + composition bar
     var hr = document.getElementById('mr-rt-kpi-hitrate');
     var hrSub = document.getElementById('mr-rt-kpi-hitrate-sub');
-    if (hr) hr.textContent = total > 0 ? Math.round((hits / total) * 100) + '%' : '\u2014';
-    if (hrSub) hrSub.textContent = hits.toLocaleString() + ' / ' + total.toLocaleString() + ' routed';
+    var hitPct = total > 0 ? Math.round((hits / total) * 100) : null;
+    if (hr) hr.textContent = hitPct !== null ? (hitPct + '%') : '\u2014';
+    if (hrSub) hrSub.textContent = hits.toLocaleString() + ' / ' + total.toLocaleString() + ' routed' + (colds > 0 ? (' \u00b7 ' + colds + ' cold') : '');
 
+    var segH = document.getElementById('mr-rt-seg-hits');
+    var segS = document.getElementById('mr-rt-seg-spills');
+    var segC = document.getElementById('mr-rt-seg-cold');
+    if (segH && segS && segC) {
+      if (total > 0) {
+        segH.style.width = Math.round((hits / total) * 100) + '%';
+        segS.style.width = Math.round((spills / total) * 100) + '%';
+        segC.style.width = Math.round((Math.max(0, total - hits - spills) / total) * 100) + '%';
+      } else {
+        segH.style.width = '0%';
+        segS.style.width = '0%';
+        segC.style.width = '0%';
+      }
+    }
+
+    // Avg Matched Prefix
     var am = document.getElementById('mr-rt-kpi-avgmatch');
     var amSub = document.getElementById('mr-rt-kpi-avgmatch-sub');
     var avgBytes = matchedReqs > 0 ? Math.round(totalMatchedBytes / matchedReqs) : 0;
     if (am) {
-      if (avgBytes >= 1024) am.textContent = (avgBytes / 1024).toFixed(1) + ' KB';
+      if (avgBytes >= 1048576) am.textContent = (avgBytes / 1048576).toFixed(2) + ' MB';
+      else if (avgBytes >= 1024) am.textContent = (avgBytes / 1024).toFixed(1) + ' KB';
       else if (avgBytes > 0) am.textContent = avgBytes + ' B';
       else am.textContent = '\u2014';
     }
     if (amSub) {
       amSub.textContent = avgBytes > 0
-        ? '~' + Math.round(avgBytes / 4).toLocaleString() + ' tok \u00b7 ' + trackedNodes + ' nodes'
-        : trackedNodes + ' tracked prefix nodes';
+        ? ('~' + formatCompact(Math.round(avgBytes / 4)) + ' tok \u00b7 ' + trackedNodes.toLocaleString() + ' nodes')
+        : (trackedNodes.toLocaleString() + ' tracked prefix nodes');
     }
 
+    // Spillovers
     var sp = document.getElementById('mr-rt-kpi-spills');
     if (sp) sp.textContent = spills.toLocaleString();
-
-    var vf = document.getElementById('mr-rt-kpi-verified');
-    var vfSub = document.getElementById('mr-rt-kpi-verified-sub');
-    if (vf) vf.textContent = vPrompt > 0 ? Math.round((vCached / vPrompt) * 100) + '%' : '\u2014';
-    if (vfSub) {
-      vfSub.textContent = vPrompt > 0
-        ? vCached.toLocaleString() + ' / ' + vPrompt.toLocaleString() + ' prompt tok'
-        : 'awaiting backend token usage';
-    }
   }
 
   function renderWorkersCard(workers) {
     var container = document.getElementById('mr-rt-workers-body');
     if (!container) return;
-    container.textContent = '';
-    if (!workers || !workers.length) {
-      var empty = el('div', 'mr-rt-empty', 'No workers connected right now. Launch ModelRelay Desktop or modelrelay-worker on your GPU machines.');
-      container.appendChild(empty);
-      return;
-    }
-    var tbl = el('table', 'mr-rt-table');
-    var thead = el('thead');
-    var hr = el('tr');
-    ['Machine', 'Models', 'Load', 'Avg TTFT', 'Warm Prefixes', 'Status'].forEach(function(col) {
-      hr.appendChild(el('th', null, col));
+    var cnt = document.getElementById('mr-rt-workers-count');
+    if (cnt) cnt.textContent = String((workers || []).length);
+    renderWorkerCardsInto(container, workers, {
+      emptyText: 'No workers connected right now. Launch ModelRelay Desktop or modelrelay-worker on your GPU machines.',
+      emptyCtaHref: '/setup',
+      emptyCtaLabel: '+ Connect a Machine'
     });
-    thead.appendChild(hr);
-    tbl.appendChild(thead);
-
-    var tbody = el('tbody');
-    workers.forEach(function(w) {
-      var tr = el('tr');
-      var tdName = el('td');
-      tdName.appendChild(el('strong', null, w.worker_name || w.worker_id));
-      tr.appendChild(tdName);
-
-      var tdModels = el('td');
-      (w.models || []).forEach(function(m) {
-        tdModels.appendChild(el('span', 'mr-rt-target-pill', m === '*' ? 'All models' : m));
-        tdModels.appendChild(document.createTextNode(' '));
-      });
-      tr.appendChild(tdModels);
-
-      var tdLoad = el('td');
-      var inflight = Number(w.in_flight_count) || 0;
-      var maxc = Number(w.max_concurrent) || 0;
-      var pct = maxc > 0 ? Math.min(100, Math.round((inflight / maxc) * 100)) : 0;
-      var lw = el('span', 'mr-rt-load-wrap');
-      var lt = el('span', 'mr-rt-load-track');
-      var lf = el('span', 'mr-rt-load-fill');
-      lf.style.width = pct + '%';
-      lt.appendChild(lf);
-      lw.appendChild(lt);
-      lw.appendChild(document.createTextNode(inflight + '/' + maxc));
-      tdLoad.appendChild(lw);
-      tr.appendChild(tdLoad);
-
-      var tdTtft = el('td', null, w.avg_ttft_ms != null ? Math.round(w.avg_ttft_ms) + 'ms' : '\u2014');
-      tr.appendChild(tdTtft);
-
-      var tdWarm = el('td', null, String(w.warm_prefix_count || 0));
-      tr.appendChild(tdWarm);
-
-      var tdStatus = el('td');
-      tdStatus.appendChild(el('span', w.is_draining ? 'badge badge-warn' : 'badge badge-active', w.is_draining ? 'Draining' : 'Active'));
-      tr.appendChild(tdStatus);
-      tbody.appendChild(tr);
-    });
-    tbl.appendChild(tbody);
-    container.appendChild(tbl);
   }
 
   function renderLiveModels(liveModels, config) {
@@ -674,98 +1220,63 @@ const ROUTING_JS: &str = r#"
     if (!body) return;
     body.textContent = '';
 
-    var multiCount = (liveModels || []).filter(function(m) { return (m.workers || []).length >= 2; }).length;
+    var models = liveModels || [];
+    var cntEl = document.getElementById('mr-rt-models-count');
+    if (cntEl) cntEl.textContent = String(models.length);
+
+    var multiCount = models.filter(function(m) { return (m.workers || []).length >= 2; }).length;
     var banner = document.getElementById('mr-rt-multi-banner');
     if (banner) {
       if (multiCount > 0) {
-        banner.textContent = 'Multi-worker routing active on ' + multiCount + ' model' + (multiCount === 1 ? '' : 's') +
-          ' (2+ connected machines). Prefix-Aware routing keeps sequential turns warm and automatically spills concurrent bursts to idle peers.';
+        banner.textContent = 'Multi-worker active on ' + multiCount + ' model' + (multiCount === 1 ? '' : 's');
         banner.hidden = false;
       } else {
         banner.hidden = true;
       }
     }
 
-    if (!liveModels || !liveModels.length) {
+    if (!models.length) {
       body.appendChild(el('div', 'mr-rt-empty', 'No live models detected yet. Connect one or more GPU workers to inspect and customize routing.'));
       return;
     }
 
-    var tbl = el('table', 'mr-rt-table');
-    var thead = el('thead');
-    var hr = el('tr');
-    ['Model ID', 'Connected Machines', 'Active Strategy', ''].forEach(function(col) {
-      hr.appendChild(el('th', null, col));
-    });
-    thead.appendChild(hr);
-    tbl.appendChild(thead);
+    var list = el('div', 'mr-rt-model-list');
+    models.forEach(function(m) {
+      var row = el('div', 'mr-rt-model-row' + (m.is_unified_pool ? ' mr-rt-model-row--pool' : ''));
 
-    var tbody = el('tbody');
-    liveModels.forEach(function(m) {
-      var tr = el('tr');
+      // Top line: Model ID + copy + badges | Strategy + Configure CTA
+      var top = el('div', 'mr-rt-model-top');
 
-      var tdModel = el('td');
-      var mc = el('div', 'mr-rt-model-cell');
-      mc.appendChild(el('span', 'mr-rt-model-id', m.model_id));
-      var badges = el('div', 'mr-rt-badges');
+      var ident = el('div', 'mr-rt-model-ident');
+      ident.appendChild(el('span', 'mr-rt-model-id', m.model_id));
+      ident.appendChild(makeCopyIconBtn(m.model_id, 'Copy model ID ' + m.model_id));
+
       if (m.is_unified_pool) {
-        badges.appendChild(el('span', 'badge badge-cyan', 'Unified Pool'));
+        ident.appendChild(el('span', 'badge badge-cyan', 'Unified Pool'));
+        if (m.group_name && m.group_name !== m.model_id) {
+          ident.appendChild(el('span', 'mr-rt-pool-label', m.group_name));
+        }
       } else if (m.group_name) {
-        badges.appendChild(el('span', 'badge badge-accent', 'Group: ' + m.group_name));
+        ident.appendChild(el('span', 'badge badge-accent', 'Group: ' + m.group_name));
       } else if (m.has_custom_override) {
-        badges.appendChild(el('span', 'badge badge-warn', 'Custom'));
+        ident.appendChild(el('span', 'badge badge-warn', 'Custom Policy'));
       } else {
-        badges.appendChild(el('span', 'badge', 'Default'));
+        ident.appendChild(el('span', 'badge', 'Default'));
       }
+
       var wCount = (m.workers || []).length;
       if (wCount >= 2) {
-        badges.appendChild(el('span', 'badge badge-active', wCount + ' machines'));
+        ident.appendChild(el('span', 'badge badge-active', wCount + ' machines'));
       }
-      mc.appendChild(badges);
-      tdModel.appendChild(mc);
-      tr.appendChild(tdModel);
+      top.appendChild(ident);
 
-      var tdWorkers = el('td');
-      var wl = el('div', 'mr-rt-worker-list');
-      if (!wCount) {
-        wl.appendChild(el('span', 'mr-rt-muted', 'No matching workers online'));
-      } else {
-        m.workers.forEach(function(w) {
-          var chip = el('span', 'mr-rt-chip' + ((w.consecutive_errors || 0) > 0 ? ' err' : ''));
-          var dot = el('span', 'mr-rt-chip-dot' + (w.loaded_state === 'loaded' ? ' loaded' : (w.loaded_state === 'unloaded' ? ' unloaded' : '')));
-          dot.title = 'Model residency: ' + (w.loaded_state || 'unknown');
-          chip.appendChild(dot);
-          chip.appendChild(el('span', 'mr-rt-chip-name', w.worker_name));
+      var right = el('div', 'mr-rt-model-right');
+      var pMeta = el('div', 'mr-rt-policy-meta');
+      pMeta.appendChild(el('div', 'mr-rt-strat-name', formatStrategyLabel(m.effective_policy)));
+      pMeta.appendChild(el('div', 'mr-rt-strat-sub', formatStrategySub(m.effective_policy)));
+      right.appendChild(pMeta);
 
-          var parts = [(w.in_flight || 0) + '/' + (w.max_concurrent || 0)];
-          if (m.is_unified_pool && w.native_model_id && w.native_model_id !== m.model_id) {
-            parts.unshift('\u2192 ' + w.native_model_id);
-          }
-          if (w.loaded_state === 'loaded') parts.push('Loaded');
-          else if (w.loaded_state === 'unloaded') parts.push('Unloaded');
-          var ctxTxt = formatCtx(w.context_window);
-          if (ctxTxt) parts.push(ctxTxt);
-          if (w.ewma_ttft_ms != null) parts.push(Math.round(w.ewma_ttft_ms) + 'ms');
-          if ((w.prompt_tokens_total || 0) > 0) {
-            var hitPct = Math.round(((w.cached_prompt_tokens_total || 0) / w.prompt_tokens_total) * 100);
-            parts.push(hitPct + '% cache');
-          }
-          if (w.is_draining) parts.push('Draining');
-          chip.appendChild(el('span', 'mr-rt-chip-meta', parts.join(' \u00b7 ')));
-          wl.appendChild(chip);
-        });
-      }
-      tdWorkers.appendChild(wl);
-      tr.appendChild(tdWorkers);
-
-      var tdStrat = el('td');
-      tdStrat.appendChild(el('div', 'mr-rt-strat-name', formatStrategyLabel(m.effective_policy)));
-      tdStrat.appendChild(el('div', 'mr-rt-strat-sub', formatStrategySub(m.effective_policy)));
-      tr.appendChild(tdStrat);
-
-      var tdAct = el('td');
-      tdAct.style.textAlign = 'right';
-      var btn = el('button', 'btn btn-sm btn-secondary', m.group_id ? 'Edit Group' : 'Configure');
+      var btn = el('button', 'btn btn-sm btn-secondary mr-rt-cfg-btn', m.group_id ? 'Edit Pool' : 'Configure');
       btn.type = 'button';
       btn.addEventListener('click', function() {
         if (m.group_id) {
@@ -774,13 +1285,75 @@ const ROUTING_JS: &str = r#"
         }
         openPolicyModal('model', m);
       });
-      tdAct.appendChild(btn);
-      tr.appendChild(tdAct);
+      right.appendChild(btn);
+      top.appendChild(right);
+      row.appendChild(top);
 
-      tbody.appendChild(tr);
+      // Worker routing lanes
+      var lanes = el('div', 'mr-rt-lane-list');
+      if (!wCount) {
+        lanes.appendChild(el('span', 'mr-rt-muted', 'No matching workers online'));
+      } else {
+        m.workers.forEach(function(w) {
+          var lane = el('div', 'mr-rt-lane' + ((w.consecutive_errors || 0) > 0 ? ' err' : ''));
+
+          var left = el('div', 'mr-rt-lane-left');
+          var dot = el('span', 'mr-rt-chip-dot' + (w.loaded_state === 'loaded' ? ' loaded' : (w.loaded_state === 'unloaded' ? ' unloaded' : '')));
+          dot.title = 'Model residency: ' + (w.loaded_state || 'unknown');
+          left.appendChild(dot);
+          left.appendChild(el('span', 'mr-rt-chip-name', w.worker_name));
+          if (m.is_unified_pool && w.native_model_id && w.native_model_id !== m.model_id) {
+            left.appendChild(el('span', 'mr-rt-native-map', '\u2192 ' + w.native_model_id));
+          }
+          lane.appendChild(left);
+
+          var metrics = el('div', 'mr-rt-lane-metrics');
+
+          // Calm un-boxed tabular telemetry (context, TTFT, dispatches)
+          var rawStats = [];
+          var ctxTxt = formatCtx(w.context_window);
+          if (ctxTxt) rawStats.push(ctxTxt);
+          if (w.ewma_ttft_ms != null) rawStats.push(formatTtft(w.ewma_ttft_ms) + ' TTFT');
+          if ((w.total_dispatches || 0) > 0) rawStats.push(w.total_dispatches + ' req');
+          else if (w.ewma_ttft_ms == null && !w.is_draining) rawStats.push('Standby');
+
+          rawStats.forEach(function(txt, idx) {
+            if (idx > 0) metrics.appendChild(el('span', 'mr-rt-stat-sep'));
+            metrics.appendChild(el('span', txt === 'Standby' ? 'mr-rt-stat muted' : 'mr-rt-stat', txt));
+          });
+
+          // High-signal semantic badges only (cache hit, residency, live slot load, draining/errors)
+          if ((w.prompt_tokens_total || 0) > 0) {
+            var hitPct = Math.round(((w.cached_prompt_tokens_total || 0) / w.prompt_tokens_total) * 100);
+            metrics.appendChild(el('span', 'mr-rt-metric' + (hitPct >= 50 ? ' ok' : ''), hitPct + '% cache'));
+          }
+
+          if (w.loaded_state === 'loaded') {
+            metrics.appendChild(el('span', 'mr-rt-metric ok', 'Loaded'));
+          } else if (w.loaded_state === 'unloaded') {
+            metrics.appendChild(el('span', 'mr-rt-metric warn', 'Unloaded'));
+          }
+
+          var inf = Number(w.in_flight) || 0;
+          var mc = Number(w.max_concurrent) || 0;
+          var sat = mc > 0 && inf >= mc;
+          metrics.appendChild(el('span', 'mr-rt-metric' + (sat ? ' warn' : (inf === 0 ? ' ok' : ' accent')), inf + '/' + mc + (sat ? ' busy' : (inf === 0 ? ' idle' : ''))));
+
+          if (w.is_draining) {
+            metrics.appendChild(el('span', 'mr-rt-metric warn', 'Draining'));
+          }
+          if ((w.consecutive_errors || 0) > 0) {
+            metrics.appendChild(el('span', 'mr-rt-metric err', w.consecutive_errors + ' err'));
+          }
+
+          lane.appendChild(metrics);
+          lanes.appendChild(lane);
+        });
+      }
+      row.appendChild(lanes);
+      list.appendChild(row);
     });
-    tbl.appendChild(tbody);
-    body.appendChild(tbl);
+    body.appendChild(list);
   }
 
   function renderGroups(groups) {
@@ -788,15 +1361,19 @@ const ROUTING_JS: &str = r#"
     if (!body) return;
     body.textContent = '';
 
-    if (!groups || !groups.length) {
+    var listItems = groups || [];
+    var cntEl = document.getElementById('mr-rt-groups-count');
+    if (cntEl) cntEl.textContent = String(listItems.length);
+
+    if (!listItems.length) {
       body.appendChild(el('div', 'mr-rt-empty', 'No custom model groups yet. Click "+ Tie Models Together" to share a routing policy or pool differently-named models across machines (e.g. Ollama + LM Studio).'));
       return;
     }
 
     var list = el('div', 'mr-rt-group-list');
-    groups.forEach(function(g) {
+    listItems.forEach(function(g) {
       var card = el('div', 'mr-rt-group-card');
-      var info = el('div');
+      var info = el('div', 'mr-rt-group-info');
 
       var title = el('div', 'mr-rt-group-title');
       title.appendChild(el('strong', null, g.name));
@@ -805,11 +1382,8 @@ const ROUTING_JS: &str = r#"
       } else {
         title.appendChild(el('span', 'badge badge-accent', 'Shared Policy'));
       }
-      title.appendChild(el('span', 'badge', formatStrategyLabel(g.policy)));
+      title.appendChild(el('span', 'mr-rt-strat-sub', formatStrategyLabel(g.policy) + ' \u00b7 ' + formatStrategySub(g.policy)));
       info.appendChild(title);
-
-      var sub = el('div', 'mr-rt-strat-sub', formatStrategySub(g.policy));
-      info.appendChild(sub);
 
       var targets = el('div', 'mr-rt-group-targets');
       (g.targets || []).forEach(function(t) {
@@ -876,6 +1450,7 @@ const ROUTING_JS: &str = r#"
       }
     }
 
+    window.__mrLastRoutingState = state;
     window.__mrLastRoutingWorkers = state.workers || [];
     try {
       window.dispatchEvent(new CustomEvent('mr:routing-updated', { detail: state }));
@@ -895,7 +1470,18 @@ const ROUTING_JS: &str = r#"
   function closeModal() {
     var bd = document.getElementById('mr-rt-modal-backdrop');
     if (bd) bd.hidden = true;
+    document.body.style.overflow = '';
     showModalError('');
+  }
+
+  function openBackdrop() {
+    var bd = document.getElementById('mr-rt-modal-backdrop');
+    if (!bd) return;
+    if (bd.parentNode !== document.body) {
+      document.body.appendChild(bd);
+    }
+    bd.hidden = false;
+    document.body.style.overflow = 'hidden';
   }
 
   function buildPolicyEditor(initialPolicy, suggestedWorkerNames) {
@@ -903,24 +1489,37 @@ const ROUTING_JS: &str = r#"
     var wrap = el('div');
     wrap.style.display = 'flex';
     wrap.style.flexDirection = 'column';
-    wrap.style.gap = '14px';
+    wrap.style.gap = '15px';
 
-    // Strategy selector
+    // Visual 2x2 Strategy Card Selector
     var stratField = el('div', 'mr-rt-field');
-    stratField.appendChild(el('label', null, 'Routing Strategy'));
-    var stratSel = el('select', 'mr-rt-select');
+    stratField.appendChild(el('span', 'mr-rt-field-label', 'Routing Strategy'));
+    var stratGrid = el('div', 'mr-rt-strat-grid');
+    var stratCards = [];
     [
-      ['prefix_aware', 'Prefix-Aware (Default) \u2014 Stick sequential turns, spill concurrent bursts'],
-      ['priority_failover', 'Priority / Failover \u2014 Prefer top machines first, overflow when busy'],
-      ['least_loaded', 'Least Loaded \u2014 Lowest load ratio with fastest-TTFT tie-breaker'],
-      ['round_robin', 'Round Robin \u2014 Cycle evenly across eligible machines']
+      ['prefix_aware', 'Prefix-Aware', 'Stick sequential turns to warm KV cache, spill parallel bursts.'],
+      ['priority_failover', 'Priority Failover', 'Prefer ranked machines first, overflow when busy or offline.'],
+      ['least_loaded', 'Least Loaded', 'Lowest load ratio with fastest-TTFT tie-breaker.'],
+      ['round_robin', 'Round Robin', 'Cycle evenly across eligible machines.']
     ].forEach(function(opt) {
-      var o = el('option', null, opt[1]);
-      o.value = opt[0];
-      if (draft.strategy === opt[0]) o.selected = true;
-      stratSel.appendChild(o);
+      var btn = el('button', 'mr-rt-strat-card' + (draft.strategy === opt[0] ? ' active' : ''));
+      btn.type = 'button';
+      btn.setAttribute('data-strategy', opt[0]);
+      var st = el('strong', null, opt[1]);
+      if (opt[0] === 'prefix_aware') {
+        st.appendChild(el('span', 'badge badge-accent', 'Default'));
+      }
+      btn.appendChild(st);
+      btn.appendChild(el('span', null, opt[2]));
+      btn.addEventListener('click', function() {
+        draft.strategy = opt[0];
+        stratCards.forEach(function(c) { c.classList.toggle('active', c === btn); });
+        renderStrategyOptions();
+      });
+      stratCards.push(btn);
+      stratGrid.appendChild(btn);
     });
-    stratField.appendChild(stratSel);
+    stratField.appendChild(stratGrid);
     wrap.appendChild(stratField);
 
     // Dynamic strategy-specific options box
@@ -930,24 +1529,37 @@ const ROUTING_JS: &str = r#"
     dynBox.style.gap = '12px';
     wrap.appendChild(dynBox);
 
+    var spilloverDescriptions = {
+      spill_on_busy: 'Immediately farm concurrent requests to an idle peer machine (recommended for local GPUs).',
+      cost_balanced: 'Compare estimated uncached prefill time against the busy worker\u2019s load penalty.',
+      strict_sticky: 'Stay on the warm worker until its max_concurrent slots are completely full.'
+    };
+
     function renderStrategyOptions() {
       dynBox.textContent = '';
       if (draft.strategy === 'prefix_aware') {
         var spField = el('div', 'mr-rt-field');
-        spField.appendChild(el('label', null, 'Concurrent Burst Spillover'));
-        var spSel = el('select', 'mr-rt-select');
+        spField.appendChild(el('span', 'mr-rt-field-label', 'Concurrent Burst Spillover'));
+        var segGroup = el('div', 'mr-rt-seg-group');
+        var segHelp = el('div', 'mr-rt-help', spilloverDescriptions[draft.spillover_mode] || spilloverDescriptions.spill_on_busy);
+        var segBtns = [];
         [
-          ['spill_on_busy', 'Spill on Busy (Default) \u2014 Immediately farm concurrent requests to an idle machine'],
-          ['cost_balanced', 'Cost Balanced \u2014 Compare estimated prefill time vs. busy worker load'],
-          ['strict_sticky', 'Strict Sticky \u2014 Stay on warm worker until max_concurrent is full']
+          ['spill_on_busy', 'Spill on Busy'],
+          ['cost_balanced', 'Cost Balanced'],
+          ['strict_sticky', 'Strict Sticky']
         ].forEach(function(opt) {
-          var o = el('option', null, opt[1]);
-          o.value = opt[0];
-          if (draft.spillover_mode === opt[0]) o.selected = true;
-          spSel.appendChild(o);
+          var sb = el('button', 'mr-rt-seg-btn' + (draft.spillover_mode === opt[0] ? ' active' : ''), opt[1]);
+          sb.type = 'button';
+          sb.addEventListener('click', function() {
+            draft.spillover_mode = opt[0];
+            segBtns.forEach(function(b) { b.classList.toggle('active', b === sb); });
+            segHelp.textContent = spilloverDescriptions[opt[0]] || '';
+          });
+          segBtns.push(sb);
+          segGroup.appendChild(sb);
         });
-        spSel.addEventListener('change', function() { draft.spillover_mode = spSel.value; });
-        spField.appendChild(spSel);
+        spField.appendChild(segGroup);
+        spField.appendChild(segHelp);
         dynBox.appendChild(spField);
 
         var row2 = el('div', 'mr-rt-row-2');
@@ -988,7 +1600,7 @@ const ROUTING_JS: &str = r#"
         function renderPrio() {
           prioList.textContent = '';
           if (!draft.worker_priority.length) {
-            prioList.appendChild(el('div', 'mr-rt-help', 'Add worker names below (e.g. rtx-5090, mac-studio).'));
+            prioList.appendChild(el('div', 'mr-rt-help', 'Add worker names below (e.g. inkling-4090-ubuntu, strix-halo).'));
           }
           draft.worker_priority.forEach(function(name, idx) {
             var item = el('div', 'mr-rt-prio-item');
@@ -1057,10 +1669,6 @@ const ROUTING_JS: &str = r#"
       }
     }
 
-    stratSel.addEventListener('change', function() {
-      draft.strategy = stratSel.value;
-      renderStrategyOptions();
-    });
     renderStrategyOptions();
 
     // Collapsible Advanced Guardrails
@@ -1167,7 +1775,7 @@ const ROUTING_JS: &str = r#"
     right.appendChild(saveBtn);
     footEl.appendChild(right);
 
-    document.getElementById('mr-rt-modal-backdrop').hidden = false;
+    openBackdrop();
   }
 
   function openGroupModal(existingGroup) {
@@ -1193,21 +1801,34 @@ const ROUTING_JS: &str = r#"
     subEl.textContent = 'Select exact models from your connected machines \u2014 no glob patterns required.';
     bodyEl.textContent = '';
 
-    // Name input
+    // Mode toggle cards (first so user chooses mode clearly)
+    var modeField = el('div', 'mr-rt-field');
+    modeField.appendChild(el('span', 'mr-rt-field-label', 'How should these models be tied together?'));
+    var modeGrid = el('div', 'mr-rt-mode-grid');
+
+    // Name + Unified Pool ID paired row
+    var identRow = el('div', 'mr-rt-row-2--auto' + (draft.mode === 'unified_pool' ? ' is-split' : ''));
+
     var nameField = el('div', 'mr-rt-field');
     nameField.appendChild(el('label', null, 'Group Name'));
     var nameIn = el('input', 'mr-rt-input');
     nameIn.type = 'text';
-    nameIn.placeholder = 'e.g. Coding Cluster or Qwen3 32B Pool';
+    nameIn.placeholder = 'e.g. Coding Cluster or Inkling-2-Mini (Combined)';
     nameIn.value = draft.name || '';
     nameIn.addEventListener('input', function() { draft.name = nameIn.value; });
     nameField.appendChild(nameIn);
-    bodyEl.appendChild(nameField);
+    identRow.appendChild(nameField);
 
-    // Mode toggle cards
-    var modeField = el('div', 'mr-rt-field');
-    modeField.appendChild(el('span', 'mr-rt-field-label', 'How should these models be tied together?'));
-    var modeGrid = el('div', 'mr-rt-mode-grid');
+    var poolField = el('div', 'mr-rt-field');
+    poolField.hidden = draft.mode !== 'unified_pool';
+    poolField.appendChild(el('label', null, 'Unified Model ID (/v1/models)'));
+    var poolIn = el('input', 'mr-rt-input');
+    poolIn.type = 'text';
+    poolIn.placeholder = 'e.g. inkling-2-mini-combined';
+    poolIn.value = draft.pool_model_id || '';
+    poolIn.addEventListener('input', function() { draft.pool_model_id = poolIn.value; });
+    poolField.appendChild(poolIn);
+    identRow.appendChild(poolField);
 
     function makeModeCard(modeVal, titleTxt, descTxt) {
       var lbl = el('label', 'mr-rt-mode-card' + (draft.mode === modeVal ? ' active' : ''));
@@ -1220,6 +1841,8 @@ const ROUTING_JS: &str = r#"
         cardShared.classList.toggle('active', modeVal === 'shared_policy');
         cardPool.classList.toggle('active', modeVal === 'unified_pool');
         poolField.hidden = modeVal !== 'unified_pool';
+        identRow.classList.toggle('is-split', modeVal === 'unified_pool');
+        poolHelp.hidden = modeVal !== 'unified_pool';
         renderTargetCheckboxes();
       });
       var txt = el('div');
@@ -1244,19 +1867,11 @@ const ROUTING_JS: &str = r#"
     modeGrid.appendChild(cardPool);
     modeField.appendChild(modeGrid);
     bodyEl.appendChild(modeField);
+    bodyEl.appendChild(identRow);
 
-    // Unified pool model ID input
-    var poolField = el('div', 'mr-rt-field');
-    poolField.hidden = draft.mode !== 'unified_pool';
-    poolField.appendChild(el('label', null, 'Unified Model ID (exposed in /v1/models)'));
-    var poolIn = el('input', 'mr-rt-input');
-    poolIn.type = 'text';
-    poolIn.placeholder = 'e.g. qwen3-32b-pool';
-    poolIn.value = draft.pool_model_id || '';
-    poolIn.addEventListener('input', function() { draft.pool_model_id = poolIn.value; });
-    poolField.appendChild(poolIn);
-    poolField.appendChild(el('div', 'mr-rt-help', 'Clients can request this exact model ID; ModelRelay automatically translates it to each machine\u2019s native model name.'));
-    bodyEl.appendChild(poolField);
+    var poolHelp = el('div', 'mr-rt-help', 'Clients request the Unified Model ID; ModelRelay translates it to each machine\u2019s native model name automatically.');
+    poolHelp.hidden = draft.mode !== 'unified_pool';
+    bodyEl.appendChild(poolHelp);
 
     // Checkboxes for exact targets
     var targetsField = el('div', 'mr-rt-field');
@@ -1302,7 +1917,6 @@ const ROUTING_JS: &str = r#"
             var cb = el('input'); cb.type = 'checkbox';
             cb.checked = hasTarget(w.worker_name, m) || hasTarget(null, m);
             cb.addEventListener('change', function() {
-              // Remove any unscoped duplicate if present and toggle scoped target
               toggleTarget(null, m, false);
               toggleTarget(w.worker_name, m, cb.checked);
             });
@@ -1312,7 +1926,6 @@ const ROUTING_JS: &str = r#"
           });
         });
       } else {
-        // shared_policy mode: deduplicated exact models across connected workers
         var modelWorkersMap = {};
         var modelOrder = [];
         workers.forEach(function(w) {
@@ -1341,7 +1954,6 @@ const ROUTING_JS: &str = r#"
         });
       }
 
-      // Preserve any already-saved offline targets so editing never drops sleeping machines
       var offlineTargets = draft.targets.filter(function(t) {
         if (draft.mode === 'unified_pool') {
           var k = (t.worker_name || '') + '::' + t.model_id;
@@ -1367,7 +1979,6 @@ const ROUTING_JS: &str = r#"
 
     renderTargetCheckboxes();
 
-    // Manual offline target add row
     var manualRow = el('div', 'mr-rt-manual-add');
     var manWorker = el('input', 'mr-rt-input');
     manWorker.type = 'text'; manWorker.placeholder = 'Worker name (optional)';
@@ -1394,7 +2005,6 @@ const ROUTING_JS: &str = r#"
     targetsField.appendChild(manualRow);
     bodyEl.appendChild(targetsField);
 
-    // Strategy editor for this group
     var allWorkerNames = [];
     ((lastState && lastState.workers) || []).forEach(function(w) {
       if (w.worker_name && allWorkerNames.indexOf(w.worker_name) === -1) allWorkerNames.push(w.worker_name);
@@ -1402,7 +2012,6 @@ const ROUTING_JS: &str = r#"
     var policyEditor = buildPolicyEditor(draft.policy, allWorkerNames);
     bodyEl.appendChild(policyEditor.element);
 
-    // Footer buttons
     footEl.textContent = '';
     var right = el('div', 'mr-rt-foot-right');
     var cancelBtn = el('button', 'btn btn-sm btn-secondary', 'Cancel');
@@ -1454,7 +2063,7 @@ const ROUTING_JS: &str = r#"
     right.appendChild(saveBtn);
     footEl.appendChild(right);
 
-    document.getElementById('mr-rt-modal-backdrop').hidden = false;
+    openBackdrop();
   }
 
   async function pollRouting() {
@@ -1489,9 +2098,11 @@ const ROUTING_JS: &str = r#"
     }
   }
 
-  // Bind top-level controls
   var editDefBtn = document.getElementById('mr-rt-edit-default-btn');
   if (editDefBtn) editDefBtn.addEventListener('click', function() { openPolicyModal('default', null); });
+
+  var defTrigger = document.getElementById('mr-rt-default-trigger');
+  if (defTrigger) defTrigger.addEventListener('click', function() { openPolicyModal('default', null); });
 
   var newGrpBtn = document.getElementById('mr-rt-new-group-btn');
   if (newGrpBtn) newGrpBtn.addEventListener('click', function() { openGroupModal(null); });
@@ -1593,5 +2204,24 @@ mod tests {
         });
         assert!(!assets.js.contains("</script><script>alert(1)"));
         assert!(assets.js.contains(r"<\/script>"));
+    }
+
+    #[test]
+    fn enforces_hidden_attribute_and_shared_node_grid_tokens() {
+        let assets = render_routing_panel(&RoutingPanelConfig {
+            get_url: "/dashboard/routing".to_string(),
+            save_url: "/dashboard/routing".to_string(),
+            save_method: "POST".to_string(),
+            csrf_token: None,
+            use_oss_admin_auth: false,
+            show_workers_table: true,
+            sync_worker_kpi_id: None,
+        });
+        assert!(assets.css.contains(".mr-rt-modal [hidden]"));
+        assert!(assets.css.contains("display: none !important;"));
+        assert!(assets.css.contains(".mr-node-grid"));
+        assert!(assets.css.contains("--mr-pip-empty"));
+        assert!(assets.html.contains("mr-rt-verified-arc"));
+        assert!(assets.js.contains("__mrRenderWorkerCards"));
     }
 }

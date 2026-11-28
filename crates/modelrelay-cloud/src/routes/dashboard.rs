@@ -128,16 +128,8 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
             &routing_panel.html,
         );
         let extra_css = format!("{}\n{}", dashboard_css(), routing_panel.css);
-        let extra_js = format!("{}\n{}", dashboard_shared_js(), routing_panel.js);
-        Html(modelrelay_web::templates::page_shell_custom(
-            "Dashboard",
-            "/dashboard",
-            &html,
-            true,
-            &extra_css,
-            &extra_js,
-        ))
-        .into_response()
+        let extra_js = format!("{}\n{}", routing_panel.js, dashboard_shared_js());
+        Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
     } else {
         let subscription = sqlx::query_as::<_, SubscriptionRow>(
             "SELECT id, stripe_subscription_id, status, api_key_id, updated_at \
@@ -196,17 +188,9 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
         );
         let extra_js = routing_panel.as_ref().map_or_else(
             || dashboard_shared_js().to_string(),
-            |p| format!("{}\n{}", dashboard_shared_js(), p.js),
+            |p| format!("{}\n{}", p.js, dashboard_shared_js()),
         );
-        Html(modelrelay_web::templates::page_shell_custom(
-            "Dashboard",
-            "/dashboard",
-            &html,
-            true,
-            &extra_css,
-            &extra_js,
-        ))
-        .into_response()
+        Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
     }
 }
 
@@ -942,122 +926,549 @@ fn mask_key(raw: &str) -> String {
     format!("{prefix}••••••••{suffix}")
 }
 
+fn mask_key_short(raw: &str) -> String {
+    if raw.len() <= 14 {
+        return "••••••".to_string();
+    }
+    let prefix = &raw[..10];
+    let suffix = &raw[raw.len() - 4..];
+    format!("{prefix}••{suffix}")
+}
+
+fn wrap_dashboard_shell(body_html: &str, extra_css: &str, extra_js: &str) -> String {
+    let wrapped = format!(r#"<div class="dash-page">{body_html}</div>"#);
+    modelrelay_web::templates::page_shell_full(
+        "Dashboard",
+        "/dashboard",
+        &wrapped,
+        true,
+        extra_css,
+        extra_js,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn dashboard_css() -> &'static str {
-    r"<style>
-    .dash-head {
+    r#"<style>
+    .dash-page {
+      --dash-chrome-bg: linear-gradient(180deg, rgba(16, 20, 32, 0.78) 0%, rgba(11, 14, 22, 0.45) 100%);
+      --dash-dot-color: rgba(148, 163, 184, 0.14);
+      --dash-surface: #0d1018;
+      --dash-surface-border: rgba(255, 255, 255, 0.08);
+      --dash-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+      --dash-well: rgba(255, 255, 255, 0.024);
+      --dash-well-hover: rgba(255, 255, 255, 0.048);
+      --dash-hairline: rgba(148, 163, 184, 0.12);
+      --dash-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 30px rgba(0, 0, 0, 0.22);
+      position: relative;
+      padding-bottom: 64px;
+      overflow-x: clip;
+    }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) .dash-page {
+        --dash-chrome-bg: linear-gradient(180deg, #ffffff 0%, #faf8f4 100%);
+        --dash-dot-color: rgba(15, 23, 42, 0.08);
+        --dash-surface: #ffffff;
+        --dash-surface-border: rgba(15, 23, 42, 0.09);
+        --dash-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+        --dash-well: #f7f5f0;
+        --dash-well-hover: #efece4;
+        --dash-hairline: rgba(15, 23, 42, 0.085);
+        --dash-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 22px rgba(15, 23, 42, 0.045);
+      }
+      :root:not([data-theme="dark"]) .dash-chrome::before {
+        background: radial-gradient(ellipse at 50% 0%, rgba(67, 56, 202, 0.075) 0%, rgba(2, 132, 199, 0.03) 48%, transparent 74%);
+      }
+    }
+    :root[data-theme="light"] .dash-page {
+      --dash-chrome-bg: linear-gradient(180deg, #ffffff 0%, #faf8f4 100%);
+      --dash-dot-color: rgba(15, 23, 42, 0.08);
+      --dash-surface: #ffffff;
+      --dash-surface-border: rgba(15, 23, 42, 0.09);
+      --dash-surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      --dash-well: #f7f5f0;
+      --dash-well-hover: #efece4;
+      --dash-hairline: rgba(15, 23, 42, 0.085);
+      --dash-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 22px rgba(15, 23, 42, 0.045);
+    }
+    :root[data-theme="light"] .dash-chrome::before {
+      background: radial-gradient(ellipse at 50% 0%, rgba(67, 56, 202, 0.075) 0%, rgba(2, 132, 199, 0.03) 48%, transparent 74%);
+    }
+
+    /* ── Full-Bleed App Workspace Chrome ── */
+    .dash-chrome {
+      position: relative;
+      background: var(--dash-chrome-bg);
+      border-bottom: 1px solid var(--dash-hairline);
+      overflow: hidden;
+    }
+    .dash-chrome::before {
+      content: ''; position: absolute; inset: 0; pointer-events: none;
+      background: radial-gradient(ellipse at 50% -20%, rgba(99, 102, 241, 0.14) 0%, rgba(56, 189, 248, 0.045) 48%, transparent 75%);
+    }
+    .dash-chrome::after {
+      content: ''; position: absolute; inset: 0; pointer-events: none;
+      background-image: radial-gradient(var(--dash-dot-color) 1px, transparent 1px);
+      background-size: 22px 22px;
+      mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, transparent 100%);
+      -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, transparent 100%);
+    }
+    .dash-chrome > .container { position: relative; z-index: 1; }
+
+    .dash-chrome-top {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 16px; flex-wrap: wrap;
+      padding: 20px 0 14px;
+    }
+    .dash-identity { min-width: 0; }
+    .dash-title-lockup {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px;
+    }
+    .dash-chrome h1 {
+      font-size: 1.52rem; font-weight: 800; letter-spacing: -0.035em; line-height: 1.12;
+      color: var(--text-strong); margin: 0;
+    }
+    .dash-status-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 3px 10px; border-radius: 999px;
+      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
+      font-size: 0.73rem; font-weight: 600; color: var(--text-secondary);
+      box-shadow: var(--dash-surface-sheen); white-space: nowrap;
+    }
+    .dash-status-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0;
+    }
+    .dash-status-pill.ok { color: var(--success-fg); border-color: rgba(5, 150, 105, 0.32); background: var(--success-soft); }
+    .dash-status-pill.ok .dash-status-dot { background: var(--success); box-shadow: 0 0 8px rgba(52, 211, 153, 0.7); }
+    .dash-status-pill.warn { color: var(--warning-fg); border-color: rgba(217, 119, 6, 0.32); background: var(--warning-soft); }
+    .dash-status-pill.warn .dash-status-dot { background: var(--warning); }
+
+    .dash-user {
+      color: var(--text-secondary); font-size: 0.82rem;
+      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    }
+    .dash-user strong { color: var(--text-primary); font-weight: 600; }
+    .dash-user-sep { color: var(--text-muted); opacity: 0.6; }
+
+    .dash-chrome-actions {
+      display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+    }
+    .dash-endpoint-pill {
+      display: inline-flex; align-items: center; gap: 10px; max-width: 100%;
+      padding: 4px 5px 4px 11px; border-radius: 9px;
+      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
+      box-shadow: var(--dash-surface-sheen);
+    }
+    .dash-ep-left {
+      display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+    }
+    .dash-ep-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); flex-shrink: 0; }
+    .dash-ep-url {
+      font-family: var(--font-mono); font-size: 0.78rem; font-weight: 600;
+      color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    /* ── Flush Workspace Tab Bar ── */
+    .dash-tabs-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      margin-top: 2px;
+    }
+    .dash-tabs {
+      display: flex; align-items: center; gap: 4px;
+      overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;
+    }
+    .dash-tabs::-webkit-scrollbar { display: none; }
+    .dash-tab {
+      position: relative;
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 10px 13px 11px;
+      background: transparent; border: none; border-radius: 8px 8px 0 0;
+      color: var(--text-secondary); font-family: inherit;
+      font-size: 0.85rem; font-weight: 600; cursor: pointer;
+      white-space: nowrap; transition: color 0.14s ease, background 0.14s ease;
+    }
+    .dash-tab:hover { color: var(--text-strong); background: var(--dash-well); }
+    .dash-tab svg { width: 15px; height: 15px; opacity: 0.72; flex-shrink: 0; transition: opacity 0.14s ease; }
+    .dash-tab.is-active { color: var(--text-strong); }
+    .dash-tab.is-active svg { opacity: 1; color: var(--accent-bright); }
+    .dash-tab.is-active::after {
+      content: ''; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px;
+      border-radius: 2px 2px 0 0;
+      background: linear-gradient(90deg, var(--accent-bright), var(--cyan));
+    }
+    .dash-tab-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 19px; height: 18px; padding: 0 6px; border-radius: 999px;
+      background: var(--dash-well-hover); border: 1px solid var(--dash-hairline);
+      font-size: 0.69rem; font-weight: 700; color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .dash-tab.is-active .dash-tab-badge {
+      background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-fg);
+    }
+    .dash-tab-links {
+      display: flex; align-items: center; gap: 14px; flex-shrink: 0;
+      font-size: 0.78rem; padding-bottom: 2px;
+    }
+    .dash-tab-links a,
+    .dash-tab-links .dash-chrome-link-btn {
+      color: var(--text-muted); font-weight: 600; text-decoration: none;
+      background: none; border: none; padding: 0; font-family: inherit; font-size: inherit;
+      cursor: pointer; transition: color 0.14s ease; white-space: nowrap;
+    }
+    .dash-tab-links a:hover,
+    .dash-tab-links .dash-chrome-link-btn:hover { color: var(--text-strong); text-decoration: none; }
+
+    /* ── Main Workspace Canvas ── */
+    .dash-main { padding-top: 18px; }
+    .dash-panel[hidden] { display: none !important; }
+    .dash-panel { display: flex; flex-direction: column; gap: 16px; }
+
+    /* ── Compact Single-Row Fleet Status Strip ── */
+    .fleet-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
+      border-radius: 13px; overflow: hidden;
+      box-shadow: var(--dash-surface-sheen), var(--dash-shadow);
+    }
+    .fleet-cell {
+      padding: 11px 16px; min-width: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .fleet-cell + .fleet-cell { border-left: 1px solid var(--dash-hairline); }
+    .fleet-cell-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .fleet-label {
+      font-size: 0.65rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.085em; color: var(--text-muted); white-space: nowrap;
+    }
+    .fleet-val-row {
+      display: flex; align-items: baseline; gap: 7px; flex-wrap: nowrap; min-width: 0;
+    }
+    .fleet-val {
+      font-size: 1.12rem; font-weight: 750; letter-spacing: -0.03em; line-height: 1.15;
+      color: var(--text-strong); font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .fleet-meta {
+      font-size: 0.74rem; color: var(--text-muted); font-variant-numeric: tabular-nums;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .fleet-meter {
+      width: 48px; height: 5px; border-radius: 999px;
+      background: var(--dash-hairline); overflow: hidden; flex-shrink: 0;
+    }
+    .fleet-meter-fill {
+      display: block; height: 100%; border-radius: 999px; width: 0%;
+      background: linear-gradient(90deg, var(--accent-bright), var(--cyan));
+      transition: width 0.35s ease;
+    }
+    .fleet-meter-fill.warn { background: var(--warning); }
+    .fleet-pill {
+      font-size: 0.68rem; font-weight: 650; padding: 2px 7px; border-radius: 999px;
+      background: var(--success-soft); color: var(--success-fg);
+      border: 1px solid rgba(5, 150, 105, 0.28); white-space: nowrap; flex-shrink: 0;
+    }
+    .fleet-pill.warn {
+      background: var(--warning-soft); color: var(--warning-fg);
+      border-color: rgba(217, 119, 6, 0.28);
+    }
+
+    /* ── Architectural Surfaces ── */
+    .dash-surface {
+      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
+      border-radius: 14px; padding: 20px 22px;
+      box-shadow: var(--dash-surface-sheen), var(--dash-shadow);
+      min-width: 0; display: flex; flex-direction: column;
+    }
+    .dash-surface-head {
       display: flex; justify-content: space-between; align-items: flex-start;
-      gap: 16px; flex-wrap: wrap; margin-bottom: 24px;
+      gap: 14px; flex-wrap: wrap; margin-bottom: 14px;
     }
-    .dash-head h1 { font-size: 1.9rem; font-weight: 800; letter-spacing: -0.03em; margin-bottom: 4px; color: var(--text-strong); }
-    .dash-user { color: var(--text-secondary); font-size: 0.9rem; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .dash-user strong { color: var(--text-strong); }
-    .dash-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .dash-surface-head--inline { align-items: center; }
+    .dash-surface-head h2 {
+      margin: 0 0 2px; font-size: 1.02rem; font-weight: 700; letter-spacing: -0.02em;
+      color: var(--text-strong); display: inline-flex; align-items: center; gap: 9px;
+    }
+    .dash-surface-sub { font-size: 0.82rem; color: var(--text-secondary); margin: 0; }
+    .dash-surface-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+    .dash-count-pill {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 21px; height: 20px; padding: 0 7px; border-radius: 999px;
+      background: var(--dash-well-hover); border: 1px solid var(--dash-hairline);
+      font-size: 0.72rem; font-weight: 700; color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
 
-    .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 28px; }
-    .kpi {
-      background: var(--bg-surface); border: 1px solid var(--border);
-      border-radius: var(--radius-md); padding: 16px 18px;
-      box-shadow: var(--shadow-card);
+    /* ── API Keys Dedicated Workspace ── */
+    .dash-keys-grid {
+      display: grid; grid-template-columns: 1.45fr 0.85fr; gap: 16px; align-items: start;
     }
-    .kpi-label {
-      font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.08em; color: var(--text-muted); margin-bottom: 6px;
+    .dash-keys-grid > * { min-width: 0; }
+    .key-list {
+      display: flex; flex-direction: column;
+      border: 1px solid var(--dash-hairline); border-radius: 12px;
+      background: var(--dash-well); overflow: hidden;
     }
-    .kpi-value {
-      font-size: 1.35rem; font-weight: 700; color: var(--text-strong);
-      font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    .key-item {
+      padding: 15px 17px;
+      display: flex; flex-direction: column; gap: 10px;
+      transition: background 0.14s ease;
     }
-    .kpi-endpoint { font-family: var(--font-mono); font-size: 0.86rem; color: var(--cyan); word-break: break-all; }
-
-    .sec-label {
-      font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em;
-      text-transform: uppercase; color: var(--text-muted); margin-bottom: 10px;
+    .key-item + .key-item { border-top: 1px solid var(--dash-hairline); }
+    .key-item:hover { background: var(--dash-well-hover); }
+    .key-item-top {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
     }
-    .dash-grid { display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 18px; margin-bottom: 26px; }
-    .dash-grid .card { margin-bottom: 0; }
-
-    .card-head {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
-      margin-bottom: 14px;
+    .key-item-name {
+      font-weight: 650; font-size: 0.88rem; color: var(--text-strong);
+      font-family: var(--font-mono); overflow-wrap: anywhere;
     }
-    .card-head h2 { margin: 0; font-size: 1.08rem; font-weight: 700; color: var(--text-strong); display: flex; align-items: center; gap: 8px; }
-
-    .card--accent { border-left: 3px solid var(--accent); }
-    .card--empty { border: 1px dashed var(--border-strong); background: var(--bg-subtle); text-align: center; padding: 36px 24px; box-shadow: none; }
-
-    .key-row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
-    .key-code-box {
+    .key-item-date { font-size: 0.76rem; color: var(--text-muted); white-space: nowrap; }
+    .key-item-bottom {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-      padding: 11px 14px; background: var(--bg-input); border: 1px solid var(--border);
-      border-radius: var(--radius-md); font-family: var(--font-mono); font-size: 0.84rem;
-      color: var(--accent-fg); word-break: break-all;
+    }
+    .key-token-well {
+      font-family: var(--font-mono); font-size: 0.81rem; color: var(--accent-fg);
+      padding: 6px 11px; border-radius: 8px;
+      background: var(--bg-input); border: 1px solid var(--dash-hairline);
+      word-break: break-all; flex: 1 1 240px; min-width: 0;
+    }
+    .key-item-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
+    .key-item-btns .copy-btn,
+    .key-item-btns .btn-danger {
+      height: 30px; padding: 0 11px; font-size: 0.75rem; border-radius: 7px;
+      line-height: 1; display: inline-flex; align-items: center; justify-content: center;
     }
 
-    .keys-table, .workers-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    .keys-table th, .workers-table th {
-      text-align: left; font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.07em; color: var(--text-muted);
-      padding: 8px 10px 9px 0; border-bottom: 1px solid var(--border);
+    .key-usage-notes {
+      margin-top: 14px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
     }
-    .keys-table td, .workers-table td {
-      padding: 11px 10px 11px 0; border-bottom: 1px solid var(--border);
-      color: var(--text-primary); vertical-align: middle;
+    .key-usage-note {
+      padding: 12px 14px; border-radius: 10px;
+      background: var(--dash-well); border: 1px solid var(--dash-hairline);
+      font-size: 0.79rem; color: var(--text-secondary); line-height: 1.5;
     }
-    .keys-table tr:last-child td, .workers-table tr:last-child td { border-bottom: none; }
-    .keys-date { color: var(--text-muted); white-space: nowrap; font-size: 0.82rem; }
-    .key-cell { font-family: var(--font-mono); font-size: 0.8rem; color: var(--accent-fg); }
-    .key-cell-btns { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+    .key-usage-note strong {
+      display: block; color: var(--text-strong); font-size: 0.8rem; margin-bottom: 3px;
+    }
+    .key-usage-note code { white-space: nowrap; }
 
-    .model-pill {
-      display: inline-block; padding: 2px 8px; margin: 2px 4px 2px 0; border-radius: 5px;
-      background: var(--accent-soft); border: 1px solid var(--accent-border);
-      font-family: var(--font-mono); font-size: 0.76rem; color: var(--accent-fg);
+    .sub-plan-card {
+      display: flex; flex-direction: column; gap: 14px;
     }
-    .load-wrap { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; font-size: 0.82rem; color: var(--text-secondary); }
-    .load-track { width: 58px; height: 6px; border-radius: 999px; background: var(--bg-elevated); overflow: hidden; }
-    .load-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--cyan)); border-radius: 999px; }
+    .sub-plan-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 14px; border-radius: 10px;
+      background: var(--dash-well); border: 1px solid var(--dash-hairline);
+    }
+    .sub-plan-meta { display: flex; flex-direction: column; gap: 2px; }
+    .sub-plan-meta strong { font-size: 0.88rem; color: var(--text-strong); }
+    .sub-plan-meta span { font-size: 0.77rem; color: var(--text-muted); }
 
-    .quick-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
-    .quick-card {
-      display: block; padding: 16px 18px; background: var(--bg-surface);
-      border: 1px solid var(--border); border-radius: var(--radius-md);
-      text-decoration: none; transition: border-color 0.15s, transform 0.15s;
-      box-shadow: var(--shadow-card);
+    .card--empty {
+      border: 1px dashed var(--border-strong); background: var(--dash-well);
+      border-radius: 12px; text-align: center; padding: 30px 22px;
     }
-    .quick-card:hover { border-color: var(--accent-border); transform: translateY(-2px); text-decoration: none; }
-    .quick-card h3 { font-size: 0.92rem; color: var(--text-strong); margin-bottom: 4px; }
-    .quick-card p { font-size: 0.82rem; color: var(--text-secondary); margin: 0; }
+    .card--empty h3 { font-size: 1.02rem; color: var(--text-strong); margin: 0 0 6px; }
+    .card--empty p { font-size: 0.86rem; color: var(--text-secondary); margin: 0 0 16px; }
+
+    /* ── Quick Connect & Live Diagnostics Console ── */
+    .diag-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 13px 16px; border-radius: 11px;
+      background: var(--dash-well); border: 1px solid var(--dash-hairline);
+    }
+    .diag-endpoint { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 240px; }
+    .diag-endpoint-line {
+      display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+    }
+    .diag-method {
+      font-family: var(--font-mono); font-size: 0.68rem; font-weight: 750; letter-spacing: 0.04em;
+      padding: 2px 7px; border-radius: 5px;
+      background: var(--cyan-soft); color: var(--cyan-fg); border: 1px solid rgba(2, 132, 199, 0.28);
+      flex-shrink: 0;
+    }
+    .diag-endpoint-url {
+      font-family: var(--font-mono); font-size: 0.82rem; font-weight: 650;
+      color: var(--text-strong); overflow-wrap: anywhere;
+    }
+    .diag-status {
+      font-size: 0.78rem; color: var(--text-secondary); font-family: var(--font-mono);
+    }
+    .diag-status.ok { color: var(--success-fg); }
+    .diag-status.err { color: var(--danger-fg); }
+    .diag-models {
+      display: flex; gap: 7px; flex-wrap: wrap; margin-top: 12px;
+    }
+    .diag-models[hidden] { display: none !important; }
+    .diag-model-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px;
+      background: var(--dash-well); border: 1px solid var(--dash-hairline);
+      font-family: var(--font-mono); font-size: 0.75rem; font-weight: 600;
+      color: var(--text-primary); cursor: pointer;
+      transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+    }
+    .diag-model-chip:hover { border-color: var(--accent-border); color: var(--accent-fg); background: var(--accent-soft); }
+    .diag-model-chip.copied { border-color: rgba(5, 150, 105, 0.35); color: var(--success-fg); background: var(--success-soft); }
+
+    .qc-tabs {
+      display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px;
+      background: var(--dash-well); border: 1px solid var(--dash-hairline);
+      flex-wrap: nowrap; max-width: 100%;
+    }
+    .qc-tab {
+      padding: 5px 11px; border-radius: 6px; border: 1px solid transparent;
+      background: transparent; color: var(--text-muted);
+      font-size: 0.77rem; font-weight: 600; font-family: inherit; cursor: pointer;
+      white-space: nowrap; transition: color 0.14s ease;
+    }
+    .qc-tab:hover { color: var(--text-strong); }
+    .qc-tab.active {
+      background: var(--dash-surface); border-color: var(--dash-surface-border);
+      color: var(--text-strong); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    }
+    .qc-pane { display: none; }
+    .qc-pane.active { display: block; }
+    .qc-pane .code-shell { margin: 0; }
+    .qc-pane .code-shell-header { gap: 10px; }
+    .qc-pane .code-shell-header > span {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .qc-pane .code-shell-header .copy-btn { flex-shrink: 0; }
+    .qc-pane .code-shell pre { font-size: 0.79rem; padding: 14px 16px; line-height: 1.62; }
+    .qc-note {
+      margin-top: 10px; font-size: 0.78rem; color: var(--text-muted);
+    }
+
+    .dash-links-row {
+      display: flex; gap: 16px; flex-wrap: wrap; align-items: center;
+      margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--dash-hairline);
+      font-size: 0.8rem;
+    }
+    .dash-links-row a { font-weight: 600; color: var(--text-secondary); }
+    .dash-links-row a:hover { color: var(--accent-bright); text-decoration: none; }
 
     .dash-skel {
-      background: linear-gradient(90deg, var(--bg-surface) 25%, var(--bg-elevated) 50%, var(--bg-surface) 75%);
+      background: linear-gradient(90deg, var(--dash-well) 25%, var(--dash-well-hover) 50%, var(--dash-well) 75%);
       background-size: 200% 100%; animation: dash-pulse 1.4s ease-in-out infinite;
-      border-radius: 6px; height: 14px; margin-bottom: 10px;
+      border-radius: 8px; height: 14px; margin-bottom: 10px;
     }
     .dash-skel-w70 { width: 70%; }
     .dash-skel-w45 { width: 45%; }
     @keyframes dash-pulse { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+    .empty-msg { color: var(--text-muted); font-size: 0.85rem; margin: 0; }
 
-    .billing-link {
-      background: none; border: none; color: var(--accent-bright); cursor: pointer;
-      font-size: 0.88rem; font-weight: 600; font-family: inherit; padding: 0; margin-top: 12px;
+    @media (max-width: 960px) {
+      .fleet-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .fleet-cell + .fleet-cell { border-left: none; }
+      .fleet-cell:nth-child(2n) { border-left: 1px solid var(--dash-hairline); }
+      .fleet-cell:nth-child(n+3) { border-top: 1px solid var(--dash-hairline); }
+      .dash-keys-grid { grid-template-columns: 1fr; }
+      .dash-tab-links { display: none; }
+      .dash-chrome-actions { width: 100%; }
     }
-    .billing-link:hover { text-decoration: underline; }
-    .empty-msg { color: var(--text-muted); font-size: 0.88rem; }
-
-    @media (max-width: 860px) {
-      .kpi-row, .quick-grid { grid-template-columns: repeat(2, 1fr); }
-      .dash-grid { grid-template-columns: 1fr; }
-      .keys-table, .workers-table { display: block; overflow-x: auto; }
+    @media (max-width: 640px) {
+      .dash-page { padding-bottom: 44px; }
+      .dash-chrome-top { padding: 15px 0 11px; gap: 11px; }
+      .dash-chrome h1 { font-size: 1.36rem; }
+      .dash-endpoint-pill { width: 100%; justify-content: space-between; }
+      .dash-chrome-actions .btn { width: 100%; }
+      .dash-tab { padding: 9px 10px 10px; font-size: 0.81rem; gap: 6px; }
+      .dash-tab svg { width: 14px; height: 14px; }
+      .dash-main { padding-top: 14px; }
+      .dash-surface { padding: 16px 14px; border-radius: 13px; }
+      .fleet-cell { padding: 10px 12px; }
+      .fleet-cell--meter { flex-direction: column; align-items: stretch; gap: 6px; }
+      .fleet-cell--meter .fleet-meter { width: 100%; }
+      .fleet-val { font-size: 1.04rem; }
+      .key-item { padding: 13px 13px; }
+      .key-token-well { flex-basis: 100%; }
+      .key-usage-notes { grid-template-columns: 1fr; }
+      .diag-bar .btn { width: 100%; }
+      .diag-endpoint-url { font-size: 0.76rem; }
+      .qc-tabs { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .qc-tab { padding: 6px 4px; font-size: 0.74rem; text-align: center; }
     }
-    @media (max-width: 520px) {
-      .kpi-row, .quick-grid { grid-template-columns: 1fr; }
-    }
-    </style>"
+    </style>"#
 }
 
+#[allow(clippy::too_many_lines)]
 fn dashboard_shared_js() -> &'static str {
     r"<script>
 (function() {
+  // Workspace tabs (Overview | API Keys | Quick Connect) with hash + redirect persistence
+  var tabBtns = Array.prototype.slice.call(document.querySelectorAll('.js-dash-tab'));
+  var tabPanels = Array.prototype.slice.call(document.querySelectorAll('.dash-panel[data-tab-panel]'));
+
+  function activateTab(name, syncHash) {
+    if (!tabBtns.length) return;
+    var valid = tabBtns.some(function(b) { return b.getAttribute('data-dash-tab') === name; });
+    if (!valid) name = tabBtns[0].getAttribute('data-dash-tab');
+    tabBtns.forEach(function(b) {
+      var active = b.getAttribute('data-dash-tab') === name;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+      b.setAttribute('tabindex', active ? '0' : '-1');
+    });
+    tabPanels.forEach(function(p) {
+      var active = p.getAttribute('data-tab-panel') === name;
+      p.hidden = !active;
+    });
+    if (syncHash && window.history && window.history.replaceState) {
+      var targetHash = name === 'overview' ? '' : '#' + name;
+      var nextUrl = window.location.pathname + window.location.search + targetHash;
+      try { window.history.replaceState(null, '', nextUrl); } catch (_) {}
+    }
+  }
+
+  if (tabBtns.length) {
+    var initTab = 'overview';
+    var hashTab = (window.location.hash || '').replace(/^#/, '');
+    if (hashTab === 'keys-section') hashTab = 'keys';
+    var storedTab = null;
+    try {
+      storedTab = sessionStorage.getItem('mr_dash_tab');
+      if (storedTab) sessionStorage.removeItem('mr_dash_tab');
+    } catch (_) {}
+    if (storedTab) initTab = storedTab;
+    else if (hashTab) initTab = hashTab;
+    activateTab(initTab, false);
+
+    tabBtns.forEach(function(btn, idx) {
+      btn.addEventListener('click', function() {
+        activateTab(btn.getAttribute('data-dash-tab'), true);
+      });
+      btn.addEventListener('keydown', function(e) {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        var nextIdx = e.key === 'ArrowRight' ? (idx + 1) % tabBtns.length : (idx - 1 + tabBtns.length) % tabBtns.length;
+        tabBtns[nextIdx].focus();
+        activateTab(tabBtns[nextIdx].getAttribute('data-dash-tab'), true);
+      });
+    });
+
+    window.addEventListener('hashchange', function() {
+      var h = (window.location.hash || '').replace(/^#/, '') || 'overview';
+      if (h === 'keys-section') h = 'keys';
+      activateTab(h, false);
+    });
+
+    document.addEventListener('click', function(e) {
+      var jump = e.target.closest('[data-jump-tab]');
+      if (!jump) return;
+      e.preventDefault();
+      activateTab(jump.getAttribute('data-jump-tab'), true);
+    });
+
+    document.addEventListener('submit', function(e) {
+      var stay = e.target && e.target.getAttribute && e.target.getAttribute('data-stay-tab');
+      if (stay) {
+        try { sessionStorage.setItem('mr_dash_tab', stay); } catch (_) {}
+      }
+    });
+  }
+
+  // Key reveal/hide toggle
   document.addEventListener('click', function(e) {
     var toggle = e.target.closest('[data-toggle-key]');
     if (!toggle) return;
@@ -1068,8 +1479,434 @@ fn dashboard_shared_js() -> &'static str {
     target.setAttribute('data-revealed', revealed ? 'false' : 'true');
     toggle.textContent = revealed ? 'Reveal' : 'Hide';
   });
+
+  // Quick Connect client tabs
+  document.querySelectorAll('.js-qc-tab').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var target = btn.getAttribute('data-qc-tab');
+      var wrap = btn.closest('.dash-surface') || document;
+      wrap.querySelectorAll('.js-qc-tab').forEach(function(b) {
+        var on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      wrap.querySelectorAll('.qc-pane').forEach(function(p) {
+        p.classList.toggle('active', p.getAttribute('data-qc-pane') === target);
+      });
+    });
+  });
+
+  // Live /v1/models diagnostics ping + discovered model chips
+  var pingBtn = document.getElementById('dash-live-ping-btn');
+  if (pingBtn) {
+    pingBtn.addEventListener('click', function() {
+      var statusEl = document.getElementById('dash-live-ping-status');
+      var modelsEl = document.getElementById('dash-live-ping-models');
+      var url = pingBtn.getAttribute('data-relay-url');
+      var key = pingBtn.getAttribute('data-api-key');
+      if (!url || !key || !statusEl) return;
+      pingBtn.disabled = true;
+      statusEl.className = 'diag-status';
+      statusEl.textContent = 'Pinging /v1/models\u2026';
+      if (modelsEl) { modelsEl.hidden = true; modelsEl.textContent = ''; }
+      var t0 = performance.now();
+      fetch(url.replace(/\/+$/, '') + '/v1/models', { headers: { 'Authorization': 'Bearer ' + key } })
+        .then(function(r) {
+          var ms = Math.round(performance.now() - t0);
+          if (!r.ok) throw new Error('HTTP ' + r.status + ' (' + ms + 'ms)');
+          return r.json().then(function(d) { return { ms: ms, models: d.data || [] }; });
+        })
+        .then(function(res) {
+          var n = res.models.length;
+          statusEl.className = 'diag-status ok';
+          statusEl.textContent = '200 OK \u00b7 ' + res.ms + 'ms \u00b7 ' + n + ' live model' + (n === 1 ? '' : 's') + ' discovered';
+          if (modelsEl && n > 0) {
+            modelsEl.textContent = '';
+            res.models.forEach(function(m) {
+              var id = m && m.id ? String(m.id) : '';
+              if (!id) return;
+              var chip = document.createElement('button');
+              chip.type = 'button';
+              chip.className = 'diag-model-chip';
+              chip.title = 'Click to copy model ID';
+              chip.textContent = id;
+              chip.addEventListener('click', function() {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText(id).catch(function() {});
+                }
+                chip.classList.add('copied');
+                chip.textContent = id + ' \u2713';
+                setTimeout(function() {
+                  chip.classList.remove('copied');
+                  chip.textContent = id;
+                }, 1400);
+              });
+              modelsEl.appendChild(chip);
+            });
+            modelsEl.hidden = false;
+          }
+        })
+        .catch(function(err) {
+          statusEl.className = 'diag-status err';
+          statusEl.textContent = err && err.message ? err.message : 'Endpoint unreachable';
+        })
+        .finally(function() { pingBtn.disabled = false; });
+    });
+  }
+
+  // Shared header & fleet status strip updater
+  function updateFleetPulse(workers, liveModels, telemetry, isSubscriber) {
+    var ws = workers || [];
+    var used = 0, cap = 0;
+    ws.forEach(function(w) {
+      used += Number(w.in_flight_count) || 0;
+      cap += Number(w.max_concurrent) || 0;
+    });
+    var pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+
+    var pill = document.getElementById('dash-status-pill');
+    var pillTxt = document.getElementById('dash-status-text');
+    if (pill && pillTxt) {
+      if (ws.length > 0) {
+        pill.className = 'dash-status-pill ok';
+        pillTxt.textContent = 'Operational \u00b7 ' + ws.length + ' machine' + (ws.length === 1 ? '' : 's') + ' online';
+      } else {
+        pill.className = 'dash-status-pill warn';
+        pillTxt.textContent = 'Standby \u00b7 0 machines';
+      }
+    }
+
+    var wKpi = document.getElementById(isSubscriber ? 'sub-kpi-workers' : 'kpi-workers');
+    if (wKpi) {
+      wKpi.textContent = String(ws.length);
+      wKpi.style.color = ws.length > 0 ? 'var(--success)' : 'var(--warning)';
+    }
+    var wSub = document.getElementById(isSubscriber ? 'sub-kpi-workers-sub' : 'kpi-workers-sub');
+    if (wSub) {
+      wSub.textContent = ws.length > 0 ? 'online' : 'standby';
+    }
+
+    var slotsVal = document.getElementById(isSubscriber ? 'sub-kpi-slots' : 'kpi-slots');
+    if (slotsVal) {
+      slotsVal.textContent = cap > 0 ? (used + ' / ' + cap) : '0';
+    }
+    var slotsSub = document.getElementById(isSubscriber ? 'sub-kpi-slots-sub' : 'kpi-slots-sub');
+    if (slotsSub) {
+      slotsSub.textContent = cap > 0 ? (pct + '% busy') : 'idle';
+    }
+    var slotsFill = document.getElementById(isSubscriber ? 'sub-kpi-slots-fill' : 'kpi-slots-fill');
+    if (slotsFill) {
+      slotsFill.style.width = pct + '%';
+      slotsFill.className = 'fleet-meter-fill' + (pct >= 85 ? ' warn' : '');
+    }
+
+    if (liveModels) {
+      var mKpi = document.getElementById(isSubscriber ? 'sub-kpi-models' : 'kpi-models');
+      var mSub = document.getElementById(isSubscriber ? 'sub-kpi-models-sub' : 'kpi-models-sub');
+      var pools = liveModels.filter(function(m) { return m.is_unified_pool; }).length;
+      if (mKpi) mKpi.textContent = String(liveModels.length);
+      if (mSub) {
+        if (pools > 0) mSub.textContent = pools + ' pool' + (pools === 1 ? '' : 's');
+        else if (liveModels.length > 0) mSub.textContent = 'ready';
+        else mSub.textContent = 'none live';
+      }
+    }
+  }
+
+  function updateQueuePulse(d, isSubscriber) {
+    var qd = (d && d.queue_depth) || {};
+    var total = 0;
+    Object.keys(qd).forEach(function(k) { total += Number(qd[k]) || 0; });
+    var kq = document.getElementById(isSubscriber ? 'sub-kpi-queue' : 'kpi-queue');
+    var kqTag = document.getElementById(isSubscriber ? 'sub-kpi-queue-tag' : 'kpi-queue-tag');
+    if (kq) {
+      kq.textContent = String(total);
+      kq.style.color = total > 0 ? 'var(--warning)' : 'var(--text-strong)';
+    }
+    if (kqTag) {
+      kqTag.textContent = total > 0 ? 'Queued' : 'Instant';
+      kqTag.className = total > 0 ? 'fleet-pill warn' : 'fleet-pill';
+    }
+  }
+
+  // Admin live fleet sync (merges /dashboard/workers + routing telemetry immediately)
+  var adminWorkersEl = document.getElementById('admin-workers');
+  if (adminWorkersEl) {
+    var latestRawWorkers = null;
+    var latestRoutingState = window.__mrLastRoutingState || null;
+
+    function renderMergedAdminWorkers() {
+      var rtWorkers = (latestRoutingState && latestRoutingState.workers) || window.__mrLastRoutingWorkers || [];
+      var rtMap = {};
+      rtWorkers.forEach(function(rw) { rtMap[rw.worker_id] = rw; });
+
+      var merged = [];
+      if (latestRawWorkers) {
+        merged = latestRawWorkers.map(function(w) {
+          var rw = rtMap[w.worker_id];
+          return Object.assign({}, w, rw ? {
+            avg_ttft_ms: rw.avg_ttft_ms,
+            warm_prefix_count: rw.warm_prefix_count,
+            provider: w.provider || rw.provider
+          } : {});
+        });
+      } else if (rtWorkers.length) {
+        merged = rtWorkers;
+      } else {
+        return;
+      }
+
+      var cnt = document.getElementById('admin-workers-count');
+      if (cnt) cnt.textContent = String(merged.length);
+
+      updateFleetPulse(
+        merged,
+        latestRoutingState ? latestRoutingState.live_models : null,
+        latestRoutingState ? latestRoutingState.telemetry : null,
+        false
+      );
+
+      if (typeof window.__mrRenderWorkerCards === 'function') {
+        window.__mrRenderWorkerCards(adminWorkersEl, merged, {
+          emptyText: 'No GPU machines connected right now. Launch ModelRelay Desktop or modelrelay-worker on your GPU boxes.',
+          emptyCtaHref: '/downloads',
+          emptyCtaLabel: 'Download Desktop App \u2192'
+        });
+      }
+    }
+
+    window.addEventListener('mr:routing-updated', function(ev) {
+      latestRoutingState = ev.detail || null;
+      renderMergedAdminWorkers();
+    });
+
+    function pollAdminWorkers() {
+      fetch('/dashboard/workers', { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          latestRawWorkers = d.workers || [];
+          renderMergedAdminWorkers();
+        })
+        .catch(function() {
+          if (!latestRawWorkers) {
+            adminWorkersEl.textContent = '';
+            var p = document.createElement('p');
+            p.className = 'empty-msg';
+            p.textContent = 'Could not load connected machines right now.';
+            adminWorkersEl.appendChild(p);
+          }
+        });
+    }
+    function pollAdminStats() {
+      fetch('/dashboard/stats', { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(d) { updateQueuePulse(d, false); })
+        .catch(function() {});
+    }
+
+    pollAdminWorkers();
+    pollAdminStats();
+    setInterval(function() { pollAdminWorkers(); pollAdminStats(); }, 5000);
+  }
+
+  // Subscriber live pulse sync
+  var subQueueEl = document.getElementById('sub-kpi-queue');
+  if (subQueueEl) {
+    window.addEventListener('mr:routing-updated', function(ev) {
+      var st = ev.detail;
+      if (!st) return;
+      updateFleetPulse(st.workers || [], st.live_models || [], st.telemetry || {}, true);
+    });
+    if (window.__mrLastRoutingState) {
+      var s0 = window.__mrLastRoutingState;
+      updateFleetPulse(s0.workers || [], s0.live_models || [], s0.telemetry || {}, true);
+    }
+    function pollSubStats() {
+      fetch('/dashboard/stats', { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          updateQueuePulse(d, true);
+          if (!window.__mrLastRoutingState && d && typeof d.active_workers === 'number') {
+            var kw = document.getElementById('sub-kpi-workers');
+            if (kw) {
+              kw.textContent = String(d.active_workers);
+              kw.style.color = d.active_workers > 0 ? 'var(--success)' : 'var(--warning)';
+            }
+          }
+        })
+        .catch(function() {});
+    }
+    pollSubStats();
+    setInterval(pollSubStats, 5000);
+  }
 })();
 </script>"
+}
+
+const ICON_OVERVIEW: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>"#;
+const ICON_KEY: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/></svg>"#;
+const ICON_TERMINAL: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6.5 8l-4 3.5"/><path d="M8.5 11.5h5"/></svg>"#;
+
+#[allow(clippy::too_many_lines)]
+fn render_quick_connect_panel(relay_url: &str, first_key: Option<&str>) -> String {
+    let relay_clean = relay_url.trim_end_matches('/');
+    let relay_escaped = html_escape(relay_clean);
+    let site_url = "https://modelrelay.io";
+
+    let (
+        curl_display,
+        curl_copy,
+        openai_display,
+        openai_copy,
+        claude_display,
+        claude_copy,
+        diag_sub,
+        ping_btn,
+    ) = if let Some(key) = first_key {
+        let masked = mask_key_short(key);
+        let curl_disp = html_escape(&format!(
+            "curl {relay_clean}/v1/models \\\n  -H \"Authorization: Bearer {masked}\""
+        ));
+        let curl_real = html_escape(&format!(
+            "curl {relay_clean}/v1/models \\\n  -H \"Authorization: Bearer {key}\""
+        ));
+        let sdk_disp = html_escape(&format!(
+            "from openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{relay_clean}/v1\",\n    api_key=\"{masked}\",\n)\n\nmodels = client.models.list()\nprint([m.id for m in models.data])"
+        ));
+        let sdk_real = html_escape(&format!(
+            "from openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{relay_clean}/v1\",\n    api_key=\"{key}\",\n)\n\nmodels = client.models.list()\nprint([m.id for m in models.data])"
+        ));
+        let anthropic_disp = html_escape(&format!(
+            "ANTHROPIC_BASE_URL={relay_clean} \\\n  ANTHROPIC_AUTH_TOKEN={masked} \\\n  claude"
+        ));
+        let anthropic_real = html_escape(&format!(
+            "ANTHROPIC_BASE_URL={relay_clean} \\\n  ANTHROPIC_AUTH_TOKEN={key} \\\n  claude"
+        ));
+        let btn = format!(
+            r#"<button type="button" class="btn btn-sm" id="dash-live-ping-btn" data-relay-url="{relay_escaped}" data-api-key="{}">Ping /v1/models</button>"#,
+            html_escape(key)
+        );
+        (
+            curl_disp,
+            curl_real,
+            sdk_disp,
+            sdk_real,
+            anthropic_disp,
+            anthropic_real,
+            format!("Ready to test with active key {}", html_escape(&masked)),
+            btn,
+        )
+    } else {
+        let curl_env = html_escape(&format!(
+            "curl {relay_clean}/v1/models \\\n  -H \"Authorization: Bearer $MODELRELAY_API_KEY\""
+        ));
+        let sdk_env = html_escape(&format!(
+            "from openai import OpenAI\nimport os\n\nclient = OpenAI(\n    base_url=\"{relay_clean}/v1\",\n    api_key=os.environ[\"MODELRELAY_API_KEY\"],\n)\n\nmodels = client.models.list()\nprint([m.id for m in models.data])"
+        ));
+        let anthropic_env = html_escape(&format!(
+            "ANTHROPIC_BASE_URL={relay_clean} \\\n  ANTHROPIC_AUTH_TOKEN=\"$MODELRELAY_API_KEY\" \\\n  claude"
+        ));
+        let btn = r#"<button type="button" class="btn btn-sm btn-secondary" data-jump-tab="keys">Go to API Keys &rarr;</button>"#.to_string();
+        (
+            curl_env.clone(),
+            curl_env,
+            sdk_env.clone(),
+            sdk_env,
+            anthropic_env.clone(),
+            anthropic_env,
+            "Generate an active API key first to run live endpoint checks.".to_string(),
+            btn,
+        )
+    };
+
+    let pi_cmd = html_escape(&format!(
+        "curl -fsSL {site_url}/pi/modelrelay.ts \\\n  --create-dirs -o ~/.pi/agent/extensions/modelrelay.ts\n\n# Then sign in via OAuth inside Pi (no manual key paste needed):\npi\n/login modelrelay"
+    ));
+
+    format!(
+        r#"<div class="dash-surface">
+          <div class="dash-surface-head dash-surface-head--inline">
+            <div>
+              <h2>Live Endpoint Diagnostics</h2>
+              <p class="dash-surface-sub">Verify end-to-end TLS, bearer auth, and live model discovery directly from your browser.</p>
+            </div>
+          </div>
+          <div class="diag-bar">
+            <div class="diag-endpoint">
+              <div class="diag-endpoint-line">
+                <span class="diag-method">GET</span>
+                <span class="diag-endpoint-url">{relay_escaped}/v1/models</span>
+              </div>
+              <span id="dash-live-ping-status" class="diag-status">{diag_sub}</span>
+            </div>
+            {ping_btn}
+          </div>
+          <div id="dash-live-ping-models" class="diag-models" hidden></div>
+        </div>
+
+        <div class="dash-surface">
+          <div class="dash-surface-head dash-surface-head--inline">
+            <div>
+              <h2>Client Setup Console</h2>
+              <p class="dash-surface-sub">Drop-in OpenAI, Anthropic, Responses API, and Pi Coding Agent snippets.</p>
+            </div>
+            <div class="qc-tabs" role="tablist">
+              <button type="button" class="qc-tab active js-qc-tab" role="tab" aria-selected="true" data-qc-tab="pi">Pi Agent</button>
+              <button type="button" class="qc-tab js-qc-tab" role="tab" aria-selected="false" data-qc-tab="curl">curl</button>
+              <button type="button" class="qc-tab js-qc-tab" role="tab" aria-selected="false" data-qc-tab="openai">OpenAI</button>
+              <button type="button" class="qc-tab js-qc-tab" role="tab" aria-selected="false" data-qc-tab="claude">Claude</button>
+            </div>
+          </div>
+
+          <div class="qc-pane active" data-qc-pane="pi">
+            <div class="code-shell">
+              <div class="code-shell-header">
+                <span>~/.pi/agent/extensions/modelrelay.ts</span>
+                <button type="button" class="copy-btn" data-copy-text="{pi_cmd}">Copy</button>
+              </div>
+              <pre><code>{pi_cmd}</code></pre>
+            </div>
+            <p class="qc-note">The Pi extension dynamically syncs every live model and unified pool exposed by your relay.</p>
+          </div>
+
+          <div class="qc-pane" data-qc-pane="curl">
+            <div class="code-shell">
+              <div class="code-shell-header">
+                <span>GET /v1/models &middot; token masked visually, copied in full</span>
+                <button type="button" class="copy-btn" data-copy-text="{curl_copy}">Copy</button>
+              </div>
+              <pre><code>{curl_display}</code></pre>
+            </div>
+          </div>
+
+          <div class="qc-pane" data-qc-pane="openai">
+            <div class="code-shell">
+              <div class="code-shell-header">
+                <span>python &middot; openai&gt;=1.0</span>
+                <button type="button" class="copy-btn" data-copy-text="{openai_copy}">Copy</button>
+              </div>
+              <pre><code>{openai_display}</code></pre>
+            </div>
+          </div>
+
+          <div class="qc-pane" data-qc-pane="claude">
+            <div class="code-shell">
+              <div class="code-shell-header">
+                <span>Anthropic Messages API compatible</span>
+                <button type="button" class="copy-btn" data-copy-text="{claude_copy}">Copy</button>
+              </div>
+              <pre><code>{claude_display}</code></pre>
+            </div>
+          </div>
+
+          <div class="dash-links-row">
+            <a href="/integrate#pi">Pi &amp; API Guide &rarr;</a>
+            <a href="/setup">Connect GPU Worker &rarr;</a>
+            <a href="/downloads">Desktop App &rarr;</a>
+            <a href="/docs">Documentation &rarr;</a>
+          </div>
+        </div>"#
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1087,63 +1924,152 @@ fn admin_dashboard_html(
 
     let mut out = String::new();
 
+    // ── Full-Bleed Workspace Chrome + Flush Tabs ──
     let _ = write!(
         out,
-        r#"<div class="dash-head">
-          <div>
-            <h1>Dashboard</h1>
-            <div class="dash-user">Signed in as <strong>{email_escaped}</strong> <span class="badge badge-active">Admin</span></div>
-          </div>
-          <div class="dash-actions">
-            <a href="/integrate#pi" class="btn btn-sm">Pi &amp; API Setup</a>
-            <a href="/setup" class="btn btn-sm btn-secondary">+ Connect Worker</a>
-            <a href="/downloads" class="btn btn-sm btn-secondary">Downloads</a>
-          </div>
-        </div>
+        r#"<header class="dash-chrome">
+          <div class="container">
+            <div class="dash-chrome-top">
+              <div class="dash-identity">
+                <div class="dash-title-lockup">
+                  <h1>Control Plane</h1>
+                  <div class="dash-status-pill" id="dash-status-pill">
+                    <span class="dash-status-dot" aria-hidden="true"></span>
+                    <span id="dash-status-text">Checking relay fleet&hellip;</span>
+                  </div>
+                </div>
+                <div class="dash-user">
+                  <strong>{email_escaped}</strong>
+                  <span class="dash-user-sep" aria-hidden="true">&middot;</span>
+                  <span class="badge badge-active">Admin</span>
+                </div>
+              </div>
 
-        <div class="kpi-row">
-          <div class="kpi">
-            <div class="kpi-label">Relay Endpoint</div>
-            <div class="kpi-value">
-              <span class="kpi-endpoint">{relay_escaped}</span>
-              <button type="button" class="copy-btn" data-copy-text="{relay_escaped}">Copy</button>
+              <div class="dash-chrome-actions">
+                <div class="dash-endpoint-pill" title="Public relay base URL">
+                  <span class="dash-ep-left">
+                    <span class="dash-ep-dot" aria-hidden="true"></span>
+                    <span class="dash-ep-url">{relay_escaped}</span>
+                  </span>
+                  <button type="button" class="copy-btn" data-copy-text="{relay_escaped}">Copy</button>
+                </div>
+                <a href="/setup" class="btn btn-sm">+ Connect Machine</a>
+              </div>
+            </div>
+
+            <div class="dash-tabs-bar">
+              <div class="dash-tabs" role="tablist" aria-label="Dashboard sections">
+                <button type="button" class="dash-tab is-active js-dash-tab" role="tab" aria-selected="true" data-dash-tab="overview">
+                  {ICON_OVERVIEW}<span>Overview</span>
+                </button>
+                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="keys">
+                  {ICON_KEY}<span>API Keys</span><span class="dash-tab-badge">{key_count}</span>
+                </button>
+                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
+                  {ICON_TERMINAL}<span>Quick Connect</span>
+                </button>
+              </div>
+              <div class="dash-tab-links">
+                <a href="/integrate#pi">Pi &amp; API Setup &#8599;</a>
+                <a href="/downloads">Downloads &#8599;</a>
+              </div>
             </div>
           </div>
-          <div class="kpi">
-            <div class="kpi-label">Connected Workers</div>
-            <div class="kpi-value" id="kpi-workers">&mdash;</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Queue Depth</div>
-            <div class="kpi-value" id="kpi-queue">&mdash;</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Active API Keys</div>
-            <div class="kpi-value">{key_count}</div>
-          </div>
-        </div>"#
+        </header>
+
+        <div class="dash-main">
+          <div class="container">"#
     );
 
-    // ── Section: API Keys ──
+    // ── Tab 1: Overview (Fleet Status Strip + Connected Machines + Smart Multi-Worker Routing) ──
     out.push_str(
-        r#"<div class="sec-label">API Keys</div>
-        <div class="card">
-          <div class="card-head">
-            <h2>Your Keys</h2>
-            <form method="POST" action="/dashboard/keys/generate" style="display:inline;">"#,
+        r#"<div class="dash-panel" data-tab-panel="overview" role="tabpanel">
+          <div class="fleet-strip">
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Machines</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="kpi-workers">&mdash;</span>
+                  <span class="fleet-meta" id="kpi-workers-sub">checking</span>
+                </div>
+              </div>
+            </div>
+            <div class="fleet-cell fleet-cell--meter">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">GPU Slots</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="kpi-slots">&mdash;</span>
+                  <span class="fleet-meta" id="kpi-slots-sub">loading</span>
+                </div>
+              </div>
+              <div class="fleet-meter" aria-hidden="true"><span class="fleet-meter-fill" id="kpi-slots-fill"></span></div>
+            </div>
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Queue</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="kpi-queue">&mdash;</span>
+                </div>
+              </div>
+              <span class="fleet-pill" id="kpi-queue-tag">Checking</span>
+            </div>
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Live Models</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="kpi-models">&mdash;</span>
+                  <span class="fleet-meta" id="kpi-models-sub">discovering</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dash-surface">
+            <div class="dash-surface-head">
+              <div>
+                <h2><span class="mr-rt-live-dot" aria-hidden="true"></span> Connected Machines <span class="dash-count-pill" id="admin-workers-count">&mdash;</span></h2>
+                <p class="dash-surface-sub">Live slot occupancy, EWMA time-to-first-token, and warm KV prefix nodes per GPU box.</p>
+              </div>
+            </div>
+            <div id="admin-workers">
+              <div class="dash-skel dash-skel-w70"></div>
+              <div class="dash-skel dash-skel-w45"></div>
+            </div>
+          </div>"#,
     );
+
+    if !routing_panel_html.is_empty() {
+        out.push_str(routing_panel_html);
+    }
+
+    out.push_str("</div>"); // close overview panel
+
+    // ── Tab 2: API Keys (Dedicated Credential Workspace) ──
+    out.push_str(r#"<div class="dash-panel" data-tab-panel="keys" id="keys-section" role="tabpanel" hidden>"#);
     let _ = write!(
         out,
-        r#"{csrf_field}<button type="submit" class="btn btn-sm">+ Generate New Key</button></form></div>"#
+        r#"<div class="dash-surface">
+          <div class="dash-surface-head">
+            <div>
+              <h2>API Keys <span class="dash-count-pill">{key_count}</span></h2>
+              <p class="dash-surface-sub">Single credential format authenticates GPU workers and OpenAI, Anthropic, and Pi clients.</p>
+            </div>
+            <form method="POST" action="/dashboard/keys/generate" data-stay-tab="keys" style="display:inline;">
+              {csrf_field}
+              <button type="submit" class="btn btn-sm">+ Generate Key</button>
+            </form>
+          </div>"#
     );
 
     if keys.is_empty() {
-        out.push_str("<p class=\"empty-msg\">No active API keys yet. Generate one above to connect workers and Pi Coding Agent.</p>");
-    } else {
         out.push_str(
-            "<table class=\"keys-table\">\
-             <thead><tr><th>Name</th><th>Key</th><th>Created</th><th style=\"text-align:right;\">Actions</th></tr></thead><tbody>",
+            "<div class=\"card--empty\">\
+               <h3>No active API keys</h3>\
+               <p>Generate a key to connect GPU workers and configure Pi Coding Agent.</p>\
+             </div>",
         );
+    } else {
+        out.push_str("<div class=\"key-list\">");
         for (idx, key) in keys.iter().enumerate() {
             let name_escaped = html_escape(&key.name);
             let key_escaped = html_escape(&key.raw_key);
@@ -1155,16 +2081,18 @@ fn admin_dashboard_html(
             ));
             let _ = write!(
                 out,
-                r#"<tr>
-                  <td>{name_escaped}</td>
-                  <td><span class="key-cell" id="adm-key-{idx}" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span></td>
-                  <td class="keys-date">{created}</td>
-                  <td>
-                    <div class="key-cell-btns">
+                r#"<div class="key-item">
+                  <div class="key-item-top">
+                    <span class="key-item-name">{name_escaped}</span>
+                    <span class="key-item-date">Created {created}</span>
+                  </div>
+                  <div class="key-item-bottom">
+                    <span class="key-token-well" id="adm-key-{idx}" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
+                    <div class="key-item-btns">
                       <button type="button" class="copy-btn" data-toggle-key="adm-key-{idx}">Reveal</button>
-                      <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy Key</button>
+                      <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy</button>
                       <button type="button" class="copy-btn" data-copy-text="{auth_snippet}">Pi auth.json</button>
-                      <form method="POST" action="/dashboard/keys/{}/revoke" style="display:inline">
+                      <form method="POST" action="/dashboard/keys/{}/revoke" data-stay-tab="keys" style="display:inline">
                         {csrf_field}
                         <button type="submit" class="btn btn-sm btn-danger"
                           onclick="return confirm('Revoke this API key? This cannot be undone.')">
@@ -1172,161 +2100,35 @@ fn admin_dashboard_html(
                         </button>
                       </form>
                     </div>
-                  </td>
-                </tr>"#,
+                  </div>
+                </div>"#,
                 key.id,
             );
         }
-        out.push_str("</tbody></table>");
+        out.push_str("</div>");
     }
-    out.push_str("</div>");
 
-    // ── Section: Workers & Live Telemetry ──
-    let _ = write!(
-        out,
-        r#"<div class="sec-label">Fleet &amp; Telemetry</div>
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-head">
-              <h2>Connected Workers</h2>
-              <a href="/setup" style="font-size:0.84rem;font-weight:600;">+ Add machine &rarr;</a>
+    out.push_str(
+        r#"<div class="key-usage-notes">
+            <div class="key-usage-note">
+              <strong>GPU Workers</strong>
+              Set as <code>worker_secret</code> in <code>worker.toml</code> or sign in inside ModelRelay Desktop.
             </div>
-            <div id="admin-workers">
-              <div class="dash-skel dash-skel-w70"></div>
-              <div class="dash-skel dash-skel-w45"></div>
+            <div class="key-usage-note">
+              <strong>Clients &amp; Agents</strong>
+              Pass via <code>Authorization: Bearer</code> or authenticate Pi automatically via <code>/login modelrelay</code>.
             </div>
-            <script>
-              (function(){{
-                function pollWorkers(){{
-                  fetch('/dashboard/workers',{{credentials:'same-origin'}})
-                    .then(function(r){{return r.json();}})
-                    .then(function(d){{
-                      var el=document.getElementById('admin-workers');
-                      el.textContent='';
-                      var ws=d.workers||[];
-                      var kpiW=document.getElementById('kpi-workers');
-                      if(kpiW){{kpiW.textContent=String(ws.length);kpiW.style.color=ws.length>0?'var(--success)':'var(--warning)';}}
-                      if(ws.length===0){{
-                        var wrap=document.createElement('div');
-                        wrap.className='card card--empty';
-                        wrap.style.marginBottom='0';
-                        var p=document.createElement('p');
-                        p.textContent='No GPU workers connected right now. Launch the Desktop app or run modelrelay-worker.';
-                        p.style.marginBottom='14px';
-                        var a=document.createElement('a');
-                        a.href='/downloads'; a.className='btn btn-sm'; a.textContent='Download Desktop App \u2192';
-                        wrap.appendChild(p); wrap.appendChild(a);
-                        el.appendChild(wrap);
-                        return;
-                      }}
-                      var rtMap={{}};
-                      (window.__mrLastRoutingWorkers||[]).forEach(function(rw){{rtMap[rw.worker_id]=rw;}});
-                      var tbl=document.createElement('table');
-                      tbl.className='workers-table';
-                      var thead=document.createElement('thead');
-                      var hr=document.createElement('tr');
-                      ['Worker','Models','Load','Avg TTFT','Warm','Status'].forEach(function(col){{var th=document.createElement('th');th.textContent=col;hr.appendChild(th);}});
-                      thead.appendChild(hr); tbl.appendChild(thead);
-                      var tbody=document.createElement('tbody');
-                      ws.forEach(function(w){{
-                        var tr=document.createElement('tr');
-                        var tdName=document.createElement('td');
-                        tdName.textContent=w.worker_name||w.worker_id||'worker';
-                        var tdModels=document.createElement('td');
-                        (w.models||[]).forEach(function(m){{
-                          var sp=document.createElement('span');
-                          sp.className='model-pill';
-                          sp.textContent=m==='*'?'All models':m;
-                          tdModels.appendChild(sp);
-                        }});
-                        var tdLoad=document.createElement('td');
-                        var inflight=w.in_flight_count||0, maxc=w.max_concurrent||0;
-                        var pct=maxc?Math.min(100,Math.round((inflight/maxc)*100)):0;
-                        var lw=document.createElement('span'); lw.className='load-wrap';
-                        var lt=document.createElement('span'); lt.className='load-track';
-                        var lf=document.createElement('span'); lf.className='load-fill'; lf.style.width=pct+'%';
-                        lt.appendChild(lf); lw.appendChild(lt);
-                        lw.appendChild(document.createTextNode(inflight+'/'+maxc));
-                        tdLoad.appendChild(lw);
-                        var rw=rtMap[w.worker_id];
-                        var tdTtft=document.createElement('td');
-                        tdTtft.textContent=(rw&&rw.avg_ttft_ms!=null)?Math.round(rw.avg_ttft_ms)+'ms':'\u2014';
-                        var tdWarm=document.createElement('td');
-                        tdWarm.textContent=rw?String(rw.warm_prefix_count||0):'\u2014';
-                        var tdSt=document.createElement('td');
-                        var b=document.createElement('span');
-                        b.className=w.is_draining?'badge badge-warn':'badge badge-active';
-                        b.textContent=w.is_draining?'Draining':'Active';
-                        tdSt.appendChild(b);
-                        tr.appendChild(tdName); tr.appendChild(tdModels); tr.appendChild(tdLoad); tr.appendChild(tdTtft); tr.appendChild(tdWarm); tr.appendChild(tdSt);
-                        tbody.appendChild(tr);
-                      }});
-                      tbl.appendChild(tbody);
-                      el.appendChild(tbl);
-                    }})
-                    .catch(function(){{
-                      var el=document.getElementById('admin-workers');
-                      el.textContent='';
-                      var p=document.createElement('p');
-                      p.className='empty-msg';
-                      p.textContent='Could not load worker status.';
-                      el.appendChild(p);
-                    }});
-                }}
-                function pollStats(){{
-                  fetch('/dashboard/stats',{{credentials:'same-origin'}})
-                    .then(function(r){{return r.json();}})
-                    .then(function(d){{
-                      var qd=d.queue_depth||{{}};
-                      var total=0;
-                      Object.keys(qd).forEach(function(k){{total+=Number(qd[k])||0;}});
-                      var kpiQ=document.getElementById('kpi-queue');
-                      if(kpiQ) kpiQ.textContent=String(total);
-                    }}).catch(function(){{}});
-                }}
-                pollWorkers(); pollStats();
-                setInterval(function(){{pollWorkers();pollStats();}}, 5000);
-              }})();
-            </script>
           </div>
-
-          <div class="card">
-            <div class="card-head"><h2>Account</h2></div>
-            <table class="info-table" style="margin-top:0;">
-              <tr><td>Email</td><td>{email_escaped}</td></tr>
-              <tr><td>Role</td><td>Administrator</td></tr>
-              <tr><td>Endpoint</td><td><code>{relay_escaped}</code></td></tr>
-            </table>
-          </div>
-        </div>"#
+        </div>
+      </div>"#,
     );
 
-    if !routing_panel_html.is_empty() {
-        out.push_str("<div class=\"sec-label\">Smart Multi-Worker Routing</div>");
-        out.push_str(routing_panel_html);
-    }
+    // ── Tab 3: Quick Connect & Diagnostics ──
+    out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
+    out.push_str(&render_quick_connect_panel(relay_url, first_key));
+    out.push_str("</div>");
 
-    // ── Quick Connect Strip ──
-    if let Some(key) = first_key {
-        let curl_cmd = html_escape(&format!(
-            "curl {relay_url}/v1/models \\\n  -H \"Authorization: Bearer {key}\""
-        ));
-        let _ = write!(
-            out,
-            r#"<div class="sec-label">Quick Verify</div>
-            <div class="card">
-              <div class="card-head">
-                <h2>Test <code>{relay_escaped}</code> with curl</h2>
-                <a href="/integrate#pi" style="font-size:0.84rem;font-weight:600;">Set up Pi Coding Agent &rarr;</a>
-              </div>
-              <div class="code-shell" style="margin:0;">
-                <div class="code-shell-header"><span>GET /v1/models</span><button type="button" class="copy-btn" data-copy-target="dash-curl-adm">Copy</button></div>
-                <pre><code id="dash-curl-adm">{curl_cmd}</code></pre>
-              </div>
-            </div>"#
-        );
-    }
-
+    out.push_str("</div></div>"); // close .container and .dash-main
     out
 }
 
@@ -1347,46 +2149,156 @@ fn subscriber_dashboard_html(
     let sub_pill = sub.map_or("<span class=\"badge\">No Plan</span>", |s| {
         status_badge(&s.status)
     });
+    let key_badge = if api_key.is_some() { "1" } else { "0" };
 
-    let _ = write!(
-        out,
-        r#"<div class="dash-head">
-          <div>
-            <h1>Dashboard</h1>
-            <div class="dash-user">Signed in as <strong>{email_escaped}</strong> {sub_pill}</div>
-          </div>
-          <div class="dash-actions">
-            <a href="/integrate#pi" class="btn btn-sm">Pi &amp; API Setup</a>
-            <a href="/setup" class="btn btn-sm btn-secondary">+ Connect Worker</a>
-            <a href="/downloads" class="btn btn-sm btn-secondary">Downloads</a>
-          </div>
-        </div>
+    let billing_chrome_btn = if has_stripe_customer {
+        format!(
+            "<form method=\"POST\" action=\"/dashboard/billing-portal\" style=\"display:inline;\">\
+               {csrf_field}\
+               <button type=\"submit\" class=\"dash-chrome-link-btn\">Billing &#8599;</button>\
+             </form>"
+        )
+    } else {
+        "<a href=\"/pricing\">Pricing &#8599;</a>".to_string()
+    };
 
-        <div class="kpi-row">
-          <div class="kpi">
-            <div class="kpi-label">Relay Endpoint</div>
-            <div class="kpi-value">
-              <span class="kpi-endpoint">{relay_escaped}</span>
-              <button type="button" class="copy-btn" data-copy-text="{relay_escaped}">Copy</button>
-            </div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Active Workers</div>
-            <div class="kpi-value" id="sub-kpi-workers">&mdash;</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Queue Depth</div>
-            <div class="kpi-value" id="sub-kpi-queue">&mdash;</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Plan Status</div>
-            <div class="kpi-value" style="font-size:1rem;">{sub_pill}</div>
-          </div>
-        </div>"#
+    let billing_action = if has_stripe_customer {
+        format!(
+            "<form method=\"POST\" action=\"/dashboard/billing-portal\">\
+               {csrf_field}\
+               <button type=\"submit\" class=\"btn btn-sm btn-secondary\" style=\"width:100%\">Manage billing &amp; invoices &rarr;</button>\
+             </form>"
+        )
+    } else {
+        "<a href=\"/pricing\" class=\"btn btn-sm\" style=\"width:100%\">View plans &rarr;</a>"
+            .to_string()
+    };
+
+    let sub_updated = sub.map_or_else(
+        || "Not subscribed".to_string(),
+        |s| format!("Updated {}", s.updated_at.format("%b %d, %Y")),
     );
 
-    // ── Section: API Key ──
-    out.push_str("<div class=\"sec-label\">Your API Key</div>");
+    // ── Full-Bleed Workspace Chrome + Flush Tabs ──
+    let _ = write!(
+        out,
+        r#"<header class="dash-chrome">
+          <div class="container">
+            <div class="dash-chrome-top">
+              <div class="dash-identity">
+                <div class="dash-title-lockup">
+                  <h1>Control Plane</h1>
+                  <div class="dash-status-pill" id="dash-status-pill">
+                    <span class="dash-status-dot" aria-hidden="true"></span>
+                    <span id="dash-status-text">Checking relay fleet&hellip;</span>
+                  </div>
+                </div>
+                <div class="dash-user">
+                  <strong>{email_escaped}</strong>
+                  <span class="dash-user-sep" aria-hidden="true">&middot;</span>
+                  {sub_pill}
+                </div>
+              </div>
+
+              <div class="dash-chrome-actions">
+                <div class="dash-endpoint-pill" title="Public relay base URL">
+                  <span class="dash-ep-left">
+                    <span class="dash-ep-dot" aria-hidden="true"></span>
+                    <span class="dash-ep-url">{relay_escaped}</span>
+                  </span>
+                  <button type="button" class="copy-btn" data-copy-text="{relay_escaped}">Copy</button>
+                </div>
+                <a href="/setup" class="btn btn-sm">+ Connect Machine</a>
+              </div>
+            </div>
+
+            <div class="dash-tabs-bar">
+              <div class="dash-tabs" role="tablist" aria-label="Dashboard sections">
+                <button type="button" class="dash-tab is-active js-dash-tab" role="tab" aria-selected="true" data-dash-tab="overview">
+                  {ICON_OVERVIEW}<span>Overview</span>
+                </button>
+                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="keys">
+                  {ICON_KEY}<span>API Key &amp; Billing</span><span class="dash-tab-badge">{key_badge}</span>
+                </button>
+                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
+                  {ICON_TERMINAL}<span>Quick Connect</span>
+                </button>
+              </div>
+              <div class="dash-tab-links">
+                <a href="/integrate#pi">Pi &amp; API Setup &#8599;</a>
+                <a href="/downloads">Downloads &#8599;</a>
+                {billing_chrome_btn}
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <div class="dash-main">
+          <div class="container">"#
+    );
+
+    // ── Tab 1: Overview ──
+    out.push_str(
+        r#"<div class="dash-panel" data-tab-panel="overview" role="tabpanel">
+          <div class="fleet-strip">
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Machines</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="sub-kpi-workers">&mdash;</span>
+                  <span class="fleet-meta" id="sub-kpi-workers-sub">checking</span>
+                </div>
+              </div>
+            </div>
+            <div class="fleet-cell fleet-cell--meter">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">GPU Slots</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="sub-kpi-slots">&mdash;</span>
+                  <span class="fleet-meta" id="sub-kpi-slots-sub">loading</span>
+                </div>
+              </div>
+              <div class="fleet-meter" aria-hidden="true"><span class="fleet-meter-fill" id="sub-kpi-slots-fill"></span></div>
+            </div>
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Queue</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="sub-kpi-queue">&mdash;</span>
+                </div>
+              </div>
+              <span class="fleet-pill" id="sub-kpi-queue-tag">Checking</span>
+            </div>
+            <div class="fleet-cell">
+              <div class="fleet-cell-left">
+                <span class="fleet-label">Live Models</span>
+                <div class="fleet-val-row">
+                  <span class="fleet-val" id="sub-kpi-models">&mdash;</span>
+                  <span class="fleet-meta" id="sub-kpi-models-sub">discovering</span>
+                </div>
+              </div>
+            </div>
+          </div>"#,
+    );
+
+    if routing_panel_html.is_empty() {
+        out.push_str(
+            "<div class=\"dash-surface\"><div class=\"card--empty\">\
+               <h3>Start Routing Inference Requests</h3>\
+               <p>Subscribe for a hosted relay key to connect unlimited GPU workers, or self-host ModelRelay for free.</p>\
+               <div style=\"display:flex;gap:10px;justify-content:center;flex-wrap:wrap;\">\
+                 <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
+                 <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-Hosting Guide</a>\
+               </div>\
+             </div></div>",
+        );
+    } else {
+        out.push_str(routing_panel_html);
+    }
+    out.push_str("</div>"); // close overview panel
+
+    // ── Tab 2: API Key & Billing ──
+    out.push_str(r#"<div class="dash-panel" data-tab-panel="keys" id="keys-section" role="tabpanel" hidden><div class="dash-keys-grid">"#);
 
     if let Some(s) = sub {
         if let Some(key) = api_key {
@@ -1397,226 +2309,103 @@ fn subscriber_dashboard_html(
             ));
             let _ = write!(
                 out,
-                r#"<div class="card card--accent">
-                  <div class="card-head">
-                    <h2>API Key <span class="badge badge-active">Active</span></h2>
-                    <span style="font-size:0.8rem;color:var(--text-muted);">Used by workers, curl, and Pi <code>auth.json</code></span>
-                  </div>
-                  <div class="key-code-box">
-                    <span id="sub-api-key" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                      <button type="button" class="copy-btn" data-toggle-key="sub-api-key">Reveal</button>
-                      <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy Key</button>
-                      <button type="button" class="copy-btn" data-copy-text="{auth_snippet}">Copy Pi auth.json</button>
+                r#"<div class="dash-surface">
+                  <div class="dash-surface-head">
+                    <div>
+                      <h2>Your API Key <span class="badge badge-active">Active</span></h2>
+                      <p class="dash-surface-sub">Single credential for GPU workers, <code>curl</code>, OpenAI/Anthropic SDKs, and Pi Coding Agent.</p>
                     </div>
                   </div>
-                  <div class="key-row-actions">
-                    <a href="/integrate#pi" class="btn btn-sm">Set up Pi Coding Agent &rarr;</a>
-                    <a href="/setup" class="btn btn-sm btn-secondary">Connect a GPU worker</a>
+                  <div class="key-list">
+                    <div class="key-item">
+                      <div class="key-item-bottom">
+                        <span class="key-token-well" id="sub-api-key" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
+                        <div class="key-item-btns">
+                          <button type="button" class="copy-btn" data-toggle-key="sub-api-key">Reveal</button>
+                          <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy</button>
+                          <button type="button" class="copy-btn" data-copy-text="{auth_snippet}">Pi auth.json</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="key-usage-notes">
+                    <div class="key-usage-note">
+                      <strong>GPU Workers</strong>
+                      Set as <code>worker_secret</code> in <code>worker.toml</code> or sign in inside Desktop settings.
+                    </div>
+                    <div class="key-usage-note">
+                      <strong>Clients &amp; Agents</strong>
+                      Send via <code>Authorization: Bearer</code> or run <code>/login modelrelay</code> inside Pi.
+                    </div>
                   </div>
                 </div>"#
             );
         } else if s.api_key_id.is_some() {
             out.push_str(
-                "<div class=\"card card--accent\">\
-                   <div class=\"card-head\"><h2>API Key <span class=\"badge badge-active\">Provisioned</span></h2></div>\
-                   <p>Your API key has been provisioned and stored securely.</p>\
-                   <div class=\"key-row-actions\"><a href=\"/integrate\" class=\"btn btn-sm\">Pi &amp; API Setup &rarr;</a></div>\
+                "<div class=\"dash-surface\">\
+                   <div class=\"dash-surface-head\"><div><h2>Your API Key <span class=\"badge badge-active\">Provisioned</span></h2>\
+                   <p class=\"dash-surface-sub\">Your API key has been provisioned and stored securely.</p></div></div>\
+                   <div class=\"dash-links-row\"><a href=\"/integrate\">Pi &amp; API Setup &rarr;</a></div>\
                  </div>",
             );
         } else if s.status == "active" {
             out.push_str(
-                "<div class=\"card\">\
-                   <div class=\"card-head\"><h2>API Key <span class=\"badge\">Provisioning&hellip;</span></h2></div>\
+                "<div class=\"dash-surface\">\
+                   <div class=\"dash-surface-head\"><div><h2>Your API Key <span class=\"badge\">Provisioning&hellip;</span></h2>\
+                   <p class=\"dash-surface-sub\">Your subscription is active. Your API key is being provisioned and will appear here shortly.</p></div></div>\
                    <div class=\"dash-skel dash-skel-w70\"></div>\
-                   <p>Your subscription is active. Your API key is being provisioned and will appear here shortly.</p>\
                  </div>",
             );
         } else {
             out.push_str(
-                "<div class=\"card card--empty\">\
-                   <h2>Get Your API Key</h2>\
-                   <p style=\"margin-bottom:18px;\">An active subscription is required for hosted API key access.</p>\
-                   <a href=\"/pricing\" class=\"btn\">View Pricing &rarr;</a>\
-                 </div>",
+                "<div class=\"dash-surface\"><div class=\"card--empty\">\
+                   <h3>Get Your API Key</h3>\
+                   <p>An active subscription is required for hosted API key access.</p>\
+                   <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
+                 </div></div>",
             );
         }
     } else {
         out.push_str(
-            "<div class=\"card card--empty\">\
-               <h2>Start Routing Inference Requests</h2>\
-               <p style=\"margin-bottom:18px;\">Subscribe for a hosted relay key, or self-host ModelRelay for free.</p>\
+            "<div class=\"dash-surface\"><div class=\"card--empty\">\
+               <h3>Get Your API Key</h3>\
+               <p>Subscribe for a hosted relay key, or self-host ModelRelay for free.</p>\
                <div style=\"display:flex;gap:10px;justify-content:center;flex-wrap:wrap;\">\
-                 <a href=\"/pricing\" class=\"btn\">View Pricing &rarr;</a>\
-                 <a href=\"/docs/self-hosting\" class=\"btn btn-secondary\">Self-Hosting Guide</a>\
+                 <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
+                 <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-Hosting Guide</a>\
                </div>\
-             </div>",
+             </div></div>",
         );
     }
 
-    // ── Section: Live Status & Subscription ──
-    let sub_details = if let Some(s) = sub {
-        format!(
-            "<table class=\"info-table\" style=\"margin-top:0\">\
-               <tr><td>Status</td><td>{}</td></tr>\
-               <tr><td>Updated</td><td>{}</td></tr>\
-             </table>",
-            html_escape(&s.status),
-            s.updated_at.format("%B %d, %Y"),
-        )
-    } else {
-        "<p class=\"empty-msg\">No active subscription. <a href=\"/pricing\">View pricing &rarr;</a></p>".to_string()
-    };
-
-    let billing_btn = if has_stripe_customer {
-        format!(
-            "<form method=\"POST\" action=\"/dashboard/billing-portal\">\
-               {csrf_field}\
-               <button type=\"submit\" class=\"billing-link\">Manage billing &amp; invoices &rarr;</button>\
-             </form>"
-        )
-    } else {
-        String::new()
-    };
-
-    let live_models_block = if let Some(key) = api_key {
-        let js_url = relay_url.replace('\\', "\\\\").replace('"', "\\\"");
-        let js_key = key.replace('\\', "\\\\").replace('"', "\\\"");
-        format!(
-            r#"<div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <span class="sec-label" style="margin:0;">Your Live Models (<code>/v1/models</code>)</span>
-                <button type="button" class="copy-btn" id="refresh-models-btn">Refresh</button>
-              </div>
-              <div id="live-models-box"><span class="empty-msg">Checking <code>{relay_escaped}/v1/models</code>&hellip;</span></div>
-            </div>
-            <script>
-              (function(){{
-                function loadModels(){{
-                  var box=document.getElementById('live-models-box');
-                  if(!box) return;
-                  fetch("{js_url}/v1/models", {{ headers: {{ "Authorization": "Bearer {js_key}" }} }})
-                    .then(function(r){{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }})
-                    .then(function(d){{
-                      var ms=(d.data||[]).map(function(x){{return x.id;}}).filter(Boolean);
-                      box.textContent='';
-                      if(ms.length===0){{
-                        var sp=document.createElement('span');
-                        sp.className='empty-msg';
-                        sp.textContent='No models advertised yet. Start ModelRelay Desktop or modelrelay-worker on your GPU box.';
-                        box.appendChild(sp);
-                        return;
-                      }}
-                      ms.forEach(function(id){{
-                        var tag=document.createElement('span');
-                        tag.className='model-pill';
-                        tag.textContent=id;
-                        box.appendChild(tag);
-                      }});
-                    }})
-                    .catch(function(){{
-                      box.textContent='';
-                      var sp=document.createElement('span');
-                      sp.className='empty-msg';
-                      sp.textContent='Could not query live models right now.';
-                      box.appendChild(sp);
-                    }});
-                }}
-                var btn=document.getElementById('refresh-models-btn');
-                if(btn) btn.addEventListener('click', loadModels);
-                loadModels();
-              }})();
-            </script>"#
-        )
-    } else {
-        String::new()
-    };
-
+    // Right column of Subscriber Keys tab: Subscription & Billing card
     let _ = write!(
         out,
-        r#"<div class="sec-label">Status &amp; Billing</div>
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-head">
-              <h2>Relay Health</h2>
-              <span class="badge badge-cyan">Live</span>
+        r#"<div class="dash-surface sub-plan-card">
+          <div class="dash-surface-head" style="margin-bottom:0;">
+            <div>
+              <h2>Subscription &amp; Billing</h2>
+              <p class="dash-surface-sub">Flat-rate relay with unlimited GPU workers and zero per-request fees.</p>
             </div>
-            <div id="relay-stats">
-              <div class="dash-skel dash-skel-w70"></div>
-              <div class="dash-skel dash-skel-w45"></div>
+          </div>
+          <div class="sub-plan-row">
+            <div class="sub-plan-meta">
+              <strong>Hosted Cloud Relay</strong>
+              <span>{sub_updated}</span>
             </div>
-            {live_models_block}
-            <script>
-              (function(){{
-                fetch('/dashboard/stats',{{credentials:'same-origin'}})
-                  .then(function(r){{return r.json();}})
-                  .then(function(d){{
-                    var el=document.getElementById('relay-stats');
-                    el.textContent='';
-                    var qd=d.queue_depth||{{}};
-                    var total=0;
-                    Object.keys(qd).forEach(function(k){{total+=Number(qd[k])||0;}});
-                    var aw=Number(d.active_workers)||0;
-                    var kw=document.getElementById('sub-kpi-workers');
-                    if(kw){{kw.textContent=String(aw);kw.style.color=aw>0?'var(--success)':'var(--warning)';}}
-                    var kq=document.getElementById('sub-kpi-queue');
-                    if(kq) kq.textContent=String(total);
-                    var tbl=document.createElement('table');
-                    tbl.className='info-table'; tbl.style.marginTop='0';
-                    [['Workers online',String(aw)],['Queued requests',String(total)]].forEach(function(pair){{
-                      var tr=document.createElement('tr');
-                      var td1=document.createElement('td'); td1.textContent=pair[0];
-                      var td2=document.createElement('td'); td2.textContent=pair[1];
-                      tr.appendChild(td1); tr.appendChild(td2); tbl.appendChild(tr);
-                    }});
-                    el.appendChild(tbl);
-                  }})
-                  .catch(function(){{
-                    var el=document.getElementById('relay-stats');
-                    el.textContent='';
-                    var p=document.createElement('p');
-                    p.className='empty-msg'; p.textContent='Could not load relay stats.';
-                    el.appendChild(p);
-                  }});
-              }})();
-            </script>
+            {sub_pill}
           </div>
-          <div class="card">
-            <div class="card-head"><h2>Subscription</h2></div>
-            {sub_details}
-            {billing_btn}
-          </div>
-        </div>"#
+          {billing_action}
+        </div>
+      </div></div>"#
     );
 
-    if !routing_panel_html.is_empty() {
-        out.push_str("<div class=\"sec-label\">Fleet &amp; Smart Routing</div>");
-        out.push_str(routing_panel_html);
-    }
+    // ── Tab 3: Quick Connect & Diagnostics ──
+    out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
+    out.push_str(&render_quick_connect_panel(relay_url, api_key));
+    out.push_str("</div>");
 
-    // ── Quick Links ──
-    out.push_str(
-        r#"<div class="sec-label">Next Steps</div>
-        <div class="quick-grid">
-          <a href="/integrate#pi" class="quick-card">
-            <h3>Pi Coding Agent &rarr;</h3>
-            <p>Register ModelRelay as a provider + add token to <code>auth.json</code></p>
-          </a>
-          <a href="/downloads" class="quick-card">
-            <h3>Desktop App &rarr;</h3>
-            <p>Download the native tray worker for macOS, Linux, or Windows</p>
-          </a>
-          <a href="/setup" class="quick-card">
-            <h3>Worker Setup &rarr;</h3>
-            <p>CLI worker config and systemd / launchd persistence guide</p>
-          </a>
-          <a href="/docs" class="quick-card">
-            <h3>Documentation &rarr;</h3>
-            <p><code>api.modelrelay.io</code> reference, curl examples, and self-hosting</p>
-          </a>
-        </div>"#,
-    );
-
+    out.push_str("</div></div>"); // close .container and .dash-main
     out
 }
 
@@ -1731,6 +2520,47 @@ mod tests {
         assert_eq!(
             build_server_routing_url("http://127.0.0.1:8080", Some("key_abc+123")),
             "http://127.0.0.1:8080/admin/routing?owner_key_id=key_abc%2B123"
+        );
+    }
+
+    #[test]
+    fn admin_quick_connect_masks_raw_key_in_visible_curl_snippet() {
+        let raw_key = "mr_live_1234567890abcdef9876543210";
+        let keys = vec![ApiKeyRow {
+            id: uuid::Uuid::nil(),
+            key_id: "key_1".to_string(),
+            raw_key: raw_key.to_string(),
+            name: "primary-key".to_string(),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-11-26T09:14:22Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        }];
+        let html = admin_dashboard_html(
+            "admin@example.com",
+            "https://api.modelrelay.io",
+            &keys,
+            "",
+            "",
+        );
+        assert!(html.contains("dash-endpoint-pill"));
+        assert!(html.contains("fleet-strip"));
+        assert!(html.contains("dash-tabs"));
+        assert!(html.contains("dash-live-ping-btn"));
+        assert!(
+            html.contains(&format!("Bearer {}", mask_key_short(raw_key))),
+            "visible curl snippet should mask the bearer token"
+        );
+        assert!(
+            !html.contains(&format!("<code>curl https://api.modelrelay.io/v1/models \\\n  -H &quot;Authorization: Bearer {raw_key}&quot;</code>")),
+            "visible curl code block must not display raw key in plain text"
+        );
+        assert!(
+            !html.contains(&format!("<code>ANTHROPIC_BASE_URL=https://api.modelrelay.io \\\n  ANTHROPIC_AUTH_TOKEN={raw_key}")),
+            "visible Claude Code block must not display raw key in plain text"
+        );
+        assert!(
+            html.contains(&format!("api_key=&quot;{}&quot;", mask_key_short(raw_key))),
+            "visible OpenAI SDK snippet should mask the key"
         );
     }
 }
