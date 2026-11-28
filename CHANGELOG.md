@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## Desktop [0.1.9] — 2026-11-28
+
+### Fixed
+
+- Includes all `modelrelay-worker` 0.1.9 HTTP reliability fixes (disabled stale HTTP/1.1 idle keep-alive socket reuse, added fast pre-response transport retry, stripped `Expect: 100-continue`, bypassed proxies for loopback backends, withdrew advertised models when the local backend becomes unreachable, and surfaced full `Error::source()` chains with large-body size annotations)
+- Backported the upstream `glib` variant iterator safety fix for GTK 3 (`crates/upstream/glib`)
+
+### Changed
+
+- Bumped desktop package metadata and `tauri.conf.json` to `0.1.9` for the coordinated `desktop-v0.1.9` release
+
+## [0.1.9] — 2026-11-28
+
+### Added
+
+- **Smart multi-worker routing:** default `prefix_aware` routing with a tenant-isolated bounded LRU prefix trie, explicit session and Responses-API affinity, `spill_on_busy` / `strict_sticky` / calibrated `cost_balanced` spillover modes, `priority_failover`, `least_loaded`, and `round_robin` strategies, exact model groups, unified model pooling with native model ID rewriting, backend cache-hit token verification, PostgreSQL/in-memory persistence, unified cloud & OSS routing endpoints, and a shared dashboard routing UI
+- **OAuth 2.0 PKCE & Pi integration:** OAuth 2.0 PKCE provider with zero-paste browser login and browser CORS support, dynamic `/v1/models` metadata passthrough (with `GET /models` fallback, `supported_reasoning_levels`, and `limits`), universal Pi provider (`/pi/modelrelay.ts`) supporting multiple LM Studio workers, `modelrelay.io/AGENTS.md`, and overhauled `/setup` and website UX
+- **Expanded verification:** extended `spec/ModelRelay.tla` for single-hop pre-stream `Error` failover (`Failover.cfg` and 14th negative control `UnsafeFailoverAfterChunk.cfg`) and added randomized `proptest` routing invariant coverage (`crates/modelrelay-server/tests/routing_proptest.rs`)
+
+### Fixed
+
+- **Worker 502s & pre-stream failover:** eliminated stale HTTP/1.1 keep-alive socket failures (`pool_max_idle_per_host(0)`), added fast pre-response transport retry, stripped `Expect: 100-continue` on server and worker, bypassed proxies for loopback backends, withdrew advertised models after consecutive unreachable `/v1/models` polls, surfaced full `Error::source()` chains with request body sizes, added transparent single-hop pre-stream `backend_error` failover with work-conserving queue draining, and enforced health-first candidate selection across all routing strategies
+- **Discovery, security & dependencies:** allowed internal `/v1/models` metadata probes regardless of worker `endpoint_prefixes`, fast-failed unsupported Pi discovery probes, stripped browser `Origin`/`Referer` and client-hop headers before worker forwarding, upgraded the PostgreSQL session store (`sqlx` `0.9.1`, `tower-sessions` `0.15.0`) removing vulnerable transitive locks, pinned release GitHub Actions to reviewed commit SHAs, and backported the upstream `glib` variant iterator safety fix
+
+### Changed
+
+- Bumped workspace crate versions to `0.1.9` for this coordinated release cut
+
 ## Desktop [0.1.8] — 2026-11-26
 
 ### Fixed
@@ -324,7 +352,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/ericflo/modelrelay/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/ericflo/modelrelay/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/ericflo/modelrelay/compare/v0.1.6...v0.1.7
 [0.2.1]: https://github.com/ericflo/modelrelay/compare/v0.2.0...v0.2.1
