@@ -202,29 +202,32 @@ EnqRequeued(qs, rs, w, rProvMap) ==
 \* ProxyServerCore::dispatch_all_available executed atomically under core mutex).
 RECURSIVE DrainAll(_, _, _, _, _, _, _, _, _, _, _, _, _, _)
 DrainAll(conn, drain, inflight, rload, qs, rSt, rWk, s2wM, badDr, ownerM, onlyM, ignoreM, fbM, bound) ==
-  LET queuedPairs ==
-        {<<p, i, w>> \in Providers \X (1..MaxReq) \X Workers :
-           /\ i <= Len(qs[p])
-           /\ LET r == qs[p][i] IN
-                /\ rSt[r] = "queued"
-                /\ CanDequeue(conn, drain, inflight, rload, w, r, ownerM, onlyM, ignoreM, fbM)}
-  IN  IF bound = 0 \/ queuedPairs = {}
-      THEN [inflight |-> inflight, qs |-> qs, rSt |-> rSt, rWk |-> rWk,
-            s2w |-> s2wM, badDr |-> badDr]
-      ELSE \* Pick FIFO-earliest queued request for any ready worker
-           LET pick == CHOOSE t \in queuedPairs :
-                         \A u \in queuedPairs : t[2] <= u[2]
-               p == pick[1]
-               r == qs[p][pick[2]]
-               w == pick[3]
-               qs2 == [qs EXCEPT ![p] = RemoveFirst(@, r)]
-               inf2 == [inflight EXCEPT ![w] = @ \cup {r}]
-               st2 == [rSt EXCEPT ![r] = "in_flight"]
-               wk2 == [rWk EXCEPT ![r] = w]
-               s2w2 == [s2wM EXCEPT ![w] = Append(@, [type |-> "Req", r |-> r])]
-               bd2 == badDr \/ drain[w]
-           IN  DrainAll(conn, drain, inf2, rload, qs2, st2, wk2, s2w2, bd2,
-                        ownerM, onlyM, ignoreM, fbM, bound - 1)
+  IF bound = 0 \/ \A p \in Providers : Len(qs[p]) = 0
+  THEN [inflight |-> inflight, qs |-> qs, rSt |-> rSt, rWk |-> rWk,
+        s2w |-> s2wM, badDr |-> badDr]
+  ELSE LET queuedPairs ==
+             {<<p, i, w>> \in Providers \X (1..MaxReq) \X Workers :
+                /\ i <= Len(qs[p])
+                /\ LET r == qs[p][i] IN
+                     /\ rSt[r] = "queued"
+                     /\ CanDequeue(conn, drain, inflight, rload, w, r, ownerM, onlyM, ignoreM, fbM)}
+       IN  IF queuedPairs = {}
+           THEN [inflight |-> inflight, qs |-> qs, rSt |-> rSt, rWk |-> rWk,
+                 s2w |-> s2wM, badDr |-> badDr]
+           ELSE \* Pick FIFO-earliest queued request for any ready worker
+                LET pick == CHOOSE t \in queuedPairs :
+                              \A u \in queuedPairs : t[2] <= u[2]
+                    p == pick[1]
+                    r == qs[p][pick[2]]
+                    w == pick[3]
+                    qs2 == [qs EXCEPT ![p] = RemoveFirst(@, r)]
+                    inf2 == [inflight EXCEPT ![w] = @ \cup {r}]
+                    st2 == [rSt EXCEPT ![r] = "in_flight"]
+                    wk2 == [rWk EXCEPT ![r] = w]
+                    s2w2 == [s2wM EXCEPT ![w] = Append(@, [type |-> "Req", r |-> r])]
+                    bd2 == badDr \/ drain[w]
+                IN  DrainAll(conn, drain, inf2, rload, qs2, st2, wk2, s2w2, bd2,
+                             ownerM, onlyM, ignoreM, fbM, bound - 1)
 
 (* -------------------------------- Init ---------------------------------- *)
 

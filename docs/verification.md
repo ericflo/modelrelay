@@ -42,7 +42,7 @@ Fourteen safety invariants are checked in every reachable state:
 | `ConnectedMeansRegistered` | A worker enters `connected` only after authenticating and receiving `RegisterAck`. |
 | `ErrorStatusPreserved` | A non-2xx streaming backend error never commits HTTP 200 SSE to the client. |
 
-Three temporal liveness properties are checked under weak fairness (`FairSpec`) in `spec/Liveness.cfg`:
+Three temporal liveness properties are checked under weak fairness (`FairSpec`) across `spec/Liveness.cfg`, `spec/FailoverLiveness.cfg`, and `spec/LifecycleLiveness.cfg`:
 
 | Property | Meaning |
 | --- | --- |
@@ -53,7 +53,7 @@ Three temporal liveness properties are checked under weak fairness (`FairSpec`) 
 Run the full default model check (all positive configurations, liveness, and all 14 negative controls):
 
 ```sh
-scripts/check-model.sh        # ~3 minutes locally; capped at 2 GiB heap, 4 workers, and 10 minutes per configuration
+scripts/check-model.sh        # ~2 minutes locally; capped at 2 GiB heap, 4 workers, and 10 minutes per configuration
 ```
 
 The `model` stage in [`Dockerfile`](../Dockerfile) runs `scripts/check-model.sh` against pinned `tla2tools-1.7.4.jar` (SHA-256 verified) and gates both the `server` and `cloud` targets via the `verified` stage so Woodpecker CI cannot publish images if any positive configuration fails or any negative control stops being refuted.
@@ -68,7 +68,9 @@ The `model` stage in [`Dockerfile`](../Dockerfile) runs `scripts/check-model.sh`
 | `Routing` | 2 workers across 2 providers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; all `only`/`ignore`/`allow_fallbacks` combinations, backend error failover, cross-provider requeue | 33,557 | 8,917 | 14 | 14 safety invariants |
 | `MultiTenant` | 2 tenant-scoped workers across 2 tenants, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; backend error failover | 88,733 | 19,963 | 23 | 14 safety invariants |
 | `Lifecycle` | 1 worker, `MaxConcurrent=2`, 2 requests, 1 requeue, queue 1; auth failures, `RegisterAck`, heartbeats/wedged workers, graceful shutdown | 618,365 | 104,990 | 24 | 14 safety invariants |
-| `Liveness` | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; heartbeats/wedged workers, graceful shutdown, backend error failover (`FairSpec`) | 288,330 | 31,529 | 23 | 14 safety invariants + 3 liveness properties |
+| `Liveness` | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; heartbeats/wedged workers, backend error failover (`FairSpec`) | 98,566 | 13,313 | 22 | 14 safety invariants + 3 liveness properties |
+| `FailoverLiveness` | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; streaming, graceful shutdown, backend error failover (`FairSpec`) | 17,177 | 2,996 | 17 | 14 safety invariants + 3 liveness properties |
+| `LifecycleLiveness` | 1 worker, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; streaming, heartbeats/wedged workers, graceful shutdown, backend errors (`FairSpec`) | 42,792 | 7,857 | 21 | 14 safety invariants + 3 liveness properties |
 | `DeepRouting` *(on-demand)* | 2 workers across 2 providers, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; `only`/`ignore`/`allow_fallbacks`, cross-provider requeue | 16,295,085 | 3,526,013 | 21 | 14 safety invariants |
 | `DeepLiveness` *(on-demand)* | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; streaming, heartbeats/wedged workers, graceful shutdown (`FairSpec`) | 730,115 | 79,717 | 25 | 14 safety invariants + 3 liveness properties |
 
