@@ -13,8 +13,8 @@ use modelrelay_protocol::{
     TokenCounts, WorkerToServerMessage, parse_openai_models_response,
 };
 use reqwest::header::{
-    ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, HOST, HeaderMap as ReqwestHeaderMap, HeaderName,
-    PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, EXPECT, HOST, HeaderMap as ReqwestHeaderMap,
+    HeaderName, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -62,6 +62,18 @@ const STREAM_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum time to wait for backend `/v1/models` discovery.
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum elapsed time on the first backend send attempt during which a
+/// pre-response transport error is retried once on a fresh TCP connection.
+const BACKEND_SEND_RETRY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Short delay before retrying a failed pre-response backend connection once.
+const BACKEND_SEND_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Consecutive backend-unreachable `/v1/models` poll failures required before
+/// a wildcard worker temporarily withdraws its advertised models so the proxy
+/// stops routing requests into a dead local backend.
+const DISCOVERY_UNREACHABLE_WITHDRAW_THRESHOLD: u32 = 2;
+
 /// Capacity of the bounded internal event channel between request tasks and the
 /// WebSocket writer loop.
 const EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -108,6 +120,9 @@ enum DaemonEvent {
         metadata: ModelMetadataMap,
         force_send: bool,
     },
+    ModelsDiscoveryUnreachable {
+        error: String,
+    },
 }
 
 enum SessionOutcome {
@@ -148,7 +163,7 @@ impl WorkerDaemonConfig {
             return;
         }
 
-        let client = build_http_client();
+        let client = build_http_client_for_backend(&self.backend_base_url);
         match discover_backend_models(&client, self).await {
             Ok((discovered, _)) if !discovered.is_empty() => {
                 tracing::info!(
@@ -208,14 +223,61 @@ impl WorkerDaemonConfig {
     }
 }
 
-/// Build the shared `reqwest::Client` with connection timeouts and TCP keepalive.
-fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+/// Returns `true` when `url` targets a loopback host (`127.0.0.1`, `localhost`,
+/// or `[::1]`) where system `HTTP_PROXY` / `ALL_PROXY` variables should never
+/// intercept local inference backend requests.
+fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Format an error together with its full `Error::source()` chain so diagnostic
+/// logs and 502 error messages expose the real underlying transport cause
+/// (e.g. `Connection refused`, `Connection reset by peer`, `IncompleteMessage`)
+/// instead of only `reqwest`'s top-level `"error sending request for url (...)"`.
+fn format_error_chain(err: &(dyn Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let piece = source.to_string();
+        if !piece.is_empty() && !out.contains(&piece) {
+            out.push_str(": ");
+            out.push_str(&piece);
+        }
+        current = source.source();
+    }
+    out
+}
+
+/// Build the shared `reqwest::Client` for worker→backend calls.
+///
+/// Disables idle HTTP/1.1 keep-alive connection pooling (`pool_max_idle_per_host(0)`)
+/// so `POST` inference requests never inherit half-closed sockets dropped by local
+/// LLM servers whose keep-alive timeout is typically 5s (e.g. `llama-server`,
+/// `uvicorn`, `loom`, LM Studio). Opening a fresh loopback TCP connection takes
+/// ~50 microseconds while eliminating stale-socket `IncompleteMessage` /
+/// `ConnectionReset` 502s. Also bypasses system proxies for loopback URLs.
+fn build_http_client_for_backend(backend_base_url: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0);
+    if is_loopback_url(backend_base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// RFC 3986 percent-encoding for URL query parameter values.
@@ -313,9 +375,10 @@ impl WorkerDaemon {
     #[must_use]
     pub fn new(config: WorkerDaemonConfig) -> Self {
         let wildcard_discovery = config.models.iter().any(|m| m.trim() == "*");
+        let client = build_http_client_for_backend(&config.backend_base_url);
         Self {
             config,
-            client: build_http_client(),
+            client,
             status_tx: None,
             shutdown_rx: None,
             models_poll_interval: None,
@@ -517,6 +580,7 @@ impl WorkerDaemon {
         let mut local_shutdown = false;
         let mut local_shutdown_deadline: Option<Instant> = None;
         let mut last_server_activity = Instant::now();
+        let mut consecutive_discovery_failures: u32 = 0;
         let mut shutdown_rx = self.shutdown_rx.clone();
 
         for msg in buffered_server_messages {
@@ -640,6 +704,7 @@ impl WorkerDaemon {
                         DaemonEvent::RequestCompleted(response) => {
                             // Remove BEFORE sending ResponseComplete so any concurrent Ping
                             // immediately sees the decremented load.
+                            consecutive_discovery_failures = 0;
                             active_requests.remove(&response.request_id);
                             let count = u32::try_from(active_requests.len()).unwrap_or(u32::MAX);
                             self.update_status(|s| s.active_requests = count);
@@ -675,13 +740,17 @@ impl WorkerDaemon {
                             metadata,
                             force_send,
                         } => {
+                            consecutive_discovery_failures = 0;
                             if force_send
                                 || models != current_models
                                 || metadata != current_metadata
                             {
                                 current_models.clone_from(&models);
                                 current_metadata.clone_from(&metadata);
-                                self.update_status(|s| s.models.clone_from(&models));
+                                self.update_status(|s| {
+                                    s.models.clone_from(&models);
+                                    s.last_error = None;
+                                });
                                 let current_load = u32::try_from(active_requests.len()).unwrap_or(u32::MAX);
                                 send_worker_message(
                                     &mut socket_write,
@@ -689,6 +758,36 @@ impl WorkerDaemon {
                                         models,
                                         current_load,
                                         model_metadata: metadata,
+                                    }),
+                                )
+                                .await?;
+                            }
+                        }
+                        DaemonEvent::ModelsDiscoveryUnreachable { error } => {
+                            consecutive_discovery_failures =
+                                consecutive_discovery_failures.saturating_add(1);
+                            if consecutive_discovery_failures
+                                >= DISCOVERY_UNREACHABLE_WITHDRAW_THRESHOLD
+                                && !current_models.is_empty()
+                            {
+                                tracing::warn!(
+                                    consecutive_failures = consecutive_discovery_failures,
+                                    error = %error,
+                                    "local backend unreachable across consecutive polls; withdrawing advertised models until backend recovers"
+                                );
+                                current_models.clear();
+                                current_metadata.clear();
+                                self.update_status(|s| {
+                                    s.models.clear();
+                                    s.last_error = Some(format!("Backend unreachable: {error}"));
+                                });
+                                let current_load = u32::try_from(active_requests.len()).unwrap_or(u32::MAX);
+                                send_worker_message(
+                                    &mut socket_write,
+                                    &WorkerToServerMessage::ModelsUpdate(ModelsUpdateMessage {
+                                        models: Vec::new(),
+                                        current_load,
+                                        model_metadata: ModelMetadataMap::new(),
                                     }),
                                 )
                                 .await?;
@@ -939,7 +1038,7 @@ impl WorkerDaemon {
                             let _ = event_tx
                                 .send(DaemonEvent::RequestFailed {
                                     request_id: finished_request_id,
-                                    error: error.to_string(),
+                                    error: format_error_chain(&*error),
                                 })
                                 .await;
                         }
@@ -1064,10 +1163,20 @@ fn spawn_models_discovery(
                 tracing::debug!("backend /v1/models returned empty list during refresh");
             }
             Err(error) => {
+                let detailed = format_error_chain(&*error);
+                let is_unreachable = error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request());
                 tracing::warn!(
-                    error = %error,
-                    "backend /v1/models discovery failed during refresh; keeping existing models"
+                    error = %detailed,
+                    is_unreachable,
+                    "backend /v1/models discovery failed during refresh"
                 );
+                if is_unreachable {
+                    let _ = event_tx
+                        .send(DaemonEvent::ModelsDiscoveryUnreachable { error: detailed })
+                        .await;
+                }
             }
         }
     });
@@ -1208,6 +1317,7 @@ async fn forward_request(
         if header_name == CONTENT_LENGTH
             || header_name == HOST
             || header_name == ACCEPT_ENCODING
+            || header_name == EXPECT
             || is_hop_by_hop_header(&header_name, &req_connection_tokens)
             || is_client_hop_header(&header_name)
         {
@@ -1230,13 +1340,36 @@ async fn forward_request(
         _ => reqwest::Method::POST,
     };
 
-    let mut req_builder = client
-        .request(reqwest_method, &url)
-        .headers(backend_headers);
-    if !body.is_empty() {
-        req_builder = req_builder.body(body);
-    }
-    let response = req_builder.send().await?;
+    let body_bytes = Bytes::from(body);
+    let send_started = Instant::now();
+    let response = match send_backend_request(
+        &client,
+        reqwest_method.clone(),
+        &url,
+        &backend_headers,
+        &body_bytes,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(first_err)
+            if is_retryable_backend_send_error(&first_err)
+                && send_started.elapsed() < BACKEND_SEND_RETRY_WINDOW =>
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                url = %url,
+                body_bytes = body_bytes.len(),
+                error = %format_error_chain(&first_err),
+                "transient backend transport error before response headers; retrying once on fresh connection"
+            );
+            sleep(BACKEND_SEND_RETRY_DELAY).await;
+            send_backend_request(&client, reqwest_method, &url, &backend_headers, &body_bytes)
+                .await
+                .map_err(|err| annotate_send_error(&err, body_bytes.len()))?
+        }
+        Err(err) => return Err(annotate_send_error(&err, body_bytes.len())),
+    };
     let status = response.status();
     let status_code = status.as_u16();
 
@@ -1339,6 +1472,36 @@ async fn forward_request(
         body: Some(body),
         token_counts,
     })
+}
+
+async fn send_backend_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &ReqwestHeaderMap,
+    body_bytes: &Bytes,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req_builder = client.request(method, url).headers(headers.clone());
+    if !body_bytes.is_empty() {
+        req_builder = req_builder.body(body_bytes.clone());
+    }
+    req_builder.send().await
+}
+
+fn is_retryable_backend_send_error(err: &reqwest::Error) -> bool {
+    (err.is_connect() || err.is_request()) && !err.is_timeout() && !err.is_builder()
+}
+
+fn annotate_send_error(err: &reqwest::Error, body_bytes: usize) -> BoxError {
+    let chain = format_error_chain(err);
+    if body_bytes >= 512 * 1024 {
+        let kib = body_bytes / 1024;
+        Box::new(io::Error::other(format!(
+            "{chain} (request body {kib} KiB)"
+        )))
+    } else {
+        Box::new(io::Error::other(chain))
+    }
 }
 
 const MAX_SSE_USAGE_LINE_BYTES: usize = 64 * 1024;
@@ -1881,5 +2044,42 @@ mod tests {
                 cached_prompt_tokens: Some(1536),
             })
         );
+    }
+
+    #[test]
+    fn is_loopback_url_detects_local_hosts_only() {
+        assert!(is_loopback_url("http://127.0.0.1:18422"));
+        assert!(is_loopback_url("http://127.0.0.1:18422/v1"));
+        assert!(is_loopback_url("http://localhost:11434"));
+        assert!(is_loopback_url("https://LOCALHOST:8443/v1"));
+        assert!(is_loopback_url("http://[::1]:8000"));
+        assert!(!is_loopback_url("http://192.168.1.50:18422"));
+        assert!(!is_loopback_url("https://api.example.com/v1"));
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_cause() {
+        #[derive(Debug)]
+        struct Outer(io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "error sending request for url (http://127.0.0.1:18422/v1/chat/completions)",
+                )
+            }
+        }
+        impl Error for Outer {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let err = Outer(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        let formatted = format_error_chain(&err);
+        assert!(formatted.contains("http://127.0.0.1:18422/v1/chat/completions"));
+        assert!(formatted.contains("connection refused"));
     }
 }

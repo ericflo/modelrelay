@@ -910,7 +910,10 @@ impl RoutingState {
                 let needed = hints.estimated_prompt_tokens();
                 let fitting: Vec<&CandidateWorker> = candidates
                     .iter()
-                    .filter(|c| c.context_window.is_none_or(|ctx| needed * 100 <= ctx * 95))
+                    .filter(|c| {
+                        c.context_window
+                            .is_none_or(|ctx| (needed as u128) * 100 <= (ctx as u128) * 95)
+                    })
                     .collect();
                 if !fitting.is_empty() && fitting.len() < candidates.len() {
                     self.telemetry.context_guard_skips =
@@ -946,7 +949,15 @@ impl RoutingState {
 
         match policy.strategy {
             RoutingStrategy::RoundRobin => {
-                let refs: Vec<&CandidateWorker> = filtered.iter().collect();
+                let healthy: Vec<&CandidateWorker> = filtered
+                    .iter()
+                    .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
+                    .collect();
+                let refs: Vec<&CandidateWorker> = if healthy.is_empty() {
+                    filtered.iter().collect()
+                } else {
+                    healthy
+                };
                 let worker_id = round_robin_pick(&refs)?;
                 Some(RouteDecision {
                     worker_id,
@@ -983,25 +994,30 @@ impl RoutingState {
     where
         F: FnOnce(&[&CandidateWorker]) -> Option<String>,
     {
+        // Always prefer healthy (unpenalized) candidates over penalized workers before
+        // comparing load ratios, so a flapping idle worker never steals traffic from
+        // a healthy peer with free capacity.
+        let healthy_all: Vec<&CandidateWorker> = candidates
+            .iter()
+            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
+            .collect();
+        let health_pool: Vec<&CandidateWorker> = if healthy_all.is_empty() {
+            candidates.iter().collect()
+        } else {
+            healthy_all
+        };
+
         let mut best_load = f64::INFINITY;
-        for c in candidates {
+        for c in &health_pool {
             let lr = c.load_ratio();
             if lr < best_load {
                 best_load = lr;
             }
         }
-        let lowest: Vec<&CandidateWorker> = candidates
-            .iter()
+        let pool: Vec<&CandidateWorker> = health_pool
+            .into_iter()
             .filter(|c| (c.load_ratio() - best_load).abs() < 1e-9)
             .collect();
-
-        // Narrow by health and loaded state if they distinguish candidates.
-        let healthy: Vec<&CandidateWorker> = lowest
-            .iter()
-            .copied()
-            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
-            .collect();
-        let pool = if healthy.is_empty() { lowest } else { healthy };
 
         let pool = if policy.prefer_loaded_models {
             let max_loaded = pool
@@ -1206,20 +1222,19 @@ impl RoutingState {
         let idle: Vec<&CandidateWorker> = candidates.iter().filter(|c| c.is_idle()).collect();
         let busy: Vec<&CandidateWorker> = candidates.iter().filter(|c| !c.is_idle()).collect();
 
-        // Case A: Warm prefix (or session) match on at least one IDLE worker -> STICK!
+        // Case A: Warm prefix (or session) match on at least one healthy IDLE worker -> STICK!
+        // Never stick to a penalized (recently errored) worker when a healthy peer can take over.
         let best_idle_prefix = idle
             .iter()
             .copied()
+            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
             .filter_map(|c| {
                 let m = matches.get(&c.worker_id)?;
                 (m.effective_matched_bytes >= policy.min_prefix_bytes).then_some((c, *m))
             })
             .max_by(|(ca, ma), (cb, mb)| {
-                let health_a = !self.worker_is_penalized(&ca.worker_id, model, now);
-                let health_b = !self.worker_is_penalized(&cb.worker_id, model, now);
-                health_a
-                    .cmp(&health_b)
-                    .then_with(|| ma.effective_matched_bytes.cmp(&mb.effective_matched_bytes))
+                ma.effective_matched_bytes
+                    .cmp(&mb.effective_matched_bytes)
                     .then_with(|| {
                         if policy.prefer_loaded_models {
                             ca.loaded_state.cmp(&cb.loaded_state)
@@ -1254,10 +1269,11 @@ impl RoutingState {
             };
         }
 
-        // Case B: Warm match ONLY on a BUSY worker (concurrent same-prefix request!).
+        // Case B: Warm match ONLY on a healthy BUSY worker (concurrent same-prefix request!).
         let best_busy_warm = busy
             .iter()
             .copied()
+            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
             .filter_map(|c| {
                 let m = matches.get(&c.worker_id).copied().unwrap_or_default();
                 let is_session = session_worker.is_some_and(|sw| sw == c.worker_id);
@@ -1268,22 +1284,25 @@ impl RoutingState {
                 }
             })
             .max_by(|(ca, ma, sa), (cb, mb, sb)| {
-                let health_a = !self.worker_is_penalized(&ca.worker_id, model, now);
-                let health_b = !self.worker_is_penalized(&cb.worker_id, model, now);
-                health_a
-                    .cmp(&health_b)
-                    .then_with(|| ma.effective_matched_bytes.cmp(&mb.effective_matched_bytes))
+                ma.effective_matched_bytes
+                    .cmp(&mb.effective_matched_bytes)
                     .then_with(|| sa.cmp(sb))
                     .then_with(|| cb.load_ratio().total_cmp(&ca.load_ratio()))
                     .then_with(|| cb.worker_order_index.cmp(&ca.worker_order_index))
             });
 
+        let healthy_idle: Vec<&CandidateWorker> = idle
+            .iter()
+            .copied()
+            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
+            .collect();
+
         if let Some((warm_busy, warm_match, _)) = best_busy_warm {
-            if !idle.is_empty() {
+            if !healthy_idle.is_empty() {
                 match policy.spillover_mode {
                     SpilloverMode::SpillOnBusy => {
                         let spill_target =
-                            self.pick_best_spill_idle(&idle, matches, model, policy, now);
+                            self.pick_best_spill_idle(&healthy_idle, matches, model, policy, now);
                         let m = matches
                             .get(&spill_target.worker_id)
                             .copied()
@@ -1297,7 +1316,7 @@ impl RoutingState {
                     }
                     SpilloverMode::CostBalanced => {
                         let spill_target =
-                            self.pick_best_spill_idle(&idle, matches, model, policy, now);
+                            self.pick_best_spill_idle(&healthy_idle, matches, model, policy, now);
                         let spill_match = matches
                             .get(&spill_target.worker_id)
                             .copied()
@@ -1342,8 +1361,15 @@ impl RoutingState {
                 }
             }
 
-            // All eligible workers are busy: balance load ratio against prefix match ratio.
-            let best = busy
+            // All eligible healthy workers are busy: balance load ratio against prefix
+            // match ratio strictly among healthy busy workers so a penalized worker can
+            // never outscore a healthy peer.
+            let healthy_busy_candidates: Vec<&CandidateWorker> = busy
+                .iter()
+                .copied()
+                .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
+                .collect();
+            let best = healthy_busy_candidates
                 .iter()
                 .copied()
                 .min_by(|a, b| {
@@ -1381,10 +1407,22 @@ impl RoutingState {
         }
 
         // Case C: Cold / unrelated request -> cache-preserving LRU spread!
-        // Prefer idle workers first; within the pool pick healthy -> loaded ->
-        // lowest load_ratio -> oldest last_dispatched_seq (LRU avoids evicting a
-        // hot session on another machine!) -> fastest EWMA TTFT -> worker_order.
-        let pool = if idle.is_empty() { &busy } else { &idle };
+        // Always prefer healthy workers (healthy idle -> healthy busy with capacity)
+        // before ever falling back to a penalized worker sitting idle after errors.
+        let healthy_busy: Vec<&CandidateWorker> = busy
+            .iter()
+            .copied()
+            .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
+            .collect();
+        let pool = if !healthy_idle.is_empty() {
+            &healthy_idle
+        } else if !healthy_busy.is_empty() {
+            &healthy_busy
+        } else if !idle.is_empty() {
+            &idle
+        } else {
+            &busy
+        };
         let chosen = self.pick_cold_spread(pool, model, policy, now);
         let m = matches.get(&chosen.worker_id).copied().unwrap_or_default();
         RouteDecision {
@@ -1963,6 +2001,11 @@ impl RoutingState {
             })
             .and_then(|m| m.ewma_prefill_bytes_per_ms)
             .unwrap_or(DEFAULT_PREFILL_BYTES_PER_MS)
+    }
+
+    #[must_use]
+    pub fn is_worker_penalized(&self, worker_id: &str, model: &str, now: Instant) -> bool {
+        self.worker_is_penalized(worker_id, model, now)
     }
 
     fn worker_is_penalized(&self, worker_id: &str, model: &str, now: Instant) -> bool {

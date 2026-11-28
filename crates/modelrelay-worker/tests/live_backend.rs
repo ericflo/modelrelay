@@ -2621,3 +2621,124 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
 
     daemon_handle.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_error_chain() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (proxy_addr, _core) = spawn_proxy_server("openai").await;
+
+    // 1. Mock backend that drops the first TCP connection without writing a response
+    // (simulating a stale keep-alive socket / transient reset) and succeeds on the retry!
+    let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flaky_addr = flaky_listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = flaky_listener.accept().await else {
+                break;
+            };
+            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if n == 0 {
+                    // Drop immediately without sending HTTP response headers!
+                    drop(sock);
+                } else {
+                    let body = r#"{"id":"ok-after-retry","choices":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let daemon_flaky = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "openai".to_string(),
+        worker_secret: "top-secret".to_string(),
+        worker_name: "flaky-local".to_string(),
+        models: vec!["retry-model".to_string()],
+        max_concurrent: 2,
+        backend_base_url: format!("http://{flaky_addr}"),
+        endpoint_prefixes: vec![],
+    });
+    let h1 = tokio::spawn(async move {
+        let _ = daemon_flaky.run().await;
+    });
+    wait_for_registered_model(proxy_addr, "retry-model").await;
+
+    let req_body = json!({
+        "model": "retry-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
+    let raw1 = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_body.len(),
+        req_body
+    );
+    s1.write_all(raw1.as_bytes()).await.unwrap();
+    let mut resp1 = String::new();
+    s1.read_to_string(&mut resp1).await.unwrap();
+    assert!(
+        resp1.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected transparent worker retry to succeed, got: {resp1}"
+    );
+    assert!(resp1.contains("ok-after-retry"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 2. Worker pointed at an unused port (connection refused) must report the real
+    // underlying OS/transport error chain in the 502 JSON instead of an opaque message.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let daemon_dead = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "openai".to_string(),
+        worker_secret: "top-secret".to_string(),
+        worker_name: "dead-local".to_string(),
+        models: vec!["dead-model".to_string()],
+        max_concurrent: 2,
+        backend_base_url: format!("http://{dead_addr}"),
+        endpoint_prefixes: vec![],
+    });
+    let h2 = tokio::spawn(async move {
+        let _ = daemon_dead.run().await;
+    });
+    wait_for_registered_model(proxy_addr, "dead-model").await;
+
+    let dead_body = json!({
+        "model": "dead-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
+    let raw2 = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        dead_body.len(),
+        dead_body
+    );
+    s2.write_all(raw2.as_bytes()).await.unwrap();
+    let mut resp2 = String::new();
+    s2.read_to_string(&mut resp2).await.unwrap();
+    assert!(
+        resp2.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "expected 502, got: {resp2}"
+    );
+    assert!(
+        resp2.to_ascii_lowercase().contains("refused") || resp2.contains("tcp connect error"),
+        "expected detailed error chain exposing connect cause, got: {resp2}"
+    );
+
+    h1.abort();
+    h2.abort();
+}

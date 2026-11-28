@@ -10,7 +10,7 @@ use axum::{
         HeaderMap as AxumHeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
             ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,
-            CONTENT_TYPE, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
+            CONTENT_TYPE, EXPECT, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
             TRANSFER_ENCODING, UPGRADE,
         },
     },
@@ -1221,6 +1221,7 @@ fn forwarded_request_headers(headers: &AxumHeaderMap, strip_client_auth: bool) -
             *name != CONTENT_LENGTH
                 && *name != HOST
                 && *name != ACCEPT_ENCODING
+                && *name != EXPECT
                 && !is_hop_by_hop_header(name, &connection_tokens)
                 && !is_client_hop_header(name)
                 && (!strip_client_auth

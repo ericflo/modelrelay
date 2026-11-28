@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89
 
-# Formal TLA+ protocol model and all 13 negative controls. Bounded: see scripts/check-model.sh.
+# Formal TLA+ protocol model and all 14 negative controls. Bounded: see scripts/check-model.sh.
 FROM eclipse-temurin:21-jre-alpine@sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474 AS model
 WORKDIR /src
 ADD --checksum=sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 \

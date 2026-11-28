@@ -7,7 +7,7 @@ This page records what is claimed about the ModelRelay proxy–worker protocol, 
 For one proxy coordinating a fleet of workers, under the assumptions below:
 
 1. **Bounded capacity and leak-free slots.** No worker ever holds more in-flight requests than its `max_concurrency`. Every server-side in-flight slot on a connected worker corresponds to either a `Request` on the wire, an active backend task, a terminal reply (`ResponseComplete` or `Error`) on the wire, or an armed server cancel-reap timer—a cancelled request cannot permanently leak a concurrency slot.
-2. **Stream integrity and error status fidelity.** Client-visible SSE chunks for a streaming request come from at most one worker: once any chunk is emitted, a worker disconnect terminates the stream with an error instead of requeueing to a second worker. A non-2xx streaming backend error returns a unary error status rather than committing HTTP 200 SSE.
+2. **Stream integrity and error status fidelity.** Client-visible SSE chunks for a streaming request come from at most one worker: once any chunk is emitted, a worker disconnect or backend error terminates the stream with an error instead of requeueing or failing over to a second worker. Pre-stream backend errors fail over at most once to an eligible peer while preserving work conservation on the freed slot. A non-2xx streaming backend error returns a unary error status rather than committing HTTP 200 SSE.
 3. **Ownership, fault isolation, and policy enforcement.** Only the owning worker may deliver chunks or complete an in-flight request; stray or stale frames from other workers are ignored. A backend failure on one request never aborts healthy sibling requests on the same worker. Tenant-scoped workers never execute requests belonging to another tenant. `ProviderRouting` (`only`, `ignore`, and `allow_fallbacks`) is respected on immediate, fallback, and queued dispatch.
 4. **Work conservation, queue consistency, and accurate load.** No queued request remains waiting while a compatible, connected, non-draining worker has capacity. Every queued request resides in its own requested provider's queue even after cross-provider disconnect requeues. Workers remove finished requests from their active set before sending `ResponseComplete`, so heartbeat `Pong` frames never report stale inflated load for already-completed work.
 5. **Lifecycle soundness and termination.** Workers transition to connected only after authentication succeeds and `RegisterAck` arrives. Transport-level WebSocket `Ping` frames never satisfy or reset application-level JSON heartbeat tracking, so wedged workers are detected and disconnected. Draining workers receive no new dispatches. Under weak fairness, every submitted request eventually reaches a terminal state, every wedged worker is reaped, and every draining worker exits.
@@ -50,24 +50,25 @@ Three temporal liveness properties are checked under weak fairness (`FairSpec`) 
 | `AllWedgedWorkersReaped` | Every connected wedged worker is eventually disconnected by heartbeat timeout. |
 | `AllDrainingWorkersExit` | Every connected draining worker eventually disconnects once in-flight work finishes. |
 
-Run the full default model check (all positive configurations, liveness, and all 13 negative controls):
+Run the full default model check (all positive configurations, liveness, and all 14 negative controls):
 
 ```sh
-scripts/check-model.sh        # ~2 minutes locally; capped at 2 GiB heap, 4 workers, and 10 minutes per configuration
+scripts/check-model.sh        # ~3 minutes locally; capped at 2 GiB heap, 4 workers, and 10 minutes per configuration
 ```
 
 The `model` stage in [`Dockerfile`](../Dockerfile) runs `scripts/check-model.sh` against pinned `tla2tools-1.7.4.jar` (SHA-256 verified) and gates both the `server` and `cloud` targets via the `verified` stage so Woodpecker CI cannot publish images if any positive configuration fails or any negative control stops being refuted.
 
-**Results** (TLC 2.19, 2026-11-26), each an exhaustive search with zero violations:
+**Results** (TLC 2.19, 2026-11-28), each an exhaustive search with zero violations:
 
 | Configuration | Bounds & enabled features | States generated | Distinct states | Depth | Checked |
 | --- | --- | --- | --- | --- | --- |
-| `ModelRelay` | 2 workers, 1 tenant, 1 provider, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; streaming, backend errors, stray frames | 10,422,451 | 1,799,985 | 31 | 14 safety invariants |
+| `ModelRelay` | 2 workers, 1 tenant, 1 provider, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; streaming, backend errors + pre-stream failover, stray frames | 11,260,149 | 1,947,911 | 31 | 14 safety invariants |
 | `Concurrency` | 1 worker, `MaxConcurrent=2`, 2 requests, 1 requeue, queue 2; heartbeats, wedged workers, backend errors | 453,858 | 85,213 | 24 | 14 safety invariants |
-| `Routing` | 2 workers across 2 providers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; all `only`/`ignore`/`allow_fallbacks` combinations, cross-provider requeue | 22,965 | 6,085 | 13 | 14 safety invariants |
-| `MultiTenant` | 2 tenant-scoped workers across 2 tenants, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2 | 41,085 | 9,155 | 21 | 14 safety invariants |
+| `Failover` | 2 workers, 1 tenant, 1 provider, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; graceful shutdown + backend errors + pre-stream failover | 269,390 | 40,144 | 23 | 14 safety invariants |
+| `Routing` | 2 workers across 2 providers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; all `only`/`ignore`/`allow_fallbacks` combinations, backend error failover, cross-provider requeue | 33,557 | 8,917 | 14 | 14 safety invariants |
+| `MultiTenant` | 2 tenant-scoped workers across 2 tenants, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; backend error failover | 88,733 | 19,963 | 23 | 14 safety invariants |
 | `Lifecycle` | 1 worker, `MaxConcurrent=2`, 2 requests, 1 requeue, queue 1; auth failures, `RegisterAck`, heartbeats/wedged workers, graceful shutdown | 618,365 | 104,990 | 24 | 14 safety invariants |
-| `Liveness` | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; heartbeats/wedged workers, graceful shutdown (`FairSpec`) | 192,278 | 21,341 | 23 | 14 safety invariants + 3 liveness properties |
+| `Liveness` | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; heartbeats/wedged workers, graceful shutdown, backend error failover (`FairSpec`) | 288,330 | 31,529 | 23 | 14 safety invariants + 3 liveness properties |
 | `DeepRouting` *(on-demand)* | 2 workers across 2 providers, `MaxConcurrent=1`, 2 requests, 1 requeue, queue 2; `only`/`ignore`/`allow_fallbacks`, cross-provider requeue | 16,295,085 | 3,526,013 | 21 | 14 safety invariants |
 | `DeepLiveness` *(on-demand)* | 2 workers, `MaxConcurrent=1`, 1 request, 1 requeue, queue 1; streaming, heartbeats/wedged workers, graceful shutdown (`FairSpec`) | 730,115 | 79,717 | 25 | 14 safety invariants + 3 liveness properties |
 
@@ -79,12 +80,13 @@ TLC_TIMEOUT=3600 scripts/check-model.sh DeepRouting
 
 ### Negative controls
 
-Every protocol rule is controlled by a `BOOLEAN` constant in `spec/ModelRelay.tla`. In the real protocol all 13 rules are `TRUE`. Each `spec/Unsafe*.cfg` configuration flips exactly one rule to `FALSE` and must be refuted by TLC with an invariant counterexample (exit code 12); if any negative control passed, `scripts/check-model.sh` would fail because the model would no longer be testing that rule. All thirteen are refuted:
+Every protocol rule is controlled by a `BOOLEAN` constant in `spec/ModelRelay.tla`. In the real protocol all 14 rules are `TRUE`. Each `spec/Unsafe*.cfg` configuration flips exactly one rule to `FALSE` and must be refuted by TLC with an invariant counterexample (exit code 12); if any negative control passed, `scripts/check-model.sh` would fail because the model would no longer be testing that rule. All fourteen are refuted:
 
 | Rule turned off | Configuration | Violated invariant |
 | --- | --- | --- |
 | Worker acknowledges `Cancel` with `499` and server arms cancel-reap timer (`AckCancelOrReap`) | `UnsafeNoCancelRelease` | `NoOrphanedServerSlot` |
 | Never requeue a streaming request after chunk 1 is emitted (`NoRequeueAfterChunk`) | `UnsafeRequeueMidStream` | `SingleStreamOrigin` |
+| Never fail over a backend error after chunk 1 is emitted (`NoFailoverAfterChunk`) | `UnsafeFailoverAfterChunk` | `SingleStreamOrigin` |
 | Verify worker ownership before touching the client response channel (`VerifyOwnerBeforeComplete`) | `UnsafeUnverifiedComplete` | `OwnerMatchesDelivery` |
 | Isolate per-request backend errors from sibling requests and the WebSocket session (`IsolateBackendErrors`) | `UnsafeErrorKillsWorker` | `ErrorIsolation` |
 | Remove completed request from active set before sending `ResponseComplete` (`AtomicLoadBeforeComplete`) | `UnsafeStalePongLoad` | `LoadAccountingAccurate` |
@@ -117,6 +119,8 @@ The Rust workspace is tested on every `Dockerfile` build (`cargo fmt --check`, `
 | `crates/modelrelay-server/tests/worker_socket.rs` | WebSocket registration, auth rejection (`Close 1008`), model catalog updates, heartbeat pings/timeouts, graceful shutdown draining, and disconnect cleanup. | 16 |
 | `crates/modelrelay-server/tests/http_*.rs` | Live HTTP integration suites across `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/models`, `/health`, API key auth (`/admin/keys`), and live `WorkerDaemon` round-trips including streaming and cancellation. | 75 |
 | `crates/modelrelay-contract-tests/` | Behavior-contract harnesses (`registration`, `dispatch`, `response`, `heartbeat`, `admin_api`) and live server contract tests checked against [`docs/behavior-contract.md`](behavior-contract.md). | 67 |
-| `crates/modelrelay-worker/tests/live_backend.rs` | End-to-end worker daemon against live mock OpenAI/Anthropic backends: streaming, non-2xx errors, backend crashes/resets, cancellation propagation, reconnect backoff, and model polling. | 17 |
+| `crates/modelrelay-server/tests/routing_proptest.rs` | Randomized property-based invariants (`proptest`, 512 cases per property) across all four routing strategies and three spillover modes: universal health priority over penalized workers, context-window guard overflow/headroom safety, prefix stickiness, concurrent spillover, strict-sticky, least-loaded optimality, tenant isolation, and disconnect/TTL cleanup. | 8 |
+| `crates/modelrelay-server/tests/smart_routing.rs` | Smart multi-worker routing, prefix caching, spillover modes, calibrated CostBalanced prefill speed, error-penalty failover, transparent pre-stream backend-error failover, and work-conserving queue draining on failover. | 19 |
+| `crates/modelrelay-worker/tests/live_backend.rs` | End-to-end worker daemon against live mock OpenAI/Anthropic backends: streaming, non-2xx errors, backend crashes/resets, pre-response transport retry and error-chain reporting, cancellation propagation, reconnect backoff, and model polling. | 20 |
 | `crates/modelrelay-cloud/tests/http_routes.rs` | Control-plane HTTP routes, authentication/sessions, CSRF protection, key management, and billing/admin guards. | 35 |
 | Unit tests (`modelrelay-server`, `modelrelay-worker`, `modelrelay-protocol`, `modelrelay-cloud`, `modelrelay-web`, `modelrelay-desktop`) | Core state-machine transitions, load accounting, key hashing, protocol serialization, template rendering, and desktop tray/reconnect state transitions. | 86 |

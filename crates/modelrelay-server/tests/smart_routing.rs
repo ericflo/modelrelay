@@ -1253,3 +1253,233 @@ fn verified_token_usage_updates_telemetry_and_worker_metrics() {
     assert_eq!(metrics.prompt_tokens_total, 4000);
     assert_eq!(metrics.cached_prompt_tokens_total, 3600);
 }
+
+#[test]
+fn warm_prefix_penalized_worker_fails_over_to_healthy_cold_peer() {
+    let mut core = ProxyServerCore::new();
+    let w1 = core
+        .register_worker(
+            "local",
+            register_worker_msg(
+                "broken-box",
+                &["inkling-2-mini"],
+                2,
+                ModelMetadataMap::new(),
+            ),
+        )
+        .worker_id;
+    let w2 = core
+        .register_worker(
+            "local",
+            register_worker_msg(
+                "healthy-box",
+                &["inkling-2-mini"],
+                2,
+                ModelMetadataMap::new(),
+            ),
+        )
+        .worker_id;
+
+    // Warm w1 with a large (> 2 KiB) prompt so w1 holds a strong prefix match (>= min_prefix_bytes)
+    // while w2 is completely cold.
+    let long_sys = "X".repeat(2_048);
+    let prompt = chat_body(
+        "inkling-2-mini",
+        &json!([
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "Solve this bug"}
+        ]),
+    );
+    let (r1, chosen1) = submit_chat(&mut core, "inkling-2-mini", prompt.clone());
+    let (warm_worker, cold_peer) = if chosen1 == w1 { (w1, w2) } else { (w2, w1) };
+
+    // Complete Turn 1 so warm_worker is idle and warm in the prefix trie.
+    core.finish_request(&warm_worker, &r1);
+
+    // Now simulate warm_worker failing with backend_error (e.g. local backend crashed).
+    let (r_fail, chosen_fail) = submit_chat(&mut core, "inkling-2-mini", prompt.clone());
+    assert_eq!(chosen_fail, warm_worker);
+    // Single-shot transport request (no pending HTTP sender) records error penalty on warm_worker.
+    assert!(core.handle_worker_error(
+        &warm_worker,
+        Some(&r_fail),
+        "backend_error",
+        "connection refused"
+    ));
+
+    // Retry of the EXACT SAME > 2 KiB prompt must NOT stick to penalized warm_worker;
+    // it must immediately route to healthy cold_peer!
+    let (_r_retry, chosen_retry) = submit_chat(&mut core, "inkling-2-mini", prompt);
+    assert_eq!(
+        chosen_retry, cold_peer,
+        "penalized warm worker must not trap retries when a healthy peer is available"
+    );
+}
+
+#[tokio::test]
+async fn pre_stream_backend_error_transparently_fails_over_to_healthy_peer() {
+    let mut core = ProxyServerCore::new();
+    let w1 = core
+        .register_worker(
+            "local",
+            register_worker_msg("bad-box", &["inkling-2-mini"], 2, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let w2 = core
+        .register_worker(
+            "local",
+            register_worker_msg("good-box", &["inkling-2-mini"], 2, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let body = chat_body(
+        "inkling-2-mini",
+        &json!([
+            {"role": "system", "content": "S".repeat(1_024)},
+            {"role": "user", "content": "Hello"}
+        ]),
+    );
+
+    // 1. Streaming request: w1 fails pre-stream with backend_error -> server transparently fails over to w2.
+    let mut pending = core
+        .submit_http_streaming_request(
+            "local",
+            "inkling-2-mini",
+            "/v1/chat/completions",
+            "POST",
+            body,
+            HeaderMap::new(),
+            None,
+        )
+        .expect("submit streaming");
+    let first_worker = if core
+        .worker_in_flight_request_ids(&w1)
+        .contains(&pending.request_id)
+    {
+        w1.clone()
+    } else {
+        w2.clone()
+    };
+    let alternate_worker = if first_worker == w1 { w2 } else { w1 };
+
+    let _ = core.take_pending_worker_requests(&first_worker);
+    assert!(core.handle_worker_error(
+        &first_worker,
+        Some(&pending.request_id),
+        "backend_error",
+        "error sending request: Connection refused"
+    ));
+
+    // Request should now be dispatched onto alternate_worker with zero 502 sent to the client!
+    let failover_reqs = core.take_pending_worker_requests(&alternate_worker);
+    assert_eq!(failover_reqs.len(), 1);
+    assert_eq!(failover_reqs[0].request_id, pending.request_id);
+
+    assert!(core.stream_http_response_chunk(
+        &alternate_worker,
+        &pending.request_id,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".to_string(),
+    ));
+    assert!(core.complete_http_response(
+        &alternate_worker,
+        ResponseCompleteMessage {
+            request_id: pending.request_id.clone(),
+            status_code: 200,
+            headers: HeaderMap::new(),
+            body: Some(String::new()),
+            token_counts: None,
+        },
+    ));
+
+    let first_ev = pending.event_rx.recv().await.expect("chunk event");
+    assert!(matches!(
+        first_ev,
+        modelrelay_server::HttpResponseEvent::Chunk(ref c) if c.contains("\"ok\"")
+    ));
+}
+
+#[tokio::test]
+async fn pre_stream_failover_drains_queued_work_for_freed_slot_work_conserving() {
+    let mut core = ProxyServerCore::new();
+    let w_p1 = core
+        .register_worker(
+            "p1",
+            register_worker_msg("p1-box", &["inkling-2-mini"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let w_p2 = core
+        .register_worker(
+            "p2",
+            register_worker_msg("p2-box", &["inkling-2-mini"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let body = chat_body(
+        "inkling-2-mini",
+        &json!([{"role": "user", "content": "hi"}]),
+    );
+
+    // Request 1 targets provider p1 (fallback allowed -> can fail over to p2) and occupies w_p1 (1/1).
+    let req1 = core
+        .submit_http_streaming_request(
+            "p1",
+            "inkling-2-mini",
+            "/v1/chat/completions",
+            "POST",
+            body.clone(),
+            HeaderMap::new(),
+            None,
+        )
+        .expect("submit req1");
+    assert_eq!(
+        core.worker_in_flight_request_ids(&w_p1),
+        vec![req1.request_id.clone()]
+    );
+
+    // Request 2 targets strictly `only: ["p1"]` with `allow_fallbacks: false`, so it MUST queue
+    // while w_p1 is full even though w_p2 is idle.
+    let p1_only = Some(ProviderRouting {
+        only: Some(vec!["p1".to_string()]),
+        allow_fallbacks: Some(false),
+        ..Default::default()
+    });
+    let req2 = core
+        .submit_http_streaming_request(
+            "p1",
+            "inkling-2-mini",
+            "/v1/chat/completions",
+            "POST",
+            body,
+            HeaderMap::new(),
+            p1_only,
+        )
+        .expect("submit req2");
+    assert_eq!(core.queued_request_ids("p1").len(), 1);
+
+    // w_p1 fails req1 pre-stream with backend_error:
+    //  1) req1 transparently fails over to w_p2, AND
+    //  2) w_p1's newly freed slot immediately drains req2 from the p1 queue (WorkConserving).
+    let _ = core.take_pending_worker_requests(&w_p1);
+    assert!(core.handle_worker_error(
+        &w_p1,
+        Some(&req1.request_id),
+        "backend_error",
+        "connection reset by peer"
+    ));
+
+    assert_eq!(
+        core.worker_in_flight_request_ids(&w_p2),
+        vec![req1.request_id],
+        "req1 should fail over to w_p2"
+    );
+    assert_eq!(
+        core.queued_request_ids("p1").len(),
+        0,
+        "queued req2 must not stay stranded after w_p1's slot freed"
+    );
+    assert_eq!(
+        core.worker_in_flight_request_ids(&w_p1),
+        vec![req2.request_id],
+        "w_p1 should immediately pick up queued p1-only req2"
+    );
+}

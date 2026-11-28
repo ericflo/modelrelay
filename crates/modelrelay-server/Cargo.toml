@@ -38,6 +38,7 @@ modelrelay-protocol = { workspace = true, features = ["admin-api"] }
 [dev-dependencies]
 futures-util.workspace = true
 http.workspace = true
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio-tungstenite.workspace = true
 modelrelay-worker = { path = "../modelrelay-worker" }
 

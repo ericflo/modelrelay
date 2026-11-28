@@ -1397,16 +1397,20 @@ impl ProxyServerCore {
             return true;
         };
 
-        let owned_model = match self.active_requests.get(request_id) {
+        let owned = match self.active_requests.get(request_id) {
             Some(ActiveRequestState::InFlight {
                 request,
                 worker_id: active_worker_id,
+                cancellation,
+                has_emitted_chunk,
                 ..
-            }) if active_worker_id == worker_id => Some(request.model.clone()),
+            }) if active_worker_id == worker_id => {
+                Some((request.clone(), *cancellation, *has_emitted_chunk))
+            }
             _ => None,
         };
 
-        let Some(model) = owned_model else {
+        let Some((mut request, cancellation, has_emitted_chunk)) = owned else {
             tracing::debug!(
                 worker_id = %worker_id,
                 request_id = %request_id,
@@ -1416,8 +1420,38 @@ impl ProxyServerCore {
             return true;
         };
 
+        let now = Instant::now();
         self.routing_state
-            .record_error(worker_id, &model, Instant::now());
+            .record_error(worker_id, &request.model, now);
+
+        // Transparently fail over to a healthy alternate worker when a worker
+        // fails with `backend_error` before streaming any bytes to the client.
+        if code == "backend_error"
+            && !has_emitted_chunk
+            && cancellation.is_none()
+            && request.requeue_count == 0
+            && self.pending_http_response_senders.contains_key(request_id)
+            && let Some(decision) =
+                self.find_eligible_worker_decision_inner(&request, now, Some(worker_id))
+            && !self
+                .routing_state
+                .is_worker_penalized(&decision.worker_id, &request.model, now)
+        {
+            let failover_worker_id = decision.worker_id.clone();
+            tracing::warn!(
+                failed_worker_id = %worker_id,
+                failover_worker_id = %failover_worker_id,
+                request_id = %request_id,
+                code = %code,
+                message = %message,
+                "worker reported pre-stream backend_error; failing over to healthy peer"
+            );
+            self.release_worker_slot_without_dropping_sender(worker_id, request_id);
+            request.requeue_count = request.requeue_count.saturating_add(1);
+            self.assign_to_worker_with_decision(&failover_worker_id, request, Some(decision), now);
+            self.dispatch_all_available();
+            return true;
+        }
 
         tracing::warn!(
             worker_id = %worker_id,
@@ -2570,15 +2604,56 @@ impl ProxyServerCore {
         })
     }
 
+    /// Free a worker's in-flight slot for `request_id` without removing the client's
+    /// pending HTTP response sender (used during transparent pre-stream failover).
+    fn release_worker_slot_without_dropping_sender(&mut self, worker_id: &str, request_id: &str) {
+        let should_disconnect_after_finish = if let Some(worker) = self.workers.get_mut(worker_id) {
+            if let Some(pos) = worker
+                .in_flight_requests
+                .iter()
+                .position(|id| id == request_id)
+            {
+                worker.in_flight_requests.remove(pos);
+                worker.reported_load = worker.reported_load.saturating_sub(1);
+            }
+            worker.is_draining && worker.in_flight_requests.is_empty()
+        } else {
+            false
+        };
+        self.active_requests.remove(request_id);
+        if should_disconnect_after_finish {
+            self.graceful_shutdown_disconnect_reasons.insert(
+                worker_id.to_string(),
+                GracefulShutdownDisconnectReason::Completed,
+            );
+            self.notify_worker(worker_id);
+            let _ = self.remove_worker(worker_id);
+        }
+    }
+
     fn find_eligible_worker_decision(
         &mut self,
         request: &RequestRecord,
         now: Instant,
     ) -> Option<RouteDecision> {
+        self.find_eligible_worker_decision_inner(request, now, None)
+    }
+
+    fn find_eligible_worker_decision_inner(
+        &mut self,
+        request: &RequestRecord,
+        now: Instant,
+        exclude_worker_id: Option<&str>,
+    ) -> Option<RouteDecision> {
         let policy = self.resolve_policy_for_request(request);
         if let Some(routing) = request.provider_routing.clone() {
-            return self
-                .find_eligible_worker_decision_with_routing(request, &routing, &policy, now);
+            return self.find_eligible_worker_decision_with_routing(
+                request,
+                &routing,
+                &policy,
+                now,
+                exclude_worker_id,
+            );
         }
         if let Some(decision) = self.find_eligible_worker_decision_for_provider(
             Some(&request.provider),
@@ -2586,10 +2661,18 @@ impl ProxyServerCore {
             false,
             &policy,
             now,
+            exclude_worker_id,
         ) {
             return Some(decision);
         }
-        self.find_eligible_worker_decision_for_provider(None, request, false, &policy, now)
+        self.find_eligible_worker_decision_for_provider(
+            None,
+            request,
+            false,
+            &policy,
+            now,
+            exclude_worker_id,
+        )
     }
 
     fn find_eligible_worker_decision_with_routing(
@@ -2598,6 +2681,7 @@ impl ProxyServerCore {
         routing: &ProviderRouting,
         policy: &RoutingPolicy,
         now: Instant,
+        exclude_worker_id: Option<&str>,
     ) -> Option<RouteDecision> {
         let pool =
             self.find_unified_pool_for_model(request.owner_key_id.as_deref(), &request.model);
@@ -2608,6 +2692,9 @@ impl ProxyServerCore {
             .iter()
             .enumerate()
             .filter_map(|(order_idx, worker_id)| {
+                if exclude_worker_id.is_some_and(|ex| ex == worker_id) {
+                    return None;
+                }
                 let worker = self.workers.get(worker_id)?;
                 if worker.selection_load() >= worker.max_concurrent {
                     return None;
@@ -2626,11 +2713,18 @@ impl ProxyServerCore {
                     true,
                     policy,
                     now,
+                    exclude_worker_id,
                 ) {
                     return Some(decision);
                 }
-                return self
-                    .find_eligible_worker_decision_for_provider(None, request, true, policy, now);
+                return self.find_eligible_worker_decision_for_provider(
+                    None,
+                    request,
+                    true,
+                    policy,
+                    now,
+                    exclude_worker_id,
+                );
             }
             return None;
         }
@@ -2664,6 +2758,7 @@ impl ProxyServerCore {
         allow_fallback_pass: bool,
         policy: &RoutingPolicy,
         now: Instant,
+        exclude_worker_id: Option<&str>,
     ) -> Option<RouteDecision> {
         let pool =
             self.find_unified_pool_for_model(request.owner_key_id.as_deref(), &request.model);
@@ -2674,6 +2769,9 @@ impl ProxyServerCore {
             .iter()
             .enumerate()
             .filter_map(|(order_idx, worker_id)| {
+                if exclude_worker_id.is_some_and(|ex| ex == worker_id) {
+                    return None;
+                }
                 let worker = self.workers.get(worker_id)?;
                 let has_capacity = worker.selection_load() < worker.max_concurrent;
                 let provider_matches =

@@ -39,7 +39,7 @@ CONSTANTS
   AllowAuthFailure,      \* allow worker auth rejection (Close 1008)
   AllowBackendError,     \* allow backend HTTP errors / non-2xx streaming errors
   AllowStrayFrames,      \* allow a connected worker to emit a stray Complete/Chunk
-  \* ---- Protocol rules (all TRUE in the real protocol; 13 negative controls) ----
+  \* ---- Protocol rules (all TRUE in the real protocol; 14 negative controls) ----
   AckCancelOrReap,                   \* F-01: worker acks Cancel with 499 AND server arms reap
   NoRequeueAfterChunk,               \* F-06: never requeue a stream after chunk 1 emitted
   VerifyOwnerBeforeComplete,         \* F-15: verify worker owns request before touching client
@@ -52,7 +52,8 @@ CONSTANTS
   HeartbeatIndependentOfWsPing,      \* F-03: WS Ping never resets/satisfies JSON heartbeat
   StopAssigningWhileDraining,        \* F-20: never dispatch new requests to draining workers
   RequireRegisterAckBeforeConnected, \* F-08/F-16: Connected only after RegisterAck
-  UnaryNon2xxForStreamingError       \* F-10: non-2xx streaming backend errors send unary Complete
+  UnaryNon2xxForStreamingError,      \* F-10: non-2xx streaming backend errors send unary Complete
+  NoFailoverAfterChunk               \* F-21: never fail over a backend Error after chunk 1 emitted
 
 ReqIds == 1..MaxReq
 None == "none"
@@ -658,35 +659,81 @@ ServerRecvWorkerResponse(w) ==
                       drain1 == IF drainDone THEN [sDraining EXCEPT ![w] = FALSE] ELSE sDraining
                       s2w1 == IF drainDone THEN [s2w EXCEPT ![w] = <<>>] ELSE s2w
                       w2s1 == IF drainDone THEN [w2s EXCEPT ![w] = <<>>] ELSE w2sTail
-                      newStatus == IF rHasChunk[r] THEN "sse_error" ELSE "502_error"
-                      rSt1 == [rState EXCEPT ![r] = "failed"]
-                      rWk1 == [rWorker EXCEPT ![r] = None]
-                      d == DrainAll(conn1, drain1, inf1, rl1, sQueue, rSt1, rWk1, s2w1,
-                                    badDrainDispatch, rOwner, rOnly, rIgnore, rAllowFallback, MaxReq)
-                  IN  /\ sConnected' = conn1
-                      /\ sDraining' = drain1
-                      /\ sInFlight' = d.inflight
-                      /\ sReportedLoad' = rl1
-                      /\ sAwaitingPong' = IF drainDone THEN [sAwaitingPong EXCEPT ![w] = FALSE] ELSE sAwaitingPong
-                      /\ sQueue' = d.qs
-                      /\ rState' = d.rSt
-                      /\ rWorker' = d.rWk
-                      /\ rReapArmed' = [rReapArmed EXCEPT ![r] = FALSE]
-                      /\ rClientStatus' = [rClientStatus EXCEPT ![r] = newStatus]
-                      /\ s2w' = d.s2w
-                      /\ w2s' = w2s1
-                      /\ badDrainDispatch' = d.badDr
-                      /\ IF drainDone
-                           THEN /\ wState' = [wState EXCEPT ![w] = "offline"]
-                                /\ wAuthed' = [wAuthed EXCEPT ![w] = FALSE]
-                                /\ wGotAck' = [wGotAck EXCEPT ![w] = FALSE]
-                                /\ wActive' = [wActive EXCEPT ![w] = {}]
-                                /\ wPendingFinish' = [wPendingFinish EXCEPT ![w] = {}]
-                                /\ wDraining' = [wDraining EXCEPT ![w] = FALSE]
-                           ELSE UNCHANGED workerVars
-                      /\ UNCHANGED <<reqMetaVars, rCancelled, rRequeues, rHasChunk,
-                                     rClientChunks, rBackendNon2xx, rBadDelivery,
-                                     rSiblingAborted, badStalePong, badWsPingStarve>>
+                      eligFailover ==
+                        EligibleWorkersImmediate(conn1, drain1, inf1, rl1,
+                                                 rOwner[r], rProvider[r],
+                                                 rOnly[r], rIgnore[r], rAllowFallback[r]) \ {w}
+                      canFailover ==
+                        /\ ~rCancelled[r]
+                        /\ (~rHasChunk[r] \/ ~NoFailoverAfterChunk)
+                        /\ rRequeues[r] = 0
+                        /\ rRequeues[r] < MaxRequeue
+                        /\ eligFailover # {}
+                  IN  IF canFailover
+                        THEN \* Single-hop transparent pre-stream failover to an eligible peer (F-21),
+                             \* followed by draining any queued work for the newly freed slot.
+                             \E w2 \in eligFailover :
+                               LET inf2 == [inf1 EXCEPT ![w2] = @ \cup {r}]
+                                   rSt2 == [rState EXCEPT ![r] = "in_flight"]
+                                   rWk2 == [rWorker EXCEPT ![r] = w2]
+                                   s2w2 == [s2w1 EXCEPT ![w2] = Append(@, [type |-> "Req", r |-> r])]
+                                   bd2 == badDrainDispatch \/ drain1[w2]
+                                   d == DrainAll(conn1, drain1, inf2, rl1, sQueue, rSt2, rWk2, s2w2,
+                                                 bd2, rOwner, rOnly, rIgnore, rAllowFallback, MaxReq)
+                               IN  /\ sConnected' = conn1
+                                   /\ sDraining' = drain1
+                                   /\ sInFlight' = d.inflight
+                                   /\ sReportedLoad' = rl1
+                                   /\ sAwaitingPong' = IF drainDone THEN [sAwaitingPong EXCEPT ![w] = FALSE] ELSE sAwaitingPong
+                                   /\ sQueue' = d.qs
+                                   /\ rState' = d.rSt
+                                   /\ rWorker' = d.rWk
+                                   /\ rReapArmed' = [rReapArmed EXCEPT ![r] = FALSE]
+                                   /\ rRequeues' = [rRequeues EXCEPT ![r] = @ + 1]
+                                   /\ s2w' = d.s2w
+                                   /\ w2s' = w2s1
+                                   /\ badDrainDispatch' = d.badDr
+                                   /\ IF drainDone
+                                        THEN /\ wState' = [wState EXCEPT ![w] = "offline"]
+                                             /\ wAuthed' = [wAuthed EXCEPT ![w] = FALSE]
+                                             /\ wGotAck' = [wGotAck EXCEPT ![w] = FALSE]
+                                             /\ wActive' = [wActive EXCEPT ![w] = {}]
+                                             /\ wPendingFinish' = [wPendingFinish EXCEPT ![w] = {}]
+                                             /\ wDraining' = [wDraining EXCEPT ![w] = FALSE]
+                                        ELSE UNCHANGED workerVars
+                                   /\ UNCHANGED <<reqMetaVars, rCancelled, rHasChunk,
+                                                  rClientChunks, rClientStatus, rBackendNon2xx,
+                                                  rBadDelivery, rSiblingAborted, badStalePong,
+                                                  badWsPingStarve>>
+                        ELSE LET newStatus == IF rHasChunk[r] THEN "sse_error" ELSE "502_error"
+                                 rSt1 == [rState EXCEPT ![r] = "failed"]
+                                 rWk1 == [rWorker EXCEPT ![r] = None]
+                                 d == DrainAll(conn1, drain1, inf1, rl1, sQueue, rSt1, rWk1, s2w1,
+                                               badDrainDispatch, rOwner, rOnly, rIgnore, rAllowFallback, MaxReq)
+                             IN  /\ sConnected' = conn1
+                                 /\ sDraining' = drain1
+                                 /\ sInFlight' = d.inflight
+                                 /\ sReportedLoad' = rl1
+                                 /\ sAwaitingPong' = IF drainDone THEN [sAwaitingPong EXCEPT ![w] = FALSE] ELSE sAwaitingPong
+                                 /\ sQueue' = d.qs
+                                 /\ rState' = d.rSt
+                                 /\ rWorker' = d.rWk
+                                 /\ rReapArmed' = [rReapArmed EXCEPT ![r] = FALSE]
+                                 /\ rClientStatus' = [rClientStatus EXCEPT ![r] = newStatus]
+                                 /\ s2w' = d.s2w
+                                 /\ w2s' = w2s1
+                                 /\ badDrainDispatch' = d.badDr
+                                 /\ IF drainDone
+                                      THEN /\ wState' = [wState EXCEPT ![w] = "offline"]
+                                           /\ wAuthed' = [wAuthed EXCEPT ![w] = FALSE]
+                                           /\ wGotAck' = [wGotAck EXCEPT ![w] = FALSE]
+                                           /\ wActive' = [wActive EXCEPT ![w] = {}]
+                                           /\ wPendingFinish' = [wPendingFinish EXCEPT ![w] = {}]
+                                           /\ wDraining' = [wDraining EXCEPT ![w] = FALSE]
+                                      ELSE UNCHANGED workerVars
+                                 /\ UNCHANGED <<reqMetaVars, rCancelled, rRequeues, rHasChunk,
+                                                rClientChunks, rBackendNon2xx, rBadDelivery,
+                                                rSiblingAborted, badStalePong, badWsPingStarve>>
              ELSE /\ w2s' = w2sTail
                   /\ UNCHANGED <<workerVars, serverWVars, reqMetaVars, reqDynVars, auditVars, s2w>>
 
