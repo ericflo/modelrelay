@@ -10,4 +10,4 @@ pub mod templates;
 
 mod routes;
 
-pub use routes::router;
+pub use routes::{icon_routes, router};

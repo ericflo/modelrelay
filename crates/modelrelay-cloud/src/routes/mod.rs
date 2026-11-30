@@ -98,10 +98,7 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .route("/AGENTS.md", get(agents_md))
         .route("/agents.md", get(agents_md))
         .route("/pi/modelrelay.ts", get(pi_extension_ts))
-        .route("/favicon.ico", get(favicon_ico))
-        .route("/favicon-32.png", get(favicon_32_png))
-        .route("/apple-touch-icon.png", get(apple_touch_icon))
-        .route("/icon-512.png", get(icon_512_png))
+        .merge(modelrelay_web::icon_routes())
         .route("/og-image.png", get(og_image))
         .route(
             "/assets/desktop-dashboard.png",
@@ -283,11 +280,6 @@ async fn sitemap_xml() -> impl IntoResponse {
     )
 }
 
-static FAVICON_ICO_BYTES: &[u8] = include_bytes!("../../../modelrelay-desktop/icons/icon.ico");
-static FAVICON_32_PNG_BYTES: &[u8] = include_bytes!("../../../modelrelay-desktop/icons/32x32.png");
-static APPLE_TOUCH_ICON_BYTES: &[u8] =
-    include_bytes!("../../../modelrelay-desktop/icons/128x128@2x.png");
-static ICON_512_PNG_BYTES: &[u8] = include_bytes!("../../../modelrelay-desktop/icons/icon.png");
 static OG_IMAGE_BYTES: &[u8] = include_bytes!("../../assets/og-image.png");
 static DESKTOP_DASHBOARD_PNG: &[u8] =
     include_bytes!("../../../../docs/screenshots/desktop/dashboard.png");
@@ -307,22 +299,6 @@ fn immutable_asset(content_type: &'static str, bytes: &'static [u8]) -> impl Int
         ],
         bytes,
     )
-}
-
-async fn favicon_ico() -> impl IntoResponse {
-    immutable_asset("image/x-icon", FAVICON_ICO_BYTES)
-}
-
-async fn favicon_32_png() -> impl IntoResponse {
-    immutable_asset("image/png", FAVICON_32_PNG_BYTES)
-}
-
-async fn apple_touch_icon() -> impl IntoResponse {
-    immutable_asset("image/png", APPLE_TOUCH_ICON_BYTES)
-}
-
-async fn icon_512_png() -> impl IntoResponse {
-    immutable_asset("image/png", ICON_512_PNG_BYTES)
 }
 
 async fn og_image() -> impl IntoResponse {
