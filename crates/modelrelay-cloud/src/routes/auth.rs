@@ -255,7 +255,7 @@ fn login_form_html(error: Option<&str>, csrf_field: &str, next: Option<&str>) ->
         </div>
         <button type="submit" class="btn auth-submit">Log In</button>
       </form>
-      <p class="auth-switch">New hosted signups are closed. <a href="/docs/self-hosting">Self-host free (MIT) &rarr;</a></p>
+      <p class="auth-switch">Need a hosted account? <a href="/pricing">View pricing</a> &middot; <a href="/docs/self-hosting">Self-host free (MIT) &rarr;</a></p>
     </div>
   </div>
 </div>

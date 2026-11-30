@@ -131,6 +131,10 @@ async fn signup_page_is_closed_without_session_layer() {
         body.contains("Signups Closed"),
         "expected closed-signup page"
     );
+    assert!(
+        body.contains(r#"href="/pricing""#),
+        "closed signup page should direct visitors to /pricing"
+    );
 }
 
 #[tokio::test]
@@ -324,8 +328,22 @@ async fn signup_is_closed_even_with_session() {
     assert_eq!(status, StatusCode::GONE, "/signup should remain closed");
     assert!(body.contains("Signups Closed"));
     assert!(
+        body.contains(r#"href="/pricing""#),
+        "closed signup page should direct visitors to /pricing"
+    );
+    assert!(
         !body.contains("<form"),
         "closed signup must not render a form"
+    );
+}
+
+#[tokio::test]
+async fn login_page_links_to_pricing_for_new_hosted_accounts() {
+    let (status, body) = get_with_session("/login").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(r#"href="/pricing""#),
+        "/login should link visitors without an account to /pricing"
     );
 }
 

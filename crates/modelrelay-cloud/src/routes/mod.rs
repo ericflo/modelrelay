@@ -125,9 +125,10 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .with_state(state)
 }
 
-/// Public account creation is intentionally closed while the hosted service is
-/// restricted to existing users. This is deliberately a fixed route, not a
-/// runtime flag, so a missing or stale environment variable cannot reopen signup.
+/// Direct account registration on `/signup` is intentionally closed (HTTP 410).
+/// New hosted accounts are provisioned through paid checkout on `/pricing`.
+/// This is deliberately a fixed route, not a runtime flag, so a missing or
+/// stale environment variable cannot reopen free signup.
 async fn signup_closed(OptionalSession(session): OptionalSession) -> impl IntoResponse {
     let logged_in = match session {
         Some(s) => s.get::<String>("user_id").await.ok().flatten().is_some(),
@@ -136,9 +137,10 @@ async fn signup_closed(OptionalSession(session): OptionalSession) -> impl IntoRe
 
     let body = r#"<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:55vh;text-align:center;padding:2rem">
 <h1 style="font-size:2.6rem;font-weight:800;color:var(--accent-bright);line-height:1.1;margin:0">Signups Closed</h1>
-<p style="color:var(--text-secondary);max-width:32rem;margin:1.25rem 0 2rem">New hosted account registration is currently closed. Existing users can log in below, or anyone can self-host ModelRelay for free.</p>
+<p style="color:var(--text-secondary);max-width:34rem;margin:1.25rem 0 2rem">Direct account registration is closed. New hosted accounts are created by subscribing on the <a href="/pricing">pricing page</a>. Existing users can log in below, or anyone can self-host ModelRelay for free.</p>
 <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">
-  <a href="/login" class="btn">Log In</a>
+  <a href="/pricing" class="btn">View Pricing</a>
+  <a href="/login" class="btn btn-secondary">Log In</a>
   <a href="/docs/self-hosting" class="btn btn-secondary">Self-Hosting Guide</a>
 </div>
 </div>"#;
