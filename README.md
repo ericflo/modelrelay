@@ -106,7 +106,7 @@ The desktop app uses the same `modelrelay-worker` library under the hood, so it 
 Don't want to run the infrastructure yourself? A fully-managed hosted version is available at [modelrelay.io](https://modelrelay.io) — no server setup, no infrastructure to manage. Just get an API key, point your workers at it, and start routing requests. Same open protocol, zero ops burden.
 
 The hosted service's delivery path is repository-owned and cluster-run: a push
-to `main` enforces the TLA+ protocol model check (including all 13 negative
+to `main` enforces the TLA+ protocol model check (including all 14 negative
 controls), formatting, strict Clippy, every non-desktop workspace test,
 RustSec audit, and cargo-deny policy before building `modelrelay-server` plus
 `modelrelay-cloud` through `.woodpecker.yaml`. Other branches and pull requests
@@ -527,7 +527,7 @@ Supported shells: `bash`, `zsh`, `fish`, `powershell`, `elvish`.
 
 ## Validation
 
-The behavior matrix is exercised at four layers: a formal TLA+ protocol model with 13 refuted negative controls in [`spec/ModelRelay.tla`](spec/ModelRelay.tla) (see [Verification](docs/verification.md)), black-box contract harnesses in `modelrelay-contract-tests`, live HTTP integration tests in `modelrelay-server`, and end-to-end live backend tests in `modelrelay-worker`.
+The behavior matrix is exercised at four layers: a formal TLA+ protocol model with 14 refuted negative controls in [`spec/ModelRelay.tla`](spec/ModelRelay.tla) (see [Verification](docs/verification.md)), black-box contract harnesses in `modelrelay-contract-tests`, live HTTP integration tests in `modelrelay-server`, and end-to-end live backend tests in `modelrelay-worker`.
 
 ```bash
 ./scripts/check-model.sh

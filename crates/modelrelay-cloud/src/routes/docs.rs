@@ -670,7 +670,7 @@ const DOC_ARCHITECTURE: &str = r#"
   <li><strong>End-to-end RAII cancellation:</strong> Dropping an HTTP response future (client disconnect or timeout) immediately triggers a <code>Cancel</code> frame over WebSocket so the worker aborts its local backend HTTP call.</li>
   <li><strong>Automatic requeue on worker crash:</strong> If a worker disconnects before streaming begins, in-flight requests are requeued up to 3 attempts onto remaining healthy workers (never requeuing mid-stream to prevent corrupted output).</li>
   <li><strong>Tenant isolation:</strong> In multi-tenant hosted mode, each API key routes strictly to workers registered under that key &mdash; verified by formal TLA+ negative control <code>UnsafeCrossTenantDispatch</code>.</li>
-  <li><strong>Formal TLA+ model checking:</strong> Every production build checks <code>spec/ModelRelay.tla</code> and 13 negative-control mutations alongside Rust unit, integration, and adversarial contract tests.</li>
+  <li><strong>Formal TLA+ model checking:</strong> Every production build checks <code>spec/ModelRelay.tla</code> and 14 negative-control mutations alongside Rust unit, integration, and adversarial contract tests.</li>
 </ul>
 
 <p>Explore the complete wire walkthrough, behavior contract, and TLA+ specs in the <a href="https://github.com/ericflo/modelrelay/tree/main/docs" target="_blank" rel="noopener">GitHub repository</a>.</p>
