@@ -8,54 +8,63 @@ This document describes the internal architecture of ModelRelay: how the compone
   Black-box behavior tests and focused harnesses for registration, queueing, response streaming, cancellation, requeue, heartbeat, and graceful shutdown semantics.
 
 - `crates/modelrelay-protocol`
-  Shared Rust protocol types for the WebSocket bridge: registration, dispatch, streaming chunks, cancellation, heartbeats, and operational control messages.
+  Shared Rust protocol types for the WebSocket bridge and admin API: registration, dispatch, `ProviderRouting`, streaming chunks, cancellation, heartbeats, and operational control messages.
 
 - `crates/modelrelay-server`
-  Central HTTP proxy. Owns the client-facing OpenAI and Anthropic compatibility layers, worker auth, provider config, worker registry, queueing, routing, cancellation, and graceful drain.
+  Central HTTP proxy. Owns the client-facing OpenAI and Anthropic compatibility layers, worker auth, provider config, worker registry, queueing, smart prefix-aware routing (`routing.rs`, `prefix.rs`, `routing_store.rs`), cancellation, failover, and graceful drain.
 
 - `crates/modelrelay-worker`
   Remote worker process. Authenticates to the server, advertises models and capacity, forwards requests to a local backend such as `llama-server`, streams chunks back, refreshes advertised models, reports live load in heartbeats, and honors cancellation plus graceful shutdown.
 
+- `crates/modelrelay-web` / `crates/modelrelay-cloud` / `crates/modelrelay-desktop`
+  Self-hostable admin dashboard and shared HTML templates (`modelrelay-web`), hosted control plane with accounts and billing (`modelrelay-cloud`), and the Tauri v2 desktop tray wrapper around `modelrelay-worker` (`modelrelay-desktop`).
+
 ## Component Overview
 
 ```
-                    ┌─────────────────────────────────────────────────────────┐
-                    │                  modelrelay-server                      │
-                    │                                                         │
-  HTTP clients      │  ┌───────────┐    ┌──────────────┐    ┌─────────────┐  │  WebSocket
-  ─────────────────►│  │ HTTP      │───►│ Queue        │───►│ Dispatcher  │  │◄──────────
-  /v1/chat/         │  │ Router    │    │ Manager      │    │             │  │  workers
-  completions,      │  │           │    │ (per-provider│    │ (load-aware │  │  connect in
-  /v1/messages,     │  │ (axum     │    │  FIFO)       │    │  round-     │  │
-  /v1/responses     │  │  routes)  │    │              │    │  robin)     │  │
-                    │  └───────────┘    └──────────────┘    └──────┬──────┘  │
-                    │        │                                     │         │
-                    │        │          ┌──────────────┐           │         │
-                    │        │          │ Worker       │◄──────────┘         │
-                    │        │          │ Registry     │                     │
-                    │        │          │ (auth, model │                     │
-                    │        │          │  tracking,   │                     │
-                    │        │          │  load, drain)│                     │
-                    │        │          └──────────────┘                     │
-                    │        │                                               │
-                    │        ▼                                               │
-                    │  ┌───────────┐    ┌──────────────┐                    │
-                    │  │ Cancel    │    │ WebSocket    │                    │
-                    │  │ Guard     │    │ Hub          │                    │
-                    │  │ (RAII     │    │ (per-worker  │                    │
-                    │  │  drop)    │    │  message     │                    │
-                    │  │           │    │  routing)    │                    │
-                    │  └───────────┘    └──────────────┘                    │
-                    └─────────────────────────────────────────────────────────┘
+                    ┌──────────────────────────────────────────────────────────┐
+                    │                  modelrelay-server                       │
+                    │                                                          │
+  HTTP clients      │  ┌───────────┐    ┌──────────────┐    ┌───────────────┐  │  WebSocket
+  ─────────────────►│  │ HTTP      │───►│ Queue        │───►│ Smart Router  │  │◄──────────
+  /v1/chat/         │  │ Router &  │    │ Manager      │    │ & Dispatcher  │  │  workers
+  completions,      │  │ Prefix    │    │ (per-provider│    │ (prefix-aware,│  │  connect in
+  /v1/messages,     │  │ Hasher    │    │  FIFO +      │    │  priority,    │  │
+  /v1/responses     │  │           │    │  lookahead)  │    │  load, RR)    │  │
+                    │  └───────────┘    └──────────────┘    └───────┬───────┘  │
+                    │        │                                      │          │
+                    │        │          ┌──────────────┐            │          │
+                    │        │          │ Worker       │◄───────────┘          │
+                    │        │          │ Registry &   │                       │
+                    │        │          │ Policy Store │                       │
+                    │        │          │ (auth, models│                       │
+                    │        │          │  load, drain)│                       │
+                    │        │          └──────────────┘                       │
+                    │        │                                                 │
+                    │        ▼                                                 │
+                    │  ┌───────────┐    ┌──────────────┐                       │
+                    │  │ Cancel    │    │ WebSocket    │                       │
+                    │  │ Guard     │    │ Hub          │                       │
+                    │  │ (RAII     │    │ (per-worker  │                       │
+                    │  │  drop)    │    │  message     │                       │
+                    │  │           │    │  routing)    │                       │
+                    │  └───────────┘    └──────────────┘                       │
+                    └──────────────────────────────────────────────────────────┘
 ```
 
-**HTTP Router** (`http.rs`) — axum-based handler for four client-facing routes plus the worker WebSocket upgrade endpoint. Parses the model name and streaming flag from the request body, submits to the core, and bridges the response back as either a single body or an SSE stream.
+**HTTP Router & Prefix Hasher** (`http.rs`, `prefix.rs`) — axum-based handler for the client-facing OpenAI/Anthropic routes, admin APIs, and the worker WebSocket upgrade endpoint. Parses the model name, streaming flag, `ProviderRouting` preferences, and canonical prompt prefix checkpoints / session affinity hints (`prefix.rs`) *before* acquiring the core lock, then submits to the core and bridges the response back as either a single body or an SSE stream.
 
-**Queue Manager** (`lib.rs`) — per-provider FIFO queue with configurable max length and timeout. Requests land here when no worker with capacity is immediately available. The queue is drained oldest-first whenever a worker finishes a request or a new worker registers.
+**Queue Manager** (`lib.rs`) — per-provider FIFO queue with configurable max length and timeout. Requests land here when no compatible worker with capacity is immediately available. Whenever a worker finishes a request, registers, or disconnects, compatible queued requests are drained oldest-first; when `prefix_aware_queue` is enabled, the server inspects up to 8 compatible queued entries (`PREFIX_QUEUE_LOOKAHEAD`) to pull a prefix-warm match for the newly free worker, bounded by an anti-starvation cap (`QUEUE_ANTI_STARVATION_CAP`, 5 seconds or half the queue timeout) so older requests are never starved.
 
-**Dispatcher** (`lib.rs`) — selects the best worker for a request. Filters by provider, model support, capacity, and drain state, then picks the lowest-load worker with round-robin tie-breaking via per-provider cursors.
+**Smart Router & Dispatcher** (`routing.rs`, `prefix.rs`, `routing_store.rs`) — selects the best eligible worker for a request after filtering by tenant ownership, provider/model compatibility (including unified model groups and `ProviderRouting`), capacity, drain state, and optional context-window headroom (`respect_context_window`). Supports four strategies:
+- `PrefixAware` *(default)* — tracks warm prompt prefixes per `(tenant, model)` in a bounded LRU trie alongside explicit session (`x-session-affinity`, `session_id`, `x-session-id`, `prompt_cache_key`) and Responses-API (`previous_response_id`) affinity tables. Sticks sequential turns to warm idle workers, spills concurrent bursts according to `SpilloverMode` (`SpillOnBusy` default, `CostBalanced`, or `StrictSticky`), and spreads unrelated new sessions across least-recently-used workers.
+- `PriorityFailover` — routes to ranked worker/provider priority tiers first and overflows to lower tiers when primary workers are busy or unavailable (optionally remaining sticky on a warm overflow worker).
+- `LeastLoaded` — picks minimum normalized load (`selection_load / max_concurrent`), preferring loaded models and fastest EWMA TTFT on ties (falling back to round-robin).
+- `RoundRobin` — deterministic round-robin across eligible healthy workers.
 
-**Worker Registry** (`lib.rs`) — tracks every connected worker's identity, supported models, max concurrency, reported load, in-flight request set, and drain state. Updated by registration, heartbeat pongs, model refreshes, and disconnect events.
+Policies and exact model groups are persisted through the admin routing API (`routing_store.rs`, backed by PostgreSQL, a JSON file, or in-memory state), and requests can override the strategy via `ProviderRouting.sort` when `allow_client_overrides` is enabled. Workers that return backend errors incur a 30-second soft penalty so healthy peers are preferred automatically.
+
+**Worker Registry** (`lib.rs`) — tracks every connected worker's identity, provider, tenant owner, supported models and metadata (context window, loaded state), max concurrency, reported load, in-flight request set, and drain state. Updated by registration, heartbeat pongs, model refreshes, and disconnect events.
 
 **WebSocket Hub** (`worker_socket.rs`) — manages the authenticated WebSocket connection for each worker. Routes server-to-worker messages (request dispatch, cancel signals, pings, graceful shutdown, model refresh) and worker-to-server messages (response chunks, completions, pongs, model updates, errors).
 
@@ -225,57 +234,48 @@ The RAII `HttpRequestCancellationGuard` is the key mechanism. When the HTTP resp
 
 **Draining** — the server sent `GracefulShutdown`. No new requests are dispatched. Existing in-flight requests are allowed to complete up to an optional drain timeout. Once all requests finish (or the timeout expires), the worker transitions to Gone.
 
-**Gone** — the worker is removed from the registry. In-flight requests are requeued (up to 3 attempts per request) or failed if already cancelled. The worker daemon's reconnect loop may bring it back as a new Connecting session.
+**Gone** — the worker is removed from the registry. In-flight requests that have **not yet emitted a streaming chunk** (`!has_emitted_chunk`) are requeued under their requested provider (up to 3 attempts per request) or failed if already cancelled. Streaming requests that have **already emitted at least one chunk** fail immediately with `WorkerDisconnectedMidStream` (sending an SSE `error` event and closing the stream) rather than requeuing, preserving the single-stream-origin guarantee. The worker daemon's reconnect loop may bring it back as a new Connecting session.
 
 ## Request Lifecycle State Machine
 
 ```
   ┌────────────┐
   │  Received  │
-  │            │
   │ HTTP req   │
   │ parsed     │
   └─────┬──────┘
         │
-        ├── eligible worker found ──────────┐
-        │                                    │
-        ▼                                    ▼
-  ┌────────────┐                      ┌────────────────┐
-  │   Queued   │                      │  Dispatched    │
-  │            │──── worker becomes──►│                │
-  │ in provider│     available        │ assigned to    │
-  │ FIFO queue │                      │ worker, WS msg │
-  └─────┬──┬───┘                      │ sent           │
-        │  │                          └───────┬────────┘
-        │  │                                  │
-        │  │ queue timeout    ┌───────────────┤
-        │  │ or queue full    │               │
-        │  ▼                  │               │ is_streaming
-  ┌────────────┐              │               ▼
-  │   Failed   │              │         ┌────────────┐
-  │            │◄─────────────┤         │ Streaming  │
-  │ • QueueFull│  worker dies │         │            │
-  │ • Timeout  │  (requeue    │         │ chunks     │
-  │ • NoWorkers│   exhausted) │         │ forwarded  │
-  │ • Cancelled│              │         │ via mpsc   │
-  └────────────┘              │         └─────┬──────┘
-        ▲                     │               │
-        │                     │               │
-        │   cancel signal     │               │
-        │   (client disconnect│               │
-        │    or timeout)      │               │
-        │                     │               ▼
-  ┌────────────┐              │         ┌────────────┐
-  │ Cancelled  │◄─────────────┤         │    Done    │
-  │            │              │         │            │
-  │ cancel     │◄─────────────┘         │ Response   │
-  │ propagated │                        │ Complete   │
-  │ to worker  │                        │ sent to    │
-  └────────────┘                        │ client     │
-                                        └────────────┘
+        ├── eligible worker found ────────────┐
+        │                                     │
+        ▼                                     ▼
+  ┌────────────┐                       ┌────────────────┐
+  │   Queued   │◄── pre-chunk worker ──┤  Dispatched    │◄─┐ pre-stream
+  │ in provider│    disconnect (≤3)    │ assigned to    │──┘ backend_error
+  │ FIFO queue │──── worker becomes───►│ worker, WS msg │    failover (1x)
+  └─┬──────┬───┘     available         └──┬────┬────┬───┘
+    │      │                              │    │    │
+    │      │ queue timeout /              │    │    │ first chunk emitted
+    │      │ queue full                   │    │    ▼
+    │      ▼                              │    │  ┌────────────┐
+    │ ┌────────────┐                      │    │  │ Streaming  │
+    │ │   Failed   │◄── pre-chunk error ──┘    │  │ chunks     │
+    │ │ • QueueFull│    or requeue cap         │  │ forwarded  │
+    │ │ • Timeout  │                           │  │ via mpsc   │
+    │ │ • NoWorkers│◄── mid-stream disconnect ─┼──┤            │
+    │ │ • MidStream│    or error (SSE error,   │  └──┬─────┬───┘
+    │ │   Disconn. │    never requeued)        │     │     │
+    │ └────────────┘                           │     │     │ ResponseComplete
+    │                                          │     │     ▼
+    │ cancel while queued                      │     │  ┌────────────┐
+    ▼                                          │     │  │    Done    │
+  ┌────────────┐                               │     │  │ final resp │
+  │ Cancelled  │◄──── cancel signal ───────────┴─────┘  │ sent to    │
+  │ propagated │      (client disconnect or timeout)    │ client     │
+  │ to worker  │                                        └────────────┘
+  └────────────┘
 ```
 
-A request can be cancelled at any point: if still queued, it is removed from the queue immediately. If dispatched or streaming, a `Cancel` message is sent to the worker. After a request finishes (Done, Failed, or Cancelled), the dispatcher checks whether the now-free worker can pick up the next queued request for a compatible model.
+Non-streaming requests move directly from `Dispatched` to `Done` on `ResponseComplete`. A request can be cancelled at any point: if still queued, it is removed from the queue immediately; if dispatched or streaming, a `Cancel` message is sent to the worker. Before the first chunk is emitted, a worker disconnect requeues the request (up to 3 attempts) and a `backend_error` fails over once to an eligible healthy peer. Once a chunk has been emitted, any worker disconnect (`WorkerDisconnectedMidStream`) or backend error terminates the stream with an SSE `error` event (`STREAM_DISCONNECTED_ERROR_SSE` in `http.rs`) instead of requeuing or failing over — see [Verification](verification.md) for the `SingleStreamOrigin` invariant and negative controls (`UnsafeRequeueMidStream`, `UnsafeFailoverAfterChunk`). After a request finishes (Done, Failed, or Cancelled), the dispatcher checks whether the now-free worker can pick up the next compatible queued request.
 
 ## Protocol Messages
 
@@ -325,9 +325,11 @@ LLM inference can take seconds to minutes. Buffering the full response before se
 
 Client disconnects are the normal case, not an exception. When a user closes a tab or ctrl-C's a curl command, the HTTP response future is dropped. Rust's ownership model makes this the natural place to trigger cleanup: the `HttpRequestCancellationGuard` fires on drop, propagates the cancel through the server core to the worker, and the worker aborts the backend request. No polling, no timers, no forgotten cleanup paths.
 
-### Why requeue has a cap of 3
+### Why requeue has a cap of 3 (and never happens mid-stream)
 
-When a worker dies mid-request, the server requeues the request to another worker. But if workers keep dying (bad model, OOM, hardware failure), infinite requeue would loop forever. Three attempts is enough to survive transient worker restarts without masking systemic failures.
+When a worker disconnects **before the first chunk is emitted**, the server requeues the request under its requested provider so another worker can pick it up. If workers keep dying (bad model, OOM, hardware failure), infinite requeue would loop forever; three attempts (`MAX_REQUEUE_COUNT = 3`) are enough to survive transient worker restarts without masking systemic failures. Similarly, if a worker reports a pre-stream `backend_error` on the first attempt (`requeue_count == 0`), the server soft-penalizes that worker for 30 seconds and performs a single transparent failover to an eligible healthy peer while draining queued work onto the freed slot.
+
+Once a streaming request has emitted any chunk (`has_emitted_chunk == true`), neither worker disconnect nor `backend_error` requeues or fails over. Re-running from scratch would splice two unrelated completions onto the same HTTP 200 SSE stream; instead, the server fails the request (`WorkerDisconnectedMidStream` on disconnect, emitting `STREAM_DISCONNECTED_ERROR_SSE` in `http.rs`, or a `backend_error` SSE event) and closes the stream.
 
 ## Capacity and Scaling
 
@@ -344,16 +346,20 @@ The server is single-process, async (tokio). The practical limits are:
 
 Each worker is bounded by its local backend's capacity. The `max_concurrent` setting should match what the backend can handle (e.g., llama-server's `-np` parallel slots). The worker itself adds negligible overhead — it is a thin forwarding layer.
 
-### What the queue cannot do
+### Cross-provider routing and queue limitations
 
-- **Priority**: the queue is FIFO per provider. There is no request priority mechanism.
-- **Cross-provider routing**: a request targets one provider. There is no fallback to a different provider if the primary queue is full.
+Requests can route and fall back across providers using OpenRouter-compatible `ProviderRouting` (`only`, `ignore`, `order`, `allow_fallbacks`, `sort` in `crates/modelrelay-protocol/src/lib.rs`) as well as unified model groups configured via `routing_store.rs`. Both immediate dispatch and cross-provider disconnect requeues enforce `ProviderRouting` (verified by the `Routing` TLC configuration in [Verification](verification.md)).
+
+What the queue itself still does **not** provide:
+
+- **Request priority**: queues are FIFO per provider (with bounded prefix-aware lookahead and an anti-starvation cap); there is no client-assigned request priority tier.
+- **Queue-full spillover across provider queues**: when no compatible worker across any allowed provider has immediate capacity, the request is queued in its requested provider's queue (bounded by that provider's `max_queue_len`), though any compatible worker across allowed providers can drain it as soon as a slot opens.
 - **Persistence**: the queue is in-memory. If the server restarts, queued requests are lost. In-flight requests fail and clients retry.
 
 ### Scaling patterns
 
 - **Vertical**: increase `max_concurrent` on workers with more GPU memory or faster hardware.
-- **Horizontal**: add more workers. The server's round-robin dispatcher spreads load automatically.
+- **Horizontal**: add more workers. The server's smart routing engine spreads sessions across workers automatically — keeping multi-turn conversations warm via `PrefixAware` routing by default, spilling concurrent bursts to idle peers, or using `PriorityFailover`, `LeastLoaded`, or `RoundRobin` policies.
 - **Multi-server**: not built in. For HA, run multiple server instances behind a load balancer, but each server maintains its own worker pool and queue (no shared state). Workers can connect to multiple servers for redundancy.
 
 ## Design Constraints
@@ -366,14 +372,15 @@ Each worker is bounded by its local backend's capacity. The `max_concurrent` set
 
 ## Current Status
 
-The project is complete and ready for production use. The full behavior matrix is implemented and verified by an extensive automated test suite covering:
+The project is complete and ready for production use. The full behavior matrix is verified by a formal TLA+ protocol model (see [Verification](verification.md)) and an extensive automated test suite covering:
 
 - OpenAI chat/completions and responses flows
 - Anthropic messages flows
-- Queueing and timeout behavior
-- Streaming pass-through with preserved ordering and termination
+- Smart prefix-aware routing, spillover modes, cross-provider `ProviderRouting`, and persistent routing policies
+- Queueing, prefix-aware lookahead, and timeout behavior
+- Streaming pass-through with preserved ordering and single-stream-origin termination
 - Client cancellation propagation through the WebSocket link
-- Worker disconnect and automatic requeue
+- Pre-stream worker disconnect requeue, pre-stream `backend_error` failover, and mid-stream error termination
 - Heartbeat and live-load reporting
 - Model refresh and auth cooldown recovery
 - Graceful shutdown and drain semantics

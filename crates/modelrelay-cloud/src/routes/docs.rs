@@ -659,7 +659,7 @@ const DOC_ARCHITECTURE: &str = r#"
 
 <h2>System Components</h2>
 <ul>
-  <li><strong><code>modelrelay-server</code>:</strong> Central async HTTP router, per-provider FIFO queue manager, load-aware round-robin dispatcher, WebSocket hub, and RAII cancellation guard.</li>
+  <li><strong><code>modelrelay-server</code>:</strong> Central async HTTP router, per-provider FIFO queue manager with prefix-aware lookahead, smart multi-strategy dispatcher (<code>prefix_aware</code> by default, plus <code>priority_failover</code>, <code>least_loaded</code>, and <code>round_robin</code>), WebSocket hub, and RAII cancellation guard.</li>
   <li><strong><code>modelrelay-worker</code>:</strong> Lightweight daemon that maintains an authenticated outbound WebSocket, refreshes models from the local backend, streams opaque response chunks back, reports live load in heartbeat pongs, and aborts backend HTTP tasks on cancel.</li>
   <li><strong><code>modelrelay-protocol</code>:</strong> Flat JSON tagged-enum WebSocket protocol (~12 message types: <code>Register</code>, <code>RegisterAck</code>, <code>Request</code>, <code>ResponseChunk</code>, <code>ResponseComplete</code>, <code>Cancel</code>, <code>Ping</code>, <code>Pong</code>, <code>ModelsUpdate</code>, <code>ModelsRefresh</code>, <code>GracefulShutdown</code>, <code>Error</code>).</li>
   <li><strong><code>modelrelay-desktop</code>:</strong> Tauri v2 tray wrapper around <code>modelrelay-worker</code> with signed auto-updates.</li>
@@ -668,7 +668,7 @@ const DOC_ARCHITECTURE: &str = r#"
 <h2>Reliability Guarantees</h2>
 <ul>
   <li><strong>End-to-end RAII cancellation:</strong> Dropping an HTTP response future (client disconnect or timeout) immediately triggers a <code>Cancel</code> frame over WebSocket so the worker aborts its local backend HTTP call.</li>
-  <li><strong>Automatic requeue on worker crash:</strong> If a worker disconnects before streaming begins, in-flight requests are requeued up to 3 attempts onto remaining healthy workers (never requeuing mid-stream to prevent corrupted output).</li>
+  <li><strong>Pre-stream requeue &amp; failover:</strong> If a worker disconnects before streaming begins, in-flight requests are requeued up to 3 attempts onto remaining healthy workers, and a pre-stream <code>backend_error</code> transparently fails over once to a healthy peer (never requeuing or failing over mid-stream to preserve single-stream-origin output).</li>
   <li><strong>Tenant isolation:</strong> In multi-tenant hosted mode, each API key routes strictly to workers registered under that key &mdash; verified by formal TLA+ negative control <code>UnsafeCrossTenantDispatch</code>.</li>
   <li><strong>Formal TLA+ model checking:</strong> Every production build checks <code>spec/ModelRelay.tla</code> and 14 negative-control mutations alongside Rust unit, integration, and adversarial contract tests.</li>
 </ul>

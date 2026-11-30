@@ -44,7 +44,7 @@ Don't want to run the infrastructure yourself? A fully-managed hosted version is
 - **Request queueing** — configurable depth and timeout when all workers are busy
 - **Streaming pass-through** — SSE chunks forwarded with preserved ordering and termination
 - **End-to-end cancellation** — client disconnect propagates through the proxy to the worker to the backend
-- **Automatic requeue** — if a worker dies mid-request, the request is requeued to another worker
+- **Pre-stream requeue & failover** — if a worker disconnects before streaming begins, the request is requeued (up to 3 attempts), and a pre-stream `backend_error` fails over once to a healthy peer; mid-stream failures emit an SSE `error` event instead of splicing two completions
 - **Heartbeat and load tracking** — stale workers are cleaned up; workers report current load
 - **Graceful drain** — workers can shut down while replacement workers pick up queued work
 - **Cross-platform** — pre-built binaries for Linux, macOS, and Windows (x86_64 + arm64)
