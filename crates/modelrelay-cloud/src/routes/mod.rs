@@ -112,6 +112,8 @@ pub fn router(state: Arc<CloudState>) -> Router {
             "/assets/desktop-settings.png",
             get(desktop_settings_screenshot),
         )
+        .route("/assets/explainer-poster.webp", get(explainer_poster_webp))
+        .route("/assets/explainer-poster.jpg", get(explainer_poster_jpg))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -287,6 +289,8 @@ static DESKTOP_ONBOARDING_PNG: &[u8] =
     include_bytes!("../../../../docs/screenshots/desktop/onboarding.png");
 static DESKTOP_SETTINGS_PNG: &[u8] =
     include_bytes!("../../../../docs/screenshots/desktop/settings.png");
+static EXPLAINER_POSTER_WEBP: &[u8] = include_bytes!("../../assets/explainer-poster.webp");
+static EXPLAINER_POSTER_JPG: &[u8] = include_bytes!("../../assets/explainer-poster.jpg");
 
 fn immutable_asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
     (
@@ -315,6 +319,14 @@ async fn desktop_onboarding_screenshot() -> impl IntoResponse {
 
 async fn desktop_settings_screenshot() -> impl IntoResponse {
     immutable_asset("image/png", DESKTOP_SETTINGS_PNG)
+}
+
+async fn explainer_poster_webp() -> impl IntoResponse {
+    immutable_asset("image/webp", EXPLAINER_POSTER_WEBP)
+}
+
+async fn explainer_poster_jpg() -> impl IntoResponse {
+    immutable_asset("image/jpeg", EXPLAINER_POSTER_JPG)
 }
 
 /// Routes that do not require a session.
@@ -416,18 +428,22 @@ async fn security_headers(
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
     let relay_origin = state.public_relay_url.trim().trim_end_matches('/');
+    // The landing page's explainer video plays from its own host on click.
+    let explainer = landing::EXPLAINER_ORIGIN;
     let csp = if relay_origin.starts_with("http://") || relay_origin.starts_with("https://") {
         format!(
             "default-src 'self'; script-src 'self' 'unsafe-inline' https://js.stripe.com; \
              frame-src https://js.stripe.com; style-src 'self' 'unsafe-inline'; \
              img-src 'self' data:; connect-src 'self' https://api.stripe.com {relay_origin}; \
-             font-src 'self'"
+             font-src 'self'; media-src 'self' {explainer}"
         )
     } else {
-        "default-src 'self'; script-src 'self' 'unsafe-inline' https://js.stripe.com; \
-         frame-src https://js.stripe.com; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data:; connect-src 'self' https://api.stripe.com; font-src 'self'"
-            .to_string()
+        format!(
+            "default-src 'self'; script-src 'self' 'unsafe-inline' https://js.stripe.com; \
+             frame-src https://js.stripe.com; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self' https://api.stripe.com; \
+             font-src 'self'; media-src 'self' {explainer}"
+        )
     };
     if let Ok(value) = HeaderValue::from_str(&csp) {
         headers.insert("content-security-policy", value);

@@ -94,6 +94,90 @@ async fn landing_page_returns_200_with_html() {
     );
 }
 
+/// The landing page places the click-to-play explainer above "How It Works",
+/// serves its poster locally with immutable caching, emits no `<video>` element
+/// until pressed, and the CSP lets the player load the film from its own host.
+#[tokio::test]
+async fn landing_explainer_loads_on_click_above_how_it_works() {
+    const EXPLAINER: &str = "https://modelrelay-explainer.neuralcolumn.com";
+
+    let resp = app()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+
+    let explainer_at = body.find(r#"id="explainer""#);
+    let how_at = body.find(r#"id="how""#);
+    assert!(
+        matches!((explainer_at, how_at), (Some(e), Some(h)) if e < h),
+        "explainer ({explainer_at:?}) must appear before how ({how_at:?})"
+    );
+    assert!(
+        !body.contains("<video"),
+        "landing page rendered an eager <video> tag instead of a click-to-play facade"
+    );
+    for want in [
+        format!(r#"data-video="{EXPLAINER}/modelrelay-small.mp4""#),
+        format!(r#"href="{EXPLAINER}/""#),
+        r#"srcset="/assets/explainer-poster.webp""#.to_owned(),
+        r#"src="/assets/explainer-poster.jpg""#.to_owned(),
+        r#"loading="lazy" decoding="async""#.to_owned(),
+    ] {
+        assert!(body.contains(&want), "landing page is missing {want}");
+    }
+    assert!(
+        csp.contains(&format!("media-src 'self' {EXPLAINER}")),
+        "CSP must let the explainer video load from its host: {csp}"
+    );
+
+    for (path, want_type, magic) in [
+        ("/assets/explainer-poster.webp", "image/webp", &b"RIFF"[..]),
+        (
+            "/assets/explainer-poster.jpg",
+            "image/jpeg",
+            &b"\xff\xd8\xff"[..],
+        ),
+    ] {
+        let resp = app()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {path}");
+        let header = |name: axum::http::header::HeaderName| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let content_type = header(axum::http::header::CONTENT_TYPE);
+        let cache_control = header(axum::http::header::CACHE_CONTROL);
+        assert!(
+            content_type.starts_with(want_type),
+            "GET {path}: Content-Type = {content_type}, want {want_type}"
+        );
+        assert!(
+            cache_control.contains("immutable"),
+            "GET {path}: Cache-Control = {cache_control}, want immutable"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.starts_with(magic),
+            "GET {path}: not a real image ({} bytes)",
+            bytes.len()
+        );
+    }
+}
+
 // ─── Health endpoint ───────────────────────────────────────────────────────
 
 #[tokio::test]

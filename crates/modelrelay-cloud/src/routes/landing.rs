@@ -7,6 +7,10 @@ use crate::state::CloudState;
 
 use super::OptionalSession;
 
+/// Where the explainer film is hosted. The landing page links to it and plays
+/// its video file on click; the Content-Security-Policy allows media from it.
+pub(crate) const EXPLAINER_ORIGIN: &str = "https://modelrelay-explainer.neuralcolumn.com";
+
 const LANDING_CSS: &str = r"
   .hero {
     position: relative; overflow: hidden;
@@ -283,6 +287,58 @@ const LANDING_CSS: &str = r"
   .cta-banner p { color: var(--text-secondary); max-width: 560px; margin: 0 auto 24px; }
   .cta-actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
 
+  /* Explainer video: a poster until pressed, so nothing streams on page load. */
+  .video-head {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    gap: 12px 28px; flex-wrap: wrap; margin-bottom: 28px;
+  }
+  .video-head .section-head { margin-bottom: 0; }
+  .video-more { flex: none; font-size: 0.92rem; font-weight: 600; }
+  .video-frame {
+    position: relative; aspect-ratio: 16 / 9; overflow: hidden;
+    background: #06080d; border: 1px solid var(--code-border);
+    border-radius: var(--radius-xl); box-shadow: var(--shadow-hero);
+  }
+  .video-frame video { display: block; width: 100%; height: 100%; background: #000; object-fit: contain; }
+  .video-facade { position: relative; display: block; width: 100%; height: 100%; color: #f1f5f9; cursor: pointer; }
+  .video-facade:hover { color: #f1f5f9; text-decoration: none; }
+  .video-facade:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: -4px; border-radius: var(--radius-xl); }
+  .video-facade picture, .video-facade img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .video-facade img { transition: transform 0.35s ease; }
+  .video-facade:hover img, .video-facade:focus-visible img { transform: scale(1.015); }
+  .video-scrim {
+    position: absolute; inset: 0; pointer-events: none; transition: opacity 0.2s ease;
+    background: radial-gradient(circle at center, rgba(6, 8, 13, 0.34) 0%, rgba(6, 8, 13, 0.12) 55%, rgba(6, 8, 13, 0.36) 100%);
+  }
+  .video-facade:hover .video-scrim, .video-facade:focus-visible .video-scrim { opacity: 0.55; }
+  .video-play {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 76px; height: 76px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: #f1f5f9; color: #0f172a;
+    box-shadow: 0 0 0 8px rgba(6, 8, 13, 0.44), 0 12px 32px rgba(0, 0, 0, 0.55);
+    transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+  }
+  .video-play svg { width: 28px; height: 28px; fill: currentColor; margin-left: 3px; }
+  .video-facade:hover .video-play, .video-facade:focus-visible .video-play {
+    background: var(--accent); color: #fff; transform: translate(-50%, -50%) scale(1.07);
+    box-shadow: 0 0 0 10px rgba(99, 102, 241, 0.28), 0 14px 36px rgba(0, 0, 0, 0.6);
+  }
+  .video-meta {
+    position: absolute; left: 16px; top: 16px;
+    font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.02em; color: #f1f5f9;
+    background: rgba(6, 8, 13, 0.82); border: 1px solid rgba(241, 245, 249, 0.18);
+    padding: 4px 10px; border-radius: var(--radius-sm);
+  }
+  .video-err {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+    padding: 24px; text-align: center; background: #06080d;
+  }
+  .video-err p { margin: 0; font-size: 1.02rem; color: #cbd5e1; max-width: 30em; }
+  .video-err .btn-secondary { background: none; color: #f1f5f9; border-color: rgba(241, 245, 249, 0.35); }
+  .video-err .btn-secondary:hover { background: rgba(241, 245, 249, 0.08); border-color: #f1f5f9; color: #fff; }
+
   @media (max-width: 960px) {
     .hero-grid, .desktop-grid, .split-2 { grid-template-columns: 1fr; }
     .topo-grid { grid-template-columns: 1fr; }
@@ -301,6 +357,15 @@ const LANDING_CSS: &str = r"
     .oneliner-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
     .oneliner-client { grid-column: 1 / -1; }
     .cta-banner { padding: 32px 20px; }
+    .video-head { margin-bottom: 20px; }
+    .video-play { width: 58px; height: 58px; box-shadow: 0 0 0 6px rgba(6, 8, 13, 0.44), 0 8px 24px rgba(0, 0, 0, 0.55); }
+    .video-play svg { width: 22px; height: 22px; }
+    .video-meta { left: 10px; top: 10px; font-size: 0.72rem; padding: 3px 8px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .video-facade img, .video-scrim, .video-play { transition: none; }
+    .video-facade:hover img, .video-facade:focus-visible img { transform: none; }
+    .video-facade:hover .video-play, .video-facade:focus-visible .video-play { transform: translate(-50%, -50%); }
   }
 ";
 
@@ -333,6 +398,72 @@ const LANDING_JS: &str = r#"
         panes.forEach(function(p) { p.classList.toggle('active', p.getAttribute('data-tab-pane') === key); });
       });
     });
+  });
+
+  // Click-to-play video facades: load nothing until pressed.
+  document.querySelectorAll('.video-facade[data-video]').forEach(function(link) {
+    link.setAttribute('role', 'button');
+  });
+  function mountVideo(frame, src, poster, fallbackHref) {
+    var v = document.createElement('video');
+    v.src = src;
+    if (poster) v.poster = poster;
+    v.controls = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.preload = 'auto';
+    v.autoplay = true;
+    v.addEventListener('error', function() {
+      if (v.currentTime > 0) return;
+      var box = document.createElement('div');
+      box.className = 'video-err';
+      var msg = document.createElement('p');
+      msg.textContent = 'The video could not be loaded here.';
+      var actions = document.createElement('div');
+      actions.className = 'cta-actions';
+      var retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn';
+      retry.textContent = 'Try again';
+      retry.addEventListener('click', function() { mountVideo(frame, src, poster, fallbackHref); });
+      var open = document.createElement('a');
+      open.className = 'btn btn-secondary';
+      open.href = fallbackHref;
+      open.rel = 'noopener';
+      open.textContent = 'Open explainer page \u2192';
+      actions.appendChild(retry);
+      actions.appendChild(open);
+      box.appendChild(msg);
+      box.appendChild(actions);
+      frame.replaceChildren(box);
+      retry.focus();
+    });
+    frame.replaceChildren(v);
+    v.focus();
+    var p = v.play();
+    if (p && typeof p.catch === 'function') p.catch(function() {});
+  }
+  function activateVideo(facade) {
+    var frame = facade.closest('[data-video-frame]');
+    var src = facade.getAttribute('data-video');
+    if (!frame || !src) return;
+    var img = facade.querySelector('img');
+    var poster = img ? (img.currentSrc || img.getAttribute('src') || '') : '';
+    mountVideo(frame, src, poster, facade.getAttribute('href') || src);
+  }
+  document.addEventListener('click', function(ev) {
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var facade = ev.target.closest && ev.target.closest('.video-facade[data-video]');
+    if (!facade) return;
+    ev.preventDefault();
+    activateVideo(facade);
+  });
+  document.addEventListener('keydown', function(ev) {
+    if (ev.key !== ' ') return;
+    var facade = ev.target.closest && ev.target.closest('.video-facade[data-video]');
+    if (!facade) return;
+    ev.preventDefault();
+    activateVideo(facade);
   });
 
   var ua = navigator.userAgent.toLowerCase();
@@ -392,6 +523,8 @@ pub async fn page(
           <a href="/docs/self-hosting" class="btn btn-lg btn-secondary">Self-Hosting Guide</a>
         </div>"#
     };
+
+    let explainer = EXPLAINER_ORIGIN;
 
     let main_html = format!(
         r##"
@@ -539,8 +672,35 @@ curl -N {relay_url}/v1/chat/completions \
     </div>
   </section>
 
+  <!-- ═══ Explainer video (a poster until pressed) ═══ -->
+  <section class="section" id="explainer">
+    <div class="container">
+      <div class="video-head">
+        <div class="section-head">
+          <div class="eyebrow">Explainer</div>
+          <h2>Watch the explainer</h2>
+          <p>What one endpoint gets you, how the relay routes each conversation to the box that already has it cached, what happens when a box dies, and how the design is model-checked.</p>
+        </div>
+        <a class="video-more" href="{explainer}/" rel="noopener">Full page &amp; downloads &rarr;</a>
+      </div>
+      <div class="video-frame" data-video-frame>
+        <a class="video-facade" href="{explainer}/" data-video="{explainer}/modelrelay-small.mp4" aria-label="Play the ModelRelay explainer video (22 minutes, with captions)">
+          <picture>
+            <source srcset="/assets/explainer-poster.webp" type="image/webp">
+            <img src="/assets/explainer-poster.jpg" alt="ModelRelay explainer video thumbnail: an agent's laptop with one address, connected through the relay to worker processes on two GPU boxes" width="1600" height="900" loading="lazy" decoding="async">
+          </picture>
+          <span class="video-scrim" aria-hidden="true"></span>
+          <span class="video-play" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false"><polygon points="8,5 20,12 8,19"/></svg>
+          </span>
+          <span class="video-meta" aria-hidden="true">21:48 &middot; captions</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
   <!-- ═══ Architecture & Engineering Pillars ═══ -->
-  <section class="section">
+  <section class="section" id="how">
     <div class="container">
       <div class="section-head">
         <div class="eyebrow">How It Works</div>
