@@ -1483,3 +1483,468 @@ async fn pre_stream_failover_drains_queued_work_for_freed_slot_work_conserving()
         "w_p1 should immediately pick up queued p1-only req2"
     );
 }
+
+#[test]
+fn shared_system_prompt_separate_conversations_spread_to_idle_worker_and_stick() {
+    // Reproduces issue #340: two non-overlapping conversations sharing an identical
+    // >= min_prefix_bytes system prompt on two idle single-slot workers must separate
+    // onto box-a and box-b on Y's first turn and stay pinned for all remaining turns.
+    let mut core = ProxyServerCore::new();
+    let box_a = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-a", &["gemma-4-12b"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let box_b = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-b", &["gemma-4-12b"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let shared_sys = "You are a precise code reviewer with access to repository tools. ".repeat(15);
+    assert!(shared_sys.len() >= 865);
+
+    let file_x = "fn session_x_module() { let alpha = 42; }\n".repeat(600);
+    let file_y = "fn session_y_module() { let omega = 99; }\n".repeat(600);
+
+    let mut conv_x = vec![
+        json!({"role": "system", "content": shared_sys}),
+        json!({"role": "user", "content": format!("{file_x}\nQuestion X1?")}),
+    ];
+    let mut conv_y = vec![
+        json!({"role": "system", "content": shared_sys}),
+        json!({"role": "user", "content": format!("{file_y}\nQuestion Y1?")}),
+    ];
+
+    let schedule = [
+        ('X', 1_usize),
+        ('X', 2),
+        ('Y', 1),
+        ('X', 3),
+        ('Y', 2),
+        ('Y', 3),
+        ('X', 4),
+        ('Y', 4),
+        ('X', 5),
+        ('X', 6),
+        ('Y', 5),
+        ('Y', 6),
+        ('X', 7),
+        ('Y', 7),
+    ];
+
+    for (session, turn) in schedule {
+        let msgs = if session == 'X' {
+            &mut conv_x
+        } else {
+            &mut conv_y
+        };
+        if turn > 1 {
+            msgs.push(
+                json!({"role": "assistant", "content": format!("Answer {session}{}", turn - 1)}),
+            );
+            msgs.push(json!({"role": "user", "content": format!("Question {session}{turn}?")}));
+        }
+
+        let (req_id, chosen) = submit_chat(
+            &mut core,
+            "gemma-4-12b",
+            chat_body("gemma-4-12b", &json!(msgs)),
+        );
+        let decision = core
+            .last_route_decision()
+            .expect("decision recorded")
+            .clone();
+        let expected_worker = if session == 'X' { &box_a } else { &box_b };
+        let expected_reason = if turn == 1 {
+            RouteReason::ColdSpread
+        } else {
+            RouteReason::PrefixHit
+        };
+
+        assert_eq!(
+            &chosen, expected_worker,
+            "session {session} turn {turn} routed to wrong worker (reason={:?})",
+            decision.reason
+        );
+        assert_eq!(
+            decision.reason, expected_reason,
+            "session {session} turn {turn} had unexpected route reason"
+        );
+        core.finish_request(&chosen, &req_id);
+    }
+
+    let stats = core.routing_telemetry();
+    assert_eq!(stats.cold_spreads, 2, "only X1 and Y1 should cold-spread");
+    assert_eq!(stats.prefix_hits, 12, "all 12 follow-up turns should hit");
+}
+
+#[test]
+fn large_shared_agent_prompt_spreads_new_session_while_preserving_same_session_growth() {
+    // Two coding-agent sessions sharing a large (12 KB) system+tools prompt and short
+    // Turn 1 prompts must still separate onto idle boxes; meanwhile a same-session Turn 2
+    // that appends a massive 25 KB tool output (small matched/total ratio) must still stick.
+    let mut core = ProxyServerCore::new();
+    let box_a = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-a", &["coder"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let box_b = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-b", &["coder"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let big_sys = "System instructions and tool definitions for coding agent. ".repeat(220);
+
+    let mut sess_x = vec![
+        json!({"role": "system", "content": big_sys}),
+        json!({"role": "user", "content": "Inspect auth.rs"}),
+    ];
+    let mut sess_y = vec![
+        json!({"role": "system", "content": big_sys}),
+        json!({"role": "user", "content": "Inspect routing.rs"}),
+    ];
+
+    // X turn 1 -> box-a
+    let (rx1, wx1) = submit_chat(&mut core, "coder", chat_body("coder", &json!(sess_x)));
+    assert_eq!(wx1, box_a);
+    core.finish_request(&box_a, &rx1);
+
+    // Y turn 1 -> box-b (even though the shared system prompt is >99% of Y1!)
+    let (ry1, wy1) = submit_chat(&mut core, "coder", chat_body("coder", &json!(sess_y)));
+    assert_eq!(wy1, box_b);
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::ColdSpread)
+    );
+    core.finish_request(&box_b, &ry1);
+
+    // X turn 2 adds a 25 KB tool output (matched prefix is <35% of Turn 2),
+    // but it extends X's branch with no divergence -> must stick to box-a!
+    sess_x.push(json!({"role": "assistant", "content": "Reading auth.rs..."}));
+    sess_x.push(json!({"role": "user", "content": "pub fn auth() {}\n".repeat(1500)}));
+    let (rx2, wx2) = submit_chat(&mut core, "coder", chat_body("coder", &json!(sess_x)));
+    assert_eq!(wx2, box_a);
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::PrefixHit)
+    );
+    core.finish_request(&box_a, &rx2);
+
+    // Y turn 2 sticks to box-b.
+    sess_y.push(json!({"role": "assistant", "content": "Reading routing.rs..."}));
+    sess_y.push(json!({"role": "user", "content": "Now explain select_worker."}));
+    let (ry2, wy2) = submit_chat(&mut core, "coder", chat_body("coder", &json!(sess_y)));
+    assert_eq!(wy2, box_b);
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::PrefixHit)
+    );
+    core.finish_request(&box_b, &ry2);
+}
+
+#[test]
+fn divergent_shared_prefix_overwrite_bumps_eviction_epoch_and_decays_evicted_branch() {
+    let mut core = ProxyServerCore::new();
+    let w1 = core
+        .register_worker(
+            "local",
+            register_worker_msg("gpu-a", &["m1"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let w2 = core
+        .register_worker(
+            "local",
+            register_worker_msg("gpu-b", &["m1"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let shared_sys = "Shared system prompt exceeding min_prefix_bytes threshold. ".repeat(20);
+    let alpha_t1 = vec![
+        json!({"role": "system", "content": shared_sys}),
+        json!({"role": "user", "content": "Session X context. ".repeat(200)}),
+    ];
+    let alpha_body = chat_body("m1", &json!(alpha_t1));
+
+    // Warm alpha on both w1 and w2 concurrently so both hold alpha at the same epoch.
+    let (r1, c1) = submit_chat(&mut core, "m1", alpha_body.clone());
+    assert_eq!(c1, w1);
+    let (r2, c2) = submit_chat(&mut core, "m1", alpha_body);
+    assert_eq!(c2, w2);
+    core.finish_request(&w1, &r1);
+    core.finish_request(&w2, &r2);
+
+    let epoch_w1_before = core
+        .worker_routing_metrics(&w1, "m1")
+        .unwrap()
+        .eviction_epoch;
+    let epoch_w2_before = core
+        .worker_routing_metrics(&w2, "m1")
+        .unwrap()
+        .eviction_epoch;
+
+    // Now Session Y shares the EXACT same >1 KB system prompt and diverges.
+    // Both workers are divergent -> ColdSpread picks LRU w1 and MUST bump w1's eviction_epoch!
+    let beta_t1 = vec![
+        json!({"role": "system", "content": shared_sys}),
+        json!({"role": "user", "content": "Session Y completely different context. ".repeat(200)}),
+    ];
+    let (ry1, cy1) = submit_chat(&mut core, "m1", chat_body("m1", &json!(beta_t1)));
+    assert_eq!(cy1, w1, "LRU worker w1 should take the divergent session");
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::ColdSpread)
+    );
+    core.finish_request(&w1, &ry1);
+
+    let epoch_w1_after = core
+        .worker_routing_metrics(&w1, "m1")
+        .unwrap()
+        .eviction_epoch;
+    let epoch_w2_after = core
+        .worker_routing_metrics(&w2, "m1")
+        .unwrap()
+        .eviction_epoch;
+    assert!(
+        epoch_w1_after > epoch_w1_before,
+        "divergent overwrite on w1 must bump eviction_epoch ({epoch_w1_before} -> {epoch_w1_after})"
+    );
+    assert_eq!(
+        epoch_w2_after, epoch_w2_before,
+        "untouched worker w2 must keep its eviction_epoch"
+    );
+
+    // When Session X turn 2 returns, un-evicted w2 must beat evicted w1!
+    let mut alpha_t2 = alpha_t1;
+    alpha_t2.push(json!({"role": "assistant", "content": "Reply X1"}));
+    alpha_t2.push(json!({"role": "user", "content": "Follow-up X2"}));
+    let (rx2, cx2) = submit_chat(&mut core, "m1", chat_body("m1", &json!(alpha_t2)));
+    assert_eq!(cx2, w2, "un-evicted w2 should win Session X turn 2");
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::PrefixHit)
+    );
+    core.finish_request(&w2, &rx2);
+
+    // And Session Y turn 2 sticks to w1 without bumping w1's epoch again.
+    let mut beta_t2 = beta_t1;
+    beta_t2.push(json!({"role": "assistant", "content": "Reply Y1"}));
+    beta_t2.push(json!({"role": "user", "content": "Follow-up Y2"}));
+    let (ry2, cy2) = submit_chat(&mut core, "m1", chat_body("m1", &json!(beta_t2)));
+    assert_eq!(cy2, w1, "w1 should stick for Session Y turn 2");
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::PrefixHit)
+    );
+    assert_eq!(
+        core.worker_routing_metrics(&w1, "m1")
+            .unwrap()
+            .eviction_epoch,
+        epoch_w1_after,
+        "non-divergent follow-up turn must not bump eviction_epoch"
+    );
+    core.finish_request(&w1, &ry2);
+}
+
+#[test]
+fn divergent_shared_prefix_does_not_jump_fifo_queue() {
+    // Prefix-aware queue lookahead must NOT let a divergent shared-system-prompt
+    // request jump ahead of an older unrelated request.
+    let mut core = ProxyServerCore::new();
+    core.set_default_queue_policy(ProviderQueuePolicy {
+        max_queue_len: 16,
+        queue_timeout_ticks: Some(30),
+    });
+    let w1 = core
+        .register_worker(
+            "local",
+            register_worker_msg("gpu-a", &["qwen3"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let shared_sys = "Shared system instructions for queue test. ".repeat(25);
+    let sess_x = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Session X prompt content. ".repeat(50)}
+        ]),
+    );
+    let unrelated = chat_body(
+        "qwen3",
+        &json!([{"role": "user", "content": "Unrelated older request. ".repeat(50)}]),
+    );
+    let sess_y_divergent = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Session Y divergent content. ".repeat(50)}
+        ]),
+    );
+
+    let (rx, _) = submit_chat(&mut core, "qwen3", sess_x);
+    let q_unrelated = match core.submit_transport_request(
+        "local",
+        "qwen3",
+        "/v1/chat/completions",
+        "POST",
+        false,
+        unrelated,
+        HeaderMap::new(),
+        None,
+    ) {
+        SubmissionOutcome::Queued(q) => q.request_id,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    let _q_divergent = match core.submit_transport_request(
+        "local",
+        "qwen3",
+        "/v1/chat/completions",
+        "POST",
+        false,
+        sess_y_divergent,
+        HeaderMap::new(),
+        None,
+    ) {
+        SubmissionOutcome::Queued(q) => q.request_id,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+
+    let next = core
+        .finish_request(&w1, &rx)
+        .expect("w1 should drain queued work");
+    assert_eq!(
+        next.request_id, q_unrelated,
+        "divergent shared-system-prompt request must not jump ahead of older FIFO request"
+    );
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::QueuedFifo)
+    );
+}
+
+#[test]
+fn priority_failover_sticky_after_overflow_does_not_trap_divergent_session() {
+    // PriorityFailover sticky_after_overflow must NOT trap a brand-new diverging
+    // session on an overflow worker when the primary worker is idle.
+    let mut pf_core = ProxyServerCore::new();
+    pf_core.set_default_routing_policy(RoutingPolicy {
+        strategy: RoutingStrategy::PriorityFailover,
+        worker_priority: vec!["rtx-5090".to_string(), "mac-studio".to_string()],
+        sticky_after_overflow: true,
+        ..RoutingPolicy::default()
+    });
+    let w_mac = pf_core
+        .register_worker(
+            "local",
+            register_worker_msg("mac-studio", &["qwen3"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let shared_sys = "Shared system instructions for priority failover test. ".repeat(25);
+    let sess_y = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Session Y overflow content. ".repeat(50)}
+        ]),
+    );
+
+    // Warm overflow worker mac-studio with Session Y while primary is absent.
+    let (rm, cm) = submit_chat(&mut pf_core, "qwen3", sess_y);
+    assert_eq!(cm, w_mac);
+    pf_core.finish_request(&w_mac, &rm);
+
+    // Now primary rtx-5090 comes online (idle). A brand-new Session Z sharing only
+    // `shared_sys` must route to primary rtx-5090, not stick to overflow mac-studio!
+    let w_5090 = pf_core
+        .register_worker(
+            "local",
+            register_worker_msg("rtx-5090", &["qwen3"], 1, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let sess_z = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Brand new session Z content. ".repeat(50)}
+        ]),
+    );
+    let (rz, cz) = submit_chat(&mut pf_core, "qwen3", sess_z);
+    assert_eq!(
+        cz, w_5090,
+        "new session sharing only system prompt must prefer idle primary over overflow worker"
+    );
+    assert_eq!(
+        pf_core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::PriorityPrimary)
+    );
+    pf_core.finish_request(&w_5090, &rz);
+}
+
+#[test]
+fn spill_on_busy_prefers_cold_empty_peer_over_idle_peer_holding_divergent_session() {
+    // 3 workers: w1 busy with X, w2 idle holding Y (sharing system prompt), w3 idle and empty.
+    // A concurrent burst of X must spill to empty w3 instead of evicting Y on w2.
+    let mut core = ProxyServerCore::new();
+    let w1 = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-a", &["qwen3"], 2, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let w2 = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-b", &["qwen3"], 2, ModelMetadataMap::new()),
+        )
+        .worker_id;
+    let w3 = core
+        .register_worker(
+            "local",
+            register_worker_msg("box-c", &["qwen3"], 2, ModelMetadataMap::new()),
+        )
+        .worker_id;
+
+    let shared_sys = "Shared system instructions for 3-box spill test. ".repeat(25);
+    let conv_x = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Session X payload. ".repeat(80)}
+        ]),
+    );
+    let conv_y = chat_body(
+        "qwen3",
+        &json!([
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Session Y payload. ".repeat(80)}
+        ]),
+    );
+
+    // X warms w1 (leave in-flight so w1 is busy), Y warms w2 and finishes (w2 is idle with Y).
+    let (rx1, cx1) = submit_chat(&mut core, "qwen3", conv_x.clone());
+    assert_eq!(cx1, w1);
+    let (ry1, cy1) = submit_chat(&mut core, "qwen3", conv_y);
+    assert_eq!(cy1, w2);
+    core.finish_request(&w2, &ry1);
+
+    // Concurrent second request for X arrives while w1 is busy, w2 holds Y, w3 is empty.
+    let (rx2, cx2) = submit_chat(&mut core, "qwen3", conv_x);
+    assert_eq!(
+        cx2, w3,
+        "spill should pick empty w3 rather than evicting divergent session Y on w2"
+    );
+    assert_eq!(
+        core.last_route_decision().map(|d| d.reason),
+        Some(RouteReason::ConcurrentSpillover)
+    );
+    core.finish_request(&w1, &rx1);
+    core.finish_request(&w3, &rx2);
+}

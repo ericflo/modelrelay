@@ -551,6 +551,16 @@ struct WorkerPrefixStamp {
     last_used_at: Instant,
     last_used_seq: u64,
     eviction_epoch: u64,
+    /// Edge hash of the next checkpoint visited by this worker on the request
+    /// that wrote this stamp (`None` if that request ended at this node).
+    last_child_hash: Option<u64>,
+}
+
+fn is_divergent_continuation(stamp: WorkerPrefixStamp, next_req_hash: Option<u64>) -> bool {
+    matches!(
+        (stamp.last_child_hash, next_req_hash),
+        (Some(prev_child), Some(next_child)) if prev_child != next_child
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +685,10 @@ pub struct PrefixMatch {
     pub effective_matched_bytes: usize,
     /// Sequence number when this worker last saw this prefix.
     pub last_used_seq: u64,
+    /// True when the match stopped at a shared trunk where this worker's cached
+    /// branch continued down a different child checkpoint (e.g. a separate
+    /// conversation sharing a system prompt or tool definitions).
+    pub diverged: bool,
 }
 
 /// Central in-memory routing state owned by `ProxyServerCore`.
@@ -723,7 +737,7 @@ impl RoutingState {
             .collect();
 
         let mut node_id = 0_u64;
-        for cp in checkpoints {
+        for (idx, cp) in checkpoints.iter().enumerate() {
             let Some(node) = trie.nodes.get(&node_id) else {
                 break;
             };
@@ -734,6 +748,7 @@ impl RoutingState {
             let Some(matched_node) = trie.nodes.get(&node_id) else {
                 break;
             };
+            let next_req_hash = checkpoints.get(idx + 1).map(|next| next.hash);
 
             for (worker_id, stamp) in &matched_node.workers {
                 let Some(&max_concurrent) = candidate_caps.get(worker_id.as_str()) else {
@@ -762,6 +777,7 @@ impl RoutingState {
                         raw_matched_bytes: matched_node.cumulative_bytes,
                         effective_matched_bytes: effective,
                         last_used_seq: stamp.last_used_seq,
+                        diverged: is_divergent_continuation(*stamp, next_req_hash),
                     },
                 );
             }
@@ -788,7 +804,7 @@ impl RoutingState {
             return 0;
         }
 
-        let mut best_effective = 0_usize;
+        let mut deepest_match: Option<(usize, bool)> = None;
 
         let key = TenantModelKey {
             owner_key_id: owner_key_id.map(ToOwned::to_owned),
@@ -803,7 +819,7 @@ impl RoutingState {
                 })
                 .map_or(0, |m| m.eviction_epoch);
             let mut node_id = 0_u64;
-            for cp in &hints.prefix_checkpoints {
+            for (idx, cp) in hints.prefix_checkpoints.iter().enumerate() {
                 let Some(node) = trie.nodes.get(&node_id) else {
                     break;
                 };
@@ -822,10 +838,16 @@ impl RoutingState {
                         current_epoch.saturating_sub(stamp.eviction_epoch),
                         max_concurrent.max(1),
                     );
-                    best_effective = best_effective.max(effective);
+                    let next_req_hash = hints.prefix_checkpoints.get(idx + 1).map(|next| next.hash);
+                    deepest_match =
+                        Some((effective, is_divergent_continuation(*stamp, next_req_hash)));
                 }
             }
         }
+
+        let mut best_effective = deepest_match
+            .filter(|&(_, diverged)| !diverged)
+            .map_or(0, |(effective, _)| effective);
 
         if best_effective == 0
             && self
@@ -1086,15 +1108,17 @@ impl RoutingState {
             self.lookup_explicit_affinity(owner_key_id, model, hints, now, policy.prefix_ttl);
 
         // Optional sticky-after-overflow: if a conversation already spilled to a
-        // lower-tier worker that is idle and holds a strong warm prefix while no
-        // higher-tier idle worker holds it, stay warm on the overflow worker.
+        // lower-tier worker that is idle and holds a strong non-divergent warm
+        // prefix while no higher-tier idle worker holds it, stay warm on the
+        // overflow worker.
         if policy.sticky_after_overflow {
             let best_idle_warm = candidates
                 .iter()
                 .filter(|c| c.is_idle() && !self.worker_is_penalized(&c.worker_id, model, now))
                 .filter_map(|c| {
                     let m = matches.get(&c.worker_id)?;
-                    (m.effective_matched_bytes >= policy.min_prefix_bytes).then_some((c, *m))
+                    (!m.diverged && m.effective_matched_bytes >= policy.min_prefix_bytes)
+                        .then_some((c, *m))
                 })
                 .max_by(|(ca, ma), (cb, mb)| {
                     ma.effective_matched_bytes
@@ -1222,7 +1246,12 @@ impl RoutingState {
         let idle: Vec<&CandidateWorker> = candidates.iter().filter(|c| c.is_idle()).collect();
         let busy: Vec<&CandidateWorker> = candidates.iter().filter(|c| !c.is_idle()).collect();
 
-        // Case A: Warm prefix (or session) match on at least one healthy IDLE worker -> STICK!
+        // Case A: Warm non-divergent prefix (or session) match on at least one
+        // healthy IDLE worker -> STICK!
+        // Skip divergent trunk-only matches (where the worker's cached branch
+        // continues down a different conversation past the match point) so
+        // separate conversations sharing a system prompt or tool list spread
+        // onto idle peers instead of thrashing one worker's KV cache.
         // Never stick to a penalized (recently errored) worker when a healthy peer can take over.
         let best_idle_prefix = idle
             .iter()
@@ -1230,7 +1259,8 @@ impl RoutingState {
             .filter(|c| !self.worker_is_penalized(&c.worker_id, model, now))
             .filter_map(|c| {
                 let m = matches.get(&c.worker_id)?;
-                (m.effective_matched_bytes >= policy.min_prefix_bytes).then_some((c, *m))
+                (!m.diverged && m.effective_matched_bytes >= policy.min_prefix_bytes)
+                    .then_some((c, *m))
             })
             .max_by(|(ca, ma), (cb, mb)| {
                 ma.effective_matched_bytes
@@ -1270,6 +1300,10 @@ impl RoutingState {
         }
 
         // Case B: Warm match ONLY on a healthy BUSY worker (concurrent same-prefix request!).
+        // For a divergent branch off a busy worker's prompt (e.g. parallel subagents or
+        // shared large system prompts), require the shared prefix to cover at least half
+        // of the incoming prompt so a short shared system prompt never traps a separate
+        // conversation onto a busy worker under StrictSticky.
         let best_busy_warm = busy
             .iter()
             .copied()
@@ -1277,7 +1311,10 @@ impl RoutingState {
             .filter_map(|c| {
                 let m = matches.get(&c.worker_id).copied().unwrap_or_default();
                 let is_session = session_worker.is_some_and(|sw| sw == c.worker_id);
-                if m.effective_matched_bytes >= policy.min_prefix_bytes || is_session {
+                let is_warm_prefix = m.effective_matched_bytes >= policy.min_prefix_bytes
+                    && (!m.diverged
+                        || m.effective_matched_bytes.saturating_mul(2) >= hints.total_prompt_bytes);
+                if is_warm_prefix || is_session {
                     Some((c, m, is_session))
                 } else {
                     None
@@ -1448,9 +1485,11 @@ impl RoutingState {
                 let pen_b = self.worker_is_penalized(&b.worker_id, model, now);
                 let match_a = matches
                     .get(&a.worker_id)
+                    .filter(|m| !m.diverged)
                     .map_or(0, |m| m.effective_matched_bytes);
                 let match_b = matches
                     .get(&b.worker_id)
+                    .filter(|m| !m.diverged)
                     .map_or(0, |m| m.effective_matched_bytes);
                 let seq_a = self.worker_last_dispatched_seq(&a.worker_id, model);
                 let seq_b = self.worker_last_dispatched_seq(&b.worker_id, model);
@@ -1555,15 +1594,28 @@ impl RoutingState {
             worker_id: worker_id.to_string(),
             model: model.to_string(),
         };
+        let prev_epoch = self
+            .worker_metrics
+            .get(&wm_key)
+            .map_or(0, |m| m.eviction_epoch);
+        let prefix_causes_eviction = self.prefix_causes_eviction_on_worker(
+            owner_key_id,
+            model,
+            worker_id,
+            &hints.prefix_checkpoints,
+            prev_epoch,
+        );
+
         let current_epoch = {
             let metrics = self.worker_metrics.entry(wm_key).or_default();
             metrics.last_dispatched_seq = seq;
             metrics.total_dispatches = metrics.total_dispatches.saturating_add(1);
             // If a non-trivial prompt arrived with no meaningful overlap against
-            // this worker's existing cache, bump its eviction epoch so prior
-            // unrelated prefixes on this worker decay in confidence.
+            // this worker's existing cache, diverged off a shared trunk onto a
+            // new branch, or switched back to a branch from an older eviction
+            // epoch, bump its eviction epoch so the overwritten branch decays.
             if hints.total_prompt_bytes >= min_prefix_bytes
-                && decision.matched_prefix_bytes < min_prefix_bytes
+                && (decision.matched_prefix_bytes < min_prefix_bytes || prefix_causes_eviction)
             {
                 metrics.eviction_epoch = metrics.eviction_epoch.saturating_add(1);
             }
@@ -1600,7 +1652,11 @@ impl RoutingState {
             );
         }
 
-        // Update routing telemetry counters.
+        self.record_route_telemetry(&decision);
+        self.last_decision = Some(decision);
+    }
+
+    fn record_route_telemetry(&mut self, decision: &RouteDecision) {
         self.telemetry.total_routed = self.telemetry.total_routed.saturating_add(1);
         self.telemetry.total_matched_prefix_bytes = self
             .telemetry
@@ -1651,7 +1707,48 @@ impl RoutingState {
             RouteReason::SingleCandidate => {}
         }
         self.telemetry.tracked_prefix_nodes = self.total_prefix_nodes;
-        self.last_decision = Some(decision);
+    }
+
+    fn prefix_causes_eviction_on_worker(
+        &self,
+        owner_key_id: Option<&str>,
+        model: &str,
+        worker_id: &str,
+        checkpoints: &[PrefixCheckpoint],
+        current_epoch: u64,
+    ) -> bool {
+        if checkpoints.is_empty() || self.disconnected_workers.contains(worker_id) {
+            return false;
+        }
+        let key = TenantModelKey {
+            owner_key_id: owner_key_id.map(ToOwned::to_owned),
+            model: model.to_string(),
+        };
+        let Some(trie) = self.tries.get(&key) else {
+            return false;
+        };
+
+        let mut node_id = 0_u64;
+        let mut deepest: Option<(WorkerPrefixStamp, Option<u64>)> = None;
+        for (idx, cp) in checkpoints.iter().enumerate() {
+            let Some(node) = trie.nodes.get(&node_id) else {
+                break;
+            };
+            let Some(&next_id) = node.children.get(&cp.hash) else {
+                break;
+            };
+            node_id = next_id;
+            let Some(matched_node) = trie.nodes.get(&node_id) else {
+                break;
+            };
+            if let Some(stamp) = matched_node.workers.get(worker_id) {
+                let next_req_hash = checkpoints.get(idx + 1).map(|next| next.hash);
+                deepest = Some((*stamp, next_req_hash));
+            }
+        }
+        deepest.is_some_and(|(stamp, next_req_hash)| {
+            is_divergent_continuation(stamp, next_req_hash) || stamp.eviction_epoch < current_epoch
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1674,13 +1771,8 @@ impl RoutingState {
         {
             let trie = self.tries.entry(key.clone()).or_default();
             let mut node_id = 0_u64;
-            let stamp = WorkerPrefixStamp {
-                last_used_at: now,
-                last_used_seq: seq,
-                eviction_epoch,
-            };
 
-            for cp in checkpoints {
+            for (idx, cp) in checkpoints.iter().enumerate() {
                 let next_id = if let Some(&existing_child) = trie
                     .nodes
                     .get(&node_id)
@@ -1709,6 +1801,12 @@ impl RoutingState {
                     new_id
                 };
 
+                let stamp = WorkerPrefixStamp {
+                    last_used_at: now,
+                    last_used_seq: seq,
+                    eviction_epoch,
+                    last_child_hash: checkpoints.get(idx + 1).map(|next| next.hash),
+                };
                 if let Some(node) = trie.nodes.get_mut(&next_id) {
                     node.last_touched_seq = seq;
                     node.workers.insert(worker_id.to_string(), stamp);

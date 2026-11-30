@@ -368,6 +368,141 @@ proptest! {
         prop_assert_eq!(decision.reason, RouteReason::PrefixHit);
     }
 
+    /// Divergent shared-prefix invariant: when an idle healthy worker holds a
+    /// deeper branch `[shared_trunk, branch_a]` and at least one other healthy
+    /// idle worker is completely cold, an incoming request `[shared_trunk, branch_b]`
+    /// under `PrefixAware` must cold-spread to a cold idle peer instead of
+    /// sticking to the worker holding `branch_a`.
+    #[test]
+    fn prop_prefix_aware_divergent_shared_trunk_spreads_to_cold_idle_peer(
+        mut workers in prop::collection::vec(arb_worker(), 2..=6),
+        warm_idx_raw in 0_usize..6,
+        cold_idx_raw in 0_usize..6,
+        trunk_bytes in 512_usize..=16_384,
+        tail_bytes in 64_usize..=32_768,
+        spillover_mode in arb_spillover(),
+    ) {
+        let now = Instant::now();
+        let n = workers.len();
+        let warm_idx = warm_idx_raw % n;
+        let cold_idx = if cold_idx_raw % n == warm_idx {
+            (warm_idx + 1) % n
+        } else {
+            cold_idx_raw % n
+        };
+
+        let mut state = RoutingState::default();
+        let mut candidates = Vec::with_capacity(n);
+
+        let warm_branch = RequestRoutingHints {
+            session_key: None,
+            previous_response_id: None,
+            prefix_checkpoints: vec![
+                PrefixCheckpoint {
+                    hash: 0xAAAA_0001,
+                    cumulative_bytes: trunk_bytes,
+                },
+                PrefixCheckpoint {
+                    hash: 0xBBBB_0001,
+                    cumulative_bytes: trunk_bytes + tail_bytes,
+                },
+            ],
+            total_prompt_bytes: trunk_bytes + tail_bytes,
+        };
+
+        for (idx, spec) in workers.iter_mut().enumerate() {
+            let worker_id = format!("w-{idx}");
+            spec.context_window = None;
+            spec.loaded_state = ModelLoadedState::Unknown;
+            if idx == warm_idx {
+                spec.load = 0;
+                spec.penalized = false;
+                state.record_dispatch(
+                    None,
+                    TEST_MODEL,
+                    &worker_id,
+                    &warm_branch,
+                    modelrelay_server::routing::RouteDecision {
+                        worker_id: worker_id.clone(),
+                        reason: RouteReason::ColdSpread,
+                        matched_prefix_bytes: 0,
+                        effective_matched_bytes: 0,
+                    },
+                    512,
+                    now,
+                );
+            } else if idx == cold_idx {
+                spec.load = 0;
+                spec.penalized = false;
+            } else {
+                spec.load = 0;
+                spec.penalized = false;
+                state.record_dispatch(
+                    None,
+                    TEST_MODEL,
+                    &worker_id,
+                    &warm_branch,
+                    modelrelay_server::routing::RouteDecision {
+                        worker_id: worker_id.clone(),
+                        reason: RouteReason::ColdSpread,
+                        matched_prefix_bytes: 0,
+                        effective_matched_bytes: 0,
+                    },
+                    512,
+                    now,
+                );
+            }
+
+            candidates.push(CandidateWorker {
+                worker_id,
+                worker_name: format!("gpu-{idx}"),
+                provider: format!("p-{}", spec.provider_idx),
+                worker_order_index: idx,
+                selection_load: spec.load,
+                max_concurrent: spec.max_concurrent,
+                context_window: None,
+                loaded_state: ModelLoadedState::Unknown,
+            });
+        }
+
+        let incoming_divergent = RequestRoutingHints {
+            session_key: None,
+            previous_response_id: None,
+            prefix_checkpoints: vec![
+                PrefixCheckpoint {
+                    hash: 0xAAAA_0001,
+                    cumulative_bytes: trunk_bytes,
+                },
+                PrefixCheckpoint {
+                    hash: 0xCCCC_0002,
+                    cumulative_bytes: trunk_bytes + tail_bytes,
+                },
+            ],
+            total_prompt_bytes: trunk_bytes + tail_bytes,
+        };
+
+        let policy = RoutingPolicy {
+            strategy: RoutingStrategy::PrefixAware,
+            spillover_mode,
+            ..RoutingPolicy::default()
+        };
+
+        let decision = state
+            .select_worker(
+                None,
+                TEST_MODEL,
+                &candidates,
+                &incoming_divergent,
+                &policy,
+                now,
+                |s| Some(s[0].worker_id.clone()),
+            )
+            .expect("decision expected");
+
+        prop_assert_eq!(decision.worker_id, format!("w-{cold_idx}"));
+        prop_assert_eq!(decision.reason, RouteReason::ColdSpread);
+    }
+
     /// SpillOnBusy invariant: when the warm healthy worker is busy and at least one
     /// healthy idle peer exists (without its own warm prefix/session), SpillOnBusy
     /// always spills concurrently to a healthy idle peer.
