@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## Desktop [0.1.10] — 2026-12-02
+
+### Fixed
+
+- Includes all `modelrelay-worker` 0.1.10 WebSocket payload size fixes: raised default WebSocket frame/message limits from 16 MiB to 129 MiB (`connect_async_with_config`), advertised `max_ws_message_bytes` during registration, guarded oversized outbound unary responses with `response_too_large` errors without disconnecting, split oversized SSE chunks safely across UTF-8 boundaries, scaled large-frame write timeouts, and closed with RFC 6455 code `1009` on frame overflow (#345)
+
+### Changed
+
+- Bumped desktop package metadata and `tauri.conf.json` to `0.1.10` for the coordinated `desktop-v0.1.10` release
+
+## [0.1.10] — 2026-12-02
+
+### Added
+
+- **Configurable large-payload WebSocket transport (#345):** raised default WebSocket frame and message limits on both `modelrelay-server` and `modelrelay-worker` to 129 MiB (`2 * MAX_BODY_MB + 1` MiB) to carry up to 64 MiB HTTP request bodies plus JSON envelope/string-escaping overhead; added `--max-ws-message-mb` / `MAX_WS_MESSAGE_MB` on server and `--max-body-mb` / `--max-ws-message-mb` (CLI, env, and TOML) on worker, backward-compatible `max_ws_message_bytes` capability negotiation in `RegisterMessage` / `RegisterAck`, and `client_max_body_size 64m` in nginx examples
+- **Control Plane dashboard & landing page:** redesigned the dashboard into a tabbed Control Plane workspace with hardware cards and live diagnostics, served brand icon/favicons from `modelrelay-web`, added a click-to-play explainer video to the landing page, and pointed `/signup` and `/login` footers to `/pricing`
+
+### Fixed
+
+- **16 MiB WebSocket crash loop & final HTTP 413 handling (#345):** returned structured final HTTP `413 Payload Too Large` JSON responses with the applicable limit when requests exceed HTTP body, server WebSocket envelope, or connected worker limits (including legacy v0.1.9 workers conservatively capped at 16 MiB) for both unary and streaming requests without queueing, requeueing, or disconnecting workers; added pre-send dispatch guards, RFC 6455 close-code `1009` isolation, outbound response/chunk guards, scaled large-frame write timeouts, and end-to-end adversarial & contract regression tests
+- **Prefix-aware routing & CI reliability:** spread divergent shared-prefix conversations onto idle workers and bumped eviction epoch, updated `docs/architecture.md` and negative-control counts (14), and fixed CI TLC Liveness timeouts by splitting liveness configs and optimizing `DrainAll`
+
+### Changed
+
+- Bumped workspace crate versions to `0.1.10` for this coordinated release cut
+
 ## Desktop [0.1.9] — 2026-11-28
 
 ### Fixed
