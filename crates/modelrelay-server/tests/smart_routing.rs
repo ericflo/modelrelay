@@ -28,6 +28,7 @@ fn register_worker_msg(
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: metadata,
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }
 }
 

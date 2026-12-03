@@ -15,8 +15,9 @@ use axum::{
     routing::get,
 };
 use modelrelay_protocol::{
-    CancelMessage, CancelReason, GracefulShutdownMessage, ModelsUpdateMessage, PingMessage,
-    PongMessage, ResponseChunkMessage, ServerToWorkerMessage, WorkerToServerMessage,
+    CancelMessage, CancelReason, DEFAULT_MAX_WS_MESSAGE_BYTES, GracefulShutdownMessage,
+    ModelsUpdateMessage, PingMessage, PongMessage, ResponseChunkMessage, ServerToWorkerMessage,
+    WorkerToServerMessage,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -37,6 +38,7 @@ const CLOSE_REASON_GRACEFUL_SHUTDOWN_COMPLETE: &str = "graceful shutdown complet
 const CLOSE_REASON_GRACEFUL_SHUTDOWN_TIMED_OUT: &str = "graceful shutdown timed out";
 const CLOSE_REASON_STALE_HEARTBEAT: &str = "worker heartbeat timed out";
 const CLOSE_CODE_POLICY_VIOLATION: u16 = 1008;
+const CLOSE_CODE_MESSAGE_TOO_BIG: u16 = 1009;
 const CLOSE_CODE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_CODE_NORMAL: u16 = 1000;
 const AUTH_FAILURE_THRESHOLD: u32 = 3;
@@ -46,6 +48,8 @@ const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_SEND_MAX_TIMEOUT: Duration = Duration::from_secs(180);
+const SOCKET_SEND_FLOOR_BYTES_PER_SEC: usize = 512 * 1024;
 const SOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -92,9 +96,27 @@ impl WorkerSocketApp {
                 heartbeat_pong_timeout: DEFAULT_HEARTBEAT_PONG_TIMEOUT,
                 auth_rate_limit_cooldown: DEFAULT_AUTH_RATE_LIMIT_COOLDOWN,
                 trust_proxy_headers: false,
+                max_ws_message_bytes: None,
                 failed_auth_by_client: Arc::new(Mutex::new(HashMap::new())),
             },
         }
+    }
+
+    /// Override the maximum WebSocket frame and message size (in bytes) accepted
+    /// and sent on worker connections. Defaults to [`DEFAULT_MAX_WS_MESSAGE_BYTES`].
+    #[must_use]
+    pub fn with_max_ws_message_bytes(mut self, max_bytes: usize) -> Self {
+        self.state.max_ws_message_bytes = Some(max_bytes.max(1));
+        self
+    }
+
+    pub(crate) const fn configured_max_ws_message_bytes(&self) -> Option<usize> {
+        self.state.max_ws_message_bytes
+    }
+
+    pub(crate) fn with_effective_max_ws_message_bytes(mut self, max_bytes: usize) -> Self {
+        self.state.max_ws_message_bytes = Some(max_bytes.max(1));
+        self
     }
 
     /// Override heartbeat timing (for tests). Production uses 30s interval / 10s pong timeout.
@@ -142,6 +164,11 @@ impl WorkerSocketApp {
     }
 
     pub fn router(self) -> Router {
+        if let Some(limit) = self.state.max_ws_message_bytes
+            && let Ok(mut core) = self.state.core.try_lock()
+        {
+            core.set_max_ws_message_bytes(limit);
+        }
         Router::new()
             .route(Self::ROUTE_PATH, get(worker_connect_handler))
             .with_state(self.state)
@@ -157,7 +184,15 @@ struct WorkerSocketState {
     heartbeat_pong_timeout: Duration,
     auth_rate_limit_cooldown: StdDuration,
     trust_proxy_headers: bool,
+    max_ws_message_bytes: Option<usize>,
     failed_auth_by_client: Arc<Mutex<HashMap<String, FailedAuthState>>>,
+}
+
+impl WorkerSocketState {
+    fn effective_max_ws_message_bytes(&self) -> usize {
+        self.max_ws_message_bytes
+            .unwrap_or(DEFAULT_MAX_WS_MESSAGE_BYTES)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +274,10 @@ async fn worker_connect_handler(
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     let client_identity = resolve_client_identity(&state, peer_addr, &headers);
+    let max_ws_message_bytes = state.effective_max_ws_message_bytes();
+    let ws = ws
+        .max_message_size(max_ws_message_bytes)
+        .max_frame_size(max_ws_message_bytes);
 
     match authenticate_connection(&state, &client_identity, &headers, &query).await {
         AuthOutcome::Authenticated {
@@ -523,12 +562,21 @@ async fn handle_authenticated_socket(
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
+                        let close_code = frame.as_ref().map(|f| f.code);
+                        let close_reason = frame.as_ref().map(|f| f.reason.as_str());
                         tracing::info!(
                             worker_id = %worker_id,
-                            close_frame = ?frame,
+                            close_code = ?close_code,
+                            close_reason = ?close_reason,
                             "worker closed websocket"
                         );
-                        disconnect_worker(&state, &worker_id).await;
+                        if close_code == Some(CLOSE_CODE_MESSAGE_TOO_BIG) {
+                            let reported_limit = parse_message_too_big_limit(close_reason);
+                            disconnect_worker_message_too_big(&state, &worker_id, reported_limit)
+                                .await;
+                        } else {
+                            disconnect_worker(&state, &worker_id).await;
+                        }
                         return;
                     }
                     Some(Err(error)) => {
@@ -645,6 +693,25 @@ async fn disconnect_worker(state: &WorkerSocketState, worker_id: &str) {
     let _ = core.disconnect_worker(worker_id);
 }
 
+async fn disconnect_worker_message_too_big(
+    state: &WorkerSocketState,
+    worker_id: &str,
+    reported_max_bytes: Option<usize>,
+) {
+    let mut core = state.core.lock().await;
+    let _ = core.disconnect_worker_message_too_big(worker_id, reported_max_bytes);
+}
+
+fn parse_message_too_big_limit(reason: Option<&str>) -> Option<usize> {
+    let reason = reason?;
+    let (_, rhs) = reason.rsplit_once('>')?;
+    rhs.split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()
+        .filter(|&limit| limit > 0)
+}
+
 enum WorkerMessageOutcome {
     Ok { is_pong: bool },
     ProtocolError,
@@ -755,15 +822,59 @@ async fn flush_pending_requests(
 ) -> Result<(), ()> {
     flush_pending_cancels(socket, state, worker_id).await?;
 
-    let requests = {
+    let (requests, worker_max_ws_bytes) = {
         let mut core = state.core.lock().await;
-        core.take_pending_worker_requests(worker_id)
+        let limit = core
+            .worker_max_ws_message_bytes(worker_id)
+            .unwrap_or_else(|| state.effective_max_ws_message_bytes());
+        (core.take_pending_worker_requests(worker_id), limit)
     };
 
     for request in requests {
-        let payload =
-            serde_json::to_string(&ServerToWorkerMessage::Request(request)).map_err(|_| ())?;
-        send_ws_text(socket, payload).await?;
+        let request_id = request.request_id.clone();
+        let body_bytes = request.body.len();
+        let payload = match serde_json::to_string(&ServerToWorkerMessage::Request(request)) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(
+                    worker_id = %worker_id,
+                    request_id = %request_id,
+                    error = %error,
+                    "failed to serialize request envelope"
+                );
+                return Err(());
+            }
+        };
+        let encoded_ws_bytes = payload.len();
+        if encoded_ws_bytes > worker_max_ws_bytes {
+            tracing::warn!(
+                worker_id = %worker_id,
+                request_id = %request_id,
+                body_bytes,
+                encoded_ws_bytes,
+                max_ws_message_bytes = worker_max_ws_bytes,
+                "rejecting request before websocket dispatch: serialized envelope exceeds worker limit"
+            );
+            let mut core = state.core.lock().await;
+            let _ = core.fail_request_payload_too_large(
+                worker_id,
+                &request_id,
+                encoded_ws_bytes,
+                worker_max_ws_bytes,
+            );
+            continue;
+        }
+        if let Err(error) = send_ws_text(socket, payload).await {
+            tracing::warn!(
+                worker_id = %worker_id,
+                request_id = %request_id,
+                body_bytes,
+                encoded_ws_bytes,
+                error = %error,
+                "failed to write request frame to worker websocket"
+            );
+            return Err(());
+        }
     }
 
     Ok(())
@@ -782,7 +893,7 @@ async fn flush_pending_graceful_shutdowns(
     for shutdown in shutdowns {
         let payload =
             serde_json::to_string(&graceful_shutdown_message(shutdown)).map_err(|_| ())?;
-        send_ws_text(socket, payload).await?;
+        send_ws_text(socket, payload).await.map_err(|_| ())?;
     }
 
     Ok(())
@@ -800,7 +911,7 @@ async fn flush_pending_models_refreshes(
 
     for refresh in refreshes {
         let payload = serde_json::to_string(&models_refresh_message(refresh)).map_err(|_| ())?;
-        send_ws_text(socket, payload).await?;
+        send_ws_text(socket, payload).await.map_err(|_| ())?;
     }
 
     Ok(())
@@ -818,7 +929,7 @@ async fn flush_pending_cancels(
 
     for cancel in cancels {
         let payload = serde_json::to_string(&cancel_message(cancel)).map_err(|_| ())?;
-        send_ws_text(socket, payload).await?;
+        send_ws_text(socket, payload).await.map_err(|_| ())?;
     }
 
     Ok(())
@@ -883,18 +994,26 @@ async fn send_heartbeat_ping(socket: &mut WebSocket) -> Result<(), ()> {
         timestamp_unix_ms: None,
     }))
     .map_err(|_| ())?;
-    send_ws_text(socket, payload).await
+    send_ws_text(socket, payload).await.map_err(|_| ())
 }
 
-async fn send_ws_text(socket: &mut WebSocket, payload: String) -> Result<(), ()> {
-    match timeout(
-        SOCKET_SEND_TIMEOUT,
-        socket.send(Message::Text(payload.into())),
-    )
-    .await
-    {
+fn ws_send_timeout_for_bytes(payload_bytes: usize) -> Duration {
+    let extra_secs = u64::try_from(payload_bytes / SOCKET_SEND_FLOOR_BYTES_PER_SEC)
+        .unwrap_or(SOCKET_SEND_MAX_TIMEOUT.as_secs());
+    SOCKET_SEND_TIMEOUT
+        .saturating_add(Duration::from_secs(extra_secs))
+        .min(SOCKET_SEND_MAX_TIMEOUT)
+}
+
+async fn send_ws_text(socket: &mut WebSocket, payload: String) -> Result<(), String> {
+    let write_timeout = ws_send_timeout_for_bytes(payload.len());
+    match timeout(write_timeout, socket.send(Message::Text(payload.into()))).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "websocket send timed out after {}s",
+            write_timeout.as_secs()
+        )),
     }
 }
 
@@ -907,4 +1026,36 @@ async fn close_socket(mut socket: WebSocket, code: u16, reason: &'static str) {
         }))),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_message_too_big_limit, ws_send_timeout_for_bytes};
+    use tokio::time::Duration;
+
+    #[test]
+    fn parses_limit_from_message_too_big_close_reasons() {
+        assert_eq!(
+            parse_message_too_big_limit(Some("message too big: 20863468 > 16777216")),
+            Some(16_777_216)
+        );
+        assert_eq!(
+            parse_message_too_big_limit(Some(
+                "Space limit exceeded: Message too long: 20863468 > 16777216"
+            )),
+            Some(16_777_216)
+        );
+        assert_eq!(parse_message_too_big_limit(Some("Message too big")), None);
+        assert_eq!(parse_message_too_big_limit(None), None);
+    }
+
+    #[test]
+    fn scales_ws_send_timeout_for_large_payloads() {
+        assert_eq!(ws_send_timeout_for_bytes(1024), Duration::from_secs(10));
+        assert!(ws_send_timeout_for_bytes(20 * 1024 * 1024) >= Duration::from_secs(40));
+        assert_eq!(
+            ws_send_timeout_for_bytes(512 * 1024 * 1024),
+            Duration::from_secs(180)
+        );
+    }
 }

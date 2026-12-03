@@ -44,6 +44,7 @@ Two `location` blocks handle the different traffic types:
 - **`/v1/`** --- the inference API.  Buffering is disabled so that
   SSE streaming responses pass through without delay:
   ```nginx
+  client_max_body_size 64m;  # match MAX_BODY_MB (default 64 MiB)
   proxy_buffering off;
   proxy_cache off;
   proxy_read_timeout 300s;   # match REQUEST_TIMEOUT_SECS

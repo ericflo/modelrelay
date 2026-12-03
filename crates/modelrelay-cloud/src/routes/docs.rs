@@ -577,6 +577,8 @@ max_concurrency = 4</code></pre>
       <tr><td><code>BACKEND_URL</code></td><td><code>http://127.0.0.1:8000</code></td><td>Local OpenAI/Anthropic-compatible inference backend.</td></tr>
       <tr><td><code>WORKER_NAME</code></td><td><code>worker</code></td><td>Friendly label displayed in dashboards and logs.</td></tr>
       <tr><td><code>MODELS</code></td><td><code>*</code></td><td>Comma-separated model IDs, or <code>*</code> for automatic backend <code>/v1/models</code> discovery.</td></tr>
+      <tr><td><code>MAX_BODY_MB</code></td><td><code>64</code></td><td>Maximum HTTP request body size in MiB (automatically sizes the WebSocket limit to <code>2 * MAX_BODY_MB + 1</code> MiB for JSON encoding overhead).</td></tr>
+      <tr><td><code>MAX_WS_MESSAGE_MB</code></td><td><code>129</code></td><td>Explicit maximum WebSocket frame/message size in MiB (overrides <code>MAX_BODY_MB</code> derivation).</td></tr>
       <tr><td><code>LOG_LEVEL</code></td><td><code>info</code></td><td><code>trace</code>, <code>debug</code>, <code>info</code>, <code>warn</code>, or <code>error</code>.</td></tr>
     </tbody>
   </table>
@@ -625,6 +627,8 @@ const DOC_SELF_HOST: &str = r#"
       <tr><td><code>MAX_QUEUE_LEN</code></td><td><code>100</code></td><td>Maximum queued requests before returning <code>503</code>.</td></tr>
       <tr><td><code>QUEUE_TIMEOUT_SECS</code></td><td><code>30</code></td><td>Max seconds a request waits in queue before returning <code>504</code>.</td></tr>
       <tr><td><code>REQUEST_TIMEOUT_SECS</code></td><td><code>300</code></td><td>Unary timeout / streaming chunk idle timeout in seconds.</td></tr>
+      <tr><td><code>MAX_BODY_MB</code></td><td><code>64</code></td><td>Maximum HTTP request body size in MiB (returns <code>413</code> when exceeded).</td></tr>
+      <tr><td><code>MAX_WS_MESSAGE_MB</code></td><td><code>129</code></td><td>Maximum WebSocket frame/message size in MiB (defaults to <code>2 * MAX_BODY_MB + 1</code> MiB for JSON encoding overhead).</td></tr>
     </tbody>
   </table>
 </div>
@@ -644,6 +648,7 @@ const DOC_SELF_HOST: &str = r#"
 
 location /v1/ {
     proxy_pass http://127.0.0.1:8080;
+    client_max_body_size 64m;
     proxy_buffering off;
     proxy_cache off;
     proxy_read_timeout 300s;

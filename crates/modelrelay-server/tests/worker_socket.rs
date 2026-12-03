@@ -255,6 +255,7 @@ async fn register_test_worker_with(
         endpoint_prefixes: vec![],
         current_load,
         model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     });
     let register_payload = serde_json::to_string(&register).expect("serialize register");
 
@@ -459,6 +460,7 @@ async fn authenticated_worker_can_register_and_receive_register_ack() {
             current_load: Some(0),
             endpoint_prefixes: vec![],
             model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
         },
     )
     .await;
@@ -482,6 +484,7 @@ async fn authenticated_worker_can_register_and_receive_register_ack() {
             warnings: Vec::new(),
             protocol_version: Some("2026-04-bridge-v1".to_string()),
             endpoint_prefixes: vec![],
+            max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
         })
     );
 
@@ -509,6 +512,7 @@ async fn mismatched_protocol_version_is_closed_with_protocol_error() {
             current_load: Some(0),
             endpoint_prefixes: vec![],
             model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
         },
     )
     .await;

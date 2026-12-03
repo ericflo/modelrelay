@@ -87,6 +87,7 @@ async fn register_test_worker(socket: &mut TestSocket) {
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     });
     let register_payload = serde_json::to_string(&register).expect("serialize register");
 

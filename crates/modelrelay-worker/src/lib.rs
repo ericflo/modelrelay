@@ -8,9 +8,10 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use modelrelay_protocol::{
-    ErrorMessage, ModelMetadataMap, ModelsUpdateMessage, PongMessage, RegisterMessage,
-    RequestMessage, ResponseChunkMessage, ResponseCompleteMessage, ServerToWorkerMessage,
-    TokenCounts, WorkerToServerMessage, parse_openai_models_response,
+    DEFAULT_MAX_WS_MESSAGE_BYTES, ErrorMessage, LEGACY_MAX_WS_MESSAGE_BYTES, ModelMetadataMap,
+    ModelsUpdateMessage, PongMessage, RegisterMessage, RequestMessage, ResponseChunkMessage,
+    ResponseCompleteMessage, ServerToWorkerMessage, TokenCounts, WorkerToServerMessage,
+    parse_openai_models_response,
 };
 use reqwest::header::{
     ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, EXPECT, HOST, HeaderMap as ReqwestHeaderMap,
@@ -24,11 +25,12 @@ use tokio::{
     time::{Duration, Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{
-        Bytes, Message,
+        Bytes, Error as TungsteniteError, Message,
         client::IntoClientRequest,
-        protocol::{CloseFrame, frame::coding::CloseCode},
+        error::CapacityError,
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -46,9 +48,17 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum time to wait for `RegisterAck` after sending `Register`.
 const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum time allowed for a single WebSocket write before assuming the socket
-/// is wedged and reconnecting.
+/// Maximum time allowed for a single small WebSocket write before assuming the
+/// socket is wedged and reconnecting. Multi-megabyte payloads scale above this
+/// baseline up to [`WS_WRITE_MAX_TIMEOUT`].
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on the scaled WebSocket write timeout for large payloads.
+const WS_WRITE_MAX_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Conservative throughput floor used when scaling WebSocket write timeouts for
+/// multi-megabyte frames (~4 Mbps / 512 KiB/s).
+const WS_WRITE_FLOOR_BYTES_PER_SEC: usize = 512 * 1024;
 
 /// Maximum time to wait for a clean WebSocket close frame on local shutdown.
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -369,6 +379,7 @@ pub struct WorkerDaemon {
     models_poll_interval: Option<Duration>,
     wildcard_discovery: bool,
     models_refresh_notify: Option<Arc<Notify>>,
+    max_ws_message_bytes: usize,
 }
 
 impl WorkerDaemon {
@@ -384,7 +395,23 @@ impl WorkerDaemon {
             models_poll_interval: None,
             wildcard_discovery,
             models_refresh_notify: None,
+            max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
         }
+    }
+
+    /// Override the maximum WebSocket frame and message size (in bytes) accepted
+    /// and sent by this worker. Defaults to [`DEFAULT_MAX_WS_MESSAGE_BYTES`]
+    /// (129 MiB, sized for 64 MiB HTTP request bodies plus JSON encoding overhead).
+    #[must_use]
+    pub fn with_max_ws_message_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_ws_message_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Returns the configured maximum WebSocket frame/message size in bytes.
+    #[must_use]
+    pub const fn max_ws_message_bytes(&self) -> usize {
+        self.max_ws_message_bytes
     }
 
     /// Attach a `watch::Sender` to receive live connection, load, model, and error updates.
@@ -446,6 +473,7 @@ impl WorkerDaemon {
             current_load: Some(0),
             endpoint_prefixes: self.config.endpoint_prefixes.clone(),
             model_metadata: model_metadata.clone(),
+            max_ws_message_bytes: Some(self.max_ws_message_bytes),
         })
     }
 
@@ -487,17 +515,24 @@ impl WorkerDaemon {
             .headers_mut()
             .insert("x-worker-secret", self.config.worker_secret.trim().parse()?);
 
-        let (socket, _) = timeout(WS_CONNECT_TIMEOUT, connect_async(request))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "WebSocket connect timed out after {}s",
-                        WS_CONNECT_TIMEOUT.as_secs()
-                    ),
-                )
-            })??;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(self.max_ws_message_bytes))
+            .max_frame_size(Some(self.max_ws_message_bytes));
+
+        let (socket, _) = timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_async_with_config(request, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "WebSocket connect timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                ),
+            )
+        })??;
 
         let (mut socket_write, mut socket_read) = socket.split();
 
@@ -530,7 +565,28 @@ impl WorkerDaemon {
                     registered: false,
                 });
             };
-            match msg_result? {
+            let msg = match msg_result {
+                Ok(msg) => msg,
+                Err(TungsteniteError::Capacity(CapacityError::MessageTooLong {
+                    size,
+                    max_size,
+                })) => {
+                    tracing::error!(
+                        message_bytes = size,
+                        max_ws_message_bytes = max_size,
+                        "received oversized WebSocket frame before RegisterAck; closing with code 1009 (Message Too Big)"
+                    );
+                    send_size_limit_close(&mut socket_write, size, max_size).await;
+                    return Ok(SessionOutcome::Disconnected {
+                        reason: Some(format!(
+                            "WebSocket message too large ({size} > {max_size} bytes)"
+                        )),
+                        registered: false,
+                    });
+                }
+                Err(err) => return Err(err.into()),
+            };
+            match msg {
                 Message::Text(payload) => {
                     let server_msg = serde_json::from_str::<ServerToWorkerMessage>(&payload)?;
                     if let ServerToWorkerMessage::RegisterAck(ack) = server_msg {
@@ -567,10 +623,18 @@ impl WorkerDaemon {
             s.last_error = None;
         });
 
+        let effective_outbound_ws_limit = ack
+            .max_ws_message_bytes
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(LEGACY_MAX_WS_MESSAGE_BYTES)
+            .min(self.max_ws_message_bytes);
+
         tracing::info!(
             url = %self.config.websocket_url(),
             worker_id = %ack.worker_id,
             models = %current_models.join(", "),
+            max_ws_message_bytes = self.max_ws_message_bytes,
+            effective_outbound_ws_limit,
             "connected to proxy and received RegisterAck"
         );
 
@@ -661,7 +725,30 @@ impl WorkerDaemon {
                         };
                         break;
                     };
-                    match message? {
+                    let ws_message = match message {
+                        Ok(msg) => msg,
+                        Err(TungsteniteError::Capacity(CapacityError::MessageTooLong {
+                            size,
+                            max_size,
+                        })) => {
+                            tracing::error!(
+                                worker_id = %ack.worker_id,
+                                message_bytes = size,
+                                max_ws_message_bytes = max_size,
+                                "received WebSocket message exceeding worker limit; closing with code 1009 (Message Too Big). Increase --max-body-mb / --max-ws-message-mb if larger payloads are expected."
+                            );
+                            send_size_limit_close(&mut socket_write, size, max_size).await;
+                            outcome = SessionOutcome::Disconnected {
+                                reason: Some(format!(
+                                    "WebSocket message too large ({size} > {max_size} bytes)"
+                                )),
+                                registered: false,
+                            };
+                            break;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    match ws_message {
                         Message::Text(payload) => {
                             last_server_activity = Instant::now();
                             let server_message = serde_json::from_str::<ServerToWorkerMessage>(&payload)?;
@@ -698,6 +785,17 @@ impl WorkerDaemon {
                         break;
                     };
                     match event {
+                        DaemonEvent::Outbound(WorkerToServerMessage::ResponseChunk(chunk_msg)) => {
+                            let frames = split_response_chunk_frames(
+                                &chunk_msg.request_id,
+                                &chunk_msg.chunk,
+                                effective_outbound_ws_limit,
+                            )?;
+                            for payload in frames {
+                                send_ws_frame(&mut socket_write, Message::Text(payload.into()))
+                                    .await?;
+                            }
+                        }
                         DaemonEvent::Outbound(message) => {
                             send_worker_message(&mut socket_write, &message).await?;
                         }
@@ -705,14 +803,37 @@ impl WorkerDaemon {
                             // Remove BEFORE sending ResponseComplete so any concurrent Ping
                             // immediately sees the decremented load.
                             consecutive_discovery_failures = 0;
-                            active_requests.remove(&response.request_id);
+                            let request_id = response.request_id.clone();
+                            active_requests.remove(&request_id);
                             let count = u32::try_from(active_requests.len()).unwrap_or(u32::MAX);
                             self.update_status(|s| s.active_requests = count);
-                            send_worker_message(
-                                &mut socket_write,
+                            let payload = serde_json::to_string(
                                 &WorkerToServerMessage::ResponseComplete(response),
-                            )
-                            .await?;
+                            )?;
+                            if payload.len() > effective_outbound_ws_limit {
+                                tracing::warn!(
+                                    worker_id = %ack.worker_id,
+                                    request_id = %request_id,
+                                    payload_bytes = payload.len(),
+                                    max_ws_message_bytes = effective_outbound_ws_limit,
+                                    "backend response exceeds negotiated WebSocket message limit; reporting response_too_large error without disconnecting"
+                                );
+                                send_worker_message(
+                                    &mut socket_write,
+                                    &WorkerToServerMessage::Error(ErrorMessage {
+                                        code: "response_too_large".to_string(),
+                                        message: format!(
+                                            "Backend response ({} bytes) exceeds maximum WebSocket message limit ({effective_outbound_ws_limit} bytes)",
+                                            payload.len()
+                                        ),
+                                        request_id: Some(request_id),
+                                    }),
+                                )
+                                .await?;
+                            } else {
+                                send_ws_frame(&mut socket_write, Message::Text(payload.into()))
+                                    .await?;
+                            }
                         }
                         DaemonEvent::RequestFailed { request_id, error } => {
                             // Isolate per-request backend errors: report Error for this
@@ -1000,6 +1121,7 @@ impl WorkerDaemon {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_server_message(
         &self,
         socket_write: &mut WebSocketWrite,
@@ -1026,6 +1148,14 @@ impl WorkerDaemon {
                 }
                 let request_id = request.request_id.clone();
                 let finished_request_id = request_id.clone();
+                tracing::debug!(
+                    request_id = %request_id,
+                    model = %request.model,
+                    endpoint = %request.endpoint_path,
+                    body_bytes = request.body.len(),
+                    is_streaming = request.is_streaming,
+                    "received request from proxy"
+                );
                 let client = self.client.clone();
                 let config = self.config.clone();
                 let event_tx = event_tx.clone();
@@ -1233,16 +1363,122 @@ async fn sleep_or_shutdown(
     }
 }
 
+fn frame_payload_len(frame: &Message) -> usize {
+    match frame {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) | Message::Ping(bytes) | Message::Pong(bytes) => bytes.len(),
+        Message::Close(_) | Message::Frame(_) => 0,
+    }
+}
+
+fn ws_write_timeout_for_bytes(payload_bytes: usize) -> Duration {
+    let extra_secs = u64::try_from(payload_bytes / WS_WRITE_FLOOR_BYTES_PER_SEC)
+        .unwrap_or(WS_WRITE_MAX_TIMEOUT.as_secs());
+    WS_WRITE_TIMEOUT
+        .saturating_add(Duration::from_secs(extra_secs))
+        .min(WS_WRITE_MAX_TIMEOUT)
+}
+
 async fn send_ws_frame(socket: &mut WebSocketWrite, frame: Message) -> Result<(), BoxError> {
-    timeout(WS_WRITE_TIMEOUT, socket.send(frame))
+    let write_timeout = ws_write_timeout_for_bytes(frame_payload_len(&frame));
+    timeout(write_timeout, socket.send(frame))
         .await
         .map_err(|_| -> BoxError {
             Box::new(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "WebSocket write timed out",
+                format!(
+                    "WebSocket write timed out after {}s",
+                    write_timeout.as_secs()
+                ),
             ))
         })?
         .map_err(Into::into)
+}
+
+async fn send_size_limit_close(socket: &mut WebSocketWrite, size: usize, max_size: usize) {
+    let reason = format!("message too big: {size} > {max_size}");
+    let _ = timeout(
+        WS_CLOSE_TIMEOUT,
+        socket.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Size,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
+
+/// Serializes a `ResponseChunk` message into one or more JSON WebSocket frames,
+/// each strictly within `max_ws_bytes`, splitting along valid UTF-8 character
+/// boundaries if a single backend chunk would exceed the negotiated limit.
+fn split_response_chunk_frames(
+    request_id: &str,
+    chunk: &str,
+    max_ws_bytes: usize,
+) -> Result<Vec<String>, BoxError> {
+    let single = serde_json::to_string(&WorkerToServerMessage::ResponseChunk(
+        ResponseChunkMessage {
+            request_id: request_id.to_string(),
+            chunk: chunk.to_string(),
+        },
+    ))?;
+    if single.len() <= max_ws_bytes {
+        return Ok(vec![single]);
+    }
+
+    let empty_overhead = serde_json::to_string(&WorkerToServerMessage::ResponseChunk(
+        ResponseChunkMessage {
+            request_id: request_id.to_string(),
+            chunk: String::new(),
+        },
+    ))?
+    .len();
+    if empty_overhead >= max_ws_bytes {
+        return Err(Box::new(io::Error::other(format!(
+            "negotiated WebSocket limit ({max_ws_bytes} bytes) is smaller than response_chunk envelope ({empty_overhead} bytes)"
+        ))));
+    }
+
+    let payload_budget = max_ws_bytes - empty_overhead;
+    let mut frames = Vec::new();
+    let mut remaining = chunk;
+
+    while !remaining.is_empty() {
+        let mut take = remaining.len().min(payload_budget);
+        while take > 0 && !remaining.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take == 0 {
+            take = remaining.chars().next().map_or(0, char::len_utf8);
+        }
+
+        let serialized = loop {
+            let candidate = serde_json::to_string(&WorkerToServerMessage::ResponseChunk(
+                ResponseChunkMessage {
+                    request_id: request_id.to_string(),
+                    chunk: remaining[..take].to_string(),
+                },
+            ))?;
+            if candidate.len() <= max_ws_bytes {
+                break candidate;
+            }
+            let first_char_len = remaining.chars().next().map_or(0, char::len_utf8);
+            if take <= first_char_len {
+                return Err(Box::new(io::Error::other(format!(
+                    "single UTF-8 character in response_chunk exceeds negotiated WebSocket limit ({max_ws_bytes} bytes)"
+                ))));
+            }
+            let mut next_take = take / 2;
+            while next_take > first_char_len && !remaining.is_char_boundary(next_take) {
+                next_take -= 1;
+            }
+            take = next_take.max(first_char_len);
+        };
+
+        frames.push(serialized);
+        remaining = &remaining[take..];
+    }
+
+    Ok(frames)
 }
 
 async fn send_worker_message(
@@ -2081,5 +2317,34 @@ mod tests {
         let formatted = format_error_chain(&err);
         assert!(formatted.contains("http://127.0.0.1:18422/v1/chat/completions"));
         assert!(formatted.contains("connection refused"));
+    }
+
+    #[test]
+    fn split_response_chunk_frames_preserves_utf8_and_respects_limit() {
+        let chunk = format!(
+            "data: {{\"text\":\"{}\"}}\n\n",
+            "\"Hello — 世界 🚀\\".repeat(30)
+        );
+        let max_ws_bytes = 256;
+        let frames = split_response_chunk_frames("request-42", &chunk, max_ws_bytes)
+            .expect("chunk should split cleanly");
+        assert!(frames.len() > 1);
+
+        let mut reassembled = String::new();
+        for frame in &frames {
+            assert!(
+                frame.len() <= max_ws_bytes,
+                "frame length {} exceeded limit {max_ws_bytes}",
+                frame.len()
+            );
+            let parsed: WorkerToServerMessage =
+                serde_json::from_str(frame).expect("valid protocol json");
+            let WorkerToServerMessage::ResponseChunk(part) = parsed else {
+                panic!("expected ResponseChunk");
+            };
+            assert_eq!(part.request_id, "request-42");
+            reassembled.push_str(&part.chunk);
+        }
+        assert_eq!(reassembled, chunk);
     }
 }

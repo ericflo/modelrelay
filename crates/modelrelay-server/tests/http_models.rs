@@ -88,6 +88,7 @@ fn register_message(models: &[&str]) -> RegisterMessage {
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }
 }
 
@@ -265,6 +266,7 @@ async fn models_endpoint_preserves_backend_metadata_from_register_and_updates() 
                 current_load: Some(0),
                 endpoint_prefixes: vec![],
                 model_metadata: initial_metadata,
+                max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
             },
         )
         .worker_id
@@ -456,6 +458,7 @@ async fn unsupported_probe_endpoints_fast_fail_with_404_instead_of_queuing() {
                 current_load: Some(0),
                 endpoint_prefixes: vec!["/v1/chat".to_string()],
                 model_metadata: ModelMetadataMap::new(),
+                max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
             },
         );
     }

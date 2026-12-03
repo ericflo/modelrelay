@@ -254,6 +254,7 @@ fn server_reaps_unacknowledged_cancelled_request_after_grace_period() {
                 current_load: Some(0),
                 endpoint_prefixes: vec![],
                 model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+                max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
             },
         )
         .worker_id;
@@ -491,6 +492,7 @@ async fn server_json_heartbeat_fires_despite_faster_client_ws_pings() {
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }))
     .unwrap();
     ws.send(Message::Text(reg.into())).await.unwrap();
@@ -565,6 +567,7 @@ async fn mid_stream_disconnect_emits_sse_error_without_requeueing() {
             current_load: Some(0),
             endpoint_prefixes: vec![],
             model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }))
         .unwrap();
         ws.send(Message::Text(reg.into())).await.unwrap();
@@ -977,6 +980,7 @@ async fn request_timeout_emits_504_json_and_cancels_worker() {
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }))
     .unwrap();
     ws.send(Message::Text(reg.into())).await.unwrap();
@@ -1036,6 +1040,7 @@ fn queued_dispatch_enforces_provider_routing_only_and_ignore() {
                 current_load: Some(0),
                 endpoint_prefixes: vec![],
                 model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+                max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
             },
         )
         .worker_id;
@@ -1086,6 +1091,7 @@ fn queued_dispatch_enforces_provider_routing_only_and_ignore() {
                 current_load: Some(0),
                 endpoint_prefixes: vec![],
                 model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+                max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
             },
         )
         .worker_id;
@@ -1149,4 +1155,1071 @@ async fn worker_status_watch_reports_auth_failed_on_close_1008() {
 
     let _ = stop_tx.send(true);
     let _ = task.await;
+}
+
+/// Sends an HTTP/1.1 request over raw TCP with concurrent write/read so
+/// multi-megabyte payloads and early server HTTP 413 responses never deadlock
+/// on OS socket buffers.
+async fn send_raw_http_concurrent(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        use std::fmt::Write as _;
+        let _ = write!(req, "{k}: {v}\r\n");
+    }
+    if let Some(b) = body {
+        use std::fmt::Write as _;
+        let _ = write!(req, "Content-Length: {}\r\n", b.len());
+    }
+    req.push_str("\r\n");
+    let mut payload = req.into_bytes();
+    if let Some(b) = body {
+        payload.extend_from_slice(b.as_bytes());
+    }
+
+    let write_task = tokio::spawn(async move {
+        // Early HTTP 413 responses may close the socket before the full body finishes writing.
+        // Return `writer` so `OwnedWriteHalf` is not dropped (sending TCP FIN) before reading
+        // the server's HTTP response.
+        let _ = writer.write_all(&payload).await;
+        writer
+    });
+
+    let mut raw = Vec::new();
+    let _ = reader.read_to_end(&mut raw).await;
+    let _writer = write_task.await;
+
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("expected valid http status, got head: {head:?}"));
+    (status, head.to_string(), rest.to_string())
+}
+
+/// Sends an HTTP/1.1 request using `Transfer-Encoding: chunked` (no `Content-Length`)
+/// to exercise streamed body limit enforcement.
+async fn send_chunked_http_concurrent(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+
+    let mut wire = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        use std::fmt::Write as _;
+        let _ = write!(wire, "{k}: {v}\r\n");
+    }
+    wire.push_str("\r\n");
+    let mut payload = wire.into_bytes();
+    for chunk in body.as_bytes().chunks(16 * 1024) {
+        let size_line = format!("{:x}\r\n", chunk.len());
+        payload.extend_from_slice(size_line.as_bytes());
+        payload.extend_from_slice(chunk);
+        payload.extend_from_slice(b"\r\n");
+    }
+    payload.extend_from_slice(b"0\r\n\r\n");
+
+    let write_task = tokio::spawn(async move {
+        let _ = writer.write_all(&payload).await;
+        writer
+    });
+
+    let mut raw = Vec::new();
+    let _ = reader.read_to_end(&mut raw).await;
+    let _writer = write_task.await;
+
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("expected valid http status, got head: {head:?}"));
+    (status, head.to_string(), rest.to_string())
+}
+
+/// Issue #345: Legitimate payloads above the old 16 MiB tungstenite frame limit
+/// (including JSON envelope escaping overhead pushing the wire message above
+/// 20 MiB) must succeed end-to-end in both directions without disconnecting the
+/// worker, and subsequent small requests must complete on the same worker.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn payload_above_16_mib_succeeds_end_to_end_and_keeps_worker_connected() {
+    let backend = Router::new()
+        .fallback(any(
+            |OriginalUri(uri): OriginalUri, body: String| async move {
+                let path = uri.path();
+                if path == "/v1/messages/count_tokens" {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"input_tokens":18}"#))
+                        .unwrap();
+                }
+                if path == "/v1/large-response" {
+                    let large = "y".repeat(17 * 1024 * 1024);
+                    let resp_body = format!(r#"{{"data":"{large}"}}"#);
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(resp_body))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"received_bytes":{},"ok":true}}"#,
+                        body.len()
+                    )))
+                    .unwrap()
+            },
+        ))
+        .layer(axum::extract::DefaultBodyLimit::disable());
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(backend_listener, backend).await.unwrap();
+    });
+
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+    })
+    .await;
+
+    let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "large-payload-worker".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 2,
+        backend_base_url: format!("http://{backend_addr}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_status_sender(status_tx)
+    .with_shutdown_rx(shutdown_rx);
+
+    let worker_task = tokio::spawn(async move {
+        let _ = daemon.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut status_rx).await;
+    let initial_worker_id = status_rx.borrow().worker_id.clone();
+
+    // Build an ~18 MiB JSON payload with embedded escaped quotes so the
+    // serialized WebSocket envelope exceeds 20 MiB (well past the 16 MiB
+    // tungstenite default frame ceiling reported in issue #345).
+    let content = r#"a\"b"#.repeat(4_750_000);
+    let large_body = format!(
+        r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{content}"}}]}}"#
+    );
+    assert!(large_body.len() > 18 * 1024 * 1024);
+    let expected_ws_bytes = modelrelay_protocol::encoded_request_ws_bytes(
+        "request-1",
+        "m1",
+        "/v1/chat/completions",
+        "POST",
+        false,
+        &large_body,
+        &modelrelay_protocol::HeaderMap::new(),
+    );
+    assert!(
+        expected_ws_bytes > 20 * 1024 * 1024,
+        "expected encoded WS envelope > 20 MiB, got {expected_ws_bytes}"
+    );
+
+    let (status, _, resp_body) = timeout(
+        Duration::from_secs(30),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(&large_body),
+        ),
+    )
+    .await
+    .expect("large request should complete promptly");
+    assert_eq!(status, 200, "expected 200, got body: {resp_body}");
+    let parsed: Value = serde_json::from_str(resp_body.trim()).unwrap();
+    assert_eq!(parsed["received_bytes"], large_body.len());
+
+    // Also verify a >16 MiB non-streaming response coming back from the worker.
+    let (resp_status, _, large_resp_body) = timeout(
+        Duration::from_secs(30),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/large-response",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","stream":false}"#),
+        ),
+    )
+    .await
+    .expect("large response should complete promptly");
+    assert_eq!(resp_status, 200);
+    assert!(large_resp_body.len() > 17 * 1024 * 1024);
+
+    // Worker must have stayed on the exact same connection throughout.
+    assert_eq!(status_rx.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // Small token-count request completes immediately on the same worker.
+    let (tok_status, _, tok_body) = timeout(
+        Duration::from_secs(5),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        ),
+    )
+    .await
+    .expect("small request must complete immediately");
+    assert_eq!(tok_status, 200, "got: {tok_body}");
+    assert!(tok_body.contains(r#""input_tokens":18"#), "got: {tok_body}");
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_task.await;
+}
+
+/// Issue #345: Requests exceeding the configured HTTP body limit (via either
+/// `Content-Length` or chunked transfer encoding, unary or streaming) must fail
+/// immediately with final HTTP 413 including the applicable limit, keep the
+/// worker connected, and allow an immediately following small request to
+/// succeed on the exact same worker.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn oversized_http_body_returns_final_413_and_same_worker_serves_next_small_request() {
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let backend_calls_clone = Arc::clone(&backend_calls);
+
+    let backend = Router::new().fallback(any(move |OriginalUri(uri): OriginalUri| {
+        let calls = Arc::clone(&backend_calls_clone);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if uri.path() == "/v1/messages/count_tokens" {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"input_tokens":18}"#))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"ok":true}"#))
+                    .unwrap()
+            }
+        }
+    }));
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(backend_listener, backend).await.unwrap();
+    });
+
+    let max_body_bytes = 64 * 1024;
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+            .with_max_body_bytes(max_body_bytes)
+    })
+    .await;
+
+    let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "w-http-limit".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 1,
+        backend_base_url: format!("http://{backend_addr}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_status_sender(status_tx)
+    .with_shutdown_rx(shutdown_rx);
+
+    let worker_task = tokio::spawn(async move {
+        let _ = daemon.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut status_rx).await;
+    let initial_worker_id = status_rx.borrow().worker_id.clone();
+
+    let oversized_body = format!(
+        r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(80 * 1024)
+    );
+
+    // 1. Oversized request with Content-Length -> HTTP 413 JSON with limit.
+    let (status, _, body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&oversized_body),
+    )
+    .await;
+    assert_eq!(status, 413, "expected 413, got body: {body}");
+    let json: Value = serde_json::from_str(body.trim()).expect("413 body must be JSON");
+    assert_eq!(json["error"]["type"], "payload_too_large");
+    assert_eq!(json["error"]["limit_bytes"], max_body_bytes);
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("64 KiB"),
+        "expected human-readable limit in message: {json}"
+    );
+
+    // 2. Oversized chunked request (no Content-Length) -> HTTP 413 JSON with limit.
+    let (chunked_status, _, chunked_body) = send_chunked_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        &oversized_body,
+    )
+    .await;
+    assert_eq!(chunked_status, 413, "expected 413, got: {chunked_body}");
+    let chunked_json: Value = serde_json::from_str(chunked_body.trim()).unwrap();
+    assert_eq!(chunked_json["error"]["type"], "payload_too_large");
+    assert_eq!(chunked_json["error"]["limit_bytes"], max_body_bytes);
+
+    // Neither oversized request reached the backend or disconnected the worker.
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(status_rx.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // 3. Immediately following small request succeeds on the exact same worker.
+    let (tok_status, _, tok_body) = timeout(
+        Duration::from_secs(5),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        ),
+    )
+    .await
+    .expect("small request must complete immediately after 413");
+    assert_eq!(tok_status, 200, "got: {tok_body}");
+    assert!(tok_body.contains(r#""input_tokens":18"#), "got: {tok_body}");
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_task.await;
+}
+
+/// Issue #345: When a request fits within the HTTP body limit but JSON
+/// string-escaping / WebSocket envelope overhead pushes the serialized
+/// `Request` frame past the server's WebSocket limit, BOTH unary and streaming
+/// requests must fail immediately with final HTTP 413 (never 200 SSE) while
+/// keeping the worker connected for immediate subsequent requests.
+#[tokio::test]
+async fn encoding_overhead_exceeding_ws_limit_returns_final_413_and_keeps_worker_connected() {
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let backend_calls_clone = Arc::clone(&backend_calls);
+
+    let backend = Router::new().fallback(any(move || {
+        let calls = Arc::clone(&backend_calls_clone);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input_tokens":18}"#))
+                .unwrap()
+        }
+    }));
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(backend_listener, backend).await.unwrap();
+    });
+
+    let max_body_bytes = 64 * 1024;
+    let max_ws_bytes = 70 * 1024;
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+            .with_max_body_bytes(max_body_bytes)
+            .with_max_ws_message_bytes(max_ws_bytes)
+    })
+    .await;
+
+    let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "w-encoding-limit".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 1,
+        backend_base_url: format!("http://{backend_addr}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_max_ws_message_bytes(max_ws_bytes)
+    .with_status_sender(status_tx)
+    .with_shutdown_rx(shutdown_rx);
+
+    let worker_task = tokio::spawn(async move {
+        let _ = daemon.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut status_rx).await;
+    let initial_worker_id = status_rx.borrow().worker_id.clone();
+
+    // ~50 KiB raw HTTP body (< 64 KiB HTTP limit), filled with `\"` so JSON
+    // string-escaping inside `RequestMessage.body` doubles it to ~100 KiB (> 70 KiB WS limit).
+    let escaped_quotes = r#"\""#.repeat(25 * 1024);
+    for is_streaming in [false, true] {
+        let body = format!(
+            r#"{{"model":"m1","stream":{is_streaming},"messages":[{{"role":"user","content":"{escaped_quotes}"}}]}}"#
+        );
+        assert!(body.len() < max_body_bytes);
+
+        let (status, _, resp_body) = send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            status, 413,
+            "expected 413 for stream={is_streaming}, got: {resp_body}"
+        );
+        let json: Value = serde_json::from_str(resp_body.trim()).unwrap();
+        assert_eq!(json["error"]["type"], "payload_too_large");
+        assert_eq!(json["error"]["limit_bytes"], max_ws_bytes);
+        assert!(json["error"]["actual_bytes"].as_u64().unwrap() > max_ws_bytes as u64);
+    }
+
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(status_rx.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // Small request succeeds immediately on the exact same worker.
+    let (ok_status, _, ok_body) = timeout(
+        Duration::from_secs(5),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        ),
+    )
+    .await
+    .expect("small request should complete immediately");
+    assert_eq!(ok_status, 200, "got: {ok_body}");
+    assert!(ok_body.contains(r#""input_tokens":18"#));
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_task.await;
+}
+
+/// Issue #345: When connected worker(s) advertise a smaller WebSocket limit — or
+/// omit `max_ws_message_bytes` (legacy v0.1.9 workers capped at 16 MiB) — the
+/// server must reject oversized requests with final HTTP 413 citing the worker's
+/// limit, never transmit the oversized frame, keep the worker connected, and
+/// serve an immediately following small request on that same worker.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconnecting() {
+    let backend_calls = Arc::new(AtomicUsize::new(0));
+    let backend_calls_clone = Arc::clone(&backend_calls);
+
+    let backend = Router::new().fallback(any(move || {
+        let calls = Arc::clone(&backend_calls_clone);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input_tokens":18}"#))
+                .unwrap()
+        }
+    }));
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(backend_listener, backend).await.unwrap();
+    });
+
+    // Part 1: Upgraded worker explicitly configured with a tighter 32 KiB WS limit.
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+    })
+    .await;
+
+    let worker_limit = 32 * 1024;
+    let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "small-limit-worker".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 1,
+        backend_base_url: format!("http://{backend_addr}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_max_ws_message_bytes(worker_limit)
+    .with_status_sender(status_tx)
+    .with_shutdown_rx(shutdown_rx);
+
+    let worker_task = tokio::spawn(async move {
+        let _ = daemon.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut status_rx).await;
+    let initial_worker_id = status_rx.borrow().worker_id.clone();
+
+    let too_big_for_worker = format!(
+        r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "z".repeat(40 * 1024)
+    );
+    let (status, _, body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&too_big_for_worker),
+    )
+    .await;
+    assert_eq!(status, 413, "expected 413, got: {body}");
+    let json: Value = serde_json::from_str(body.trim()).unwrap();
+    assert_eq!(json["error"]["type"], "payload_too_large");
+    assert_eq!(json["error"]["limit_bytes"], worker_limit);
+    assert_eq!(backend_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(status_rx.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // Immediate small request completes on the exact same worker.
+    let (ok_status, _, ok_body) = timeout(
+        Duration::from_secs(5),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        ),
+    )
+    .await
+    .expect("small request should succeed immediately");
+    assert_eq!(ok_status, 200, "got: {ok_body}");
+    assert!(ok_body.contains(r#""input_tokens":18"#));
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_task.await;
+
+    // Part 2: Legacy v0.1.9 worker (default tungstenite 16 MiB frame limit,
+    // omitting `max_ws_message_bytes` in RegisterMessage).
+    let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("x-worker-secret", "secret".parse().unwrap());
+    let (mut legacy_ws, _) = connect_async(req).await.unwrap();
+    let legacy_reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
+        worker_name: "legacy-v019-worker".to_string(),
+        models: vec!["legacy-m1".to_string()],
+        max_concurrent: 1,
+        protocol_version: Some("2026-04-bridge-v1".to_string()),
+        current_load: Some(0),
+        endpoint_prefixes: vec![],
+        model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: None,
+    }))
+    .unwrap();
+    legacy_ws
+        .send(Message::Text(legacy_reg.into()))
+        .await
+        .unwrap();
+    let ack = legacy_ws.next().await.unwrap().unwrap();
+    assert!(matches!(ack, Message::Text(_)));
+
+    // 17 MiB request exceeds legacy 16 MiB ceiling -> immediate 413, never sent to legacy_ws!
+    let legacy_oversized = format!(
+        r#"{{"model":"legacy-m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "q".repeat(17 * 1024 * 1024)
+    );
+    let (legacy_413_status, _, legacy_413_body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&legacy_oversized),
+    )
+    .await;
+    assert_eq!(legacy_413_status, 413, "got: {legacy_413_body}");
+    let legacy_json: Value = serde_json::from_str(legacy_413_body.trim()).unwrap();
+    assert_eq!(
+        legacy_json["error"]["limit_bytes"],
+        modelrelay_protocol::LEGACY_MAX_WS_MESSAGE_BYTES
+    );
+
+    // Small request immediately arrives on the exact same legacy WebSocket and succeeds!
+    let small_http = tokio::spawn(async move {
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"legacy-m1","messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        .await
+    });
+
+    let ws_msg = timeout(Duration::from_secs(5), legacy_ws.next())
+        .await
+        .expect("legacy worker must still be alive and receive small request")
+        .unwrap()
+        .expect("no Space limit exceeded error on legacy worker");
+    let Message::Text(req_text) = ws_msg else {
+        panic!("expected text Request on legacy worker");
+    };
+    let ServerToWorkerMessage::Request(dispatched) = serde_json::from_str(&req_text).unwrap()
+    else {
+        panic!("expected Request message");
+    };
+    assert_eq!(dispatched.endpoint_path, "/v1/messages/count_tokens");
+
+    let complete = serde_json::to_string(&WorkerToServerMessage::ResponseComplete(
+        modelrelay_protocol::ResponseCompleteMessage {
+            request_id: dispatched.request_id,
+            status_code: 200,
+            headers: modelrelay_protocol::HeaderMap::from([(
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )]),
+            body: Some(r#"{"input_tokens":18}"#.to_string()),
+            token_counts: None,
+        },
+    ))
+    .unwrap();
+    legacy_ws
+        .send(Message::Text(complete.into()))
+        .await
+        .unwrap();
+
+    let (small_status, _, small_body) = small_http.await.unwrap();
+    assert_eq!(small_status, 200, "got: {small_body}");
+    assert!(small_body.contains(r#""input_tokens":18"#));
+}
+
+/// Issue #345: Mixed worker fleet with different WebSocket limits must route
+/// large payloads only to workers whose advertised limit accommodates them,
+/// leaving smaller-limit workers connected and available.
+#[tokio::test]
+async fn mixed_fleet_routes_large_payload_only_to_capable_worker() {
+    let spawn_tagged_backend = |tag: &'static str| async move {
+        let app = Router::new()
+            .fallback(any(move || async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"worker":"{tag}"}}"#)))
+                    .unwrap()
+            }))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    };
+
+    let small_backend = spawn_tagged_backend("small").await;
+    let large_backend = spawn_tagged_backend("large").await;
+
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+    })
+    .await;
+
+    let (tx_small, mut rx_small) = watch::channel(WorkerStatusSnapshot::default());
+    let (stop_small, stop_rx_small) = watch::channel(false);
+    let daemon_small = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "small-worker".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 2,
+        backend_base_url: format!("http://{small_backend}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_max_ws_message_bytes(32 * 1024)
+    .with_status_sender(tx_small)
+    .with_shutdown_rx(stop_rx_small);
+    let task_small = tokio::spawn(async move {
+        let _ = daemon_small.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut rx_small).await;
+    let small_wid = rx_small.borrow().worker_id.clone();
+
+    let (tx_large, mut rx_large) = watch::channel(WorkerStatusSnapshot::default());
+    let (stop_large, stop_rx_large) = watch::channel(false);
+    let daemon_large = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "large-worker".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 2,
+        backend_base_url: format!("http://{large_backend}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_max_ws_message_bytes(512 * 1024)
+    .with_status_sender(tx_large)
+    .with_shutdown_rx(stop_rx_large);
+    let task_large = tokio::spawn(async move {
+        let _ = daemon_large.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut rx_large).await;
+
+    // 60 KiB request exceeds small-worker (32 KiB) but fits large-worker (512 KiB).
+    let medium_body = format!(
+        r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "m".repeat(60 * 1024)
+    );
+    let (status, _, body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&medium_body),
+    )
+    .await;
+    assert_eq!(status, 200, "got: {body}");
+    assert!(
+        body.contains(r#""worker":"large""#),
+        "expected large worker, got: {body}"
+    );
+    assert_eq!(rx_small.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(rx_small.borrow().worker_id, small_wid);
+
+    let _ = stop_small.send(true);
+    let _ = stop_large.send(true);
+    let _ = task_small.await;
+    let _ = task_large.await;
+}
+
+/// Issue #345 defense-in-depth: If a peer or intermediate proxy closes a worker
+/// WebSocket with RFC 6455 close code `1009` (`Message Too Big`), the oversized
+/// in-flight request fails as final HTTP 413 (no requeue storm), while an
+/// innocent smaller sibling request is requeued cleanly onto a healthy peer.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn close_1009_fails_oversized_request_as_final_413_and_requeues_small_sibling() {
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+    })
+    .await;
+
+    let connect_raw = |name: &'static str, max_concurrent: u32| async move {
+        let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("x-worker-secret", "secret".parse().unwrap());
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        let reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
+            worker_name: name.to_string(),
+            models: vec!["m1".to_string()],
+            max_concurrent,
+            protocol_version: Some("2026-04-bridge-v1".to_string()),
+            current_load: Some(0),
+            endpoint_prefixes: vec![],
+            model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
+        }))
+        .unwrap();
+        ws.send(Message::Text(reg.into())).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap(); // RegisterAck
+        ws
+    };
+
+    let mut w1 = connect_raw("w1", 2).await;
+
+    let big_body = format!(
+        r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "b".repeat(40 * 1024)
+    );
+    let big_http = tokio::spawn(async move {
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(&big_body),
+        )
+        .await
+    });
+
+    // Wait for w1 to receive the big request.
+    let first = w1.next().await.unwrap().unwrap();
+    assert!(matches!(first, Message::Text(_)));
+
+    // Submit a small sibling request onto w1 as well (concurrency slot 2).
+    let small_http = tokio::spawn(async move {
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        .await
+    });
+    let second = w1.next().await.unwrap().unwrap();
+    assert!(matches!(second, Message::Text(_)));
+
+    // Connect a healthy backup worker w2 before w1 closes with code 1009.
+    let mut w2 = connect_raw("w2", 2).await;
+
+    // Simulate a middlebox / worker closing w1 with RFC 6455 close code 1009.
+    w1.send(Message::Close(Some(
+        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size,
+            reason: "message too big: 42000 > 16384".into(),
+        },
+    )))
+    .await
+    .unwrap();
+
+    // The oversized request must fail immediately with final HTTP 413 (never requeued to w2!).
+    let (big_status, _, big_resp) = timeout(Duration::from_secs(3), big_http)
+        .await
+        .expect("oversized request must fail immediately on close 1009")
+        .unwrap();
+    assert_eq!(big_status, 413, "expected 413, got: {big_resp}");
+    let big_json: Value = serde_json::from_str(big_resp.trim()).unwrap();
+    assert_eq!(big_json["error"]["type"], "payload_too_large");
+    assert_eq!(big_json["error"]["limit_bytes"], 16_384);
+
+    // Only the innocent small sibling request should be requeued onto w2!
+    let w2_msg = timeout(Duration::from_secs(3), w2.next())
+        .await
+        .expect("small sibling must requeue onto w2")
+        .unwrap()
+        .unwrap();
+    let Message::Text(w2_text) = w2_msg else {
+        panic!("expected text Request on w2");
+    };
+    let ServerToWorkerMessage::Request(requeued) = serde_json::from_str(&w2_text).unwrap() else {
+        panic!("expected Request on w2");
+    };
+    assert_eq!(requeued.endpoint_path, "/v1/messages/count_tokens");
+
+    let ok_complete = serde_json::to_string(&WorkerToServerMessage::ResponseComplete(
+        modelrelay_protocol::ResponseCompleteMessage {
+            request_id: requeued.request_id,
+            status_code: 200,
+            headers: modelrelay_protocol::HeaderMap::from([(
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )]),
+            body: Some(r#"{"input_tokens":18}"#.to_string()),
+            token_counts: None,
+        },
+    ))
+    .unwrap();
+    w2.send(Message::Text(ok_complete.into())).await.unwrap();
+
+    let (small_status, _, small_resp) = small_http.await.unwrap();
+    assert_eq!(small_status, 200, "got: {small_resp}");
+    assert!(small_resp.contains(r#""input_tokens":18"#));
+
+    // Confirm w2 did NOT also receive the oversized request.
+    let extra = timeout(Duration::from_millis(150), w2.next()).await;
+    assert!(
+        extra.is_err(),
+        "oversized request must NOT be requeued to w2: {extra:?}"
+    );
+}
+
+/// Issue #345 return-path guard: An oversized unary backend response must report
+/// a clean `response_too_large` error without disconnecting the worker, an
+/// oversized streaming chunk must split transparently, and subsequent small
+/// requests must succeed on the exact same worker.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn worker_guards_oversized_unary_response_and_splits_oversized_sse_chunk() {
+    let backend = Router::new().fallback(any(|OriginalUri(uri): OriginalUri| async move {
+        match uri.path() {
+            "/v1/huge-response" => {
+                let body = format!(r#"{{"blob":"{}"}}"#, "r".repeat(48 * 1024));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+            "/v1/huge-stream" => {
+                let big_sse = format!("data: {{\"chunk\":\"{}\"}}\n\n", "s".repeat(48 * 1024));
+                let s = futures_util::stream::once(async move {
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(big_sse))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input_tokens":18}"#))
+                .unwrap(),
+        }
+    }));
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(backend_listener, backend).await.unwrap();
+    });
+
+    let ws_limit = 32 * 1024;
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
+        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
+    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+        app.with_models_provider("local")
+            .with_max_body_bytes(16 * 1024)
+            .with_max_ws_message_bytes(ws_limit)
+    })
+    .await;
+
+    let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon = WorkerDaemon::new(WorkerDaemonConfig {
+        proxy_base_url: format!("http://{proxy_addr}"),
+        provider: "local".to_string(),
+        worker_secret: "secret".to_string(),
+        worker_name: "outbound-guard-worker".to_string(),
+        models: vec!["m1".to_string()],
+        max_concurrent: 1,
+        backend_base_url: format!("http://{backend_addr}"),
+        endpoint_prefixes: vec![],
+    })
+    .with_max_ws_message_bytes(ws_limit)
+    .with_status_sender(status_tx)
+    .with_shutdown_rx(shutdown_rx);
+
+    let worker_task = tokio::spawn(async move {
+        let _ = daemon.run_with_reconnect().await;
+    });
+    wait_for_connected(&mut status_rx).await;
+    let initial_worker_id = status_rx.borrow().worker_id.clone();
+
+    // 1. Oversized unary backend response -> 502 response_too_large, worker stays connected.
+    let (unary_status, _, unary_body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/huge-response",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"model":"m1","stream":false}"#),
+    )
+    .await;
+    assert_eq!(unary_status, 502, "expected 502, got: {unary_body}");
+    assert!(
+        unary_body.contains("response_too_large"),
+        "expected response_too_large error, got: {unary_body}"
+    );
+    assert_eq!(status_rx.borrow().state, WorkerConnectionState::Connected);
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // 2. Oversized SSE chunk -> transparently split across multiple WS frames and reassembled.
+    let (stream_status, _, stream_body) = send_raw_http_concurrent(
+        proxy_addr,
+        "POST",
+        "/v1/huge-stream",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"model":"m1","stream":true}"#),
+    )
+    .await;
+    assert_eq!(stream_status, 200);
+    let decoded = decode_chunked_body(&stream_body);
+    assert!(
+        decoded.contains(&"s".repeat(48 * 1024)),
+        "expected complete 48 KiB split SSE chunk, got {} bytes",
+        decoded.len()
+    );
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    // 3. Subsequent small token-count request succeeds immediately on the same worker.
+    let (tok_status, _, tok_body) = timeout(
+        Duration::from_secs(5),
+        send_raw_http_concurrent(
+            proxy_addr,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
+        ),
+    )
+    .await
+    .expect("small request should succeed immediately");
+    assert_eq!(tok_status, 200, "got: {tok_body}");
+    assert!(tok_body.contains(r#""input_tokens":18"#));
+    assert_eq!(status_rx.borrow().worker_id, initial_worker_id);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_task.await;
 }

@@ -5,9 +5,12 @@ use std::time::{Duration, Instant};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+        rejection::{FailedToBufferBody, StringRejection},
+    },
     http::{
-        HeaderMap as AxumHeaderMap, HeaderName, HeaderValue, Method, StatusCode,
+        HeaderMap as AxumHeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{
             ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,
             CONTENT_TYPE, EXPECT, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
@@ -23,7 +26,8 @@ use modelrelay_protocol::admin_api::{
     UpdateRoutingConfigRequest,
 };
 use modelrelay_protocol::{
-    HeaderMap, ProviderRouting, ResponseCompleteMessage, parse_openai_models_response,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, HeaderMap, ProviderRouting, ResponseCompleteMessage,
+    encoded_request_ws_bytes, parse_openai_models_response, ws_message_limit_for_http_body,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,7 +45,7 @@ const OPENAI_MODELS_PROVIDER: &str = "openai";
 const LEGACY_MODELS_PROBE_TTL: Duration = Duration::from_secs(30);
 const LEGACY_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const METADATA_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB (supports vision/multimodal payloads)
+const DEFAULT_MAX_BODY_BYTES: usize = DEFAULT_MAX_REQUEST_BODY_BYTES; // 64 MiB (supports vision/multimodal payloads)
 const MAX_STREAM_RESPONSE_BYTES: usize = 10 * 1024 * 1024 * 1024; // 10 GB
 const OVERSIZED_STREAM_ERROR_SSE: &str = "event: error\ndata: {\"error\":{\"type\":\"stream_error\",\"message\":\"stream exceeded size limit\"}}\n\n";
 const STREAM_TIMEOUT_ERROR_SSE: &str = "event: error\ndata: {\"error\":{\"type\":\"timeout\",\"message\":\"stream timed out waiting for worker\"}}\n\n";
@@ -59,6 +63,7 @@ pub struct ProxyHttpApp {
     routing_config_store: Arc<dyn RoutingConfigStore>,
     request_timeout: Option<Duration>,
     max_body_bytes: usize,
+    max_ws_message_bytes: Option<usize>,
     public_cors: Option<CorsLayer>,
     admin_cors: Option<CorsLayer>,
     legacy_models_probe: bool,
@@ -78,6 +83,7 @@ impl ProxyHttpApp {
             routing_config_store: Arc::new(InMemoryRoutingConfigStore::new()),
             request_timeout: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_ws_message_bytes: None,
             public_cors: None,
             admin_cors: None,
             legacy_models_probe: false,
@@ -137,9 +143,22 @@ impl ProxyHttpApp {
     }
 
     /// Override the maximum accepted HTTP request body size (default: 64 MiB).
+    ///
+    /// Unless [`Self::with_max_ws_message_bytes`] is also set, the worker
+    /// WebSocket frame/message limit is derived automatically using
+    /// [`ws_message_limit_for_http_body`] to cover JSON envelope and escaping
+    /// overhead.
     #[must_use]
     pub fn with_max_body_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_body_bytes = max_bytes;
+        self.max_body_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Override the maximum WebSocket frame and message size (in bytes) used
+    /// between the proxy server and connected workers.
+    #[must_use]
+    pub fn with_max_ws_message_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_ws_message_bytes = Some(max_bytes.max(1));
         self
     }
 
@@ -169,6 +188,20 @@ impl ProxyHttpApp {
     }
 
     pub fn router(self) -> Router {
+        let ws_explicit = self
+            .worker_socket_app
+            .as_ref()
+            .and_then(WorkerSocketApp::configured_max_ws_message_bytes);
+        let effective_max_ws_message_bytes = self
+            .max_ws_message_bytes
+            .or(ws_explicit)
+            .unwrap_or_else(|| ws_message_limit_for_http_body(self.max_body_bytes))
+            .max(1);
+
+        if let Ok(mut core) = self.core.try_lock() {
+            core.set_max_ws_message_bytes(effective_max_ws_message_bytes);
+        }
+
         let state = HttpState {
             core: self.core,
             models_provider: self.models_provider,
@@ -179,6 +212,8 @@ impl ProxyHttpApp {
             api_key_store: self.api_key_store,
             routing_config_store: self.routing_config_store,
             request_timeout: self.request_timeout,
+            max_body_bytes: self.max_body_bytes,
+            max_ws_message_bytes: effective_max_ws_message_bytes,
             legacy_models_probe: self.legacy_models_probe,
         };
 
@@ -225,7 +260,11 @@ impl ProxyHttpApp {
         let router = public_router.merge(admin_router);
 
         match self.worker_socket_app {
-            Some(worker_socket_app) => router.merge(worker_socket_app.router()),
+            Some(worker_socket_app) => router.merge(
+                worker_socket_app
+                    .with_effective_max_ws_message_bytes(effective_max_ws_message_bytes)
+                    .router(),
+            ),
             None => router,
         }
     }
@@ -242,6 +281,8 @@ struct HttpState {
     api_key_store: Arc<dyn ApiKeyStore>,
     routing_config_store: Arc<dyn RoutingConfigStore>,
     request_timeout: Option<Duration>,
+    max_body_bytes: usize,
+    max_ws_message_bytes: usize,
     legacy_models_probe: bool,
 }
 
@@ -876,11 +917,12 @@ fn hex_val(byte: u8) -> Option<u8> {
 #[allow(clippy::too_many_lines)]
 async fn wildcard_handler(
     State(state): State<HttpState>,
-    method: Method,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    headers: AxumHeaderMap,
-    body: String,
+    mut req: Request,
 ) -> Response {
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+
     let owner_key_id = match check_client_api_key(&state, &headers).await {
         Ok(owner_key_id) => owner_key_id,
         Err(response) => return response,
@@ -895,6 +937,67 @@ async fn wildcard_handler(
         .path_and_query()
         .map_or_else(|| uri.path().to_string(), ToString::to_string);
     let method_str = method.as_str().to_string();
+
+    let declared_content_length = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if let Some(content_length) = declared_content_length
+        && content_length > state.max_body_bytes as u64
+    {
+        tracing::warn!(
+            endpoint = %endpoint_path,
+            declared_content_length = content_length,
+            max_body_bytes = state.max_body_bytes,
+            "rejecting HTTP request: Content-Length exceeds maximum supported body size"
+        );
+        return payload_too_large_json_response(
+            PayloadLimitKind::HttpBody,
+            usize::try_from(content_length).ok(),
+            state.max_body_bytes,
+        );
+    }
+
+    DefaultBodyLimit::max(state.max_body_bytes).apply(&mut req);
+    let body = match <String as FromRequest<()>>::from_request(req, &()).await {
+        Ok(body) => body,
+        Err(StringRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            tracing::warn!(
+                endpoint = %endpoint_path,
+                max_body_bytes = state.max_body_bytes,
+                "rejecting HTTP request: streamed body exceeded maximum supported body size"
+            );
+            return payload_too_large_json_response(
+                PayloadLimitKind::HttpBody,
+                declared_content_length.and_then(|len| usize::try_from(len).ok()),
+                state.max_body_bytes,
+            );
+        }
+        Err(StringRejection::InvalidUtf8(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_request",
+                        "message": "Request body must be valid UTF-8"
+                    }
+                })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_request",
+                        "message": "Failed to read request body"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let parsed = prefix::parse_proxy_request(&method_str, &endpoint_path, &headers, &body);
     let model = parsed.model;
@@ -940,10 +1043,37 @@ async fn wildcard_handler(
             })
     });
 
+    let forwarded_headers = forwarded_request_headers(&headers, state.require_api_keys);
+    let base_encoded_ws_bytes = encoded_request_ws_bytes(
+        "",
+        &model,
+        &endpoint_path,
+        &method_str,
+        is_streaming,
+        &body,
+        &forwarded_headers,
+    );
+    if base_encoded_ws_bytes > state.max_ws_message_bytes {
+        tracing::warn!(
+            endpoint = %endpoint_path,
+            model = %model,
+            body_bytes = body.len(),
+            encoded_ws_bytes = base_encoded_ws_bytes,
+            max_ws_message_bytes = state.max_ws_message_bytes,
+            "rejecting HTTP request: encoded WebSocket envelope exceeds server limit"
+        );
+        return payload_too_large_json_response(
+            PayloadLimitKind::ServerWebSocket,
+            Some(base_encoded_ws_bytes),
+            state.max_ws_message_bytes,
+        );
+    }
+
     if is_streaming {
         return stream_worker_backed_http_response(
             state,
             headers,
+            forwarded_headers,
             owner_key_id,
             model,
             body,
@@ -951,6 +1081,7 @@ async fn wildcard_handler(
             method_str,
             provider_routing,
             routing_hints,
+            base_encoded_ws_bytes,
         )
         .await;
     }
@@ -960,16 +1091,17 @@ async fn wildcard_handler(
         let mut core = state.core.lock().await;
         let expose_debug =
             client_debug || core.should_expose_debug_headers(owner_key_id.as_deref());
-        match core.submit_http_response_request_with_hints(
+        match core.submit_http_response_request_prepared(
             &state.models_provider,
             model,
             &endpoint_path,
             &method_str,
             body,
-            forwarded_request_headers(&headers, state.require_api_keys),
+            forwarded_headers,
             provider_routing,
             owner_key_id,
             routing_hints,
+            Some(base_encoded_ws_bytes),
         ) {
             Ok(pending) => (pending, expose_debug),
             Err(failure) => return availability_failure_response(failure.reason),
@@ -1032,6 +1164,7 @@ async fn wildcard_handler(
 async fn stream_worker_backed_http_response(
     state: HttpState,
     headers: AxumHeaderMap,
+    forwarded_headers: HeaderMap,
     owner_key_id: Option<String>,
     model: String,
     body: String,
@@ -1039,6 +1172,7 @@ async fn stream_worker_backed_http_response(
     method: String,
     provider_routing: Option<ProviderRouting>,
     routing_hints: RequestRoutingHints,
+    base_encoded_ws_bytes: usize,
 ) -> Response {
     if !state.provider_enabled {
         return availability_failure_response(RequestFailureReason::ProviderDisabled);
@@ -1049,16 +1183,17 @@ async fn stream_worker_backed_http_response(
         let mut core = state.core.lock().await;
         let expose_debug =
             client_debug || core.should_expose_debug_headers(owner_key_id.as_deref());
-        match core.submit_http_streaming_request_with_hints(
+        match core.submit_http_streaming_request_prepared(
             &state.models_provider,
             model,
             &endpoint_path,
             &method,
             body,
-            forwarded_request_headers(&headers, state.require_api_keys),
+            forwarded_headers,
             provider_routing,
             owner_key_id,
             routing_hints,
+            Some(base_encoded_ws_bytes),
         ) {
             Ok(pending) => (pending, expose_debug),
             Err(failure) => return availability_failure_response(failure.reason),
@@ -1331,6 +1466,17 @@ fn streaming_http_response(
                     RequestFailureReason::WorkerDisconnectedMidStream => {
                         Bytes::from_static(STREAM_DISCONNECTED_ERROR_SSE.as_bytes())
                     }
+                    RequestFailureReason::PayloadTooLarge {
+                        size_bytes,
+                        max_bytes,
+                    } => {
+                        let msg = payload_too_large_message(
+                            PayloadLimitKind::WorkerWebSocket,
+                            Some(size_bytes),
+                            max_bytes,
+                        );
+                        format_sse_error("payload_too_large", &msg)
+                    }
                     other => format_sse_error("stream_error", failure_reason_message(other)),
                 };
                 Some((Ok(sse), st))
@@ -1434,6 +1580,124 @@ fn gateway_timeout_json_response(message: &str) -> Response {
         .into_response()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadLimitKind {
+    HttpBody,
+    ServerWebSocket,
+    WorkerWebSocket,
+}
+
+fn format_byte_limit(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB ({bytes} bytes)", bytes / MIB)
+    } else if bytes >= MIB {
+        let tenths = (bytes as u128).saturating_mul(10) / (MIB as u128);
+        format!("{}.{} MiB ({bytes} bytes)", tenths / 10, tenths % 10)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB ({bytes} bytes)", bytes / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn payload_too_large_message(
+    kind: PayloadLimitKind,
+    actual_bytes: Option<usize>,
+    limit_bytes: usize,
+) -> String {
+    match kind {
+        PayloadLimitKind::HttpBody => {
+            let limit = format_byte_limit(limit_bytes);
+            if let Some(actual) = actual_bytes {
+                format!(
+                    "Request body ({}) exceeds the maximum supported HTTP request body limit of {limit}",
+                    format_byte_limit(actual)
+                )
+            } else {
+                format!(
+                    "Request body exceeds the maximum supported HTTP request body limit of {limit}"
+                )
+            }
+        }
+        PayloadLimitKind::ServerWebSocket => {
+            let limit = format_byte_limit(limit_bytes);
+            if let Some(actual) = actual_bytes {
+                format!(
+                    "Encoded request payload ({}, including WebSocket envelope and JSON escaping overhead) exceeds the server WebSocket message limit of {limit}",
+                    format_byte_limit(actual)
+                )
+            } else {
+                format!(
+                    "Encoded request payload exceeds the server WebSocket message limit of {limit}"
+                )
+            }
+        }
+        PayloadLimitKind::WorkerWebSocket => {
+            if limit_bytes == 0 {
+                if let Some(actual) = actual_bytes {
+                    format!(
+                        "Encoded request payload ({}, including WebSocket envelope and JSON escaping overhead) exceeded the worker WebSocket message size limit",
+                        format_byte_limit(actual)
+                    )
+                } else {
+                    "Encoded request payload exceeded the worker WebSocket message size limit"
+                        .to_string()
+                }
+            } else {
+                let limit = format_byte_limit(limit_bytes);
+                if let Some(actual) = actual_bytes {
+                    format!(
+                        "Encoded request payload ({}, including WebSocket envelope and JSON escaping overhead) exceeds the applicable WebSocket message limit of {limit}",
+                        format_byte_limit(actual)
+                    )
+                } else {
+                    format!(
+                        "Encoded request payload exceeds the applicable WebSocket message limit of {limit}"
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn payload_too_large_json_response(
+    kind: PayloadLimitKind,
+    actual_bytes: Option<usize>,
+    limit_bytes: usize,
+) -> Response {
+    let message = payload_too_large_message(kind, actual_bytes, limit_bytes);
+    let mut error_obj = serde_json::Map::new();
+    error_obj.insert(
+        "type".to_string(),
+        Value::String("payload_too_large".to_string()),
+    );
+    error_obj.insert(
+        "code".to_string(),
+        Value::String("payload_too_large".to_string()),
+    );
+    error_obj.insert("message".to_string(), Value::String(message));
+    if limit_bytes > 0 {
+        error_obj.insert(
+            "limit_bytes".to_string(),
+            Value::Number(serde_json::Number::from(limit_bytes)),
+        );
+    }
+    if let Some(actual) = actual_bytes {
+        error_obj.insert(
+            "actual_bytes".to_string(),
+            Value::Number(serde_json::Number::from(actual)),
+        );
+    }
+
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(serde_json::json!({ "error": Value::Object(error_obj) })),
+    )
+        .into_response()
+}
+
 fn is_metadata_probe_path(endpoint_path: &str) -> bool {
     let path = endpoint_path
         .split_once('?')
@@ -1452,6 +1716,9 @@ const fn failure_reason_message(reason: RequestFailureReason) -> &'static str {
         RequestFailureReason::EndpointNotSupported => {
             "Connected worker does not support this endpoint path"
         }
+        RequestFailureReason::PayloadTooLarge { .. } => {
+            "Request payload exceeds the maximum supported size"
+        }
         RequestFailureReason::ProviderDisabled => "Provider is currently disabled",
         RequestFailureReason::MaxRequeuesExceeded => {
             "Request could not be processed after multiple attempts"
@@ -1466,6 +1733,18 @@ const fn failure_reason_message(reason: RequestFailureReason) -> &'static str {
 }
 
 fn availability_failure_response(reason: RequestFailureReason) -> Response {
+    if let RequestFailureReason::PayloadTooLarge {
+        size_bytes,
+        max_bytes,
+    } = reason
+    {
+        return payload_too_large_json_response(
+            PayloadLimitKind::WorkerWebSocket,
+            Some(size_bytes),
+            max_bytes,
+        );
+    }
+
     let status = match reason {
         RequestFailureReason::WorkerDisconnectedMidStream => StatusCode::BAD_GATEWAY,
         RequestFailureReason::EndpointNotSupported => StatusCode::NOT_FOUND,

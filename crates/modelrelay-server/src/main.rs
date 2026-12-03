@@ -56,6 +56,11 @@ struct Args {
     #[arg(long, env = "MAX_BODY_MB", default_value = "64")]
     max_body_mb: usize,
 
+    /// Maximum WebSocket frame/message size in MiB for worker traffic.
+    /// Defaults to `2 * MAX_BODY_MB + 1` MiB to cover JSON envelope and escaping overhead.
+    #[arg(long, env = "MAX_WS_MESSAGE_MB")]
+    max_ws_message_mb: Option<usize>,
+
     /// Log level filter (e.g. info, debug, warn, error, or a directive like
     /// `modelrelay_server=debug`). Overridden by `RUST_LOG` if set.
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]
@@ -182,10 +187,28 @@ async fn main() {
         }
     }
 
+    let max_body_mb = args.max_body_mb.max(1);
+    let max_body_bytes = max_body_mb.saturating_mul(1024 * 1024);
+    let max_ws_message_bytes = args.max_ws_message_mb.map_or_else(
+        || modelrelay_protocol::ws_message_limit_for_http_body(max_body_bytes),
+        |mb| mb.max(1).saturating_mul(1024 * 1024),
+    );
+    if max_ws_message_bytes < max_body_bytes {
+        tracing::warn!(
+            max_body_bytes,
+            max_ws_message_bytes,
+            "MAX_WS_MESSAGE_MB is smaller than MAX_BODY_MB; requests whose encoded WebSocket envelope exceeds max_ws_message_bytes will be rejected with HTTP 413"
+        );
+    }
+    core.lock()
+        .await
+        .set_max_ws_message_bytes(max_ws_message_bytes);
+
     let mut worker_socket_app = WorkerSocketApp::new(Arc::clone(&core))
         .with_api_key_store(Arc::clone(&api_key_store))
         .with_auth_rate_limit_cooldown(WORKER_AUTH_RATE_LIMIT_COOLDOWN)
-        .with_trust_proxy_headers(args.trust_proxy_headers);
+        .with_trust_proxy_headers(args.trust_proxy_headers)
+        .with_max_ws_message_bytes(max_ws_message_bytes);
 
     if let Some(ref secret) = args.worker_secret {
         worker_socket_app = worker_socket_app
@@ -195,7 +218,6 @@ async fn main() {
     let (public_cors, admin_cors) = build_cors_layers(args.cors_allowed_origins.as_deref());
     let request_timeout =
         (args.request_timeout > 0).then(|| Duration::from_secs(args.request_timeout));
-    let max_body_bytes = args.max_body_mb.max(1).saturating_mul(1024 * 1024);
 
     let http_app = ProxyHttpApp::new(Arc::clone(&core))
         .with_models_provider(&args.provider)
@@ -206,6 +228,7 @@ async fn main() {
         .with_routing_config_store(routing_config_store)
         .with_request_timeout(request_timeout)
         .with_max_body_bytes(max_body_bytes)
+        .with_max_ws_message_bytes(max_ws_message_bytes)
         .with_public_cors(public_cors)
         .with_admin_cors(admin_cors)
         .with_legacy_models_probe(true);
@@ -233,7 +256,9 @@ async fn main() {
         queue_timeout = %queue_timeout_display,
         request_timeout = %request_timeout_display,
         max_queue_len = %max_queue_display,
-        max_body_mb = args.max_body_mb,
+        max_body_mb,
+        max_body_bytes,
+        max_ws_message_bytes,
         trust_proxy_headers = args.trust_proxy_headers,
         "modelrelay-server starting"
     );

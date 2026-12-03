@@ -14,6 +14,7 @@ fn register_msg(name: &str, models: &[&str], max_concurrent: u32) -> RegisterMes
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }
 }
 
@@ -148,5 +149,105 @@ fn live_core_does_not_requeue_mid_stream_disconnect() {
     assert_eq!(
         outcome.failed_requests[0].reason,
         RequestFailureReason::WorkerDisconnectedMidStream
+    );
+}
+
+/// Live-implementation contract test (Issue #345): oversized payloads must be
+/// rejected as final `PayloadTooLarge` with the applicable limit without
+/// disconnecting workers, legacy workers without `max_ws_message_bytes` must be
+/// protected at the 16 MiB frame ceiling, and subsequent small requests must
+/// dispatch immediately to the same worker.
+#[test]
+fn live_core_enforces_payload_limits_as_final_without_disconnecting_worker() {
+    let mut core = ProxyServerCore::new();
+
+    // Register a legacy worker (no `max_ws_message_bytes`) and confirm 16 MiB ceiling.
+    let legacy_worker = core
+        .register_worker(
+            "local",
+            RegisterMessage {
+                worker_name: "legacy-gpu".to_string(),
+                models: vec!["m1".to_string()],
+                max_concurrent: 1,
+                protocol_version: Some("2026-04-bridge-v1".to_string()),
+                current_load: Some(0),
+                endpoint_prefixes: vec![],
+                model_metadata: ModelMetadataMap::new(),
+                max_ws_message_bytes: None,
+            },
+        )
+        .worker_id;
+    assert_eq!(
+        core.worker_max_ws_message_bytes(&legacy_worker),
+        Some(modelrelay_protocol::LEGACY_MAX_WS_MESSAGE_BYTES)
+    );
+
+    // 17 MiB payload exceeds legacy worker's 16 MiB limit -> final PayloadTooLarge,
+    // never queued, worker remains connected and idle.
+    let oversized_body = format!(
+        r#"{{"model":"m1","text":"{}"}}"#,
+        "a".repeat(17 * 1024 * 1024)
+    );
+    let rejected = core.submit_transport_request(
+        "local",
+        "m1",
+        "/v1/chat/completions",
+        "POST",
+        false,
+        oversized_body,
+        HeaderMap::new(),
+        None,
+    );
+    assert!(
+        matches!(
+            rejected,
+            SubmissionOutcome::Rejected(ref f)
+                if matches!(
+                    f.reason,
+                    RequestFailureReason::PayloadTooLarge { size_bytes, max_bytes }
+                        if size_bytes > max_bytes
+                            && max_bytes == modelrelay_protocol::LEGACY_MAX_WS_MESSAGE_BYTES
+                )
+        ),
+        "expected final PayloadTooLarge at legacy 16 MiB limit, got: {rejected:?}"
+    );
+    assert!(core.has_worker(&legacy_worker));
+    assert!(core.queued_request_ids("local").is_empty());
+
+    // Immediately following small request dispatches cleanly to the exact same worker.
+    let small = core.submit_transport_request(
+        "local",
+        "m1",
+        "/v1/messages/count_tokens",
+        "POST",
+        false,
+        r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#,
+        HeaderMap::new(),
+        None,
+    );
+    assert!(matches!(
+        small,
+        SubmissionOutcome::Dispatched(ref d) if d.worker_id == legacy_worker
+    ));
+
+    // Pre-send safety guard (`fail_request_payload_too_large`) frees the slot
+    // without disconnecting the worker and drains the next queued small request.
+    let queued = core.submit_request("local", "m1");
+    let SubmissionOutcome::Queued(queued_req) = queued else {
+        panic!("expected second small request to queue");
+    };
+    let SubmissionOutcome::Dispatched(dispatched_small) = small else {
+        unreachable!();
+    };
+    assert!(core.fail_request_payload_too_large(
+        &legacy_worker,
+        &dispatched_small.request_id,
+        99_999,
+        65_536,
+    ));
+    assert!(core.has_worker(&legacy_worker));
+    assert_eq!(
+        core.worker_in_flight_request_ids(&legacy_worker),
+        vec![queued_req.request_id]
     );
 }

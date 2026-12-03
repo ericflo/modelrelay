@@ -15,9 +15,10 @@ use modelrelay_protocol::admin_api::{
     RoutingWorkerSummary, TenantRoutingConfig,
 };
 use modelrelay_protocol::{
-    HeaderMap, MAX_MODEL_METADATA_BYTES, MAX_MODEL_METADATA_ENTRIES, ModelMetadataMap,
-    ModelsUpdateMessage, PongMessage, ProviderRouting, RegisterAck, RegisterMessage,
-    RequestMessage, ResponseCompleteMessage,
+    DEFAULT_MAX_WS_MESSAGE_BYTES, HeaderMap, LEGACY_MAX_WS_MESSAGE_BYTES, MAX_MODEL_METADATA_BYTES,
+    MAX_MODEL_METADATA_ENTRIES, ModelMetadataMap, ModelsUpdateMessage, PongMessage,
+    ProviderRouting, RegisterAck, RegisterMessage, RequestMessage, ResponseCompleteMessage,
+    encoded_request_ws_bytes,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -65,6 +66,7 @@ pub struct ProxyServerCore {
     worker_graceful_shutdown_signals: Vec<GracefulShutdownSignal>,
     worker_models_refresh_signals: Vec<WorkerModelsRefreshSignal>,
     graceful_shutdown_disconnect_reasons: HashMap<String, GracefulShutdownDisconnectReason>,
+    max_ws_message_bytes: Option<usize>,
 }
 
 impl ProxyServerCore {
@@ -87,6 +89,28 @@ impl ProxyServerCore {
     #[must_use]
     pub fn default_routing_policy(&self) -> &RoutingPolicy {
         &self.default_routing_policy
+    }
+
+    /// Configure the maximum serialized WebSocket message size (in bytes) accepted
+    /// and sent by this server. Defaults to [`DEFAULT_MAX_WS_MESSAGE_BYTES`].
+    pub fn set_max_ws_message_bytes(&mut self, max_bytes: usize) {
+        self.max_ws_message_bytes = Some(max_bytes.max(1));
+    }
+
+    /// Returns the server's configured maximum WebSocket message size in bytes.
+    #[must_use]
+    pub fn max_ws_message_bytes(&self) -> usize {
+        self.max_ws_message_bytes
+            .unwrap_or(DEFAULT_MAX_WS_MESSAGE_BYTES)
+    }
+
+    /// Returns the effective maximum WebSocket message size (in bytes) that
+    /// `worker_id` can accept.
+    #[must_use]
+    pub fn worker_max_ws_message_bytes(&self, worker_id: &str) -> Option<usize> {
+        self.workers
+            .get(worker_id)
+            .map(|worker| worker.max_ws_message_bytes)
     }
 
     /// Replace the in-memory routing config for a specific owner scope (`None` = global).
@@ -529,6 +553,13 @@ impl ProxyServerCore {
         let max_concurrent = register.max_concurrent.max(1) as usize;
 
         let endpoint_prefixes = register.endpoint_prefixes;
+        let server_max_ws_message_bytes = self.max_ws_message_bytes();
+        let legacy_ws_limit = register.max_ws_message_bytes.is_none();
+        let worker_max_ws_message_bytes = register
+            .max_ws_message_bytes
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(LEGACY_MAX_WS_MESSAGE_BYTES)
+            .min(server_max_ws_message_bytes);
 
         tracing::info!(
             worker_id = %worker_id,
@@ -537,6 +568,8 @@ impl ProxyServerCore {
             models = ?sanitized_models,
             metadata_count = sanitized_metadata.len(),
             max_concurrent,
+            max_ws_message_bytes = worker_max_ws_message_bytes,
+            legacy_ws_limit,
             scoped = owner_key_id.is_some(),
             "worker registered"
         );
@@ -554,6 +587,7 @@ impl ProxyServerCore {
                 legacy_metadata_probed_at: None,
                 endpoint_prefixes: endpoint_prefixes.clone(),
                 max_concurrent,
+                max_ws_message_bytes: worker_max_ws_message_bytes,
                 reported_load: current_load,
                 in_flight_requests: Vec::new(),
                 is_draining: false,
@@ -577,6 +611,7 @@ impl ProxyServerCore {
                 warnings,
                 protocol_version: register.protocol_version,
                 endpoint_prefixes,
+                max_ws_message_bytes: Some(server_max_ws_message_bytes),
             },
         }
     }
@@ -737,25 +772,98 @@ impl ProxyServerCore {
         owner_key_id: Option<String>,
         routing_hints: RequestRoutingHints,
     ) -> SubmissionOutcome {
+        self.submit_transport_request_prepared(
+            provider,
+            model,
+            endpoint_path,
+            method,
+            is_streaming,
+            body,
+            headers,
+            provider_routing,
+            owner_key_id,
+            routing_hints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn submit_transport_request_prepared(
+        &mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        endpoint_path: impl Into<String>,
+        method: impl Into<String>,
+        is_streaming: bool,
+        body: impl Into<String>,
+        headers: HeaderMap,
+        provider_routing: Option<ProviderRouting>,
+        owner_key_id: Option<String>,
+        routing_hints: RequestRoutingHints,
+        base_encoded_ws_bytes: Option<usize>,
+    ) -> SubmissionOutcome {
         let now = Instant::now();
+        let request_id = format!("request-{}", self.next_request_id);
+        let provider = provider.into();
+        let model = model.into();
+        let endpoint_path = endpoint_path.into();
+        let method = method.into();
+        let body = body.into();
+        let encoded_ws_bytes = base_encoded_ws_bytes.map_or_else(
+            || {
+                encoded_request_ws_bytes(
+                    &request_id,
+                    &model,
+                    &endpoint_path,
+                    &method,
+                    is_streaming,
+                    &body,
+                    &headers,
+                )
+            },
+            |base| base.saturating_add(request_id.len()),
+        );
+        self.next_request_id += 1;
+
+        let server_max_ws = self.max_ws_message_bytes();
+        if encoded_ws_bytes > server_max_ws {
+            tracing::warn!(
+                request_id = %request_id,
+                provider = %provider,
+                model = %model,
+                endpoint = %endpoint_path,
+                body_bytes = body.len(),
+                encoded_ws_bytes,
+                max_ws_message_bytes = server_max_ws,
+                "request rejected: encoded WebSocket payload exceeds server limit"
+            );
+            return SubmissionOutcome::Rejected(RequestFailure {
+                request_id,
+                reason: RequestFailureReason::PayloadTooLarge {
+                    size_bytes: encoded_ws_bytes,
+                    max_bytes: server_max_ws,
+                },
+            });
+        }
+
         let request = RequestRecord {
-            request_id: format!("request-{}", self.next_request_id),
-            provider: provider.into(),
-            model: model.into(),
+            request_id,
+            provider,
+            model,
             owner_key_id,
             queued_at: now,
             transport: RequestTransport {
-                endpoint_path: endpoint_path.into(),
-                method: method.into(),
+                endpoint_path,
+                method,
                 is_streaming,
-                body: body.into(),
+                body,
                 headers,
             },
+            encoded_ws_bytes,
             provider_routing,
             routing_hints,
             requeue_count: 0,
         };
-        self.next_request_id += 1;
         self.active_requests.insert(
             request.request_id.clone(),
             ActiveRequestState::Queued {
@@ -771,6 +879,7 @@ impl ProxyServerCore {
                 model = %request.model,
                 endpoint = %request.transport.endpoint_path,
                 streaming = request.transport.is_streaming,
+                encoded_ws_bytes = request.encoded_ws_bytes,
                 route_reason = ?decision.reason,
                 matched_prefix_bytes = decision.matched_prefix_bytes,
                 "request dispatched"
@@ -794,6 +903,27 @@ impl ProxyServerCore {
             return SubmissionOutcome::Rejected(RequestFailure {
                 request_id: request.request_id,
                 reason: RequestFailureReason::EndpointNotSupported,
+            });
+        }
+
+        if let Some(max_worker_bytes) = self.max_worker_limit_rejecting_payload(&request) {
+            self.active_requests.remove(&request.request_id);
+            tracing::warn!(
+                request_id = %request.request_id,
+                provider = %request.provider,
+                model = %request.model,
+                endpoint = %request.transport.endpoint_path,
+                body_bytes = request.transport.body.len(),
+                encoded_ws_bytes = request.encoded_ws_bytes,
+                worker_max_ws_message_bytes = max_worker_bytes,
+                "request rejected: encoded WebSocket payload exceeds connected worker limit"
+            );
+            return SubmissionOutcome::Rejected(RequestFailure {
+                request_id: request.request_id,
+                reason: RequestFailureReason::PayloadTooLarge {
+                    size_bytes: request.encoded_ws_bytes,
+                    max_bytes: max_worker_bytes,
+                },
             });
         }
 
@@ -957,8 +1087,36 @@ impl ProxyServerCore {
         owner_key_id: Option<String>,
         routing_hints: RequestRoutingHints,
     ) -> Result<PendingHttpResponse, RequestFailure> {
+        self.submit_http_response_request_prepared(
+            provider,
+            model,
+            endpoint_path,
+            method,
+            body,
+            headers,
+            provider_routing,
+            owner_key_id,
+            routing_hints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_http_response_request_prepared(
+        &mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        endpoint_path: impl Into<String>,
+        method: impl Into<String>,
+        body: impl Into<String>,
+        headers: HeaderMap,
+        provider_routing: Option<ProviderRouting>,
+        owner_key_id: Option<String>,
+        routing_hints: RequestRoutingHints,
+        base_encoded_ws_bytes: Option<usize>,
+    ) -> Result<PendingHttpResponse, RequestFailure> {
         let (response_tx, response_rx) = oneshot::channel();
-        let outcome = self.submit_transport_request_with_hints(
+        let outcome = self.submit_transport_request_prepared(
             provider,
             model,
             endpoint_path,
@@ -969,6 +1127,7 @@ impl ProxyServerCore {
             provider_routing,
             owner_key_id,
             routing_hints,
+            base_encoded_ws_bytes,
         );
 
         let request_id = match outcome {
@@ -1071,8 +1230,36 @@ impl ProxyServerCore {
         owner_key_id: Option<String>,
         routing_hints: RequestRoutingHints,
     ) -> Result<PendingStreamingHttpResponse, RequestFailure> {
+        self.submit_http_streaming_request_prepared(
+            provider,
+            model,
+            endpoint_path,
+            method,
+            body,
+            headers,
+            provider_routing,
+            owner_key_id,
+            routing_hints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_http_streaming_request_prepared(
+        &mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        endpoint_path: impl Into<String>,
+        method: impl Into<String>,
+        body: impl Into<String>,
+        headers: HeaderMap,
+        provider_routing: Option<ProviderRouting>,
+        owner_key_id: Option<String>,
+        routing_hints: RequestRoutingHints,
+        base_encoded_ws_bytes: Option<usize>,
+    ) -> Result<PendingStreamingHttpResponse, RequestFailure> {
         let (event_tx, event_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let outcome = self.submit_transport_request_with_hints(
+        let outcome = self.submit_transport_request_prepared(
             provider,
             model,
             endpoint_path,
@@ -1083,6 +1270,7 @@ impl ProxyServerCore {
             provider_routing,
             owner_key_id,
             routing_hints,
+            base_encoded_ws_bytes,
         );
 
         let request_id = match outcome {
@@ -1494,6 +1682,40 @@ impl ProxyServerCore {
         true
     }
 
+    /// Fails an in-flight request as final [`RequestFailureReason::PayloadTooLarge`]
+    /// without disconnecting or penalizing the worker, freeing its slot and
+    /// immediately dispatching any compatible queued request.
+    pub fn fail_request_payload_too_large(
+        &mut self,
+        worker_id: &str,
+        request_id: &str,
+        size_bytes: usize,
+        max_bytes: usize,
+    ) -> bool {
+        if !self.workers.contains_key(worker_id) {
+            return false;
+        }
+        let owned = matches!(
+            self.active_requests.get(request_id),
+            Some(ActiveRequestState::InFlight {
+                worker_id: active_worker_id,
+                ..
+            }) if active_worker_id == worker_id
+        );
+        if !owned {
+            return false;
+        }
+        self.fail_pending_http_response(
+            request_id,
+            RequestFailureReason::PayloadTooLarge {
+                size_bytes,
+                max_bytes,
+            },
+        );
+        let _ = self.finish_request(worker_id, request_id);
+        true
+    }
+
     #[must_use]
     pub fn take_pending_worker_requests(&mut self, worker_id: &str) -> Vec<RequestMessage> {
         self.pending_worker_requests
@@ -1804,6 +2026,31 @@ impl ProxyServerCore {
     }
 
     pub fn disconnect_worker(&mut self, worker_id: &str) -> Option<WorkerDisconnectOutcome> {
+        self.disconnect_worker_inner(worker_id, DisconnectKind::Normal)
+    }
+
+    /// Disconnect a worker that closed with RFC 6455 close code `1009`
+    /// (`Message Too Big`), treating oversized pre-chunk in-flight request(s)
+    /// as final [`RequestFailureReason::PayloadTooLarge`] failures instead of
+    /// requeueing them into a reconnect loop. Smaller innocent sibling requests
+    /// are requeued normally.
+    pub fn disconnect_worker_message_too_big(
+        &mut self,
+        worker_id: &str,
+        reported_max_bytes: Option<usize>,
+    ) -> Option<WorkerDisconnectOutcome> {
+        self.disconnect_worker_inner(
+            worker_id,
+            DisconnectKind::MessageTooBig { reported_max_bytes },
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn disconnect_worker_inner(
+        &mut self,
+        worker_id: &str,
+        kind: DisconnectKind,
+    ) -> Option<WorkerDisconnectOutcome> {
         let worker = self.remove_worker(worker_id)?;
 
         tracing::info!(
@@ -1811,20 +2058,17 @@ impl ProxyServerCore {
             worker_name = %worker.worker_name,
             provider = %worker.provider,
             in_flight = worker.in_flight_requests.len(),
+            message_too_big = matches!(kind, DisconnectKind::MessageTooBig { .. }),
             "worker disconnected"
         );
 
-        let mut requeued_request_ids = Vec::new();
-        let mut failed_requests = Vec::new();
-        let mut requeued_requests = Vec::new();
-
+        let mut in_flight_records = Vec::with_capacity(worker.in_flight_requests.len());
         for request_id in worker.in_flight_requests {
             let Some(active_request) = self.active_requests.remove(&request_id) else {
                 continue;
             };
-
             let ActiveRequestState::InFlight {
-                mut request,
+                request,
                 cancellation,
                 has_emitted_chunk,
                 ..
@@ -1832,7 +2076,35 @@ impl ProxyServerCore {
             else {
                 continue;
             };
+            in_flight_records.push((request_id, request, cancellation, has_emitted_chunk));
+        }
 
+        // When a peer closes with code 1009 (Message Too Big) without reporting
+        // an exact byte ceiling, identify the largest pre-chunk in-flight request
+        // as the likely oversized payload so it fails fatally instead of
+        // poison-pilling subsequent worker sessions.
+        let largest_pre_chunk_bytes = if matches!(
+            kind,
+            DisconnectKind::MessageTooBig {
+                reported_max_bytes: None
+            }
+        ) {
+            in_flight_records
+                .iter()
+                .filter(|(_, _, cancellation, has_emitted_chunk)| {
+                    cancellation.is_none() && !*has_emitted_chunk
+                })
+                .map(|(_, request, _, _)| request.encoded_ws_bytes)
+                .max()
+        } else {
+            None
+        };
+
+        let mut requeued_request_ids = Vec::new();
+        let mut failed_requests = Vec::new();
+        let mut requeued_requests = Vec::new();
+
+        for (request_id, mut request, cancellation, has_emitted_chunk) in in_flight_records {
             if cancellation.is_some() {
                 self.fail_pending_http_response(
                     &request_id,
@@ -1865,6 +2137,40 @@ impl ProxyServerCore {
                 continue;
             }
 
+            let oversized_limit = match kind {
+                DisconnectKind::MessageTooBig {
+                    reported_max_bytes: Some(limit),
+                } if request.encoded_ws_bytes > limit => Some(limit),
+                DisconnectKind::MessageTooBig {
+                    reported_max_bytes: None,
+                } if largest_pre_chunk_bytes
+                    .is_some_and(|max_seen| request.encoded_ws_bytes == max_seen) =>
+                {
+                    Some(if worker.max_ws_message_bytes < request.encoded_ws_bytes {
+                        worker.max_ws_message_bytes
+                    } else {
+                        0
+                    })
+                }
+                _ => None,
+            };
+            if let Some(max_bytes) = oversized_limit {
+                tracing::warn!(
+                    request_id = %request_id,
+                    worker_id = %worker_id,
+                    encoded_ws_bytes = request.encoded_ws_bytes,
+                    max_ws_message_bytes = max_bytes,
+                    "failing oversized request as final after worker closed with code 1009 (Message Too Big)"
+                );
+                let reason = RequestFailureReason::PayloadTooLarge {
+                    size_bytes: request.encoded_ws_bytes,
+                    max_bytes,
+                };
+                self.fail_pending_http_response(&request_id, reason);
+                failed_requests.push(RequestFailure { request_id, reason });
+                continue;
+            }
+
             if request.requeue_count >= MAX_REQUEUE_COUNT {
                 tracing::warn!(
                     request_id = %request_id,
@@ -1887,6 +2193,7 @@ impl ProxyServerCore {
                 request_id = %request.request_id,
                 requeue_count = request.requeue_count,
                 provider = %request.provider,
+                encoded_ws_bytes = request.encoded_ws_bytes,
                 "requeueing in-flight request after worker disconnect"
             );
             requeued_request_ids.push(request.request_id.clone());
@@ -2027,6 +2334,7 @@ impl ProxyServerCore {
                     models: worker.models.clone(),
                     endpoint_prefixes: worker.endpoint_prefixes.clone(),
                     max_concurrent: worker.max_concurrent,
+                    max_ws_message_bytes: worker.max_ws_message_bytes,
                     reported_load: worker.reported_load,
                     in_flight_count: worker.in_flight_requests.len(),
                     is_draining: worker.is_draining,
@@ -2311,6 +2619,15 @@ impl ProxyServerCore {
         self.next_request_id += 1;
         let mut headers = HeaderMap::new();
         headers.insert("accept".to_string(), "application/json".to_string());
+        let encoded_ws_bytes = encoded_request_ws_bytes(
+            &request_id,
+            &probe_model,
+            endpoint_path,
+            "GET",
+            false,
+            "",
+            &headers,
+        );
         let now = Instant::now();
         let request = RequestRecord {
             request_id: request_id.clone(),
@@ -2325,6 +2642,7 @@ impl ProxyServerCore {
                 body: String::new(),
                 headers,
             },
+            encoded_ws_bytes,
             provider_routing: None,
             routing_hints: RequestRoutingHints::default(),
             requeue_count: 0,
@@ -2933,6 +3251,39 @@ impl ProxyServerCore {
             })
     }
 
+    /// Returns the largest `max_ws_message_bytes` among workers that would
+    /// otherwise match `request` (owner, model, endpoint, and provider routing)
+    /// when NO compatible worker can accept `request.encoded_ws_bytes`.
+    ///
+    /// Fast-failing with HTTP 413 prevents oversized requests from stalling in
+    /// the queue or crashing smaller/legacy workers.
+    fn max_worker_limit_rejecting_payload(&self, request: &RequestRecord) -> Option<usize> {
+        if self.has_compatible_worker(request) {
+            return None;
+        }
+        let allow_fallback = request
+            .provider_routing
+            .as_ref()
+            .is_some_and(|r| r.allow_fallbacks.unwrap_or(true));
+        let pool =
+            self.find_unified_pool_for_model(request.owner_key_id.as_deref(), &request.model);
+        let targets = pool.as_ref().map(|g| g.targets.as_slice());
+        self.workers
+            .values()
+            .filter(|worker| {
+                request.encoded_ws_bytes > worker.max_ws_message_bytes
+                    && (worker_matches_request_ignoring_size(worker, request, false, targets)
+                        .is_some()
+                        || (allow_fallback
+                            && worker_matches_request_ignoring_size(
+                                worker, request, true, targets,
+                            )
+                            .is_some()))
+            })
+            .map(|worker| worker.max_ws_message_bytes)
+            .max()
+    }
+
     fn fail_pending_http_response(
         &mut self,
         request_id: &str,
@@ -3042,6 +3393,18 @@ fn worker_matches_request_with_target(
     allow_fallback_pass: bool,
     pool_targets: Option<&[ModelGroupTarget]>,
 ) -> Option<String> {
+    if request.encoded_ws_bytes > worker.max_ws_message_bytes {
+        return None;
+    }
+    worker_matches_request_ignoring_size(worker, request, allow_fallback_pass, pool_targets)
+}
+
+fn worker_matches_request_ignoring_size(
+    worker: &WorkerState,
+    request: &RequestRecord,
+    allow_fallback_pass: bool,
+    pool_targets: Option<&[ModelGroupTarget]>,
+) -> Option<String> {
     if worker.is_draining {
         return None;
     }
@@ -3088,6 +3451,7 @@ pub struct AdminWorkerInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_prefixes: Vec<String>,
     pub max_concurrent: usize,
+    pub max_ws_message_bytes: usize,
     pub reported_load: usize,
     pub in_flight_count: usize,
     pub is_draining: bool,
@@ -3198,6 +3562,12 @@ pub struct GracefulShutdownOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectKind {
+    Normal,
+    MessageTooBig { reported_max_bytes: Option<usize> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GracefulShutdownDisconnectReason {
     Completed,
     TimedOut,
@@ -3226,6 +3596,7 @@ pub enum RequestFailureReason {
     QueueFull,
     NoWorkersAvailable,
     EndpointNotSupported,
+    PayloadTooLarge { size_bytes: usize, max_bytes: usize },
     ProviderDisabled,
     ProviderDeleted,
     GracefulShutdownTimedOut,
@@ -3243,6 +3614,7 @@ struct WorkerState {
     legacy_metadata_probed_at: Option<Instant>,
     endpoint_prefixes: Vec<String>,
     max_concurrent: usize,
+    max_ws_message_bytes: usize,
     reported_load: usize,
     in_flight_requests: Vec<String>,
     is_draining: bool,
@@ -3300,6 +3672,7 @@ struct RequestRecord {
     owner_key_id: Option<String>,
     queued_at: Instant,
     transport: RequestTransport,
+    encoded_ws_bytes: usize,
     provider_routing: Option<ProviderRouting>,
     routing_hints: RequestRoutingHints,
     requeue_count: usize,
@@ -3462,6 +3835,7 @@ mod tests {
             current_load,
             endpoint_prefixes: vec![],
             model_metadata: ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }
     }
 
@@ -4233,6 +4607,7 @@ mod tests {
                 .map(|ep| (*ep).to_string())
                 .collect(),
             model_metadata: ModelMetadataMap::new(),
+            max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }
     }
 

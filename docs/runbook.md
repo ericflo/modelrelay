@@ -362,6 +362,8 @@ proxy.
 | `MAX_QUEUE_LEN` | `100` | Max queued requests before rejecting |
 | `QUEUE_TIMEOUT_SECS` | `30` | How long a request can wait in queue |
 | `REQUEST_TIMEOUT_SECS` | `300` | Total request timeout (5 min) |
+| `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB (returns `413` above limit) |
+| `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` (`129`) | Maximum WebSocket frame/message size in MiB (accounts for JSON envelope/escaping overhead) |
 | `LOG_LEVEL` | `info` | Log verbosity |
 | `MODELRELAY_ADMIN_TOKEN` | *(none)* | Bearer token for `/admin/*` endpoints (if unset, admin returns 403) |
 | `MODELRELAY_REQUIRE_API_KEYS` | `false` | When `true`, client requests require a valid API key |
@@ -374,6 +376,8 @@ proxy.
 | `WORKER_SECRET` | *(required)* | Must match proxy's secret |
 | `WORKER_NAME` | `worker` | Human-readable worker name |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Local model server URL |
+| `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB (derives `2 * MAX_BODY_MB + 1` MiB WS limit) |
+| `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` (`129`) | Explicit maximum WebSocket frame/message size in MiB |
 | `LOG_LEVEL` | `info` | Log verbosity |
 
 ---

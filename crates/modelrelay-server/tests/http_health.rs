@@ -80,6 +80,7 @@ fn register_message(models: &[&str]) -> RegisterMessage {
         current_load: Some(0),
         endpoint_prefixes: vec![],
         model_metadata: modelrelay_protocol::ModelMetadataMap::new(),
+        max_ws_message_bytes: Some(modelrelay_protocol::DEFAULT_MAX_WS_MESSAGE_BYTES),
     }
 }
 

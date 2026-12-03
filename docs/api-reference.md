@@ -85,7 +85,7 @@ curl https://api.modelrelay.io/v1/messages \
 
 - Model selection reads the JSON `"model"` field (or falls back to an `X-Model` header).
 - Optional worker-group routing accepts `X-Provider: <name>` or `"provider": "<name>"`.
-- `400` missing `model`, `401` invalid/missing API key, `502` local backend error, `503` no eligible worker or queue full, `504` queue/backend timeout.
+- `400` missing `model`, `401` invalid/missing API key, `413` request exceeds the configured HTTP body limit (default 64 MiB) or WebSocket message limit (default 129 MiB, including JSON envelope/escaping overhead), `502` local backend error, `503` no eligible worker or queue full, `504` queue/backend timeout.
 
 ## OAuth PKCE for Browser & Web Apps
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::{Shell, generate};
+use modelrelay_protocol::{DEFAULT_MAX_WS_MESSAGE_BYTES, ws_message_limit_for_http_body};
 use modelrelay_worker::{WorkerDaemon, WorkerDaemonConfig};
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -24,6 +25,8 @@ struct FileConfig {
     log_level: Option<String>,
     endpoint_prefixes: Option<Vec<String>>,
     models_poll_interval_secs: Option<u64>,
+    max_body_mb: Option<usize>,
+    max_ws_message_mb: Option<usize>,
 }
 
 /// Remote LLM worker daemon.
@@ -82,6 +85,16 @@ struct Args {
     /// Seconds between periodic `/v1/models` polls when `models` contains `*` (0 = disabled)
     #[arg(long, env = "MODELS_POLL_INTERVAL_SECS")]
     models_poll_interval: Option<u64>,
+
+    /// Maximum HTTP request body size in MiB supported by this worker (default: 64).
+    /// Automatically sizes the WebSocket frame/message limit to `2 * max_body_mb + 1` MiB
+    /// to cover JSON envelope and string-escaping overhead unless `--max-ws-message-mb` is set.
+    #[arg(long, env = "MAX_BODY_MB")]
+    max_body_mb: Option<usize>,
+
+    /// Explicit maximum WebSocket frame/message size in MiB (overrides `--max-body-mb` derivation).
+    #[arg(long, env = "MAX_WS_MESSAGE_MB")]
+    max_ws_message_mb: Option<usize>,
 
     /// Generate shell completion script for the given shell and exit
     #[arg(long, value_name = "SHELL", hide = true)]
@@ -192,6 +205,17 @@ async fn main() {
         .models_poll_interval
         .or(file_cfg.models_poll_interval_secs)
         .unwrap_or(30);
+    let max_ws_message_bytes = if let Some(mb) = args.max_ws_message_mb {
+        mb.max(1).saturating_mul(1024 * 1024)
+    } else if let Some(mb) = args.max_body_mb {
+        ws_message_limit_for_http_body(mb.max(1).saturating_mul(1024 * 1024))
+    } else if let Some(mb) = file_cfg.max_ws_message_mb {
+        mb.max(1).saturating_mul(1024 * 1024)
+    } else if let Some(mb) = file_cfg.max_body_mb {
+        ws_message_limit_for_http_body(mb.max(1).saturating_mul(1024 * 1024))
+    } else {
+        DEFAULT_MAX_WS_MESSAGE_BYTES
+    };
     let log_level = args
         .log_level
         .or(file_cfg.log_level)
@@ -228,6 +252,7 @@ async fn main() {
         backend = %backend_url,
         wildcard_discovery,
         models_poll_interval_secs,
+        max_ws_message_bytes,
         "modelrelay-worker starting"
     );
 
@@ -243,6 +268,7 @@ async fn main() {
     let daemon = WorkerDaemon::new(config)
         .with_wildcard_discovery(wildcard_discovery)
         .with_models_poll_interval(poll_interval)
+        .with_max_ws_message_bytes(max_ws_message_bytes)
         .with_shutdown_rx(shutdown_rx);
 
     if let Err(e) = daemon.run_with_reconnect().await {

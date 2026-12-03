@@ -28,6 +28,112 @@ pub const MAX_MODEL_METADATA_BYTES: usize = 32 * 1024;
 /// Maximum number of per-model metadata entries retained per worker.
 pub const MAX_MODEL_METADATA_ENTRIES: usize = 256;
 
+/// Default maximum HTTP request body size accepted by the proxy server (64 MiB).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Legacy WebSocket frame size ceiling (16 MiB, `tungstenite`'s default
+/// `max_frame_size`). Applied conservatively when a legacy worker registers
+/// without advertising [`RegisterMessage::max_ws_message_bytes`] or when a
+/// legacy server replies without [`RegisterAck::max_ws_message_bytes`].
+pub const LEGACY_MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Multiplier applied to an HTTP body limit when deriving the default
+/// WebSocket message/frame limit, accounting for JSON string escaping (`"` ->
+/// `\"`, `\` -> `\\`, newlines, etc.) when embedding a JSON body inside a
+/// JSON WebSocket envelope.
+pub const WS_BODY_ENCODING_OVERHEAD_MULTIPLIER: usize = 2;
+
+/// Fixed byte headroom added when deriving the default WebSocket message/frame
+/// limit from an HTTP body limit, covering JSON envelope keys, request ID,
+/// model, path, method, and forwarded HTTP headers.
+pub const WS_ENVELOPE_OVERHEAD_BYTES: usize = 1024 * 1024;
+
+/// Computes the WebSocket frame and message byte limit required to reliably
+/// transport an HTTP payload up to `max_http_body_bytes` after JSON envelope
+/// and string-escaping overhead (`2 * max_http_body_bytes + 1 MiB`, saturating).
+#[must_use]
+pub const fn ws_message_limit_for_http_body(max_http_body_bytes: usize) -> usize {
+    max_http_body_bytes
+        .saturating_mul(WS_BODY_ENCODING_OVERHEAD_MULTIPLIER)
+        .saturating_add(WS_ENVELOPE_OVERHEAD_BYTES)
+}
+
+/// Default maximum WebSocket frame and message size (129 MiB), sized to carry
+/// [`DEFAULT_MAX_REQUEST_BODY_BYTES`] (64 MiB) plus JSON envelope and escaping
+/// overhead.
+pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize =
+    ws_message_limit_for_http_body(DEFAULT_MAX_REQUEST_BODY_BYTES);
+
+/// Non-allocating `std::io::Write` sink that counts serialized byte length.
+struct ByteCounter {
+    len: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns the exact UTF-8 byte length of `value` when serialized as compact
+/// JSON via `serde_json::to_string`, without allocating a serialized buffer.
+///
+/// # Errors
+///
+/// Returns a [`serde_json::Error`] if `value`'s [`Serialize`] implementation fails.
+pub fn serialized_json_len<T: Serialize>(value: &T) -> Result<usize, serde_json::Error> {
+    let mut counter = ByteCounter { len: 0 };
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.len)
+}
+
+/// Borrowed mirror of [`ServerToWorkerMessage::Request`] for zero-allocation
+/// serialized byte length measurement without cloning the request body.
+#[derive(Serialize)]
+struct BorrowedRequestEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    request_id: &'a str,
+    model: &'a str,
+    endpoint_path: &'a str,
+    method: &'a str,
+    is_streaming: bool,
+    body: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    headers: &'a HeaderMap,
+}
+
+/// Computes the exact serialized JSON WebSocket message byte length for a
+/// [`ServerToWorkerMessage::Request`] without cloning `body` or allocating a
+/// serialized output buffer.
+#[must_use]
+pub fn encoded_request_ws_bytes(
+    request_id: &str,
+    model: &str,
+    endpoint_path: &str,
+    method: &str,
+    is_streaming: bool,
+    body: &str,
+    headers: &HeaderMap,
+) -> usize {
+    let envelope = BorrowedRequestEnvelope {
+        msg_type: "request",
+        request_id,
+        model,
+        endpoint_path,
+        method,
+        is_streaming,
+        body,
+        headers,
+    };
+    serialized_json_len(&envelope).unwrap_or(usize::MAX)
+}
+
 /// Parses an OpenAI-compatible `GET /v1/models` JSON payload (`{"data": [{"id": ...}, ...]}`)
 /// into an ordered, deduplicated list of model IDs and a sanitized [`ModelMetadataMap`].
 ///
@@ -148,6 +254,12 @@ pub struct RegisterMessage {
     /// endpoint (context window, max output tokens, reasoning efforts, modalities, etc.).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_metadata: ModelMetadataMap,
+    /// Maximum WebSocket frame/message size (in bytes) this worker accepts.
+    ///
+    /// When omitted (`None`, e.g. legacy workers prior to v0.1.10), the server
+    /// assumes [`LEGACY_MAX_WS_MESSAGE_BYTES`] (16 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ws_message_bytes: Option<usize>,
 }
 
 /// Server's acknowledgment of a successful worker registration.
@@ -166,6 +278,13 @@ pub struct RegisterAck {
     /// Confirmed endpoint prefixes the server accepted from the worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_prefixes: Vec<String>,
+    /// Maximum WebSocket frame/message size (in bytes) the server accepts on
+    /// this worker connection.
+    ///
+    /// When omitted (`None`, e.g. legacy servers prior to v0.1.10), workers
+    /// assume [`LEGACY_MAX_WS_MESSAGE_BYTES`] (16 MiB) for outbound messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ws_message_bytes: Option<usize>,
 }
 
 /// Default HTTP method for requests when not explicitly specified.
@@ -344,6 +463,7 @@ mod tests {
             warnings: vec!["duplicate model dropped".to_string()],
             protocol_version: Some("2026-04-bridge-v1".to_string()),
             endpoint_prefixes: vec!["/v1/chat".to_string()],
+            max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         });
 
         let json = serde_json::to_string(&message).expect("serialize register ack");
@@ -352,6 +472,16 @@ mod tests {
 
         assert_eq!(decoded, message);
         assert!(json.contains("\"type\":\"register_ack\""));
+        assert!(json.contains("\"max_ws_message_bytes\":"));
+
+        // Backward compatibility: legacy register_ack without max_ws_message_bytes still deserializes.
+        let legacy_ack = r#"{"type":"register_ack","worker_id":"w-1","models":["m1"]}"#;
+        let parsed_legacy: ServerToWorkerMessage =
+            serde_json::from_str(legacy_ack).expect("deserialize legacy register_ack");
+        assert!(matches!(
+            parsed_legacy,
+            ServerToWorkerMessage::RegisterAck(a) if a.max_ws_message_bytes.is_none()
+        ));
     }
 
     #[test]
@@ -403,6 +533,7 @@ mod tests {
             current_load: Some(1),
             endpoint_prefixes: vec!["/v1/chat".to_string(), "/v1/messages".to_string()],
             model_metadata: model_metadata.clone(),
+            max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         });
         let update = WorkerToServerMessage::ModelsUpdate(ModelsUpdateMessage {
             models: vec!["gpt-oss-120b".to_string(), "qwen3".to_string()],
@@ -431,7 +562,8 @@ mod tests {
             serde_json::from_str(legacy_register).expect("deserialize legacy register");
         assert!(matches!(
             parsed_legacy,
-            WorkerToServerMessage::Register(r) if r.model_metadata.is_empty()
+            WorkerToServerMessage::Register(r)
+                if r.model_metadata.is_empty() && r.max_ws_message_bytes.is_none()
         ));
 
         let legacy_update = r#"{"type":"models_update","models":["m1"],"current_load":0}"#;
@@ -527,5 +659,76 @@ mod tests {
         assert_eq!(decoded_shutdown, shutdown);
         assert_eq!(decoded_error, error);
         assert!(cancel_json.contains("\"reason\":\"client_disconnect\""));
+    }
+
+    #[test]
+    fn encoded_request_ws_bytes_matches_serialized_envelope_exactly() {
+        let cases = [
+            (
+                "request-1",
+                "gpt-oss-120b",
+                "/v1/chat/completions",
+                "POST",
+                true,
+                r#"{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hello \"world\" \\ \n \u0000 🚀"}]}"#,
+                HeaderMap::new(),
+            ),
+            (
+                "request-987654321",
+                "qwen3.5-27b",
+                "/v1/messages",
+                "POST",
+                false,
+                "",
+                HeaderMap::from([
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ]),
+            ),
+        ];
+
+        for (request_id, model, endpoint_path, method, is_streaming, body, headers) in cases {
+            let measured = super::encoded_request_ws_bytes(
+                request_id,
+                model,
+                endpoint_path,
+                method,
+                is_streaming,
+                body,
+                &headers,
+            );
+            let base = super::encoded_request_ws_bytes(
+                "",
+                model,
+                endpoint_path,
+                method,
+                is_streaming,
+                body,
+                &headers,
+            );
+            let serialized =
+                serde_json::to_string(&ServerToWorkerMessage::Request(RequestMessage {
+                    request_id: request_id.to_string(),
+                    model: model.to_string(),
+                    endpoint_path: endpoint_path.to_string(),
+                    method: method.to_string(),
+                    is_streaming,
+                    body: body.to_string(),
+                    headers,
+                }))
+                .expect("serialize request");
+
+            assert_eq!(measured, serialized.len());
+            assert_eq!(base + request_id.len(), serialized.len());
+        }
+
+        assert_eq!(
+            super::ws_message_limit_for_http_body(super::DEFAULT_MAX_REQUEST_BODY_BYTES),
+            super::DEFAULT_MAX_WS_MESSAGE_BYTES
+        );
+        const {
+            assert!(super::DEFAULT_MAX_WS_MESSAGE_BYTES > super::DEFAULT_MAX_REQUEST_BODY_BYTES);
+            assert!(super::DEFAULT_MAX_REQUEST_BODY_BYTES > super::LEGACY_MAX_WS_MESSAGE_BYTES);
+        }
     }
 }
