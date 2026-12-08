@@ -1951,8 +1951,7 @@ fn subsecond_jitter_ms() -> u64 {
     u64::from(
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.subsec_millis())
-            .unwrap_or(0)
+            .map_or(0, |d| d.subsec_millis())
             % 500,
     )
 }
