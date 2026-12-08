@@ -227,12 +227,15 @@ struct MaybeConnectInfo(Option<SocketAddr>);
 impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
         let addr = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0);
-        Ok(Self(addr))
+        std::future::ready(Ok(Self(addr)))
     }
 }
 

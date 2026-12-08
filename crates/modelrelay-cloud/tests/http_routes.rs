@@ -27,7 +27,7 @@ fn test_state() -> Arc<CloudState> {
         admin_emails: vec![],
         rate_limiter: std::sync::Arc::new(modelrelay_cloud::state::RateLimiter::new(
             5,
-            std::time::Duration::from_secs(15 * 60),
+            std::time::Duration::from_mins(15),
         )),
     })
 }
@@ -833,7 +833,7 @@ async fn webhook_without_secret_configured_returns_500() {
         admin_emails: vec![],
         rate_limiter: std::sync::Arc::new(modelrelay_cloud::state::RateLimiter::new(
             5,
-            std::time::Duration::from_secs(15 * 60),
+            std::time::Duration::from_mins(15),
         )),
     });
 
@@ -904,7 +904,7 @@ async fn csp_connect_src_includes_public_relay_origin() {
         admin_emails: vec![],
         rate_limiter: std::sync::Arc::new(modelrelay_cloud::state::RateLimiter::new(
             5,
-            std::time::Duration::from_secs(15 * 60),
+            std::time::Duration::from_mins(15),
         )),
     });
 
@@ -1376,7 +1376,7 @@ async fn custom_public_urls_override_landing_agents_md_and_pi_extension() {
         admin_emails: vec![],
         rate_limiter: std::sync::Arc::new(modelrelay_cloud::state::RateLimiter::new(
             5,
-            std::time::Duration::from_secs(15 * 60),
+            std::time::Duration::from_mins(15),
         )),
     });
     let router = routes::router(state);

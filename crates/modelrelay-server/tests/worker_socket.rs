@@ -523,7 +523,7 @@ async fn mismatched_protocol_version_is_closed_with_protocol_error() {
     assert_eq!(close_frame.reason, "worker registration protocol error");
 
     let core = core.lock().await;
-    assert!(core.provider_models("openai").is_empty());
+    assert_eq!(core.provider_models("openai"), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -546,7 +546,7 @@ async fn rejected_auth_connection_is_closed_with_policy_violation() {
     assert_eq!(close_frame.reason, "worker authentication failed");
 
     let core = core.lock().await;
-    assert!(core.provider_models("openai").is_empty());
+    assert_eq!(core.provider_models("openai"), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -620,7 +620,7 @@ async fn disabled_provider_connection_is_closed_with_policy_violation() {
     assert_eq!(close_frame.reason, "worker authentication failed");
 
     let core = core.lock().await;
-    assert!(core.provider_models("openai").is_empty());
+    assert_eq!(core.provider_models("openai"), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -716,7 +716,7 @@ async fn registered_worker_receives_request_and_response_complete_dispatches_nex
             cancellation: None,
         })
     );
-    assert!(core.queued_request_ids("openai").is_empty());
+    assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     assert_eq!(
         core.worker_in_flight_request_ids("worker-1"),
         vec!["request-2".to_string()]
@@ -789,7 +789,7 @@ async fn worker_models_update_dispatches_newly_compatible_queued_request_without
         core.provider_models("openai"),
         vec!["llama-3.1-70b".to_string(), "mistral-large".to_string()]
     );
-    assert!(core.queued_request_ids("openai").is_empty());
+    assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     assert_eq!(
         core.request_state("request-1"),
         Some(RequestState::InFlight {

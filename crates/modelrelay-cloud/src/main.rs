@@ -114,7 +114,7 @@ async fn main() {
         admin_emails,
         rate_limiter: std::sync::Arc::new(state::RateLimiter::new(
             5,
-            std::time::Duration::from_secs(15 * 60),
+            std::time::Duration::from_mins(15),
         )),
     });
 

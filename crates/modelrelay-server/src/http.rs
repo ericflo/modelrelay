@@ -359,7 +359,7 @@ async fn health_handler(State(state): State<HttpState>) -> Json<HealthResponse> 
 async fn models_handler(State(state): State<HttpState>, headers: AxumHeaderMap) -> Response {
     let owner_key_id = match check_client_api_key(&state, &headers).await {
         Ok(owner_key_id) => owner_key_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     if state.legacy_models_probe {
@@ -629,7 +629,7 @@ async fn resolve_public_routing_owner(
     state: &HttpState,
     headers: &AxumHeaderMap,
     query: &RoutingScopeQuery,
-) -> Result<Option<String>, Response> {
+) -> Result<Option<String>, Box<Response>> {
     if check_admin_auth(state, headers).is_ok() {
         return Ok(normalized_query_owner(query));
     }
@@ -646,7 +646,7 @@ async fn resolve_public_routing_owner(
         {
             return Ok(Some(key_id));
         }
-        return Err(StatusCode::FORBIDDEN.into_response());
+        return Err(StatusCode::FORBIDDEN.into_response().into());
     }
 
     Ok(None)
@@ -699,7 +699,7 @@ async fn public_routing_get_handler(
 ) -> Response {
     let owner_key_id = match resolve_public_routing_owner(&state, &headers, &query).await {
         Ok(owner) => owner,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let snapshot = {
         let core = state.core.lock().await;
@@ -716,7 +716,7 @@ async fn public_routing_update_handler(
 ) -> Response {
     let owner_key_id = match resolve_public_routing_owner(&state, &headers, &query).await {
         Ok(owner) => owner,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     apply_routing_config_update(&state, owner_key_id, body).await
 }
@@ -727,7 +727,7 @@ async fn public_routing_stats_handler(
     Query(query): Query<RoutingScopeQuery>,
 ) -> Response {
     if let Err(resp) = resolve_public_routing_owner(&state, &headers, &query).await {
-        return resp;
+        return *resp;
     }
     let telemetry = RoutingTelemetryDto::from(state.core.lock().await.routing_telemetry());
     Json(telemetry).into_response()
@@ -808,7 +808,7 @@ fn extract_client_api_key(headers: &AxumHeaderMap) -> Result<Option<&str>, &'sta
 async fn check_client_api_key(
     state: &HttpState,
     headers: &AxumHeaderMap,
-) -> Result<Option<String>, Response> {
+) -> Result<Option<String>, Box<Response>> {
     if !state.require_api_keys {
         return Ok(None);
     }
@@ -825,7 +825,8 @@ async fn check_client_api_key(
                     }
                 })),
             )
-                .into_response());
+                .into_response()
+                .into());
         }
         Err(message) => {
             return Err((
@@ -837,7 +838,8 @@ async fn check_client_api_key(
                     }
                 })),
             )
-                .into_response());
+                .into_response()
+                .into());
         }
     };
 
@@ -852,10 +854,11 @@ async fn check_client_api_key(
                 }
             })),
         )
-            .into_response()),
+            .into_response()
+            .into()),
         Err(e) => {
             tracing::error!("validate_key failed: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response().into())
         }
     }
 }
@@ -925,7 +928,7 @@ async fn wildcard_handler(
 
     let owner_key_id = match check_client_api_key(&state, &headers).await {
         Ok(owner_key_id) => owner_key_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     if !state.provider_enabled {

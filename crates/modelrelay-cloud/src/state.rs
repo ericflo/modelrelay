@@ -142,13 +142,13 @@ mod tests {
     #[test]
     fn parse_admin_emails_empty_string() {
         let result = parse_admin_emails("");
-        assert!(result.is_empty());
+        assert_eq!(result, Vec::<String>::new());
     }
 
     #[test]
     fn parse_admin_emails_only_commas() {
         let result = parse_admin_emails(",,,");
-        assert!(result.is_empty());
+        assert_eq!(result, Vec::<String>::new());
     }
 
     #[test]

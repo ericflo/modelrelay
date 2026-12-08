@@ -95,7 +95,7 @@ async fn health_endpoint_returns_ok_with_no_workers() {
     assert_eq!(body["workers_connected"], 0);
     assert_eq!(body["queue_depth"], 0);
     assert!(body["version"].is_string());
-    assert!(!body["version"].as_str().unwrap().is_empty());
+    assert_ne!(body["version"].as_str().unwrap(), "");
     assert!(body["uptime_secs"].as_f64().unwrap() >= 0.0);
 }
 

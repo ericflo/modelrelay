@@ -558,7 +558,10 @@ mod tests {
         let p1 = parse_proxy_request("POST", "/v1/chat/completions", &headers, &turn1);
         let p2 = parse_proxy_request("POST", "/v1/chat/completions", &headers, &turn2);
 
-        assert!(!p1.routing_hints.prefix_checkpoints.is_empty());
+        assert_ne!(
+            p1.routing_hints.prefix_checkpoints,
+            Vec::<PrefixCheckpoint>::new()
+        );
         assert!(
             p2.routing_hints.prefix_checkpoints.len() > p1.routing_hints.prefix_checkpoints.len()
         );
@@ -597,7 +600,10 @@ mod tests {
         let p1 = parse_proxy_request("POST", "/v1/messages", &headers, &turn1);
         let p2 = parse_proxy_request("POST", "/v1/messages", &headers, &turn2);
 
-        assert!(!p1.routing_hints.prefix_checkpoints.is_empty());
+        assert_ne!(
+            p1.routing_hints.prefix_checkpoints,
+            Vec::<PrefixCheckpoint>::new()
+        );
         assert_eq!(
             &p2.routing_hints.prefix_checkpoints[..p1.routing_hints.prefix_checkpoints.len()],
             p1.routing_hints.prefix_checkpoints.as_slice()
@@ -660,7 +666,10 @@ mod tests {
             parsed.routing_hints.previous_response_id.as_deref(),
             Some("resp_12345")
         );
-        assert!(!parsed.routing_hints.prefix_checkpoints.is_empty());
+        assert_ne!(
+            parsed.routing_hints.prefix_checkpoints,
+            Vec::<PrefixCheckpoint>::new()
+        );
     }
 
     #[test]
@@ -673,10 +682,16 @@ mod tests {
         .to_string();
 
         let embed = parse_proxy_request("POST", "/v1/embeddings", &headers, &body);
-        assert!(embed.routing_hints.prefix_checkpoints.is_empty());
+        assert_eq!(
+            embed.routing_hints.prefix_checkpoints,
+            Vec::<PrefixCheckpoint>::new()
+        );
 
         let probe = parse_proxy_request("GET", "/props?model=qwen3", &headers, &body);
-        assert!(probe.routing_hints.prefix_checkpoints.is_empty());
+        assert_eq!(
+            probe.routing_hints.prefix_checkpoints,
+            Vec::<PrefixCheckpoint>::new()
+        );
     }
 
     #[test]

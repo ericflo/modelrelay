@@ -6,7 +6,8 @@ use modelrelay_protocol::{
     ServerToWorkerMessage, WorkerToServerMessage,
 };
 use modelrelay_server::{
-    ProxyHttpApp, ProxyServerCore, WorkerSocketApp, WorkerSocketProviderConfig,
+    DispatchAssignment, ProxyHttpApp, ProxyServerCore, RequestFailure, WorkerSocketApp,
+    WorkerSocketProviderConfig,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -161,7 +162,7 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
 
     {
         let mut core = core.lock().await;
-        assert!(
+        assert_eq!(
             core.update_worker_models(
                 &first_worker_id,
                 ModelsUpdateMessage {
@@ -169,10 +170,10 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
                     current_load: 0,
                     model_metadata: ModelMetadataMap::new(),
                 },
-            )
-            .is_empty()
+            ),
+            Vec::<DispatchAssignment>::new()
         );
-        assert!(
+        assert_eq!(
             core.update_worker_models(
                 &second_worker_id,
                 ModelsUpdateMessage {
@@ -180,8 +181,8 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
                     current_load: 0,
                     model_metadata: ModelMetadataMap::new(),
                 },
-            )
-            .is_empty()
+            ),
+            Vec::<DispatchAssignment>::new()
         );
     }
 
@@ -211,8 +212,8 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
         let disconnect = core
             .disconnect_worker(&first_worker_id)
             .expect("disconnect first worker");
-        assert!(disconnect.requeued_request_ids.is_empty());
-        assert!(disconnect.failed_requests.is_empty());
+        assert_eq!(disconnect.requeued_request_ids, Vec::<String>::new());
+        assert_eq!(disconnect.failed_requests, Vec::<RequestFailure>::new());
     }
 
     let (after_disconnect_status, after_disconnect_body) = get_json(addr, "/v1/models").await;

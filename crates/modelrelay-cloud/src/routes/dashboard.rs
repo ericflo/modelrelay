@@ -16,14 +16,12 @@ use super::{OptionalSession, csrf};
 // ─── Helpers shared across handlers ─────────────────────────────────────────
 
 /// Load `user_id` from session, returning a redirect to /login if absent.
-async fn require_user(session: &Session) -> Result<uuid::Uuid, Response> {
+async fn require_user(session: &Session) -> Result<uuid::Uuid, Redirect> {
     let user_id: Option<String> = session.get("user_id").await.unwrap_or(None);
     let Some(user_id) = user_id else {
-        return Err(Redirect::to("/login").into_response());
+        return Err(Redirect::to("/login"));
     };
-    user_id
-        .parse()
-        .map_err(|_| Redirect::to("/login").into_response())
+    user_id.parse().map_err(|_| Redirect::to("/login"))
 }
 
 #[derive(sqlx::FromRow)]
@@ -73,7 +71,7 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
 
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let csrf_token = csrf::get_or_create_token(&session).await;
@@ -207,7 +205,7 @@ pub async fn billing_portal(session: Session, State(state): State<Arc<CloudState
 
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let customer_id: Option<String> =
@@ -295,7 +293,7 @@ pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>
 
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let is_admin: Option<bool> = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
@@ -408,7 +406,7 @@ pub async fn keys_revoke(
 
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let is_admin: Option<bool> = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
@@ -483,7 +481,7 @@ async fn user_is_admin(state: &CloudState, user_id: uuid::Uuid) -> bool {
 pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> Response {
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     if !user_is_admin(&state, user_id).await {
@@ -541,7 +539,7 @@ pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> 
 pub async fn stats(session: Session, State(state): State<Arc<CloudState>>) -> Response {
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let is_admin = user_is_admin(&state, user_id).await;
@@ -632,7 +630,7 @@ fn percent_encode_query_value(input: &str) -> String {
 async fn resolve_dashboard_routing_scope(
     state: &CloudState,
     user_id: uuid::Uuid,
-) -> Result<Option<String>, Response> {
+) -> Result<Option<String>, (StatusCode, Json<RoutingErrorPayload>)> {
     if user_is_admin(state, user_id).await {
         return Ok(None);
     }
@@ -642,8 +640,7 @@ async fn resolve_dashboard_routing_scope(
             Json(RoutingErrorPayload {
                 error: "database unavailable".to_string(),
             }),
-        )
-            .into_response());
+        ));
     };
     let key_id: Option<String> = sqlx::query_scalar(
         "SELECT key_id FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL \
@@ -662,7 +659,6 @@ async fn resolve_dashboard_routing_scope(
                 error: "an active API key is required to manage smart routing".to_string(),
             }),
         )
-            .into_response()
     })
 }
 
@@ -680,12 +676,12 @@ fn build_server_routing_url(admin_url: &str, owner_key_id: Option<&str>) -> Stri
 pub async fn routing_get(session: Session, State(state): State<Arc<CloudState>>) -> Response {
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let owner_key_id = match resolve_dashboard_routing_scope(&state, user_id).await {
         Ok(scope) => scope,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into_response(),
     };
 
     let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
@@ -752,12 +748,12 @@ pub async fn routing_save(
 ) -> Response {
     let user_id = match require_user(&session).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
 
     let owner_key_id = match resolve_dashboard_routing_scope(&state, user_id).await {
         Ok(scope) => scope,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into_response(),
     };
 
     let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {

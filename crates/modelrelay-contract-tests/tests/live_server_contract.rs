@@ -144,7 +144,7 @@ fn live_core_does_not_requeue_mid_stream_disconnect() {
 
     assert!(core.stream_http_response_chunk(&w1, &pending.request_id, "data: 1\n\n".to_string()));
     let outcome = core.disconnect_worker(&w1).expect("disconnect w1");
-    assert!(outcome.requeued_request_ids.is_empty());
+    assert_eq!(outcome.requeued_request_ids, Vec::<String>::new());
     assert_eq!(outcome.failed_requests.len(), 1);
     assert_eq!(
         outcome.failed_requests[0].reason,
@@ -212,7 +212,7 @@ fn live_core_enforces_payload_limits_as_final_without_disconnecting_worker() {
         "expected final PayloadTooLarge at legacy 16 MiB limit, got: {rejected:?}"
     );
     assert!(core.has_worker(&legacy_worker));
-    assert!(core.queued_request_ids("local").is_empty());
+    assert_eq!(core.queued_request_ids("local"), Vec::<String>::new());
 
     // Immediately following small request dispatches cleanly to the exact same worker.
     let small = core.submit_transport_request(

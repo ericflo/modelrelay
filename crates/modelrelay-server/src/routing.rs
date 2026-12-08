@@ -20,7 +20,7 @@ use crate::prefix::{PrefixCheckpoint, RequestRoutingHints};
 pub const DEFAULT_MIN_PREFIX_BYTES: usize = 512;
 
 /// Default retention TTL for prefix trie entries and session affinity mappings.
-pub const DEFAULT_PREFIX_TTL: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_PREFIX_TTL: Duration = Duration::from_mins(15);
 
 /// Maximum number of prefix trie nodes kept globally across all tenants/models.
 const MAX_GLOBAL_PREFIX_NODES: usize = 16_384;
@@ -1843,7 +1843,7 @@ impl RoutingState {
             .iter()
             .map(|(k, t)| (t.non_root_len(), k.clone()))
             .collect();
-        keys_by_size.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        keys_by_size.sort_unstable_by_key(|(size, _)| std::cmp::Reverse(*size));
 
         for (_, key) in keys_by_size {
             if to_evict == 0 {

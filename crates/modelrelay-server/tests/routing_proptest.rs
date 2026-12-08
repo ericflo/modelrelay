@@ -275,7 +275,7 @@ proptest! {
             strategy,
             spillover_mode,
             min_prefix_bytes: 512,
-            prefix_ttl: Duration::from_secs(900),
+            prefix_ttl: Duration::from_mins(15),
             prefix_aware_queue: true,
             respect_context_window,
             prefer_loaded_models,
@@ -670,7 +670,7 @@ proptest! {
         let owner_b = owners[owner_b_idx];
 
         let now = Instant::now();
-        let ttl = Duration::from_secs(900);
+        let ttl = Duration::from_mins(15);
         let mut state = RoutingState::default();
 
         let checkpoints: Vec<PrefixCheckpoint> = hashes

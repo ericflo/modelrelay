@@ -36,8 +36,11 @@ pub(super) struct OptionalSession(pub(super) Option<Session>);
 impl<S: Send + Sync> FromRequestParts<S> for OptionalSession {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.extensions.get::<Session>().cloned()))
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self(parts.extensions.get::<Session>().cloned())))
     }
 }
 

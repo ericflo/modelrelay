@@ -1981,7 +1981,10 @@ async fn worker_daemon_disconnects_promptly_when_graceful_shutdown_arrives_while
 
     {
         let core = core.lock().await;
-        assert!(core.worker_in_flight_request_ids(&worker_id).is_empty());
+        assert_eq!(
+            core.worker_in_flight_request_ids(&worker_id),
+            Vec::<String>::new()
+        );
         assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 
@@ -2064,7 +2067,7 @@ async fn worker_daemon_disconnects_in_flight_backend_request_when_proxy_graceful
     {
         let core = core.lock().await;
         assert_eq!(core.request_state("request-1"), None);
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 }
 
@@ -2154,7 +2157,7 @@ async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_prox
     {
         let core = core.lock().await;
         assert_eq!(core.request_state("request-1"), None);
-        assert!(core.queued_request_ids("anthropic").is_empty());
+        assert_eq!(core.queued_request_ids("anthropic"), Vec::<String>::new());
     }
 }
 

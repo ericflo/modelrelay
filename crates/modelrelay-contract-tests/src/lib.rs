@@ -172,7 +172,7 @@ mod tests {
                 }],
             }
         );
-        assert!(harness.queued_request_ids("openai").is_empty());
+        assert_eq!(harness.queued_request_ids("openai"), Vec::<String>::new());
         assert!(!harness.has_worker(&worker_id));
     }
 
@@ -190,7 +190,7 @@ mod tests {
                 worker_id: worker_id.clone(),
             })
         );
-        assert!(harness.queued_request_ids("openai").is_empty());
+        assert_eq!(harness.queued_request_ids("openai"), Vec::<String>::new());
         assert_eq!(
             harness.worker_in_flight_request_ids(&worker_id),
             vec!["request-1".to_string()]
@@ -283,7 +283,7 @@ mod tests {
                 worker_id: worker_id.clone(),
             }]
         );
-        assert!(harness.queued_request_ids("openai").is_empty());
+        assert_eq!(harness.queued_request_ids("openai"), Vec::<String>::new());
         assert_eq!(
             harness.worker_in_flight_request_ids(&worker_id),
             vec!["request-1".to_string()]
@@ -292,10 +292,9 @@ mod tests {
         assert_eq!(harness.finish_request(&worker_id, "request-1"), None);
         assert!(harness.has_worker(&worker_id));
 
-        assert!(
-            harness
-                .update_worker_models(&worker_id, ["llama-3.1-70b"])
-                .is_empty()
+        assert_eq!(
+            harness.update_worker_models(&worker_id, ["llama-3.1-70b"]),
+            Vec::<DispatchAssignment>::new()
         );
         assert_eq!(
             harness.submit_request("openai", "mistral-large"),
@@ -576,7 +575,7 @@ mod tests {
                 request_id: "request-2".to_string(),
             }
         );
-        assert!(harness.queued_request_ids("openai").is_empty());
+        assert_eq!(harness.queued_request_ids("openai"), Vec::<String>::new());
         assert_eq!(
             harness.finish_request(&worker_id, "request-1"),
             None,
@@ -795,7 +794,7 @@ mod tests {
                 disconnected.requeued_request_ids,
                 vec!["request-1".to_string()]
             );
-            assert!(disconnected.failed_requests.is_empty());
+            assert_eq!(disconnected.failed_requests, Vec::<RequestFailure>::new());
 
             let worker_id = harness.register_worker("openai", ["llama-3.1-70b"], 1);
             let redispatched = harness.dispatch_next_for_worker(&worker_id);
@@ -970,7 +969,7 @@ mod tests {
                 .expect("registration should succeed"),
         );
 
-        assert!(ack.models.is_empty());
+        assert_eq!(ack.models, Vec::<String>::new());
         assert_eq!(
             ack.warnings,
             vec!["worker registered without any accepted models".to_string()]
@@ -998,7 +997,7 @@ mod tests {
         );
 
         assert_eq!(ack.max_concurrent, 1);
-        assert!(ack.warnings.is_empty());
+        assert_eq!(ack.warnings, Vec::<String>::new());
     }
 
     #[test]
@@ -1293,7 +1292,7 @@ mod tests {
             delivered.completion,
             Some(CompletionMetadata::new(321, 0, 321))
         );
-        assert!(delivered.streamed_chunks.is_empty());
+        assert_eq!(delivered.streamed_chunks, Vec::<ForwardedChunk>::new());
         assert!(
             !delivered.body.contains("prompt_tokens"),
             "token counts stay in completion metadata rather than mutating the client-visible body"
@@ -1819,15 +1818,13 @@ mod tests {
             })
         );
 
-        assert!(
-            dispatch
-                .update_worker_models(&first_worker, ["llama-3.1-70b", "gpt-oss-120b"])
-                .is_empty()
+        assert_eq!(
+            dispatch.update_worker_models(&first_worker, ["llama-3.1-70b", "gpt-oss-120b"]),
+            Vec::<DispatchAssignment>::new()
         );
-        assert!(
-            dispatch
-                .update_worker_models(&second_worker, ["gpt-oss-120b"])
-                .is_empty()
+        assert_eq!(
+            dispatch.update_worker_models(&second_worker, ["gpt-oss-120b"]),
+            Vec::<DispatchAssignment>::new()
         );
 
         let updated =

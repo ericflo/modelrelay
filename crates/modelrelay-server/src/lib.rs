@@ -3863,7 +3863,7 @@ mod tests {
             registered.ack.protocol_version.as_deref(),
             Some("2026-04-bridge-v1")
         );
-        assert!(registered.ack.warnings.is_empty());
+        assert_eq!(registered.ack.warnings, Vec::<String>::new());
         assert_eq!(
             core.provider_models("openai"),
             vec!["llama-3.1-70b".to_string(), "mistral-large".to_string()]
@@ -3999,11 +3999,11 @@ mod tests {
                 worker_id: worker_id.clone(),
             }]
         );
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
 
         assert_eq!(core.finish_request(&worker_id, "request-1"), None);
 
-        assert!(
+        assert_eq!(
             core.update_worker_models(
                 &worker_id,
                 ModelsUpdateMessage {
@@ -4011,8 +4011,8 @@ mod tests {
                     current_load: 0,
                     model_metadata: ModelMetadataMap::new(),
                 }
-            )
-            .is_empty()
+            ),
+            Vec::<DispatchAssignment>::new()
         );
         assert_eq!(
             core.submit_request("openai", "mistral-large"),
@@ -4108,10 +4108,13 @@ mod tests {
                 request_id: "request-2".to_string(),
             })
         );
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
         assert_eq!(core.request_state("request-2"), None);
         assert_eq!(core.finish_request(&worker_id, "request-1"), None);
-        assert!(core.worker_in_flight_request_ids(&worker_id).is_empty());
+        assert_eq!(
+            core.worker_in_flight_request_ids(&worker_id),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -4157,7 +4160,7 @@ mod tests {
                 reason: RequestFailureReason::QueueTimedOut,
             }]
         );
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
         assert_eq!(core.request_state("request-2"), None);
         assert_eq!(core.finish_request(&worker_id, "request-1"), None);
     }
@@ -4351,7 +4354,7 @@ mod tests {
             core.worker_in_flight_request_ids(&second),
             vec!["request-1".to_string()]
         );
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 
     #[test]
@@ -4396,7 +4399,7 @@ mod tests {
             core.worker_in_flight_request_ids(&second),
             vec!["request-1".to_string()]
         );
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 
     #[test]
@@ -4436,7 +4439,7 @@ mod tests {
             })
         );
         assert_eq!(core.request_state("request-1"), None);
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 
     #[test]
@@ -4506,7 +4509,7 @@ mod tests {
             })
         );
         assert_eq!(core.request_state("request-1"), None);
-        assert!(core.queued_request_ids("openai").is_empty());
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
     }
 
     #[test]
