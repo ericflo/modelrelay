@@ -10,7 +10,7 @@ COPY spec/ spec/
 COPY scripts/check-model.sh scripts/check-model.sh
 RUN scripts/check-model.sh && mkdir -p /checks && touch /checks/model.passed
 
-FROM rust:1.94.1-slim@sha256:cf09adf8c3ebaba10779e5c23ff7fe4df4cccdab8a91f199b0c142c53fef3e1a AS build
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /build
 
 RUN apt-get update && apt-get upgrade -y \
