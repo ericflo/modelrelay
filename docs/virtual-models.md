@@ -97,16 +97,16 @@ cargo run -p modelrelay-server --example fleet_demo
 ## Model types
 
 `type` says what serves the model on the rented machine. `source` is one
-field: if it parses as an `http://` or `https://` URL it is a URL to a model
-file, and anything else is a Hugging Face path. A link copied from a Hugging
-Face page is turned back into its path.
+field: if it parses as an `http://` or `https://` URL it is
+[a model at that URL](#a-model-at-a-url), and anything else is a Hugging Face
+path. A link copied from a Hugging Face page is turned back into its path.
 
 | `type` | Serves with | `source` |
 |---|---|---|
-| `vllm` | `vllm/vllm-openai:latest` | A repo, `org/model`, or `org/model@revision` to pin one. |
+| `vllm` | `vllm/vllm-openai:latest` | A repo, `org/model`, or `org/model@revision` to pin one; or a URL to a directory of model files or an archive of one. |
 | `sglang` | `lmsysorg/sglang:latest` | The same. |
-| `llama_cpp` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | A GGUF repo with a quant, `org/model-GGUF:Q4_K_M`; a path to one file in a repo; or a URL to a `.gguf` file. |
-| `dockerfile` | The image named by `FROM` | Optional. A URL is downloaded and its path given to your server as `$MR_MODEL_PATH`; a Hugging Face path is given as `$MR_MODEL_REPO` (with `$MR_MODEL_REVISION` or `$MR_MODEL_QUANT` when present). |
+| `llama_cpp` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | A GGUF repo with a quant, `org/model-GGUF:Q4_K_M`; a path to one file in a repo; or a URL to a `.gguf` file, or to a directory or archive that holds one. |
+| `dockerfile` | The image named by `FROM` | Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as `$MR_MODEL_PATH`; a Hugging Face path is given as `$MR_MODEL_REPO` (with `$MR_MODEL_REVISION` or `$MR_MODEL_QUANT` when present). |
 
 The Dockerfile type is for everything else: an embeddings server, an image or
 audio model, your own inference code.
@@ -130,6 +130,51 @@ message that says which line. Push an image and use `FROM` for those.
 
 Whatever the type, the model server listens on localhost on the rented
 machine. Only the worker talks to it.
+
+### A model at a URL
+
+A URL can point at three things, and the rented machine works out which:
+
+- **A file.** A `.gguf` file is served as it is.
+- **An archive.** A tar file, compressed or not, or a zip of a model directory
+  is unpacked.
+- **A directory.** The files under it are downloaded, keeping their layout:
+  the checkpoint a training run wrote, served from where it was written. End
+  the URL with `/`. A URL without one that has no file behind it is tried as
+  a directory too.
+
+How a directory is read depends on what its host offers. These are tried in
+order:
+
+1. A web server's index page, as nginx (`autoindex`), Apache and
+   `python -m http.server` write one: every file the page links to, and those
+   in the directories below it.
+2. A site's index of all its files, as [NeuralColumn](https://neuralcolumn.com)
+   serves one at the root of a site that has no `index.html` of its own. The
+   site's private link works as well as its public URL:
+   `https://<site>.neuralcolumn.com/checkpoints/step-4000/`.
+3. An S3-style bucket listing, as Amazon S3 and Google Cloud Storage give one
+   for a bucket anyone may list.
+4. When the host lists nothing, the files a model directory in the Hugging
+   Face layout holds are fetched by name: `config.json`, the weights
+   (`model.safetensors` or the parts its index names, or `pytorch_model.bin`),
+   the tokenizer and chat template files, and the Python files `auto_map`
+   names. That works on any host that serves files, such as a bucket or a CDN
+   with listing turned off. It finds only those names, so a `.gguf` in such a
+   directory has to be pointed at by its own URL.
+
+A query string on the URL, such as a signature, goes on every request. Hidden
+files are skipped, and so is the optimizer state a training run leaves beside
+its weights (`optimizer.pt`, `scheduler.pt`, `rng_state*.pth`,
+`training_args.bin`), which is as large as the model and never read. A
+directory that holds only other directories, such as a run's `checkpoint-500/`
+and `checkpoint-1000/`, is refused with their names: point the source at the
+one to serve. A directory that holds a single directory is taken to be that
+one.
+
+A source with no model behind it (nothing at the URL, a directory with no
+weights, a file that is neither a GGUF nor an archive) stops the model as
+`blocked` with the reason, and nothing more is rented until it is saved again.
 
 Optional fields for any type:
 
@@ -339,6 +384,9 @@ requests.put(f"{relay}/v1/virtual-models/runs/step-4000", headers=headers, json=
     "scaling": {"idle_timeout_secs": 300},
 }).raise_for_status()
 ```
+
+For a checkpoint that is a directory, point `source` at the directory itself,
+as in `"type": "vllm", "source": "https://storage.example.com/runs/step-4000/"`.
 
 A model's `status.state` is one of:
 

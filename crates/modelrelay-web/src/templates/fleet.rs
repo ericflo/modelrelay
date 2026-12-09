@@ -489,10 +489,10 @@ const FLEET_JS: &str = r#"
     terminated: 'badge'
   };
   var SOURCE_HELP = {
-    vllm: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL.',
-    sglang: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL.',
-    llama_cpp: 'A GGUF repo with a quant, such as bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M, a path to one file in a repo, or an http(s) URL to a .gguf file.',
-    dockerfile: 'Optional. A URL is downloaded and its path given to your server as $MR_MODEL_PATH; a Hugging Face path is given as $MR_MODEL_REPO.'
+    vllm: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL to a directory of model files or an archive of one.',
+    sglang: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL to a directory of model files or an archive of one.',
+    llama_cpp: 'A GGUF repo with a quant, such as bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M, a path to one file in a repo, or an http(s) URL to a .gguf file or to a directory that holds one.',
+    dockerfile: 'Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as $MR_MODEL_PATH; a Hugging Face path is given as $MR_MODEL_REPO.'
   };
   // Where each runtime documents its options, an example of setting some,
   // and one that takes a file.

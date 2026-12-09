@@ -69,6 +69,18 @@ const NO_ROOM_FOR_CONTEXT: &str = "Cannot auto-fit max_model_len";
 /// The disk filling up.
 const DISK_FULL: [&str; 1] = ["No space left on device"];
 
+/// How the boot script begins a failure that lies in the model's source:
+/// nothing is at the URL, or what is there is not a model the runtime can
+/// load. Another machine would find the same.
+pub(crate) const SOURCE_PROBLEMS: [&str; 6] = [
+    "could not download the model from its source URL: its host answered",
+    "nothing could be listed at the model's source URL",
+    "the model's source directory holds no files of its own",
+    "the model's source directory has a config.json but none of the weights",
+    "the source must be a directory of model files",
+    "the model's source holds no .gguf file",
+];
+
 /// How llama.cpp begins the line that refuses its command line.
 const LLAMA_REFUSALS: [&str; 3] = [
     "error: invalid argument:",
@@ -147,6 +159,12 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
     }
     if has(&DISK_FULL) {
         return hold("the instance ran out of disk space: raise the model's disk size");
+    }
+    if SOURCE_PROBLEMS
+        .iter()
+        .any(|problem| reported.starts_with(problem))
+    {
+        return hold(reported);
     }
     if let Some(refusal) = refused_arguments(log) {
         return hold(&format!(
@@ -542,6 +560,25 @@ pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
             RuntimeError: the engine died\n";
         let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, running);
         assert!(!found.hold, "{}", found.reason);
+    }
+
+    #[test]
+    fn a_source_with_no_model_behind_it_holds_the_model() {
+        let nothing = "could not download the model from its source URL: its host answered 404";
+        let found = diagnose(Some(&spec("vllm", &[])), nothing, "");
+        assert!(found.hold);
+        assert_eq!(found.reason, nothing);
+        let several = "the model's source directory holds no files of its own, only other \
+                       directories (checkpoint-1000, checkpoint-500): point the source at the \
+                       one to serve";
+        assert!(diagnose(None, several, "").hold);
+
+        // A download that broke off may go through on another machine.
+        let broke = "could not download the model from its source URL";
+        assert!(!diagnose(None, broke, "").hold);
+        let part = "could not download model-00002-of-00002.safetensors from the model's source \
+                    directory";
+        assert!(!diagnose(None, part, "").hold);
     }
 
     #[test]

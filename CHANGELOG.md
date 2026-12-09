@@ -11,8 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Any option a virtual model's server takes can be set. `args` accepts one string typed as on a command line as well as a list of words, so a command pasted from a model card works as it is; `files` carries text files (a chat template, a tool-parser plugin, a configuration file) written to `/tmp/mr-files/` on the machine before the server starts; and every model shows the command it runs (`command` in the API, *Server command* in the dashboard). The dashboard's model form has a *Server options* section for arguments, environment and files, with a link to each server's own option reference
 
+- A virtual model's source can be the URL of a directory of model files, such as the checkpoint a training run wrote, where before a URL had to be one file or an archive. The rented machine reads the directory from a web server's index page, a NeuralColumn site's file index or an S3-style bucket listing and downloads what is under it, skipping the optimizer state a training run leaves beside its weights. On a host that lists nothing it fetches a Hugging Face-layout model's files by name. A query string on the URL goes on every request
+
 ### Changed
 
+- A source with no model behind it (nothing at the URL, a directory of several checkpoints, a directory with no weights) blocks the model with the reason until it is saved again, instead of renting another machine after each pause
 - An option set in `args` that the relay also sets (the port, the served name, the context length, the GPU count) is left out of the relay's part of the command instead of being given twice. A model whose arguments move the port or rename the served model is saved with a warning
 - A model whose server refuses its arguments is `blocked` with the server's own message until it is saved again, instead of renting another machine after each pause
 - Arguments may contain line breaks

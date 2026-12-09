@@ -21,7 +21,8 @@ pub enum ModelSource {
         /// A quantization tag given as `repo:TAG`, as llama.cpp takes it.
         quant: Option<String>,
     },
-    /// A direct URL to a model file or an archive of a model directory.
+    /// A URL to a model file, to an archive of a model directory, or to a
+    /// directory of model files. Which one is found out on the machine.
     Url(String),
 }
 

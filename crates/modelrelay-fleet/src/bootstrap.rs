@@ -286,8 +286,11 @@ mr_die() {
 }
 
 # Downloads URL to DEST, resuming where it can. Hugging Face gets the token.
+# Returns 2 when the host says the file is not there or not to be had, which
+# asking again would not change, and leaves what it answered in MR_HTTP.
 mr_fetch() {
-  local url="$1" dest="$2" try=0 auth=()
+  local url="$1" dest="$2" try=0 auth=() code
+  MR_HTTP=""
   case "$url" in
     https://huggingface.co/* | https://hf.co/*)
       if [ -n "${HF_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $HF_TOKEN"); fi
@@ -295,7 +298,14 @@ mr_fetch() {
   esac
   [ -s "$dest" ] && return 0
   mkdir -p "$(dirname "$dest")"
-  until curl -fL -sS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} -o "$dest.part" "$url"; do
+  until code=$(curl -fL -sS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} -o "$dest.part" -w '%{http_code}' "$url"); do
+    case "$code" in
+      401 | 403 | 404 | 410)
+        rm -f "$dest.part"
+        MR_HTTP="$code"
+        return 2
+        ;;
+    esac
     try=$((try + 1))
     if [ "$try" -ge 4 ]; then return 1; fi
     if [ "$try" -ge 2 ]; then rm -f "$dest.part"; fi
@@ -304,35 +314,294 @@ mr_fetch() {
   mv "$dest.part" "$dest"
 }
 
-# Downloads a model file or an archive of a model directory and sets
-# MR_MODEL_PATH to the file, or to the directory the archive unpacked to.
-mr_download_model() {
-  local url="$1" name file dir="$MR_DATA/model" magic entries
-  name=$(basename "${url%%[?#]*}")
-  [ -n "$name" ] || name=model
-  file="$MR_DATA/download/$name"
-  mr_phase downloading "$name"
-  mr_fetch "$url" "$file" || mr_fail "could not download the model from its source URL"
-  magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
-  MR_MODEL_PATH="$file"
-  if [ "$magic" = 47475546 ]; then
-    : # A GGUF file is used as it is.
-  elif [ "$magic" = 504b0304 ]; then
-    mr_phase unpacking "$name"
-    mkdir -p "$dir"
-    unzip -q -o "$file" -d "$dir" 2>/dev/null ||
-      python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$file" "$dir" ||
-      mr_fail "could not unpack the model archive"
-    rm -f "$file"
-    MR_MODEL_PATH="$dir"
-  elif tar -tf "$file" >/dev/null 2>&1; then
-    mr_phase unpacking "$name"
-    mkdir -p "$dir"
-    tar -xf "$file" -C "$dir" || mr_fail "could not unpack the model archive"
-    rm -f "$file"
-    MR_MODEL_PATH="$dir"
+# Percent-encodes a path for a URL, leaving its slashes.
+mr_encode() {
+  local LC_ALL=C text="$1" out="" c i
+  for ((i = 0; i < ${#text}; i++)); do
+    c="${text:i:1}"
+    case "$c" in
+      [a-zA-Z0-9._~/-]) out+="$c" ;;
+      *) out+=$(printf '%%%02X' "'$c") ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# Undoes it, for the name a file is saved under.
+mr_decode() { printf '%b' "${1//%/\\x}"; }
+
+# Keeps the listed paths worth downloading: nothing hidden, nothing that
+# climbs out of the directory, and not the optimizer state a training run
+# leaves beside its weights, which is as large as the model and never read.
+mr_wanted() {
+  grep -vE '(^|/)\.|^/|(^|/)(optimizer|scheduler|scaler)\.(pt|bin)$|(^|/)rng_state[^/]*\.pth$|(^|/)training_args\.bin$' | sort -u
+}
+
+# Prints the files that a web server's index page of a directory links to,
+# and those of the directories below it. Paths come out as links write
+# them, percent-encoded.
+mr_list_html() {
+  local base="$1" query="$2" prefix="$3" depth="$4" href
+  curl -fsSL -m 60 --retry 2 "$base$prefix$query" 2>/dev/null | head -c 8000000 |
+    grep -oiE "<a [^>]*href=(\"[^\"]*\"|'[^']*')" |
+    sed -E "s/^.*[hH][rR][eE][fF]=.//; s/.\$//; s/&amp;/\\&/g" |
+    while IFS= read -r href; do
+      href="${href#./}"
+      case "$href" in
+        "" | /* | \?* | \#* | ..* | *://* | mailto:* | javascript:* | *\?* | *\#*) continue ;;
+      esac
+      case "$href" in
+        */) [ "$depth" -ge 6 ] || mr_list_html "$base" "$query" "$prefix$href" $((depth + 1)) ;;
+        *) printf '%s\n' "$prefix$href" ;;
+      esac
+    done
+}
+
+# Lists a directory on a host that keeps one index of all its files at its
+# root and no page for each directory, as NeuralColumn does: pages of links
+# sorted by path, each with a link to the next. The index is asked to start
+# at the directory and is read until it has moved past it.
+mr_list_site() {
+  local base="$1" origin dir next more href path last pages=0
+  origin=$(printf '%s' "$base" | sed -E 's|^([a-zA-Z]+://[^/]+).*|\1|')
+  dir=$(mr_decode "/${base#"$origin"/}")
+  next="/?after=$(mr_encode "${dir#/}")"
+  while [ -n "$next" ] && [ "$pages" -lt 1000 ]; do
+    pages=$((pages + 1))
+    last=""
+    more=""
+    while IFS= read -r href; do
+      case "$href" in "$origin"/*) href="${href#"$origin"}" ;; esac
+      case "$href" in
+        /\?after=*) more="$href" ;;
+        /*\?* | /*\#* | */) ;;
+        /*)
+          path=$(mr_decode "$href")
+          last="$path"
+          case "$path" in
+            "$dir"?*)
+              mr_encode "${path#"$dir"}"
+              echo
+              ;;
+          esac
+          ;;
+      esac
+    done < <(curl -fsSL -m 60 --retry 2 "$origin$next" 2>/dev/null | head -c 8000000 |
+      grep -oiE "<a [^>]*href=(\"[^\"]*\"|'[^']*')" |
+      sed -E "s/^.*[hH][rR][eE][fF]=.//; s/.\$//; s/&amp;/\\&/g")
+    # Sorted by path: a page that ends outside the directory is the last
+    # with anything in it.
+    case "$last" in
+      "$dir"?*) next="$more" ;;
+      *) next="" ;;
+    esac
+  done
+}
+
+# Prints the files under PREFIX in the S3-style bucket at ENDPOINT, as paths
+# below the prefix. Fails when the bucket does not list itself to anyone.
+mr_list_keys() {
+  local endpoint="$1" prefix="$2" token="" page ask key
+  while true; do
+    ask="$endpoint?list-type=2&prefix=$(mr_encode "$prefix")"
+    [ -n "$token" ] && ask="$ask&continuation-token=$(mr_encode "$token")"
+    page=$(curl -fsSL -m 60 --retry 2 "$ask" 2>/dev/null) || return 1
+    case "$page" in *"<ListBucketResult"*) ;; *) return 1 ;; esac
+    while IFS= read -r key; do
+      key="${key#"$prefix"}"
+      case "$key" in "" | */) continue ;; esac
+      mr_encode "$key"
+      echo
+    done < <(printf '%s' "$page" | grep -o '<Key>[^<]*</Key>' |
+      sed -e 's/^<Key>//' -e 's/<\/Key>$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e "s/&apos;/'/g" -e 's/&quot;/"/g' -e 's/&amp;/\&/g')
+    case "$page" in *"<IsTruncated>true</IsTruncated>"*) ;; *) return 0 ;; esac
+    token=$(printf '%s' "$page" | grep -o '<NextContinuationToken>[^<]*' | head -n 1)
+    token="${token#<NextContinuationToken>}"
+    [ -n "$token" ] || return 0
+  done
+}
+
+# Lists a directory URL that is in an S3-style bucket. The bucket is named
+# by the host or by the first part of the path, so it is asked both ways.
+mr_list_bucket() {
+  local base="$1" origin path keys
+  origin=$(printf '%s' "$base" | sed -E 's|^([a-zA-Z]+://[^/]+).*|\1|')
+  path=$(mr_decode "${base#"$origin"/}")
+  keys=$(mr_list_keys "$origin/" "$path")
+  case "$path" in
+    */*/ | */)
+      [ -n "$keys" ] || keys=$(mr_list_keys "$origin/$(mr_encode "${path%%/*}")" "${path#*/}")
+      ;;
+  esac
+  [ -n "$keys" ] && printf '%s\n' "$keys"
+}
+
+# The Python files a model's own code lives in, as its configuration names them.
+mr_own_code() {
+  local file
+  for file in "$1/config.json" "$1/tokenizer_config.json"; do
+    [ -f "$file" ] && tr -d ' \n\r\t' < "$file" | grep -oE '"auto_map":\{[^}]*\}'
+  done | grep -oE '"[^"]+\.[A-Za-z0-9_]+"' | tr -d '"' |
+    sed -E 's/^.*--//; s/\.[A-Za-z0-9_]+$/.py/' | grep -E '^[A-Za-z0-9_]+\.py$' | sort -u
+}
+
+# For a host that will not list a directory: fetches, by name, the files a
+# model directory in the Hugging Face layout holds. The weights are found
+# through the index that names their parts. Returns 1 with MR_WHY set.
+mr_probe_dir() {
+  local base="$1" query="$2" dir="$3" name part weights="" found=0
+  mr_phase downloading "config.json"
+  if ! mr_fetch "${base}config.json$query" "$dir/config.json" 2>/dev/null; then
+    MR_WHY="nothing could be listed at the model's source URL, and no config.json is there: point the source at a model file, at a directory of model files, or at an archive of one"
+    return 1
   fi
-  # An archive of one folder is that folder.
+  for name in model.safetensors.index.json pytorch_model.bin.index.json; do
+    if mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null; then
+      weights=$(grep -oE '"[^"/]+\.(safetensors|bin)"' "$dir/$name" | tr -d '"' | sort -u)
+      break
+    fi
+  done
+  for part in $weights; do
+    mr_phase downloading "$part"
+    if ! mr_fetch "$base$part$query" "$dir/$part"; then
+      MR_WHY="could not download $part from the model's source directory"
+      return 1
+    fi
+    found=1
+  done
+  if [ "$found" = 0 ]; then
+    for name in model.safetensors pytorch_model.bin; do
+      mr_phase downloading "$name"
+      if mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null; then
+        found=1
+        break
+      fi
+    done
+  fi
+  if [ "$found" = 0 ]; then
+    MR_WHY="the model's source directory has a config.json but none of the weights looked for by name (model.safetensors, pytorch_model.bin, or the index of their parts); its host does not list the directory, so point the source at an archive of it"
+    return 1
+  fi
+  # Whatever else a model directory may hold. Most of these are absent.
+  mr_phase downloading "the tokenizer and settings"
+  for name in generation_config.json tokenizer.json tokenizer_config.json special_tokens_map.json \
+    added_tokens.json vocab.json vocab.txt merges.txt tokenizer.model spiece.model \
+    sentencepiece.bpe.model chat_template.jinja chat_template.json preprocessor_config.json \
+    processor_config.json image_processor_config.json video_preprocessor_config.json \
+    params.json tekken.json; do
+    mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null
+  done
+  for name in $(mr_own_code "$dir"); do
+    mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null
+  done
+  return 0
+}
+
+# Downloads the files under a directory URL and sets MR_MODEL_PATH to the
+# directory they land in. Hosts list a directory in different ways and some
+# not at all, so each way is tried in turn: a web server's index page, a
+# site's index of all its files, an S3-style bucket listing, and last the
+# names a model's files go by.
+# Returns 1 with MR_WHY set.
+mr_download_dir() {
+  local url="$1" base query="" list path name tops total n=0 dir="$MR_DATA/model"
+  base="${url%%[?#]*}"
+  case "$url" in
+    *\?*)
+      query="?${url#*\?}"
+      query="${query%%\#*}"
+      ;;
+  esac
+  mr_phase downloading "listing the model's directory"
+  list=$(mr_list_html "$base" "$query" "" 0 | mr_wanted)
+  [ -n "$list" ] || list=$(mr_list_site "$base" | mr_wanted)
+  [ -n "$list" ] || list=$(mr_list_bucket "$base" | mr_wanted)
+  if [ -z "$list" ]; then
+    mr_probe_dir "$base" "$query" "$dir" || return 1
+    MR_MODEL_PATH="$dir"
+    return 0
+  fi
+  if ! printf '%s\n' "$list" | grep -qv '/'; then
+    tops=$(printf '%s\n' "$list" | cut -d/ -f1 | sort -u)
+    if [ "$(printf '%s\n' "$tops" | wc -l)" -gt 1 ]; then
+      MR_WHY="the model's source directory holds no files of its own, only other directories ($(printf '%s\n' "$tops" | head -n 6 | paste -sd, - | sed 's/,/, /g')): point the source at the one to serve"
+      return 1
+    fi
+  fi
+  total=$(printf '%s\n' "$list" | wc -l)
+  while IFS= read -r path; do
+    name=$(mr_decode "$path")
+    case "/$name/" in */../* | *//*) continue ;; esac
+    n=$((n + 1))
+    mr_phase downloading "$name ($n of $((total)))"
+    if ! mr_fetch "$base$path$query" "$dir/$name"; then
+      MR_WHY="could not download $name from the model's source directory"
+      return 1
+    fi
+  done < <(printf '%s\n' "$list")
+  MR_MODEL_PATH="$dir"
+}
+
+# Downloads the model at URL and sets MR_MODEL_PATH: to the file, to the
+# directory an archive of one unpacked to, or, for the URL of a directory,
+# to a directory holding its files.
+mr_download_model() {
+  local url="$1" bare name file dir="$MR_DATA/model" magic entries answered
+  bare="${url%%[?#]*}"
+  case "$bare" in
+    */)
+      mr_download_dir "$url" || mr_fail "$MR_WHY"
+      ;;
+    *)
+      name=$(basename "$bare")
+      [ -n "$name" ] || name=model
+      file="$MR_DATA/download/$name"
+      mr_phase downloading "$name"
+      mr_fetch "$url" "$file"
+      case $? in
+        0) ;;
+        2)
+          # No file by that name. A directory is often written without the
+          # slash that ends it.
+          answered="$MR_HTTP"
+          if ! mr_download_dir "$bare/${url#"$bare"}"; then
+            case "$MR_WHY" in
+              "nothing could be listed"*) mr_fail "could not download the model from its source URL: its host answered $answered" ;;
+              *) mr_fail "$MR_WHY" ;;
+            esac
+          fi
+          file=""
+          ;;
+        *) mr_fail "could not download the model from its source URL" ;;
+      esac
+      ;;
+  esac
+  if [ -n "${file:-}" ]; then
+    magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
+    MR_MODEL_PATH="$file"
+    if [ "$magic" = 47475546 ]; then
+      : # A GGUF file is used as it is.
+    elif [ "$magic" = 504b0304 ]; then
+      mr_phase unpacking "$name"
+      mkdir -p "$dir"
+      unzip -q -o "$file" -d "$dir" 2>/dev/null ||
+        python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$file" "$dir" ||
+        mr_fail "could not unpack the model archive"
+      rm -f "$file"
+      MR_MODEL_PATH="$dir"
+    elif tar -tf "$file" >/dev/null 2>&1; then
+      mr_phase unpacking "$name"
+      mkdir -p "$dir"
+      tar -xf "$file" -C "$dir" || mr_fail "could not unpack the model archive"
+      rm -f "$file"
+      MR_MODEL_PATH="$dir"
+    elif head -c 2048 "$file" | grep -qiE '<(!doctype|html|head|title|\?xml|ListBucketResult)'; then
+      # A web page, not a model: the host answered for the directory itself.
+      rm -f "$file"
+      mr_download_dir "$bare/${url#"$bare"}" || mr_fail "$MR_WHY"
+    fi
+  fi
+  # An archive of one folder is that folder, and so is a directory of one.
   if [ -d "$MR_MODEL_PATH" ]; then
     entries=("$MR_MODEL_PATH"/*)
     if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then MR_MODEL_PATH="${entries[0]}"; fi
@@ -345,15 +614,15 @@ mr_require_model_dir() {
   if [ "${1:-}" = gguf ] && [ "$(head -c 4 "$MR_MODEL_PATH" | od -An -tx1 | tr -d ' \n')" = 47475546 ]; then
     return 0
   fi
-  mr_fail "the source must be a tar or zip archive of a model directory"
+  mr_fail "the source must be a directory of model files, or a tar or zip archive of one"
 }
 
-# For llama.cpp: when an archive was unpacked, serve its largest GGUF file.
+# For llama.cpp: of an archive or a directory, serve the largest GGUF file.
 mr_pick_gguf() {
   local found
   [ -d "$MR_MODEL_PATH" ] || return 0
   found=$(find "$MR_MODEL_PATH" -type f -name '*.gguf' -printf '%s\t%p\n' | sort -rn | head -n 1 | cut -f 2-)
-  [ -n "$found" ] || mr_fail "the archive holds no .gguf file"
+  [ -n "$found" ] || mr_fail "the model's source holds no .gguf file"
   MR_MODEL_PATH="$found"
 }
 
@@ -458,6 +727,10 @@ while true; do
   sleep 15
 done
 "#;
+
+#[cfg(test)]
+#[path = "bootstrap_download_tests.rs"]
+mod download_tests;
 
 #[cfg(test)]
 mod tests {
@@ -586,6 +859,13 @@ mod tests {
         });
         assert!(script.contains("export NOTE='@@TOKEN@@'"));
         assert!(!script.contains("HF_TOKEN="));
+    }
+
+    #[test]
+    fn the_source_failures_that_hold_a_model_are_ones_the_script_reports() {
+        for problem in crate::diagnose::SOURCE_PROBLEMS {
+            assert!(STAGE2.contains(problem), "the script never says: {problem}");
+        }
     }
 
     #[test]
