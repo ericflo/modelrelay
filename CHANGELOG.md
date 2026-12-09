@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] — 2026-12-09
+
 ### Fixed
 
 - Vast.ai rentals are listed through `/api/v1/instances/`, a page at a time. Vast retired the listing endpoint used before, which left the fleet unable to see the machines it had on a Vast.ai account
@@ -402,7 +404,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/ericflo/modelrelay/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/ericflo/modelrelay/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/ericflo/modelrelay/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/ericflo/modelrelay/compare/v0.1.8...v0.1.9
