@@ -1,6 +1,6 @@
 steps:
   - name: publish-immutable-images
-    image: localhost:32000/epsilon-buildkit:main-20261208205251-ff31ecea2d25@sha256:f36dd92821edeac7baab8b08eb16310a3cbfa939ff22c76fb2e9f420c28131b8
+    image: localhost:32000/epsilon-buildkit:main-20261208233508-9779f62cde7e@sha256:1ba39e46dd1cedfc859bcab064e3e849beb5f3d7cf316693a9aca18eb305db06
     when:
       - evaluate: 'CI_PIPELINE_EVENT == "push" && CI_COMMIT_BRANCH == CI_REPO_DEFAULT_BRANCH'
     commands:
