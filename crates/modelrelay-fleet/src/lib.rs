@@ -8,6 +8,7 @@
 pub mod api;
 pub mod bootstrap;
 pub mod cloud;
+pub mod diagnose;
 pub mod dockerfile;
 pub mod fleet;
 pub mod planner;

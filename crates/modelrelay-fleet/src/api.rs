@@ -280,6 +280,7 @@ impl Fleet {
                 // A change may clear whatever was holding the model back.
                 inner.notes.remove(&key);
                 inner.outlooks.remove(&key);
+                inner.cloud_strikes.retain(|(model, _), _| *model != key);
                 let kind = if created {
                     "model_registered"
                 } else {
@@ -724,7 +725,7 @@ impl Fleet {
                 "there is no instance {instance_id}"
             )));
         }
-        self.end(instance_id, "ended by hand", false).await;
+        self.end(instance_id, "ended by hand", false, false).await;
         self.wake();
         Ok(())
     }

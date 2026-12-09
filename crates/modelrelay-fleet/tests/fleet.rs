@@ -456,8 +456,8 @@ async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
     let token = token_of(&runpod, 0);
     h.fleet.bootstrap(&token).await.expect("stage 2");
     let mut failure = report("failed");
-    failure.detail = "CUDA out of memory".to_string();
-    failure.log = "Traceback...\nCUDA out of memory".to_string();
+    failure.detail = "the GPU driver did not load".to_string();
+    failure.log = "Traceback...\nNVML: driver not loaded".to_string();
     h.fleet.report(&token, failure).await;
 
     h.fleet.tick().await;
@@ -467,13 +467,16 @@ async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
         .into_iter()
         .find(|instance| instance.failed)
         .expect("failed instance");
-    assert_eq!(failed.end_reason.as_deref(), Some("CUDA out of memory"));
+    assert_eq!(
+        failed.end_reason.as_deref(),
+        Some("the GPU driver did not load")
+    );
     assert_eq!(runpod.ended().len(), 1);
     assert_eq!(runpod.launches().len(), 1, "the retry waits out a pause");
     let model = h.fleet.get_model(&None, "m").await.expect("model");
     assert_eq!(
         model.status.last_error.as_deref(),
-        Some("CUDA out of memory")
+        Some("the GPU driver did not load")
     );
 
     h.advance(31);
@@ -481,6 +484,100 @@ async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
     let launches = runpod.launches();
     assert_eq!(launches.len(), 2);
     assert_eq!(launches[1].0.id, "b", "the host that failed is avoided");
+}
+
+#[tokio::test]
+async fn a_failure_of_the_models_own_making_rents_nothing_more_until_it_changes() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a", "RTX 4090", 24, 0.5),
+        runpod.offer("b", "RTX 4090", 24, 0.6),
+    ]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    let mut failure = report("failed");
+    failure.detail = modelrelay_fleet::diagnose::SERVER_EXITED.to_string();
+    failure.log = "ValueError: The repository org/m contains custom code which must be executed \
+                   to correctly load the model.\nPlease pass the argument \
+                   `trust_remote_code=True` to allow custom code to be run."
+        .to_string();
+    h.fleet.report(&token, failure).await;
+    h.fleet.tick().await;
+    h.advance(1);
+    h.fleet.tick().await;
+
+    // The owner is told what to change, and so is anyone who asks for the model.
+    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    let reason = model.status.last_error.clone().expect("reason");
+    assert!(reason.contains("--trust-remote-code"), "{reason}");
+    assert_eq!(model.status.state, VirtualModelState::Blocked);
+    assert_eq!(h.relay.route("m").block.as_deref(), Some(reason.as_str()));
+
+    // However long requests keep coming, nothing more is rented.
+    for _ in 0..4 {
+        h.advance(601);
+        h.fleet.tick().await;
+    }
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.ended().len(), 1);
+
+    // Changing the model is what starts it again, and on any host: the one
+    // it failed on did nothing wrong.
+    let mut changed = spec("m");
+    changed.args = vec!["--trust-remote-code".to_string()];
+    h.fleet
+        .put_model(&None, changed, false)
+        .await
+        .expect("update");
+    h.fleet.tick().await;
+    let launches = runpod.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].0.id, "a");
+    assert_eq!(h.relay.route("m").block, None);
+}
+
+#[tokio::test]
+async fn a_cloud_that_keeps_failing_to_start_a_model_is_tried_last() {
+    let h = Harness::new().await;
+    let lium = h.key(CloudKind::Lium).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    lium.set_offers(vec![
+        lium.offer("a", "RTX 4090", 24, 0.20),
+        lium.offer("b", "RTX 4090", 24, 0.21),
+        lium.offer("c", "RTX 4090", 24, 0.22),
+    ]);
+    runpod.set_offers(vec![runpod.offer("r", "RTX 4090", 24, 0.60)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+
+    // Twice the cheaper cloud takes the rental and gives up on it before the
+    // instance has started.
+    for round in 1..=2 {
+        h.fleet.tick().await;
+        assert_eq!(lium.launches().len(), round);
+        let rental = lium.live().pop().expect("a live rental");
+        lium.set_rental_state(&rental.id, RentalState::Stopped);
+        h.advance(31);
+        h.fleet.tick().await;
+        h.advance(121);
+        h.fleet.tick().await;
+    }
+
+    // The third try goes elsewhere, though the first cloud is still cheaper.
+    h.fleet.tick().await;
+    assert_eq!(lium.launches().len(), 2);
+    assert_eq!(runpod.launches().len(), 1);
+    let events = h.fleet.events(&Scopes::All, 50).await.data;
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "cloud_set_aside" && event.message.contains("Lium")),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

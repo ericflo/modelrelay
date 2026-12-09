@@ -198,7 +198,8 @@ with the reason:
 
 The reasons are the ones shown as the model's state in the dashboard: no
 usable cloud key, a spending limit reached, the model or the fleet switched
-off, or three failed launches in a row.
+off, three failed launches in a row, or a fault in the model's own settings
+(see *How the fleet is kept in line*).
 
 Two things do not start a machine:
 
@@ -355,6 +356,16 @@ What follows from that:
   from 30 seconds to 10 minutes. After three in a row the model is `blocked`
   for the length of the pause, so requests are refused instead of queued. The
   host that failed is avoided for an hour.
+- **A fault in the model's settings stops the renting.** When the model
+  server exits, the relay reads the end of its log. A repository that needs
+  `--trust-remote-code`, a gated or missing Hugging Face repository, a model
+  too large for the GPU's memory, and a full disk are recognised: the model
+  is `blocked` with what to change, and nothing more is rented for it until
+  it is saved again, because another machine would fail the same way. Any
+  other exit is reported with the last line the server printed.
+- **A cloud that keeps failing a model is tried last.** When two rentals in a
+  row on one cloud end before the machine has started, that cloud's offers go
+  to the back of the line for that model for 30 minutes.
 - **A machine ends itself** if the relay tells it to, or if it has not been
   able to reach the relay for 30 minutes. A relay that is down or has lost
   its state does not leave machines running forever.
@@ -369,7 +380,7 @@ What follows from that:
 |---|---|
 | RunPod | Per-second billing. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. |
-| Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. |
+| Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Gives a rental about six minutes to pull its image, so hosts with a download speed under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
 

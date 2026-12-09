@@ -12,6 +12,7 @@ use modelrelay_protocol::fleet_api::{
 };
 
 use crate::cloud::RentalState;
+use crate::diagnose::diagnose;
 use crate::runtime::{default_concurrency, fingerprint};
 use crate::state::{InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
 
@@ -99,6 +100,9 @@ pub enum Action {
         reason: String,
         /// Whether this counts as a failure of the instance.
         failed: bool,
+        /// Whether the failure is one only the model's owner can remove, so
+        /// that nothing more is launched for the model until it changes.
+        hold: bool,
     },
     /// Ask again for an instance the cloud has not ended yet.
     RetryEnd {
@@ -202,6 +206,7 @@ fn judge(
             instance_id: instance.id.clone(),
             reason: reason.to_string(),
             failed,
+            hold: false,
         })
     };
     let since = |at: Option<u64>| now.saturating_sub(at.unwrap_or(now).max(world.started_at));
@@ -240,20 +245,39 @@ fn judge(
     if let Some(remote) = &instance.remote
         && matches!(remote.state, RentalState::Gone | RentalState::Stopped)
     {
-        return end(
-            &format!("the cloud stopped the instance ({})", remote.status),
-            !draining,
-        );
+        // While a rental is being set up, its detail is the cloud's own
+        // account of the step it was on.
+        let step = instance
+            .detail
+            .as_deref()
+            .filter(|_| instance.state == InstanceState::Provisioning);
+        let reason = match step {
+            Some(step) => format!(
+                "the cloud stopped the instance ({}; last step: {step})",
+                remote.status
+            ),
+            None => format!("the cloud stopped the instance ({})", remote.status),
+        };
+        return end(&reason, !draining);
     }
     if instance.missing >= config.missing_listings {
         return end("the instance disappeared from the cloud", !draining);
     }
     if instance.phase.as_deref() == Some("failed") {
-        let detail = instance
-            .detail
-            .as_deref()
-            .unwrap_or("the boot script failed");
-        return end(detail, !draining);
+        let found = diagnose(
+            model.map(|model| &model.spec),
+            instance
+                .detail
+                .as_deref()
+                .unwrap_or("the boot script failed"),
+            instance.log_tail.as_deref().unwrap_or_default(),
+        );
+        return Some(Action::End {
+            instance_id: id(),
+            reason: found.reason,
+            failed: !draining,
+            hold: found.hold && !draining,
+        });
     }
 
     let stale = model.is_some_and(|model| fingerprint(&model.spec) != instance.fingerprint);
@@ -415,6 +439,8 @@ fn scale<'a>(
         // holds until an instance ends; a backoff holds until its time.
         let hard = if let Some(reason) = world.halt {
             Some(reason.to_string())
+        } else if let Some(reason) = &note.hold {
+            Some(reason.clone())
         } else if !usable {
             Some(
                 if world
@@ -491,12 +517,21 @@ fn scale<'a>(
                         instance_id: instance.id.clone(),
                         reason: "no longer needed".to_string(),
                         failed: false,
+                        hold: false,
                     }
                 });
             }
         } else {
             surplus_since = Some(since);
         }
+    }
+    // A held model refuses requests at once, before one has to wait to find
+    // out: none could be served.
+    if have == 0
+        && block.is_none()
+        && let Some(reason) = &note.hold
+    {
+        block = Some(reason.clone());
     }
 
     let starting = u32::try_from(
@@ -871,6 +906,7 @@ mod tests {
                     instance_id: "booting".to_string(),
                     reason: "no longer needed".to_string(),
                     failed: false,
+                    hold: false,
                 },
                 Action::Drain {
                     instance_id: "idle".to_string(),
@@ -893,6 +929,53 @@ mod tests {
                 instance_id: "a".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn a_held_model_launches_nothing_and_refuses_requests_whether_or_not_any_wait() {
+        let reason = "the model did not fit in the GPU's memory";
+        let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
+        fixture.notes.insert(
+            (None, "m".to_string()),
+            ModelNote {
+                failures: 1,
+                last_error: Some(reason.to_string()),
+                hold: Some(reason.to_string()),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert_eq!(plan.outlooks[0].block.as_deref(), Some(reason));
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Blocked);
+
+        let idle = fixture.queue("m", 0).plan();
+        assert_eq!(launches(&idle), 0);
+        assert_eq!(idle.outlooks[0].block.as_deref(), Some(reason));
+        assert_eq!(idle.outlooks[0].status.state, VirtualModelState::Blocked);
+    }
+
+    #[test]
+    fn a_failure_the_log_explains_holds_the_model_and_any_other_is_retried() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+        let mut failed = instance("a", &m, InstanceState::Booting);
+        failed.phase = Some("failed".to_string());
+        failed.detail = Some(crate::diagnose::SERVER_EXITED.to_string());
+        failed.log_tail = Some("OSError: [Errno 28] No space left on device".to_string());
+        fixture.instances = vec![failed.clone()];
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, hold: true, reason, .. } if reason.contains("disk")
+        ));
+
+        failed.log_tail = Some("Segmentation fault (core dumped)".to_string());
+        fixture.instances = vec![failed];
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, hold: false, reason, .. }
+                if reason.ends_with("its log ends: Segmentation fault (core dumped)")
+        ));
     }
 
     #[test]
@@ -991,6 +1074,40 @@ mod tests {
     }
 
     #[test]
+    fn a_rental_the_cloud_gives_up_on_says_which_step_it_was_on() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut refused = instance("a", &m, InstanceState::Provisioning);
+        refused.detail = Some("Pulling docker image: 21 of 37 layers done".to_string());
+        refused.remote = Some(RemoteView {
+            state: RentalState::Stopped,
+            status: "CREATION_FAILED".to_string(),
+        });
+        // What a booting instance says of itself is not the cloud's step.
+        let mut reclaimed = instance("b", &m, InstanceState::Booting);
+        reclaimed.detail = Some("downloading the model".to_string());
+        reclaimed.remote = refused.remote.clone();
+        fixture.instances = vec![refused, reclaimed];
+        let reasons = fixture
+            .plan()
+            .actions
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::End { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            vec![
+                "the cloud stopped the instance (CREATION_FAILED; last step: Pulling docker \
+                 image: 21 of 37 layers done)",
+                "the cloud stopped the instance (CREATION_FAILED)",
+            ]
+        );
+    }
+
+    #[test]
     fn a_lost_worker_gets_a_grace_period() {
         let m = model("m");
         let mut fixture = Fixture::new(vec![m.clone()]);
@@ -1027,6 +1144,7 @@ mod tests {
             instance_id: "booting".to_string(),
             reason: "the virtual model's configuration changed".to_string(),
             failed: false,
+            hold: false,
         }));
         assert_eq!(
             launches(&plan),
@@ -1073,6 +1191,7 @@ mod tests {
                 instance_id: "a".to_string(),
                 reason: "idle".to_string(),
                 failed: false,
+                hold: false,
             }]
         );
 

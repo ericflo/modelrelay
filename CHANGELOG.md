@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A virtual model whose server exits at start-up is no longer reported only as "the model server exited before it was ready". The relay reads the end of the server's log: a repository that needs `--trust-remote-code`, a gated or missing Hugging Face repository, a model too large for the GPU, and a full disk are named with what to change, and any other exit quotes the server's last line
+- Lium hosts with a download speed under 800 Mbps are no longer rented. Lium ends a rental (`CREATION_FAILED`) whose image is not pulled about six minutes in, which slower hosts do not manage for the vLLM and SGLang images
+
+### Changed
+
+- A virtual model that failed because of its own settings is `blocked` and rents nothing more until it is saved again, instead of renting another machine after each pause
+- A cloud on which two rentals in a row ended before the machine started is tried last for that model for 30 minutes (`cloud_set_aside` event)
+- When a cloud stops a rental that was still being set up, the reason includes the step the cloud last reported, and Lium rentals show their image pull progress
+
 ## [0.1.12] — 2026-12-09
 
 ### Fixed

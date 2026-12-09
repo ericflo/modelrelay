@@ -22,6 +22,13 @@ const TERMINATION_HOURS: u32 = 24;
 /// Lium allows three rent calls in five seconds.
 const RENT_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The slowest download a host may have, in Mbps. Lium gives up on a pod
+/// (`CREATION_FAILED`) when its image is not pulled and unpacked about six
+/// minutes in. The runtimes' images are 10 GB and more: hosts at 330 Mbps
+/// have run out of time on one, and one at 1,500 Mbps had minutes to spare.
+/// A host that does not say how fast it is gets the benefit of the doubt.
+const MIN_DOWNLOAD_MBPS: f64 = 800.0;
+
 /// A Lium account.
 #[derive(Debug)]
 pub struct Lium {
@@ -62,7 +69,13 @@ impl Lium {
             .delete_idempotent(&format!("/templates/{template_id}"))
             .await
         {
-            tracing::warn!(template_id, error = %error, "could not delete Lium template");
+            // A pod on its way out still holds its template, and Lium
+            // removes a one-time template along with the pod.
+            if error.to_string().contains("used by a pod") {
+                tracing::debug!(template_id, "Lium will remove the template with its pod");
+            } else {
+                tracing::warn!(template_id, error = %error, "could not delete Lium template");
+            }
         }
     }
 
@@ -143,8 +156,12 @@ fn pod_to_rental(pod: &Value) -> Option<Rental> {
         state: pod_state(&status),
         status,
         hourly_usd: num(pod, "price").filter(|price| valid_price(*price)),
-        // While a pod is being created Lium names the step it is on.
-        detail: text(pod, "phase"),
+        // While a pod is being created Lium says how far along it is, or at
+        // least names the step it is on.
+        detail: pod
+            .get("create_progress")
+            .and_then(|progress| text(progress, "message"))
+            .or_else(|| text(pod, "phase")),
         // A one-time template is deleted along with its pod.
         aux: None,
     })
@@ -161,6 +178,9 @@ fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
+        return None;
+    }
+    if num(executor, "effective_download_speed_mbps").is_some_and(|mbps| mbps < MIN_DOWNLOAD_MBPS) {
         return None;
     }
     let total = to_u32(num(executor, "gpu_count").unwrap_or(1.0)).max(1);
@@ -406,6 +426,20 @@ mod tests {
     }
 
     #[test]
+    fn hosts_too_slow_to_pull_an_image_in_time_are_not_offered() {
+        let mut slow = executor(1, 1, &Value::Null);
+        slow["effective_download_speed_mbps"] = json!(334.2);
+        assert!(offer_from(&slow, &need(1)).is_none());
+        let mut fast = executor(1, 1, &Value::Null);
+        fast["effective_download_speed_mbps"] = json!(1503.0);
+        assert!(offer_from(&fast, &need(1)).is_some());
+        // A host that does not say how fast it is stays on offer.
+        let mut unknown = executor(1, 1, &Value::Null);
+        unknown["effective_download_speed_mbps"] = Value::Null;
+        assert!(offer_from(&unknown, &need(1)).is_some());
+    }
+
+    #[test]
     fn partial_node_shares_resources_per_gpu() {
         let offer = offer_from(&executor(4, 3, &json!(1)), &need(2)).expect("offer");
         assert_eq!(offer.gpu, "RTX 4090");
@@ -439,5 +473,32 @@ mod tests {
         assert_eq!(pod_state("PENDING"), RentalState::Starting);
         assert_eq!(pod_state("CREATION_FAILED"), RentalState::Stopped);
         assert_eq!(pod_state("DELETING"), RentalState::Gone);
+    }
+
+    #[test]
+    fn a_pod_being_created_reports_its_progress() {
+        let pulling = json!({
+            "id": "p-1",
+            "pod_name": "mr-abc-1",
+            "status": "PENDING",
+            "phase": "pulling image",
+            "create_progress": {
+                "stage": "pulling image",
+                "message": "Pulling docker image vllm/vllm-openai:latest: 21 of 37 layers done",
+            },
+        });
+        let rental = pod_to_rental(&pulling).expect("rental");
+        assert_eq!(rental.state, RentalState::Starting);
+        assert_eq!(
+            rental.detail.as_deref(),
+            Some("Pulling docker image vllm/vllm-openai:latest: 21 of 37 layers done")
+        );
+
+        // Without a progress message the step's name is all there is.
+        let named = json!({"id": "p-2", "status": "PENDING", "phase": "pulling image", "create_progress": null});
+        assert_eq!(
+            pod_to_rental(&named).expect("rental").detail.as_deref(),
+            Some("pulling image")
+        );
     }
 }

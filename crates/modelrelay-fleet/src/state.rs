@@ -351,6 +351,9 @@ pub struct ModelNote {
     pub last_error: Option<String>,
     /// Unix seconds until which requests are refused at once instead of queued.
     pub blocked_until: Option<u64>,
+    /// A failure only the model's owner can remove. While it stands nothing
+    /// is launched for the model; changing the model clears it.
+    pub hold: Option<String>,
 }
 
 #[cfg(test)]

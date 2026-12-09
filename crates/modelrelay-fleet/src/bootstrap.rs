@@ -533,6 +533,8 @@ mod tests {
             assert!(script.contains("MR_TOKEN='mrj_secret'"));
             assert!(script.contains("export HF_TOKEN='hf_abc'"));
             assert!(script.contains(&format!("exec {}", plan.command)));
+            // The words the relay looks for before it reads the log for a cause.
+            assert!(script.contains(crate::diagnose::SERVER_EXITED));
         }
     }
 

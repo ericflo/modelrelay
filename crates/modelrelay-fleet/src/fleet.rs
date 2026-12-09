@@ -49,6 +49,11 @@ const RENT_ATTEMPTS: usize = 5;
 const OFFER_COOLDOWN_SECS: u64 = 600;
 /// How long a host whose instance failed is skipped.
 const BAD_HOST_COOLDOWN_SECS: u64 = 3600;
+/// Rentals in a row that a cloud may fail to start for a model before the
+/// cloud is set aside for it.
+const CLOUD_STRIKES: u32 = 2;
+/// How long a cloud stays set aside for a model it keeps failing to start.
+const CLOUD_SET_ASIDE_SECS: u64 = 1800;
 /// How long a cloud is skipped after it refuses the fleet's key.
 const AUTH_COOLDOWN_SECS: u64 = 600;
 /// How long a cloud is skipped after any other error.
@@ -214,6 +219,9 @@ pub(crate) struct Inner {
     pub(crate) queued: HashMap<ModelKey, u32>,
     pub(crate) offer_cooldowns: HashMap<String, u64>,
     pub(crate) cloud_cooldowns: HashMap<(Scope, CloudKind), u64>,
+    /// Per model and cloud: rentals in a row that ended before the instance
+    /// ever called home, and the time until which the cloud is set aside.
+    pub(crate) cloud_strikes: HashMap<(ModelKey, CloudKind), (u32, u64)>,
     pub(crate) listed_at: HashMap<(Scope, CloudKind), u64>,
     pub(crate) list_failed_at: HashMap<(Scope, CloudKind), u64>,
     pub(crate) started_at: u64,
@@ -333,17 +341,54 @@ impl Inner {
     }
 
     /// Records a failed launch or a failed instance against its model, and
-    /// pushes back the next try.
-    fn note_failure(&mut self, key: &ModelKey, reason: &str, now: u64) {
+    /// pushes back the next try. With `hold` there is no next try until the
+    /// model changes: another machine would fail the same way.
+    fn note_failure(&mut self, key: &ModelKey, reason: &str, now: u64, hold: bool) {
         let note = self.notes.entry(key.clone()).or_default();
         note.failures += 1;
         note.last_error = Some(reason.to_string());
+        if hold {
+            note.hold = Some(reason.to_string());
+        }
         let backoff = (30_u64 << note.failures.saturating_sub(1).min(5)).min(600);
         note.retry_at = now + backoff;
         // After a few in a row, stop making callers wait on each new try.
         if note.failures >= 3 {
             note.blocked_until = Some(now + backoff);
         }
+    }
+
+    /// Counts a rental that ended before its instance ever called home
+    /// against the cloud it was on. A cloud that does this to a model twice
+    /// running is set aside for it: its other hosts are likely to do the
+    /// same, and each try costs the caller minutes.
+    fn strike(&mut self, instance: &InstanceRecord, now: u64) {
+        let Some(cloud) = instance.cloud.filter(|_| instance.contact_at.is_none()) else {
+            return;
+        };
+        let strikes = self
+            .cloud_strikes
+            .entry((instance.model_key(), cloud))
+            .or_default();
+        strikes.0 += 1;
+        if strikes.0 < CLOUD_STRIKES {
+            return;
+        }
+        *strikes = (0, now + CLOUD_SET_ASIDE_SECS);
+        self.event(
+            now,
+            &instance.owner,
+            "cloud_set_aside",
+            Some(&instance.model_id),
+            None,
+            format!(
+                "{} is tried last for {} for the next {}: {CLOUD_STRIKES} rentals in a row \
+                 ended there before starting",
+                cloud.title(),
+                instance.model_id,
+                duration_text(CLOUD_SET_ASIDE_SECS)
+            ),
+        );
     }
 
     fn routes(&self, halt: Option<&str>) -> Vec<Route> {
@@ -708,6 +753,9 @@ impl Fleet {
                     inner.outlooks.insert(outlook.key.clone(), outlook);
                 }
                 inner.notes.retain(|key, _| inner.models.contains_key(key));
+                inner
+                    .cloud_strikes
+                    .retain(|(key, _), _| inner.models.contains_key(key));
                 inner.forget_retired(now);
                 inner.prune_history();
                 (plan.actions, strays)
@@ -746,7 +794,8 @@ impl Fleet {
                 instance_id,
                 reason,
                 failed,
-            } => self.end(&instance_id, &reason, failed).await,
+                hold,
+            } => self.end(&instance_id, &reason, failed, hold).await,
             Action::RetryEnd { instance_id } => self.try_end(&instance_id).await,
             Action::Close { instance_id } => {
                 self.with(|inner| inner.close(&instance_id, now)).await;
@@ -757,7 +806,7 @@ impl Fleet {
 
     /// Starts ending an instance: its worker is dropped and its cloud is
     /// asked to end the rental. The record closes once a listing agrees.
-    pub(crate) async fn end(&self, instance_id: &str, reason: &str, failed: bool) {
+    pub(crate) async fn end(&self, instance_id: &str, reason: &str, failed: bool, hold: bool) {
         let now = self.now();
         let started = self
             .with(|inner| {
@@ -778,12 +827,15 @@ impl Fleet {
                 }
                 let instance = instance.clone();
                 if failed {
-                    inner.note_failure(&instance.model_key(), reason, now);
-                    if let Some(host) = &instance.offer_key {
+                    inner.note_failure(&instance.model_key(), reason, now, hold);
+                    // A failure of the model's own making says nothing
+                    // against the host it happened on.
+                    if !hold && let Some(host) = &instance.offer_key {
                         inner
                             .offer_cooldowns
                             .insert(host.clone(), now + BAD_HOST_COOLDOWN_SECS);
                     }
+                    inner.strike(&instance, now);
                 }
                 let kind = if failed { "failed" } else { "ending" };
                 inner.event(
@@ -944,10 +996,20 @@ impl Fleet {
                     .collect::<Vec<_>>();
                 inner.offer_cooldowns.retain(|_, until| *until > now);
                 let cooling = inner.offer_cooldowns.keys().cloned().collect::<Vec<_>>();
-                Some((model, cap, clouds, cooling, inner.fleet_id.clone()))
+                let aside = clouds
+                    .iter()
+                    .copied()
+                    .filter(|cloud| {
+                        inner
+                            .cloud_strikes
+                            .get(&(key.clone(), *cloud))
+                            .is_some_and(|(_, until)| now < *until)
+                    })
+                    .collect::<Vec<_>>();
+                Some((model, cap, clouds, cooling, aside, inner.fleet_id.clone()))
             })
             .await;
-        let Some((model, cap, clouds, cooling, fleet_id)) = prepared else {
+        let Some((model, cap, clouds, cooling, aside, fleet_id)) = prepared else {
             return;
         };
         let spec = &model.spec;
@@ -1014,9 +1076,11 @@ impl Fleet {
                 }
             }
         }
-        let ranked = rank(offers, &need, &spec.constraints.gpu_models, &|offer| {
+        let mut ranked = rank(offers, &need, &spec.constraints.gpu_models, &|offer| {
             cooling.contains(&offer.cooldown_key())
         });
+        // A cloud set aside for this model is tried only after the others.
+        ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
         if ranked.is_empty() {
             let searched = clouds
                 .iter()
@@ -1185,7 +1249,7 @@ impl Fleet {
     async fn fail_launch(&self, key: &ModelKey, reason: String) {
         let now = self.now();
         self.with(|inner| {
-            inner.note_failure(key, &reason, now);
+            inner.note_failure(key, &reason, now, false);
             inner.event(
                 now,
                 &key.0,
@@ -1535,10 +1599,12 @@ impl Inner {
             return false;
         }
         let mut changed = false;
+        let mut started = None;
         instance.last_report_at = Some(now);
         if instance.contact_at.is_none() {
             instance.contact_at = Some(now);
             changed = true;
+            started = instance.cloud.map(|cloud| (instance.model_key(), cloud));
         }
         if matches!(
             instance.state,
@@ -1564,6 +1630,10 @@ impl Inner {
             instance.detail = (!detail.is_empty()).then_some(detail);
             let log = clip_tail(&report.log, 4000);
             instance.log_tail = (!log.is_empty()).then_some(log);
+        }
+        // The cloud has started this one, so its run of failures is over.
+        if let Some(key) = started {
+            self.cloud_strikes.remove(&key);
         }
         if changed {
             self.save_instance(id);
@@ -1633,6 +1703,7 @@ impl Inner {
         note.retry_at = 0;
         note.last_error = None;
         note.blocked_until = None;
+        note.hold = None;
         let took = now.saturating_sub(instance.rented_at.unwrap_or(instance.created_at));
         self.event(
             now,
