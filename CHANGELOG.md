@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] — 2026-12-09
+
 ### Added
 
 - Any option a virtual model's server takes can be set. `args` accepts one string typed as on a command line as well as a list of words, so a command pasted from a model card works as it is; `files` carries text files (a chat template, a tool-parser plugin, a configuration file) written to `/tmp/mr-files/` on the machine before the server starts; and every model shows the command it runs (`command` in the API, *Server command* in the dashboard). The dashboard's model form has a *Server options* section for arguments, environment and files, with a link to each server's own option reference
-
 - A virtual model's source can be the URL of a directory of model files, such as the checkpoint a training run wrote, where before a URL had to be one file or an archive. The rented machine reads the directory from a web server's index page, a NeuralColumn site's file index or an S3-style bucket listing and downloads what is under it, skipping the optimizer state a training run leaves beside its weights. On a host that lists nothing it fetches a Hugging Face-layout model's files by name. A query string on the URL goes on every request
 
 ### Changed
@@ -432,7 +433,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.13...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.14...HEAD
+[0.1.14]: https://github.com/ericflo/modelrelay/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/ericflo/modelrelay/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/ericflo/modelrelay/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/ericflo/modelrelay/compare/v0.1.10...v0.1.11
