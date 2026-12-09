@@ -62,6 +62,10 @@ const OUT_OF_MEMORY: [&str; 4] = [
 /// not fit in what the weights left of the GPU's memory.
 const CONTEXT_TOO_LONG: &str = "larger than the available KV cache memory";
 
+/// vLLM, asked to fit the context to the GPU, finding room for none of it
+/// once the weights are loaded.
+const NO_ROOM_FOR_CONTEXT: &str = "Cannot auto-fit max_model_len";
+
 /// The disk filling up.
 const DISK_FULL: [&str; 1] = ["No space left on device"];
 
@@ -121,6 +125,12 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
                   weights: set the model's context length, or raise its VRAM per GPU"
                 .to_string(),
         });
+    }
+    if log.contains(NO_ROOM_FOR_CONTEXT) {
+        return hold(
+            "the model's weights fill the GPU's memory and leave no room for a context: raise \
+             the model's VRAM per GPU",
+        );
     }
     if has(&OUT_OF_MEMORY) {
         return hold(
@@ -340,6 +350,17 @@ mod tests {
         let bare = diagnose(None, SERVER_EXITED, CONTEXT_TOO_LONG);
         assert!(bare.hold);
         assert!(bare.reason.contains("context length"), "{}", bare.reason);
+
+        // Told to fit the context itself, vLLM may find room for none.
+        let none = diagnose(
+            None,
+            SERVER_EXITED,
+            "ValueError: Cannot auto-fit max_model_len: not enough GPU memory available to serve \
+             even a single token.",
+        );
+        assert!(none.hold);
+        assert!(none.reason.contains("VRAM per GPU"), "{}", none.reason);
+        assert!(!none.reason.contains("context length"), "{}", none.reason);
     }
 
     #[test]
