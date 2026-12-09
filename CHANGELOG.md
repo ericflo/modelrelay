@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] — 2026-12-09
+
 ### Added
 
 - **Virtual models:** a model ID can be registered with no machine behind it. The first request for it rents a GPU from a configured cloud (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp or a pasted Dockerfile there, and attaches a managed `modelrelay-worker` that serves only that model; the machine is given back after an idle timeout. New `modelrelay-fleet` crate (pure planner, observe/decide/act loop, write-through state in Postgres or a JSON file, cloud keys sealed with `--secrets-key`), per-scope spending limits with an off switch, and per-instance join tokens. See `docs/virtual-models.md`
@@ -392,7 +394,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/ericflo/modelrelay/compare/v0.1.10...v0.1.11
+[0.1.10]: https://github.com/ericflo/modelrelay/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/ericflo/modelrelay/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/ericflo/modelrelay/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/ericflo/modelrelay/compare/v0.1.6...v0.1.7
