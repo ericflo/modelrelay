@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Vast.ai rentals are listed through `/api/v1/instances/`, a page at a time. Vast retired the listing endpoint used before, which left the fleet unable to see the machines it had on a Vast.ai account
+
+### Changed
+
+- The fleet rents nothing on a cloud account whose listing of rentals is failing, and uses the other clouds instead
+
 ## [0.1.11] — 2026-12-09
 
 ### Added

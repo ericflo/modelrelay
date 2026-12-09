@@ -938,6 +938,9 @@ impl Fleet {
                             .get(&(key.0.clone(), *cloud))
                             .is_none_or(|until| now >= *until)
                     })
+                    // Nothing is rented where the last listing failed: the
+                    // fleet could not watch an instance there.
+                    .filter(|cloud| !inner.list_failed_at.contains_key(&(key.0.clone(), *cloud)))
                     .collect::<Vec<_>>();
                 inner.offer_cooldowns.retain(|_, until| *until > now);
                 let cooling = inner.offer_cooldowns.keys().cloned().collect::<Vec<_>>();

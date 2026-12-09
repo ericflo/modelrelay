@@ -347,6 +347,9 @@ What follows from that:
   home.
 - **Strays are ended.** A machine carrying this relay's name that the relay
   has no record of is ended. Machines without that name are never touched.
+- **Nothing is rented where the fleet cannot look.** While a cloud account's
+  listing of rentals is failing, no new machine is rented on that account;
+  the other clouds are used instead.
 - **Failures back off.** A machine that never calls home, stops reporting, or
   whose model server exits is ended and replaced after a pause that doubles
   from 30 seconds to 10 minutes. After three in a row the model is `blocked`

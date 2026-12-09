@@ -353,6 +353,36 @@ async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
 }
 
 #[tokio::test]
+async fn nothing_is_rented_on_an_account_that_cannot_be_listed() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let vast = h.key(CloudKind::Vast).await;
+    runpod.set_offers(vec![runpod.offer("r1", "RTX 4090", 24, 0.60)]);
+    vast.set_offers(vec![vast.offer("v1", "RTX 4090", 24, 0.30)]);
+    vast.set_rentals_error(Some(CloudError::Api {
+        status: 410,
+        detail: "this listing is deprecated".to_string(),
+    }));
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+
+    assert_eq!(
+        vast.launches().len(),
+        0,
+        "cheaper, but it cannot be watched"
+    );
+    assert_eq!(h.only_instance().await.cloud, Some(CloudKind::Runpod));
+
+    // Once the listing answers again the account is rented from as before.
+    vast.set_rentals_error(None);
+    h.model("n").await;
+    h.relay.queue("n", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 1);
+}
+
+#[tokio::test]
 async fn an_unanswered_rental_is_found_by_name_not_rented_twice() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;

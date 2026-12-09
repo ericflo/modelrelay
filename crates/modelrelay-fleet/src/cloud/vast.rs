@@ -5,7 +5,7 @@ use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::http::{Api, Reply, num, text, to_u32, valid_price};
+use super::http::{Api, Reply, encode_query, num, text, to_u32, valid_price};
 use super::{
     Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental, RentalState, caps_of,
     short_gpu,
@@ -17,6 +17,17 @@ const ONSTART_LIMIT: usize = 4048;
 /// Gigabytes of download priced into an offer's one-time cost: the image and
 /// the weights, roughly.
 const ESTIMATED_DOWNLOAD_GB: f64 = 20.0;
+
+/// Vast lists instances a page at a time, and never more than this many.
+const LIST_PAGE: usize = 25;
+
+/// More pages than a listing should ever take. A listing that runs past it
+/// is refused, not taken as complete.
+const MAX_LIST_PAGES: usize = 80;
+
+/// The columns a rental is read from; the rest of an instance is not sent.
+const LIST_COLUMNS: &str =
+    r#"["id","label","actual_status","intended_status","cur_state","status_msg","dph_total"]"#;
 
 /// A Vast.ai account.
 #[derive(Debug)]
@@ -55,6 +66,21 @@ impl Vast {
             Ok(None)
         }
     }
+}
+
+/// One page of the account's instances, after the cursor `after` if any.
+/// (`/api/v0/instances/` answers 410 and names this as its replacement.)
+/// The trailing slash is required; without it Vast answers 301.
+fn list_path(after: Option<&str>) -> String {
+    let mut path = format!(
+        "/api/v1/instances/?limit={LIST_PAGE}&select_cols={}",
+        encode_query(LIST_COLUMNS)
+    );
+    if let Some(cursor) = after {
+        path.push_str("&after_token=");
+        path.push_str(&encode_query(cursor));
+    }
+    path
 }
 
 /// Vast answers some failures with HTTP 200 and `success: false`.
@@ -285,19 +311,33 @@ impl Cloud for Vast {
     }
 
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
-        // The trailing slash is required; without it Vast answers 301.
-        let body = self.api.get("/api/v0/instances/").await?;
-        if let Some(error) = envelope_error(&body) {
-            return Err(CloudError::Api {
-                status: 200,
-                detail: error,
-            });
+        let mut rentals = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let body = self.api.get(&list_path(after.as_deref())).await?;
+            if let Some(error) = envelope_error(&body) {
+                return Err(CloudError::Api {
+                    status: 200,
+                    detail: error,
+                });
+            }
+            let instances = body
+                .get("instances")
+                .and_then(Value::as_array)
+                .ok_or_else(|| CloudError::Decode("Vast.ai list has no `instances`".to_string()))?;
+            rentals.extend(instances.iter().filter_map(instance_to_rental));
+            // `next_token` is null on the last page.
+            match text(&body, "next_token") {
+                None => return Ok(rentals),
+                // The same cursor again would never end.
+                Some(cursor) if after.as_deref() == Some(cursor.as_str()) => break,
+                Some(cursor) => after = Some(cursor),
+            }
         }
-        let instances = body
-            .get("instances")
-            .and_then(Value::as_array)
-            .ok_or_else(|| CloudError::Decode("Vast.ai list has no `instances`".to_string()))?;
-        Ok(instances.iter().filter_map(instance_to_rental).collect())
+        // Part of a listing would make the instances it left out look gone.
+        Err(CloudError::Decode(
+            "Vast.ai list did not come to an end".to_string(),
+        ))
     }
 
     async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
@@ -384,6 +424,122 @@ mod tests {
         assert!(envelope_error(&json!({"success": false, "msg": "nope"})).is_some());
         assert!(envelope_error(&json!({"error": "bad", "msg": "why"})).is_some());
         assert!(envelope_error(&json!({"success": true, "new_contract": 5})).is_none());
+    }
+
+    /// A console that answers the instance listing with `pages`, keyed by
+    /// the cursor asked for ("" for the first page).
+    async fn console(pages: Vec<(&'static str, Value)>) -> Vast {
+        use std::collections::HashMap;
+
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let listing = move |Query(query): Query<HashMap<String, String>>| async move {
+            let cursor = query.get("after_token").map_or("", String::as_str);
+            let page = pages.iter().find(|(asked, _)| *asked == cursor);
+            match (query.get("limit").map(String::as_str), page) {
+                (Some("25"), Some((_, body))) => (StatusCode::OK, Json(body.clone())),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "msg": "unexpected query"})),
+                ),
+            }
+        };
+        let gone = || async {
+            (
+                StatusCode::GONE,
+                Json(json!({"success": false, "error": "deprecated_endpoint"})),
+            )
+        };
+        let app = Router::new()
+            .route("/api/v1/instances/", get(listing))
+            .route("/api/v0/instances/", get(gone));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        Vast::new(reqwest::Client::new(), &base, "key")
+    }
+
+    #[test]
+    fn listing_asks_for_a_page_of_the_columns_it_reads() {
+        let first = list_path(None);
+        assert!(first.starts_with("/api/v1/instances/?limit=25&select_cols=%5B%22id%22%2C"));
+        assert!(!first.contains("after_token"));
+        assert!(list_path(Some("a+b/c d")).ends_with("&after_token=a%2Bb%2Fc%20d"));
+    }
+
+    #[tokio::test]
+    async fn listing_follows_pages_to_the_end() {
+        let vast = console(vec![
+            (
+                "",
+                json!({
+                    "success": true,
+                    "instances": [{
+                        "id": 11, "label": "mr-abc-1", "actual_status": "running",
+                        "dph_total": 0.42
+                    }],
+                    "next_token": "page 2/+"
+                }),
+            ),
+            (
+                "page 2/+",
+                json!({
+                    "success": true,
+                    "instances": [{"id": 12, "label": null, "actual_status": "loading"}],
+                    "next_token": null
+                }),
+            ),
+        ])
+        .await;
+        let rentals = vast.rentals().await.expect("listing");
+        let seen = rentals
+            .iter()
+            .map(|rental| (rental.id.as_str(), rental.name.as_deref(), rental.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("11", Some("mr-abc-1"), RentalState::Running),
+                ("12", None, RentalState::Starting),
+            ]
+        );
+        assert_eq!(rentals[0].hourly_usd, Some(0.42));
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_never_ends_is_refused_not_cut_short() {
+        let vast = console(vec![
+            (
+                "",
+                json!({"instances": [{"id": 1, "actual_status": "running"}], "next_token": "again"}),
+            ),
+            (
+                "again",
+                json!({"instances": [{"id": 2, "actual_status": "running"}], "next_token": "again"}),
+            ),
+        ])
+        .await;
+        assert!(matches!(vast.rentals().await, Err(CloudError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn a_refused_listing_is_an_error() {
+        let vast = console(vec![(
+            "",
+            json!({"success": false, "msg": "account suspended"}),
+        )])
+        .await;
+        assert!(matches!(
+            vast.rentals().await,
+            Err(CloudError::Api { status: 200, .. })
+        ));
     }
 
     #[test]

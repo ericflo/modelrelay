@@ -298,6 +298,20 @@ pub(super) fn to_u32(value: f64) -> u32 {
     }
 }
 
+/// Percent-encodes `value` for use as one query-string value.
+pub(super) fn encode_query(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Base64 of the stage-1 script, as carried in [`super::BOOT_ENV`].
 pub(super) fn encode_script(script: &str) -> String {
     use base64::Engine as _;
@@ -338,6 +352,15 @@ mod tests {
         assert_eq!(text(&value, "b"), Some("7".to_string()));
         assert_eq!(to_u32(23.6), 24);
         assert_eq!(to_u32(-1.0), 0);
+    }
+
+    #[test]
+    fn query_values_keep_only_unreserved_characters() {
+        assert_eq!(encode_query("abc-_.~09"), "abc-_.~09");
+        assert_eq!(
+            encode_query(r#"["id"] a+b/c=é"#),
+            "%5B%22id%22%5D%20a%2Bb%2Fc%3D%C3%A9"
+        );
     }
 
     #[tokio::test]
