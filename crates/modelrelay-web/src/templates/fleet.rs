@@ -265,6 +265,7 @@ const FLEET_CSS: &str = r"
     .mr-fl-input.mono, .mr-fl-textarea { font-family: var(--font-mono); font-size: 0.8rem; }
     .mr-fl-textarea { width: 100%; min-height: 132px; resize: vertical; line-height: 1.5; }
     .mr-fl-textarea.short { min-height: 62px; }
+    .mr-fl-textarea.args, .mr-fl-file-body.mr-fl-textarea { min-height: 104px; }
     .mr-fl-input:focus, .mr-fl-select:focus, .mr-fl-textarea:focus {
       border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none;
     }
@@ -435,6 +436,23 @@ const FLEET_CSS: &str = r"
     .mr-fl-group[open] > summary { margin-bottom: 11px; }
     .mr-fl-offers { margin-top: 11px; }
     .mr-fl-field > .btn { align-self: flex-start; }
+    .mr-fl-help a { color: var(--accent); }
+    .mr-fl-pre {
+      margin: 0; padding: 9px 11px; border: 1px solid var(--mr-hairline); border-radius: 8px;
+      background: var(--bg-input); color: var(--text-secondary);
+      font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.55;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .mr-fl-cmd { margin-top: 7px; font-size: 0.78rem; color: var(--text-muted); }
+    .mr-fl-cmd > summary { cursor: pointer; width: fit-content; }
+    .mr-fl-cmd[open] > summary { margin-bottom: 6px; }
+    .mr-fl-files { display: flex; flex-direction: column; gap: 10px; }
+    .mr-fl-files:empty { display: none; }
+    .mr-fl-file { display: flex; flex-direction: column; gap: 6px; }
+    .mr-fl-file-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .mr-fl-file-head .mr-fl-input { flex: 1 1 180px; width: auto; }
+    .mr-fl-file-path { flex: 2 1 200px; font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-muted); overflow-wrap: anywhere; }
+    .mr-fl-file-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .mr-fl-more { margin-top: 9px; text-align: center; }
 
     @media (max-width: 640px) {
@@ -476,12 +494,33 @@ const FLEET_JS: &str = r#"
     llama_cpp: 'A GGUF repo with a quant, such as bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M, a path to one file in a repo, or an http(s) URL to a .gguf file.',
     dockerfile: 'Optional. A URL is downloaded and its path given to your server as $MR_MODEL_PATH; a Hugging Face path is given as $MR_MODEL_REPO.'
   };
+  // Where each runtime documents its options, an example of setting some,
+  // and one that takes a file.
+  var OPTIONS = {
+    vllm: {
+      name: 'vLLM', url: 'https://docs.vllm.ai/en/latest/cli/serve/',
+      example: '--enable-auto-tool-choice --tool-call-parser hermes\n--gpu-memory-utilization 0.92',
+      file: '--chat-template'
+    },
+    sglang: {
+      name: 'SGLang', url: 'https://docs.sglang.io/docs/advanced_features/server_arguments',
+      example: '--tool-call-parser qwen3_coder\n--mem-fraction-static 0.85',
+      file: '--chat-template'
+    },
+    llama_cpp: {
+      name: 'llama.cpp', url: 'https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md',
+      example: '--jinja\n--flash-attn on',
+      file: '--chat-template-file'
+    },
+    dockerfile: { name: '', url: '', example: '--workers 2', file: '--config' }
+  };
+  var FILES_DIR = '/tmp/mr-files';
   var DOCKERFILE_EXAMPLE = 'FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD ["--model-id", "BAAI/bge-small-en-v1.5", "--port", "8080"]';
 
   var state = {
     seg: 'models', models: null, health: null, creds: null, settings: null,
     instances: null, spend: null, events: null, openInstance: null, editing: null,
-    cloudsLoaded: false, busy: false, allHistory: false
+    cloudsLoaded: false, busy: false, allHistory: false, openCommands: {}
   };
   var toastTimer = null;
 
@@ -674,6 +713,16 @@ const FLEET_JS: &str = r#"
       if (m.status) item.appendChild(el('div', 'mr-fl-line muted', statusLine(m.status)));
       if (m.status && m.status.last_error) item.appendChild(el('div', 'mr-fl-line err', m.status.last_error));
       (m.warnings || []).forEach(function(w) { item.appendChild(el('div', 'mr-fl-line warn', w)); });
+      if (m.command) {
+        // The list is redrawn as it refreshes; an opened command stays open.
+        var key = (m.owner_scope || '') + ' ' + m.model_id;
+        var cmd = el('details', 'mr-fl-cmd');
+        cmd.open = !!state.openCommands[key];
+        cmd.addEventListener('toggle', function() { state.openCommands[key] = cmd.open; });
+        cmd.appendChild(el('summary', null, 'Server command'));
+        cmd.appendChild(el('pre', 'mr-fl-pre', m.command));
+        item.appendChild(cmd);
+      }
       list.appendChild(item);
     });
     container.appendChild(list);
@@ -706,7 +755,7 @@ const FLEET_JS: &str = r#"
   function specOf(m) {
     var spec = {};
     Object.keys(m).forEach(function(k) {
-      if (['status', 'warnings', 'owner_scope', 'created_at', 'updated_at'].indexOf(k) < 0) spec[k] = m[k];
+      if (['status', 'warnings', 'command', 'owner_scope', 'created_at', 'updated_at'].indexOf(k) < 0) spec[k] = m[k];
     });
     return JSON.parse(JSON.stringify(spec));
   }
@@ -753,6 +802,63 @@ const FLEET_JS: &str = r#"
     g.appendChild(grid);
     return { node: g, grid: grid };
   }
+  // One word of a command line, quoted when a shell would read it as
+  // anything but itself. The relay splits what is typed the same way.
+  function quoteWord(word) {
+    if (/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(word)) return word;
+    return "'" + word.split("'").join("'\\''") + "'";
+  }
+  // Arguments as text to edit: each option starts a line of its own.
+  function argsText(args) {
+    var text = '';
+    (args || []).forEach(function(word, i) {
+      text += (i === 0 ? '' : (word.charAt(0) === '-' ? '\n' : ' ')) + quoteWord(word);
+    });
+    return text;
+  }
+  function addFileRow(list, name, content) {
+    var row = el('div', 'mr-fl-file');
+    var head = el('div', 'mr-fl-file-head');
+    var nameInput = el('input', 'mr-fl-input mono mr-fl-file-name');
+    nameInput.type = 'text';
+    nameInput.placeholder = 'chat-template.jinja';
+    nameInput.value = name || '';
+    nameInput.autocomplete = 'off';
+    nameInput.spellcheck = false;
+    nameInput.setAttribute('aria-label', 'File name');
+    var path = el('code', 'mr-fl-file-path');
+    function sync() {
+      var typed = nameInput.value.trim();
+      path.textContent = typed ? FILES_DIR + '/' + typed : '';
+    }
+    nameInput.addEventListener('input', sync);
+    head.appendChild(nameInput);
+    head.appendChild(path);
+    head.appendChild(button('Remove', null, function() { row.remove(); }));
+    var body = el('textarea', 'mr-fl-textarea short mr-fl-file-body');
+    body.spellcheck = false;
+    body.value = content || '';
+    body.placeholder = 'The contents of the file';
+    body.setAttribute('aria-label', 'File contents');
+    row.appendChild(head);
+    row.appendChild(body);
+    list.appendChild(row);
+    sync();
+    return nameInput;
+  }
+  function readFiles() {
+    var files = {};
+    var rows = document.querySelectorAll('#mr-fl-f-files .mr-fl-file');
+    for (var i = 0; i < rows.length; i++) {
+      var name = rows[i].querySelector('.mr-fl-file-name').value.trim();
+      var content = rows[i].querySelector('.mr-fl-file-body').value;
+      if (!name && !content) continue;
+      if (!name) throw new Error('Give each file a name.');
+      if (Object.prototype.hasOwnProperty.call(files, name)) throw new Error('Two files are named ' + name + '.');
+      files[name] = content;
+    }
+    return files;
+  }
   function num(id) {
     var raw = $(id).value.trim();
     if (raw === '') return null;
@@ -792,9 +898,66 @@ const FLEET_JS: &str = r#"
     var dockerField = field('Dockerfile', docker, 'The relay takes the image from FROM and replays ENV, WORKDIR, RUN, EXPOSE and the start command on the rented machine. Nothing is built, so COPY from a build context and multi-stage builds are not supported.', true);
     basics.grid.appendChild(dockerField);
     body.appendChild(basics.node);
+    var so = group('Server options');
+    var argsBox = textarea('mr-fl-f-args', argsText(m.args), '', true);
+    argsBox.className += ' args';
+    so.grid.appendChild(field('Arguments', argsBox, ' ', true));
+    if (m.command) {
+      var saved = el('div', 'mr-fl-field wide');
+      saved.appendChild(el('div', 'mr-fl-label', 'Command as saved'));
+      saved.appendChild(el('pre', 'mr-fl-pre', m.command));
+      so.grid.appendChild(saved);
+    }
+    var envText = Object.keys(m.env || {}).map(function(k) { return k + '=' + m.env[k]; }).join('\n');
+    so.grid.appendChild(field('Environment', textarea('mr-fl-f-env', envText, 'NAME=value', true), 'One NAME=value per line, set for the server process.', true));
+    var filesField = el('div', 'mr-fl-field wide');
+    filesField.appendChild(el('div', 'mr-fl-label', 'Files'));
+    var filesList = el('div', 'mr-fl-files');
+    filesList.id = 'mr-fl-f-files';
+    Object.keys(m.files || {}).forEach(function(name) { addFileRow(filesList, name, m.files[name]); });
+    filesField.appendChild(filesList);
+    var picker = el('input');
+    picker.type = 'file';
+    picker.multiple = true;
+    picker.hidden = true;
+    picker.addEventListener('change', function() {
+      Array.prototype.forEach.call(picker.files, function(file) {
+        var reader = new FileReader();
+        reader.onload = function() {
+          var name = file.name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+          addFileRow(filesList, name, String(reader.result));
+        };
+        reader.readAsText(file);
+      });
+      picker.value = '';
+    });
+    var fileActions = el('div', 'mr-fl-file-actions');
+    fileActions.appendChild(button('+ Add File', null, function() { addFileRow(filesList, '', '').focus(); }));
+    fileActions.appendChild(button('Add From Disk…', null, function() { picker.click(); }));
+    fileActions.appendChild(picker);
+    filesField.appendChild(fileActions);
+    var filesHelp = el('div', 'mr-fl-help');
+    filesField.appendChild(filesHelp);
+    so.grid.appendChild(filesField);
+    body.appendChild(so.node);
     function syncType() {
+      var o = OPTIONS[type.value] || OPTIONS.dockerfile;
       $('mr-fl-f-source-help').textContent = SOURCE_HELP[type.value] || '';
       dockerField.hidden = type.value !== 'dockerfile';
+      $('mr-fl-f-args').placeholder = o.example;
+      var help = clear($('mr-fl-f-args-help'));
+      if (o.name) {
+        help.appendChild(document.createTextNode('Any '));
+        var link = el('a', null, o.name + ' option');
+        link.href = o.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        help.appendChild(link);
+        help.appendChild(document.createTextNode(', typed as on a command line; quotes work as in a shell. One the relay sets itself, such as the port or the context length, is left to you when you set it here.'));
+      } else {
+        help.appendChild(document.createTextNode('Added to the end of the Dockerfile\u2019s start command, typed as on a command line; quotes work as in a shell.'));
+      }
+      filesHelp.textContent = 'Text files for options that take one, written to ' + FILES_DIR + ' on the machine before the server starts. Point an option at one by its path, as in ' + o.file + ' ' + FILES_DIR + '/NAME';
     }
     type.addEventListener('change', syncType);
 
@@ -847,11 +1010,8 @@ const FLEET_JS: &str = r#"
     advGrid.appendChild(field('Context length', input('mr-fl-f-ctx', m.context_length, { type: 'number', min: 1, placeholder: 'model default' }), 'Empty: the model default. vLLM then serves as much of it as fits the GPU.'));
     advGrid.appendChild(field('Port', input('mr-fl-f-port', m.port, { type: 'number', min: 1, placeholder: 'default' })));
     advGrid.appendChild(field('Health path', input('mr-fl-f-health', m.health_path, { mono: true, placeholder: 'default' })));
-    advGrid.appendChild(field('Extra arguments', textarea('mr-fl-f-args', (m.args || []).join('\n'), '--gpu-memory-utilization\n0.92', true), 'One per line, added to the server command.', true));
-    var envText = Object.keys(m.env || {}).map(function(k) { return k + '=' + m.env[k]; }).join('\n');
-    advGrid.appendChild(field('Environment', textarea('mr-fl-f-env', envText, 'NAME=value', true), 'One NAME=value per line.', true));
     adv.appendChild(advGrid);
-    if (m.image || m.context_length || m.port || m.health_path || (m.args || []).length || envText) adv.open = true;
+    if (m.image || m.context_length || m.port || m.health_path) adv.open = true;
     body.appendChild(adv);
 
     var foot = clear($('mr-fl-modal-foot'));
@@ -921,8 +1081,12 @@ const FLEET_JS: &str = r#"
     if (port !== null) spec.port = port;
     var health = $('mr-fl-f-health').value.trim();
     if (health) spec.health_path = health;
-    var args = $('mr-fl-f-args').value.split('\n').map(function(x) { return x.trim(); }).filter(Boolean);
-    if (args.length) spec.args = args;
+    // Sent as typed; the relay splits it into words and says so if a quote
+    // is left open.
+    var args = $('mr-fl-f-args').value;
+    if (args.trim()) spec.args = args;
+    var files = readFiles();
+    if (Object.keys(files).length) spec.files = files;
     var env = {};
     var badEnv = null;
     $('mr-fl-f-env').value.split('\n').forEach(function(line) {

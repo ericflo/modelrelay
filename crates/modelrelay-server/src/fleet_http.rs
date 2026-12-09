@@ -287,11 +287,17 @@ async fn create_model_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
-    Json(spec): Json<VirtualModelSpec>,
+    Json(body): Json<Value>,
 ) -> Response {
     let access = match state.access(&headers, &query).await {
         Ok(access) => access,
         Err(response) => return *response,
+    };
+    // Parsed here, not by the extractor, so that what is wrong with a
+    // registration comes back as a sentence the dashboard can show.
+    let spec = match serde_json::from_value::<VirtualModelSpec>(body) {
+        Ok(spec) => spec,
+        Err(error) => return api_error(ApiError::BadRequest(error.to_string())),
     };
     match state.fleet.put_model(&access.owner, spec, true).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),

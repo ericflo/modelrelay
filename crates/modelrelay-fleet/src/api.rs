@@ -169,9 +169,9 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
             .get(&record.key())
             .and_then(|note| note.last_error.clone());
     }
-    let mut warnings = match runtime::plan(&record.spec) {
-        Ok(plan) => plan.warnings,
-        Err(problem) => vec![problem],
+    let (mut warnings, command) = match runtime::plan(&record.spec) {
+        Ok(plan) => (plan.warnings, Some(plan.command)),
+        Err(problem) => (vec![problem], None),
     };
     if inner.usable_clouds(&record.owner).is_empty() {
         warnings.push(
@@ -186,6 +186,7 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
         updated_at: record.updated_at,
         status,
         warnings,
+        command,
     }
 }
 

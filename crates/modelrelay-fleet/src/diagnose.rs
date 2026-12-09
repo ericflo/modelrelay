@@ -69,6 +69,13 @@ const NO_ROOM_FOR_CONTEXT: &str = "Cannot auto-fit max_model_len";
 /// The disk filling up.
 const DISK_FULL: [&str; 1] = ["No space left on device"];
 
+/// How llama.cpp begins the line that refuses its command line.
+const LLAMA_REFUSALS: [&str; 3] = [
+    "error: invalid argument:",
+    "error while handling argument",
+    "error while handling environment variable",
+];
+
 /// Why a failed instance failed: `reported` is the reason it gave itself,
 /// `log` the end of its log, `spec` the model it was serving.
 #[must_use]
@@ -93,7 +100,7 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
                 Some(RuntimeKind::Vllm | RuntimeKind::Sglang)
             ) {
                 "the model's repository ships code of its own, which the server runs only when \
-                 told to: add --trust-remote-code to the model's extra arguments to allow it"
+                 told to: add --trust-remote-code to the model's arguments to allow it"
             } else {
                 "the model's repository ships code of its own, which the server runs only when \
                  told to: allow it in the server's own settings (trust_remote_code)"
@@ -141,6 +148,11 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
     if has(&DISK_FULL) {
         return hold("the instance ran out of disk space: raise the model's disk size");
     }
+    if let Some(refusal) = refused_arguments(log) {
+        return hold(&format!(
+            "the model server refused its arguments: {refusal}"
+        ));
+    }
 
     let reason = match cause_line(log) {
         Some(line) if reported == SERVER_EXITED => {
@@ -152,6 +164,35 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
         reason,
         hold: false,
     }
+}
+
+/// What a server said when it would not start on the command line it was
+/// given: an option it does not know, a value it does not take, a parser it
+/// does not have. Every machine would be told the same.
+fn refused_arguments(log: &str) -> Option<String> {
+    let lines = log.lines().map(message).collect::<Vec<_>>();
+    // argparse, which vLLM and SGLang use, prints how the command is used
+    // and then `program: error: what is wrong`.
+    let usage = lines.iter().any(|line| line.starts_with("usage:"));
+    let refusal = lines.iter().rev().find(|line| {
+        (usage && line.contains(": error: "))
+            || LLAMA_REFUSALS.iter().any(|start| line.starts_with(start))
+            // vLLM checks what argparse cannot: `TypeError: Error:
+            // --enable-auto-tool-choice requires --tool-call-parser`.
+            || line.contains("Error: Error: --")
+            || ((line.contains("Tool parser '") || line.contains("Reasoning parser '"))
+                && line.contains("' not found"))
+    })?;
+    Some(shorten(refusal))
+}
+
+/// At most [`QUOTE_CHARS`] of a line.
+fn shorten(text: &str) -> String {
+    let mut quoted = text.chars().take(QUOTE_CHARS).collect::<String>();
+    if text.chars().count() > QUOTE_CHARS {
+        quoted.push('…');
+    }
+    quoted
 }
 
 /// The whole number that follows the last `marker` in the log.
@@ -190,11 +231,7 @@ fn cause_line(log: &str) -> Option<String> {
         Some(at) => message(lines[at]).to_string(),
         None => message(lines.last()?).to_string(),
     };
-    let mut quoted = text.chars().take(QUOTE_CHARS).collect::<String>();
-    if text.chars().count() > QUOTE_CHARS {
-        quoted.push('…');
-    }
-    Some(quoted)
+    Some(shorten(&text))
 }
 
 /// A log line without the process and logger prefixes vLLM puts in front,
@@ -276,7 +313,11 @@ mod tests {
             "{}",
             found.reason
         );
-        assert!(found.reason.contains("extra arguments"), "{}", found.reason);
+        assert!(
+            found.reason.contains("the model's arguments"),
+            "{}",
+            found.reason
+        );
 
         // A Dockerfile's server takes the setting in its own way.
         let own = diagnose(
@@ -285,7 +326,11 @@ mod tests {
             REMOTE_CODE_LOG,
         );
         assert!(own.hold);
-        assert!(!own.reason.contains("extra arguments"), "{}", own.reason);
+        assert!(
+            !own.reason.contains("the model's arguments"),
+            "{}",
+            own.reason
+        );
     }
 
     #[test]
@@ -297,7 +342,7 @@ mod tests {
         );
         assert!(!found.hold);
         assert!(
-            !found.reason.contains("extra arguments"),
+            !found.reason.contains("the model's arguments"),
             "{}",
             found.reason
         );
@@ -366,16 +411,14 @@ mod tests {
     #[test]
     fn an_unknown_exit_quotes_the_servers_last_line() {
         let log = "[mr 10:00:00] loading: starting the model server\n\
-                   usage: vllm serve [options]\n\
-                   vllm serve: error: unrecognized arguments: --nope\n\n\
+                   INFO 12-09 10:00:01 [api_server.py:1] vLLM API server version 0.35.0\n\
+                   Illegal instruction (core dumped)\n\n\
                    [mr 10:00:02] note\n";
-        let found = diagnose(Some(&spec("vllm", &["--nope"])), SERVER_EXITED, log);
+        let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, log);
         assert!(!found.hold);
         assert_eq!(
             found.reason,
-            format!(
-                "{SERVER_EXITED}; its log says: vllm serve: error: unrecognized arguments: --nope"
-            )
+            format!("{SERVER_EXITED}; its log says: Illegal instruction (core dumped)")
         );
 
         let endless = "x".repeat(500);
@@ -423,6 +466,82 @@ pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
             "{}",
             found.reason
         );
+    }
+
+    #[test]
+    fn a_server_that_refuses_its_arguments_holds_the_model() {
+        // argparse, as vLLM and SGLang print it.
+        let vllm = "[mr 21:40:02] loading: starting the model server\n\
+            usage: vllm serve [model_tag] [options]\n\
+            vllm serve: error: unrecognized arguments: --enable-tool-choice\n";
+        let found = diagnose(
+            Some(&spec("vllm", &["--enable-tool-choice"])),
+            SERVER_EXITED,
+            vllm,
+        );
+        assert!(found.hold);
+        assert_eq!(
+            found.reason,
+            "the model server refused its arguments: vllm serve: error: unrecognized arguments: \
+             --enable-tool-choice"
+        );
+
+        let sglang = "usage: launch_server.py [-h] --model-path MODEL_PATH\n\
+            launch_server.py: error: argument --port: invalid int value: 'http'\n";
+        let found = diagnose(Some(&spec("sglang", &[])), SERVER_EXITED, sglang);
+        assert!(found.hold);
+        assert!(
+            found
+                .reason
+                .ends_with("argument --port: invalid int value: 'http'")
+        );
+
+        // What vLLM checks after argparse has let the command line through.
+        for (log, quoted) in [
+            (
+                "Traceback (most recent call last):\n  File \"x.py\", line 1\n\
+                 TypeError: Error: --enable-auto-tool-choice requires --tool-call-parser\n",
+                "TypeError: Error: --enable-auto-tool-choice requires --tool-call-parser",
+            ),
+            (
+                "(APIServer pid=1) KeyError: \"Tool parser 'nanbeige' not found.\"\n",
+                "KeyError: \"Tool parser 'nanbeige' not found.\"",
+            ),
+            (
+                "KeyError: \"Reasoning parser 'nanbeige' not found. Available parsers: qwen3\"\n",
+                "KeyError: \"Reasoning parser 'nanbeige' not found. Available parsers: qwen3\"",
+            ),
+        ] {
+            let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, log);
+            assert!(found.hold, "{log}");
+            assert_eq!(
+                found.reason,
+                format!("the model server refused its arguments: {quoted}")
+            );
+        }
+
+        let llama = "error: invalid argument: --ctxsize\n";
+        let found = diagnose(Some(&spec("llama_cpp", &[])), SERVER_EXITED, llama);
+        assert!(found.hold);
+        assert!(found.reason.ends_with("error: invalid argument: --ctxsize"));
+        let llama =
+            "error while handling argument \"--threads\": stoi\n\nusage:\n-t, --threads N\n";
+        let found = diagnose(Some(&spec("llama_cpp", &[])), SERVER_EXITED, llama);
+        assert!(found.hold);
+        assert!(
+            found
+                .reason
+                .contains("error while handling argument \"--threads\": stoi"),
+            "{}",
+            found.reason
+        );
+
+        // A server that logs an error of its own while running is not one
+        // that refused its command line.
+        let running = "INFO 12-09 21:00:00 [api.py:1] request: error: tool not found\n\
+            RuntimeError: the engine died\n";
+        let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, running);
+        assert!(!found.hold, "{}", found.reason);
     }
 
     #[test]

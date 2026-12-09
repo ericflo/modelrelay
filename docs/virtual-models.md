@@ -136,14 +136,55 @@ Optional fields for any type:
 | Field | Meaning |
 |---|---|
 | `image` | A different container image. Not for `dockerfile`, where it comes from `FROM`. |
-| `args` | Extra arguments for the server command. |
-| `env` | Environment variables for the server. |
+| `args`, `env`, `files` | Options for the server itself; see [Server options](#server-options). |
 | `port`, `health_path` | Where the server listens and what answers when it is ready. |
 | `context_length` | Passed to the runtime as its context limit. Left unset with the default vLLM image, vLLM serves the longest context that fits in the GPU's memory (`--max-model-len auto`) instead of refusing to start when the model's whole context does not fit. |
 | `enabled` | `false` takes the model out of service; see [the off switch](#spending-limits-and-the-off-switch). |
 
 A Hugging Face token stored as the `huggingface` credential is given to
 instances as `HF_TOKEN`, for gated and private repos.
+
+## Server options
+
+`args`, `env` and `files` reach the model server as they are given. Nothing is
+checked against a list of known options, so anything
+[vLLM](https://docs.vllm.ai/en/latest/cli/serve/),
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments) or
+[llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+accepts can be set, and a Dockerfile's own server is treated the same.
+
+```json
+{
+  "model_id": "acme/agent",
+  "type": "vllm",
+  "source": "Qwen/Qwen2.5-7B-Instruct",
+  "args": "--enable-auto-tool-choice --tool-call-parser hermes --chat-template /tmp/mr-files/chat.jinja",
+  "env": { "VLLM_LOGGING_LEVEL": "DEBUG" },
+  "files": { "chat.jinja": "{%- for message in messages %}..." }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `args` | Arguments for the server command: a list of words, or one string typed as on a command line. A string is split the way a shell splits one: spaces and line breaks separate words, single and double quotes keep a word together, and a backslash at the end of a line joins it to the next, so a command pasted from a model card works as it is. Nothing else is interpreted; `$NAME`, `*` and `#` are ordinary characters. Stored and returned as a list. |
+| `env` | Environment variables for the server process. Names that begin with `MR_` are the relay's. |
+| `files` | Text files by name, for options that take a file: a chat template, a tool-parser plugin, a configuration file. Each is written to `/tmp/mr-files/<name>` on the machine before the server starts. Up to 16 files and 512 KiB together. |
+
+The relay starts each type with a few options of its own: the model, the name
+it is served under, a localhost address and port, and the context length and
+GPU count when they apply. An option you set in `args` is left out of the
+relay's part, so yours is the only one given. The relay depends on two of
+them, and a model that changes either is saved with a warning: the port (set
+`port` instead), and the served name, which has to include the model ID
+because that is the name requests arrive under.
+
+Every model shows the whole command: `command` in the API, *Server command* in
+the dashboard.
+
+A server that refuses its command line (an option it does not know, a parser
+it does not have) stops the model. It becomes `blocked` with the server's own
+message, and nothing more is rented for it until it is saved again. Changing
+`args`, `env` or `files` replaces the instances that are running.
 
 ## Machine and scaling
 
@@ -313,8 +354,10 @@ A model's `status.state` is one of:
 
 The dashboard has a **Virtual Models** tab with three views:
 
-- **Models** registers and edits models. *Preview machines* in the form shows
-  what the current constraints would rent, and from where.
+- **Models** registers and edits models. *Server options* in the form takes
+  any argument, environment variable or file for the model server, and each
+  model shows the command it runs. *Preview machines* shows what the current
+  constraints would rent, and from where.
 - **GPU Clouds** stores and checks cloud keys, and sets the spending limits.
 - **Fleet & Spend** shows what is rented now and what each machine is doing
   (with the tail of its boot log), spend by day, cloud and model, the launch

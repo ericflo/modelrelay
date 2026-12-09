@@ -613,6 +613,150 @@ async fn managing_the_fleet_takes_the_admin_token_or_an_api_key_scoped_to_itself
 }
 
 #[tokio::test]
+async fn any_server_option_reaches_the_machine_that_serves_the_model() {
+    let relay = Relay::start().await;
+    let runpod = relay.runpod().await;
+
+    // Arguments typed as on a command line, over several lines, with a file
+    // for the option that takes one.
+    let template = "{%- for m in messages %}\n{{ m['content'] }}\n{%- endfor %}";
+    let (status, view) = relay
+        .admin(
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(json!({
+                "model_id": "acme/agent",
+                "type": "vllm",
+                "source": "org/model",
+                "args": "--enable-auto-tool-choice \\\n  --tool-call-parser hermes \\\n  \
+                         --chat-template /tmp/mr-files/chat.jinja --stop 'two words' --port 8000",
+                "env": {"VLLM_LOGGING_LEVEL": "DEBUG"},
+                "files": {"chat.jinja": template},
+                "scaling": {"min_instances": 1},
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{view}");
+    assert_eq!(
+        view["args"],
+        json!([
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "hermes",
+            "--chat-template",
+            "/tmp/mr-files/chat.jinja",
+            "--stop",
+            "two words",
+            "--port",
+            "8000"
+        ])
+    );
+    assert_eq!(view["files"]["chat.jinja"], template);
+    // The whole command, with the relay's own --port left to the owner's.
+    let command = "vllm serve 'org/model' --served-model-name 'acme/agent' --host 127.0.0.1 \
+                   --max-model-len auto --enable-auto-tool-choice --tool-call-parser hermes \
+                   --chat-template /tmp/mr-files/chat.jinja --stop 'two words' --port 8000";
+    assert_eq!(view["command"], command, "{view}");
+    assert!(view.get("warnings").is_none(), "{view}");
+
+    // The machine rented for it is told all of it.
+    let (instance_id, token) = first_launch(&runpod).await;
+    let (status, script) = relay
+        .call(
+            reqwest::Method::GET,
+            &format!("/v1/fleet/bootstrap?instance={instance_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    let script = script.as_str().expect("a script");
+    assert!(script.contains(&format!("  exec {command}\n")), "{script}");
+    assert!(script.contains("export VLLM_LOGGING_LEVEL='DEBUG'"));
+    assert!(script.contains(
+        "printf '%s' '{%- for m in messages %}\n{{ m['\\''content'\\''] }}\n{%- endfor %}' > '/tmp/mr-files/chat.jinja'"
+    ));
+}
+
+#[tokio::test]
+async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
+    let relay = Relay::start().await;
+
+    // What cannot be read as a command line is refused in words, on POST
+    // and PUT alike, and so is a value that is neither a line nor a list.
+    for (method, path) in [
+        (reqwest::Method::POST, "/admin/virtual-models"),
+        (reqwest::Method::PUT, "/admin/virtual-models/acme/other"),
+    ] {
+        let (status, body) = relay
+            .admin(
+                method.clone(),
+                path,
+                Some(json!({
+                    "model_id": "acme/other", "type": "vllm", "source": "org/model",
+                    "args": "--stop 'two words",
+                })),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "the arguments open a ' quote and never close it"
+        );
+        let (status, body) = relay
+            .admin(
+                method,
+                path,
+                Some(json!({
+                    "model_id": "acme/other", "type": "vllm", "source": "org/model", "args": 7,
+                })),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("a list of arguments, or one string"),
+            "{body}"
+        );
+    }
+    let (status, body) = relay
+        .admin(
+            reqwest::Method::PUT,
+            "/admin/virtual-models/acme/other",
+            Some(json!({"type": "vllm", "source": "org/model", "files": {"../escape": "x"}})),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("not a valid file name"),
+        "{body}"
+    );
+
+    // An argument that would hide the server from the relay is saved, and
+    // warned about.
+    let (status, view) = relay
+        .admin(
+            reqwest::Method::PUT,
+            "/admin/virtual-models/acme/other",
+            Some(json!({"type": "vllm", "source": "org/model", "args": ["--port", "9000"]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{view}");
+    assert!(
+        view["warnings"][0]
+            .as_str()
+            .expect("a warning")
+            .contains("looks for the server on port 8000"),
+        "{view}"
+    );
+}
+
+#[tokio::test]
 async fn bad_input_is_refused_with_a_reason() {
     let relay = Relay::start().await;
     let (status, body) = relay

@@ -354,6 +354,9 @@ impl Default for ScalingPolicy {
     }
 }
 
+/// Where a virtual model's `files` are written on its machine.
+pub const MODEL_FILES_DIR: &str = "/tmp/mr-files";
+
 /// A virtual model as its owner registers it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VirtualModelSpec {
@@ -374,12 +377,25 @@ pub struct VirtualModelSpec {
     /// Container image to use instead of the runtime's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// Extra arguments appended to the runtime's server command.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Arguments for the runtime's server command, each handed to the
+    /// server as one word exactly as given. Any option the server takes may
+    /// be set here, and one the relay would set itself is left to the owner.
+    /// Accepted as a list of words or as one string typed as on a command
+    /// line ([`crate::words::split_words`]); always returned as a list.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::words::words_or_line"
+    )]
     pub args: Vec<String>,
     /// Extra environment variables for the server process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Text files written to the machine before the server starts, by name,
+    /// for options that take a file: a chat template, a configuration file.
+    /// Each is at [`MODEL_FILES_DIR`]`/<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
     /// Port the server listens on. Only the Dockerfile runtime needs it; the
     /// others have a fixed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +473,10 @@ pub struct VirtualModelView {
     /// Problems with the registration that do not stop it from being saved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The command line that starts the server on a rented machine, with
+    /// the owner's arguments in place. Read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// Response body for listing virtual models.

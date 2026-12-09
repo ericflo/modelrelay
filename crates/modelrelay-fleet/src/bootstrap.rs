@@ -9,7 +9,10 @@
 //! in, and ends the rental from the inside if the relay tells it to or goes
 //! silent for too long.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+use modelrelay_protocol::fleet_api::MODEL_FILES_DIR;
 
 use crate::runtime::RuntimePlan;
 use crate::shell::quote;
@@ -44,6 +47,33 @@ pub fn stage1(relay_url: &str, token: &str, instance_id: &str) -> String {
         .replace("@@INSTANCE@@", &quote(instance_id))
 }
 
+/// Bash that writes a model's files into `dir` and exports `MR_FILES`.
+/// Word for word: `printf` adds nothing, and the quoting keeps every byte
+/// as it is. Empty when there are no files.
+fn write_files(dir: &str, files: &BTreeMap<String, String>) -> String {
+    let mut script = String::new();
+    if files.is_empty() {
+        return script;
+    }
+    let _ = writeln!(
+        script,
+        "  mkdir -p {} || mr_fail {}",
+        quote(dir),
+        quote(&format!("could not create {dir}"))
+    );
+    for (name, content) in files {
+        let _ = writeln!(
+            script,
+            "  printf '%s' {} > {} || mr_fail {}",
+            quote(content),
+            quote(&format!("{dir}/{name}")),
+            quote(&format!("could not write the file {name}"))
+        );
+    }
+    let _ = writeln!(script, "  export MR_FILES={}", quote(dir));
+    script
+}
+
 /// The stage-2 script for one instance.
 #[must_use]
 pub fn stage2(spec: &BootSpec<'_>) -> String {
@@ -58,6 +88,7 @@ pub fn stage2(spec: &BootSpec<'_>) -> String {
     for (name, value) in &spec.plan.env {
         let _ = writeln!(exports, "  export {name}={}", quote(value));
     }
+    exports.push_str(&write_files(MODEL_FILES_DIR, &spec.plan.files));
     let worker_urls = spec
         .worker_urls
         .iter()
@@ -430,7 +461,6 @@ done
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
@@ -556,5 +586,78 @@ mod tests {
         });
         assert!(script.contains("export NOTE='@@TOKEN@@'"));
         assert!(!script.contains("HF_TOKEN="));
+    }
+
+    #[test]
+    fn a_models_files_are_written_byte_for_byte_before_the_server_starts() {
+        let template =
+            "{%- for m in messages %}\n  {{ m['content'] }} \\n $HOME `id` \"q\"\n{%- endfor %}";
+        let files = BTreeMap::from([
+            ("chat-template.jinja".to_string(), template.to_string()),
+            ("no-newline.txt".to_string(), "one line".to_string()),
+            ("trailing.txt".to_string(), "ends with two\n\n".to_string()),
+            ("empty".to_string(), String::new()),
+            (
+                "marked.txt".to_string(),
+                "@@TOKEN@@ 模型 %s %d \\0".to_string(),
+            ),
+        ]);
+
+        // On the machine: in the script, ahead of the model and the server.
+        let mut spec = spec(RuntimeKind::Vllm, "org/model");
+        spec.files.clone_from(&files);
+        spec.args = vec![
+            "--chat-template".to_string(),
+            format!("{MODEL_FILES_DIR}/chat-template.jinja"),
+        ];
+        let plan = plan(&spec).expect("plan");
+        let script = stage2(&BootSpec {
+            relay_url: "https://relay.example.com",
+            token: "mrj_secret",
+            instance_id: "i-1",
+            model_id: "acme/chat",
+            plan: &plan,
+            hf_token: None,
+            worker_urls: &[],
+            deadman_secs: 1800,
+        });
+        assert_parses(&script);
+        let written = script
+            .find("> '/tmp/mr-files/chat-template.jinja'")
+            .expect("the file is written");
+        let served = script.find("  exec vllm serve").expect("the server starts");
+        assert!(written < served);
+        assert!(script.contains("export MR_FILES='/tmp/mr-files'"));
+        assert!(script.contains("--chat-template /tmp/mr-files/chat-template.jinja"));
+        // What a file says is not taken for one of the script's own markers.
+        assert!(
+            script.contains("printf '%s' '@@TOKEN@@ 模型 %s %d \\0' > '/tmp/mr-files/marked.txt'")
+        );
+
+        // And what bash writes is what was given.
+        let dir = std::env::temp_dir().join(format!("mr-files-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = format!(
+            "mr_fail() {{ echo \"$*\" >&2; exit 1; }}\n{}",
+            write_files(dir.to_str().expect("path"), &files)
+        );
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(&run)
+            .output()
+            .expect("bash is needed for this test");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (name, content) in &files {
+            let on_disk = std::fs::read_to_string(dir.join(name)).expect("written");
+            assert_eq!(&on_disk, content, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No files, nothing written.
+        assert_eq!(write_files("/tmp/mr-files", &BTreeMap::new()), "");
     }
 }

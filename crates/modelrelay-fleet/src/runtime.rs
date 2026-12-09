@@ -9,11 +9,18 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
+use modelrelay_protocol::words::quote_word;
 use sha2::{Digest, Sha256};
 
 use crate::dockerfile::parse_dockerfile;
 use crate::shell::quote;
 use crate::source::{ModelSource, parse_source};
+
+/// The most files a model may carry.
+const MAX_FILES: usize = 16;
+/// The most a model's files may come to together. They travel in the boot
+/// script of every machine rented for it.
+const MAX_FILES_BYTES: usize = 512 * 1024;
 
 /// Default image for vLLM.
 pub const VLLM_IMAGE: &str = "vllm/vllm-openai:latest";
@@ -55,6 +62,8 @@ pub struct RuntimePlan {
     pub max_concurrency: u32,
     /// Environment exported before the server starts.
     pub env: BTreeMap<String, String>,
+    /// Files written to the machine, by name, before the server starts.
+    pub files: BTreeMap<String, String>,
     /// Things the owner should know that did not stop registration.
     pub warnings: Vec<String>,
 }
@@ -74,9 +83,32 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         RuntimeKind::Dockerfile => dockerfile(spec, &source)?,
     };
     for arg in &spec.args {
-        let _ = write!(plan.command, " {}", quote(arg));
+        let _ = write!(plan.command, " {}", quote_word(arg));
+    }
+    if spec.runtime != RuntimeKind::Dockerfile {
+        if let Some(theirs) = owner_value(spec, &["--port"])
+            && theirs.parse::<u16>().ok() != Some(plan.port)
+        {
+            plan.warnings.push(format!(
+                "The arguments set --port, but the relay looks for the server on port {}. \
+                 Set the model's port instead and leave --port out.",
+                plan.port
+            ));
+        }
+        let name = match spec.runtime {
+            RuntimeKind::LlamaCpp => ["--alias", "-a"].as_slice(),
+            _ => ["--served-model-name"].as_slice(),
+        };
+        if owner_sets(spec, name) {
+            plan.warnings.push(format!(
+                "The arguments set {} themselves. Requests reach the server asking for `{}`, \
+                 so it has to answer to that name.",
+                name[0], spec.model_id
+            ));
+        }
     }
     plan.env.clone_from(&spec.env);
+    plan.files.clone_from(&spec.files);
     if let Some(path) = &spec.health_path {
         plan.health_path.clone_from(path);
         plan.health_lenient = false;
@@ -85,6 +117,52 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         plan.max_concurrency = limit;
     }
     Ok(plan)
+}
+
+/// The value the owner's arguments give one of `flags`, when they set it:
+/// `--flag value`, `--flag=value`, or either with underscores for the
+/// dashes, as vLLM and `SGLang` also accept. `Some("")` when the flag comes
+/// last or bare.
+fn owner_value<'a>(spec: &'a VirtualModelSpec, flags: &[&str]) -> Option<&'a str> {
+    let mut found = None;
+    for (at, arg) in spec.args.iter().enumerate() {
+        if !arg.starts_with('-') {
+            continue;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        let name = if name.starts_with("--") {
+            name.replace('_', "-")
+        } else {
+            name.to_string()
+        };
+        if flags.contains(&name.as_str()) {
+            // The last one given is the one the server goes by.
+            found = Some(inline.unwrap_or_else(|| {
+                spec.args
+                    .get(at + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .map_or("", String::as_str)
+            }));
+        }
+    }
+    found
+}
+
+/// Whether the owner's arguments set one of `flags` themselves. The relay
+/// then leaves its own out: the owner's word is the one that counts.
+fn owner_sets(spec: &VirtualModelSpec, flags: &[&str]) -> bool {
+    owner_value(spec, flags).is_some()
+}
+
+/// Adds ` flag value` to a command unless the owner's arguments set the
+/// flag, under any of its names, themselves.
+fn relay_flag(command: &mut String, spec: &VirtualModelSpec, names: &[&str], value: &str) {
+    if !owner_sets(spec, names) {
+        let _ = write!(command, " {} {value}", names[0]);
+    }
 }
 
 /// A short hash of everything about a spec that a running instance was
@@ -99,6 +177,7 @@ pub fn fingerprint(spec: &VirtualModelSpec) -> String {
         spec.image,
         spec.args,
         spec.env,
+        spec.files,
         spec.port,
         spec.health_path,
         spec.context_length,
@@ -145,9 +224,10 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
             return Err(format!("the value of `{name}` contains a NUL byte"));
         }
     }
-    if spec.args.iter().any(|arg| arg.contains(['\0', '\n', '\r'])) {
-        return Err("arguments must not contain line breaks".to_string());
+    if spec.args.iter().any(|arg| arg.contains('\0')) {
+        return Err("arguments must not contain a NUL byte".to_string());
     }
+    validate_files(spec)?;
     if spec.port == Some(0) {
         return Err("the port must be between 1 and 65535".to_string());
     }
@@ -235,6 +315,39 @@ pub fn validate_model_id(model_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the names and sizes of a model's files.
+fn validate_files(spec: &VirtualModelSpec) -> Result<(), String> {
+    if spec.files.len() > MAX_FILES {
+        return Err(format!("a model may have at most {MAX_FILES} files"));
+    }
+    let mut total = 0;
+    for (name, content) in &spec.files {
+        let ok = !name.is_empty()
+            && name.len() <= 100
+            && !name.starts_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if !ok {
+            return Err(format!(
+                "`{name}` is not a valid file name: use letters, digits, dots, dashes and \
+                 underscores, and do not start with a dot"
+            ));
+        }
+        if content.contains('\0') {
+            return Err(format!("the file `{name}` contains a NUL byte"));
+        }
+        total += content.len();
+    }
+    if total > MAX_FILES_BYTES {
+        return Err(format!(
+            "the model's files come to more than {} KiB together",
+            MAX_FILES_BYTES / 1024
+        ));
+    }
+    Ok(())
+}
+
 fn empty_plan(spec: &VirtualModelSpec, image: &str, port: u16) -> RuntimePlan {
     RuntimePlan {
         image: spec.image.clone().unwrap_or_else(|| image.to_string()),
@@ -246,6 +359,7 @@ fn empty_plan(spec: &VirtualModelSpec, image: &str, port: u16) -> RuntimePlan {
         health_lenient: false,
         max_concurrency: default_concurrency(spec.runtime),
         env: BTreeMap::new(),
+        files: BTreeMap::new(),
         warnings: Vec::new(),
     }
 }
@@ -284,34 +398,36 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
             "\"$MR_MODEL_PATH\"".to_string()
         }
     };
-    plan.command = format!(
-        "vllm serve {model} --served-model-name {} --host 127.0.0.1 --port {}",
-        quote(&spec.model_id),
-        plan.port
+    let port = plan.port.to_string();
+    let command = &mut plan.command;
+    *command = format!("vllm serve {model}");
+    relay_flag(
+        command,
+        spec,
+        &["--served-model-name"],
+        &quote(&spec.model_id),
     );
+    relay_flag(command, spec, &["--host"], "127.0.0.1");
+    relay_flag(command, spec, &["--port"], &port);
     if let Some(revision) = revision {
-        let _ = write!(plan.command, " --revision {}", quote(&revision));
+        relay_flag(command, spec, &["--revision"], &quote(&revision));
     }
     if let Some(context) = spec.context_length {
-        let _ = write!(plan.command, " --max-model-len {context}");
-    } else if spec.image.is_none()
-        && !spec
-            .args
-            .iter()
-            .any(|arg| arg.starts_with("--max-model-len"))
-    {
+        relay_flag(command, spec, &["--max-model-len"], &context.to_string());
+    } else if spec.image.is_none() {
         // Left to itself vLLM refuses to start unless a request as long as
         // the model's whole context fits in the GPU's memory, and many
         // models declare far more than a rented GPU holds. `auto` serves the
         // longest context that fits. An image the owner chose may be too
         // old to know the word, so only the default image is told.
-        plan.command.push_str(" --max-model-len auto");
+        relay_flag(command, spec, &["--max-model-len"], "auto");
     }
     if spec.constraints.gpu_count > 1 {
-        let _ = write!(
-            plan.command,
-            " --tensor-parallel-size {}",
-            spec.constraints.gpu_count
+        relay_flag(
+            command,
+            spec,
+            &["--tensor-parallel-size", "-tp"],
+            &spec.constraints.gpu_count.to_string(),
         );
     }
     Ok(plan)
@@ -362,20 +478,26 @@ fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, 
             "\"$MR_MODEL_PATH\"".to_string()
         }
     };
-    plan.command = format!(
-        "python3 -m sglang.launch_server --model-path {model} --served-model-name {} \
-         --host 127.0.0.1 --port {}",
-        quote(&spec.model_id),
-        plan.port
+    let port = plan.port.to_string();
+    let command = &mut plan.command;
+    *command = format!("python3 -m sglang.launch_server --model-path {model}");
+    relay_flag(
+        command,
+        spec,
+        &["--served-model-name"],
+        &quote(&spec.model_id),
     );
+    relay_flag(command, spec, &["--host"], "127.0.0.1");
+    relay_flag(command, spec, &["--port"], &port);
     if let Some(context) = spec.context_length {
-        let _ = write!(plan.command, " --context-length {context}");
+        relay_flag(command, spec, &["--context-length"], &context.to_string());
     }
     if spec.constraints.gpu_count > 1 {
-        let _ = write!(
-            plan.command,
-            " --tensor-parallel-size {}",
-            spec.constraints.gpu_count
+        relay_flag(
+            command,
+            spec,
+            &["--tensor-parallel-size", "--tp-size", "--tp"],
+            &spec.constraints.gpu_count.to_string(),
         );
     }
     Ok(plan)
@@ -420,18 +542,20 @@ fn llama_cpp(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePla
             "-m \"$MR_MODEL_PATH\"".to_string()
         }
     };
-    plan.command = format!(
-        "\"$(command -v llama-server || echo /app/llama-server)\" {model} --alias {} \
-         --host 127.0.0.1 --port {} --parallel {slots}",
-        quote(&spec.model_id),
-        plan.port
-    );
+    let port = plan.port.to_string();
+    let command = &mut plan.command;
+    *command = format!("\"$(command -v llama-server || echo /app/llama-server)\" {model}");
+    relay_flag(command, spec, &["--alias", "-a"], &quote(&spec.model_id));
+    relay_flag(command, spec, &["--host"], "127.0.0.1");
+    relay_flag(command, spec, &["--port"], &port);
+    relay_flag(command, spec, &["--parallel", "-np"], &slots.to_string());
     if let Some(context) = spec.context_length {
         // llama.cpp shares one context among its slots.
-        let _ = write!(
-            plan.command,
-            " --ctx-size {}",
-            u64::from(context) * u64::from(slots)
+        relay_flag(
+            command,
+            spec,
+            &["--ctx-size", "-c"],
+            &(u64::from(context) * u64::from(slots)).to_string(),
         );
     }
     Ok(plan)
@@ -510,7 +634,7 @@ mod tests {
             plan.command,
             "vllm serve 'Qwen/Qwen3-8B' --served-model-name 'acme/chat' --host 127.0.0.1 \
              --port 8000 --revision 'v2' --max-model-len 32768 --tensor-parallel-size 2 \
-             '--trust-remote-code'"
+             --trust-remote-code"
         );
         assert_eq!(plan.prepare, "");
         assert_eq!(plan.max_concurrency, 16);
@@ -663,5 +787,239 @@ mod tests {
         changed.source = "org/model@v2".to_string();
         assert_ne!(fingerprint(&base), fingerprint(&changed));
         assert_eq!(fingerprint(&base).len(), 16);
+
+        let mut filed = base.clone();
+        filed.files = BTreeMap::from([("chat.jinja".to_string(), "{{ messages }}".to_string())]);
+        assert_ne!(fingerprint(&base), fingerprint(&filed));
+    }
+
+    fn with_args(runtime: RuntimeKind, source: &str, args: &[&str]) -> VirtualModelSpec {
+        let mut spec = spec(runtime, source);
+        spec.args = args.iter().map(ToString::to_string).collect();
+        spec
+    }
+
+    #[test]
+    fn any_argument_reaches_the_server_as_the_word_it_was_given() {
+        let spec = with_args(
+            RuntimeKind::Vllm,
+            "org/model",
+            &[
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "hermes",
+                "--chat-template",
+                "{% for m in messages %}{{ m['content'] }}\n{% endfor %}",
+                "--override-generation-config",
+                r#"{"temperature": 0.6}"#,
+                "$(reboot)",
+                "",
+            ],
+        );
+        let plan = plan(&spec).expect("plan");
+        assert!(
+            plan.command.ends_with(
+                "--max-model-len auto --enable-auto-tool-choice --tool-call-parser hermes \
+                 --chat-template '{% for m in messages %}{{ m['\\''content'\\''] }}\n{% endfor %}' \
+                 --override-generation-config '{\"temperature\": 0.6}' '$(reboot)' ''"
+            ),
+            "{}",
+            plan.command
+        );
+        // What bash makes of the command is the owner's words again.
+        let seen = bash_words(&plan.command);
+        assert_eq!(seen[seen.len() - spec.args.len()..], spec.args[..]);
+    }
+
+    /// The words bash splits a command line into, without running it.
+    fn bash_words(command: &str) -> Vec<String> {
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -- {command}; for word in \"$@\"; do printf '%s\\0' \"$word\"; done"
+            ))
+            .output()
+            .expect("bash is needed for this test");
+        assert!(output.status.success());
+        let mut words = String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .split('\0')
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        words.pop();
+        words
+    }
+
+    #[test]
+    fn an_option_the_owner_sets_is_left_to_the_owner() {
+        // Every flag the relay would set for vLLM, set by the owner instead.
+        let mut theirs = with_args(
+            RuntimeKind::Vllm,
+            "org/model@abc",
+            &[
+                "--served-model-name",
+                "acme/chat",
+                "other-name",
+                "--host=0.0.0.0",
+                "--revision",
+                "def",
+                "--max_model_len=4096",
+                "-tp",
+                "4",
+            ],
+        );
+        theirs.constraints.gpu_count = 2;
+        theirs.context_length = Some(8192);
+        let command = plan(&theirs).expect("plan").command;
+        assert_eq!(
+            command,
+            "vllm serve 'org/model' --port 8000 --served-model-name acme/chat other-name \
+             --host=0.0.0.0 --revision def --max_model_len=4096 -tp 4"
+        );
+
+        let sglang = with_args(
+            RuntimeKind::Sglang,
+            "org/model",
+            &["--tp-size", "2", "--context-length=4096", "--port", "30000"],
+        );
+        let mut sglang = sglang;
+        sglang.constraints.gpu_count = 2;
+        sglang.context_length = Some(8192);
+        let planned = plan(&sglang).expect("plan");
+        assert_eq!(
+            planned.command,
+            "python3 -m sglang.launch_server --model-path 'org/model' --served-model-name 'acme/chat' \
+             --host 127.0.0.1 --tp-size 2 --context-length=4096 --port 30000"
+        );
+        // The port is the one the relay looks on, so there is nothing to say.
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+
+        let mut llama = with_args(
+            RuntimeKind::LlamaCpp,
+            "org/model-GGUF",
+            &["-c", "0", "-np", "2", "-a", "acme/chat", "--jinja"],
+        );
+        llama.context_length = Some(8192);
+        let planned = plan(&llama).expect("plan");
+        assert!(
+            planned.command.ends_with(
+                "-hf 'org/model-GGUF' --host 127.0.0.1 --port 8080 -c 0 -np 2 -a acme/chat --jinja"
+            ),
+            "{}",
+            planned.command
+        );
+    }
+
+    #[test]
+    fn arguments_that_would_hide_the_server_from_the_relay_are_warned_about() {
+        let moved = plan(&with_args(
+            RuntimeKind::Vllm,
+            "org/model",
+            &["--port", "9000"],
+        ))
+        .expect("plan");
+        assert!(moved.command.ends_with("--max-model-len auto --port 9000"));
+        assert_eq!(moved.warnings.len(), 1);
+        assert!(
+            moved.warnings[0].contains("looks for the server on port 8000"),
+            "{:?}",
+            moved.warnings
+        );
+
+        // With the model's own port set to match, the two agree.
+        let mut matched = with_args(RuntimeKind::Vllm, "org/model", &["--port=9000"]);
+        matched.port = Some(9000);
+        assert_eq!(plan(&matched).expect("plan").warnings, [] as [String; 0]);
+
+        let renamed = plan(&with_args(
+            RuntimeKind::LlamaCpp,
+            "org/model-GGUF",
+            &["--alias", "something-else"],
+        ))
+        .expect("plan");
+        assert!(
+            renamed.warnings[0].contains("asking for `acme/chat`"),
+            "{:?}",
+            renamed.warnings
+        );
+
+        // A Dockerfile's server is the owner's own; nothing is assumed of it.
+        let mut own = with_args(RuntimeKind::Dockerfile, "", &["--port", "9000"]);
+        own.dockerfile = Some("FROM python:3.12\nCMD [\"serve\"]".to_string());
+        let planned = plan(&own).expect("plan");
+        assert_eq!(planned.command, "'serve' --port 9000");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+    }
+
+    #[test]
+    fn files_are_checked_and_carried_to_the_plan() {
+        let with_files = |files: &[(&str, &str)]| {
+            let mut spec = spec(RuntimeKind::Vllm, "org/model");
+            spec.files = files
+                .iter()
+                .map(|(name, content)| ((*name).to_string(), (*content).to_string()))
+                .collect();
+            plan(&spec)
+        };
+        let planned = with_files(&[
+            ("chat-template.jinja", "{{ messages }}\n"),
+            ("parser_plugin.py", "import vllm\n"),
+        ])
+        .expect("plan");
+        assert_eq!(planned.files.len(), 2);
+        assert_eq!(planned.files["chat-template.jinja"], "{{ messages }}\n");
+
+        for name in [
+            "",
+            ".hidden",
+            "..",
+            "a/b",
+            "a b",
+            "naïve.txt",
+            &"x".repeat(101),
+        ] {
+            let refused = with_files(&[(name, "x")]).expect_err("refused");
+            assert!(
+                refused.contains("not a valid file name"),
+                "{name}: {refused}"
+            );
+        }
+        assert!(
+            with_files(&[("a.txt", "a\0b")])
+                .expect_err("refused")
+                .contains("NUL")
+        );
+        let big = "x".repeat(300 * 1024);
+        assert!(with_files(&[("a.txt", &big)]).is_ok());
+        assert!(
+            with_files(&[("a.txt", &big), ("b.txt", &big)])
+                .expect_err("refused")
+                .contains("more than 512 KiB")
+        );
+        let many = (0..17)
+            .map(|n| (format!("f{n}"), "x".to_string()))
+            .collect::<Vec<_>>();
+        let many = many
+            .iter()
+            .map(|(name, content)| (name.as_str(), content.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            with_files(&many)
+                .expect_err("refused")
+                .contains("at most 16 files")
+        );
+    }
+
+    #[test]
+    fn an_argument_may_span_lines_but_not_hold_a_nul() {
+        let lines = with_args(RuntimeKind::Vllm, "org/model", &["--stop", "a\nb"]);
+        assert!(
+            plan(&lines)
+                .expect("plan")
+                .command
+                .ends_with("--stop 'a\nb'")
+        );
+        let nul = with_args(RuntimeKind::Vllm, "org/model", &["a\0b"]);
+        assert!(plan(&nul).expect_err("refused").contains("NUL"));
     }
 }
