@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] — 2026-12-09
+
 ### Fixed
 
 - A virtual model whose server exits at start-up is no longer reported only as "the model server exited before it was ready". The relay reads the end of the server's log: a repository that needs `--trust-remote-code`, a gated or missing Hugging Face repository, a model too large for the GPU, and a full disk are named with what to change, and any other exit quotes the exception that caused it, for which the relay now keeps the last 16,000 characters of an instance's log instead of 4,000
@@ -416,7 +418,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/ericflo/modelrelay/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/ericflo/modelrelay/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/ericflo/modelrelay/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/ericflo/modelrelay/compare/v0.1.9...v0.1.10
