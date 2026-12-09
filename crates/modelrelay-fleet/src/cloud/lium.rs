@@ -23,10 +23,11 @@ const TERMINATION_HOURS: u32 = 24;
 const RENT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The slowest download a host may have, in Mbps. Lium gives up on a pod
-/// (`CREATION_FAILED`) when its image is not pulled and unpacked about six
-/// minutes in. The runtimes' images are 10 GB and more: hosts at 330 Mbps
-/// have run out of time on one, and one at 1,500 Mbps had minutes to spare.
-/// A host that does not say how fast it is gets the benefit of the doubt.
+/// (`CREATION_FAILED`) that is slow to pull its image, and the runtimes'
+/// images are 10 GB and more: two hosts at 330 Mbps were ended six minutes
+/// into pulling vLLM's, while hosts at 900 and 1,500 Mbps were left to
+/// finish. A host that does not say how fast it is gets the benefit of the
+/// doubt.
 const MIN_DOWNLOAD_MBPS: f64 = 800.0;
 
 /// A Lium account.

@@ -51,13 +51,16 @@ const GATED: [&str; 3] = [
 const NOT_FOUND: [&str; 2] = ["RepositoryNotFoundError", "Repository Not Found for url"];
 
 /// The model, or the context asked of it, not fitting in the GPU.
-const OUT_OF_MEMORY: [&str; 5] = [
+const OUT_OF_MEMORY: [&str; 4] = [
     "CUDA out of memory",
     "torch.OutOfMemoryError",
     "No available memory for the cache blocks",
     "larger than the maximum number of tokens that can be stored in KV cache",
-    "larger than the available KV cache memory",
 ];
+
+/// vLLM finding that a request as long as the model's whole context would
+/// not fit in what the weights left of the GPU's memory.
+const CONTEXT_TOO_LONG: &str = "larger than the available KV cache memory";
 
 /// The disk filling up.
 const DISK_FULL: [&str; 1] = ["No space left on device"];
@@ -105,6 +108,20 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
              the source, or store a Hugging Face token that can read it and save the model again",
         );
     }
+    if log.contains(CONTEXT_TOO_LONG) {
+        let context = number_after(log, "max seq len (");
+        let fits = number_after(log, "estimated maximum model length is ");
+        return hold(&match (context, fits) {
+            (Some(context), Some(fits)) => format!(
+                "the model's context of {context} tokens does not fit in the GPU memory left \
+                 after its weights, where about {fits} would: set the model's context length, \
+                 or raise its VRAM per GPU"
+            ),
+            _ => "the model's whole context does not fit in the GPU memory left after its \
+                  weights: set the model's context length, or raise its VRAM per GPU"
+                .to_string(),
+        });
+    }
     if has(&OUT_OF_MEMORY) {
         return hold(
             "the model did not fit in the GPU's memory: raise the model's VRAM per GPU, or \
@@ -125,6 +142,16 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
         reason,
         hold: false,
     }
+}
+
+/// The whole number that follows the last `marker` in the log.
+fn number_after(log: &str, marker: &str) -> Option<u64> {
+    let rest = &log[log.rfind(marker)? + marker.len()..];
+    let digits = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    digits.parse().ok()
 }
 
 /// The line that best says why the server stopped: the last exception it
@@ -291,6 +318,28 @@ mod tests {
             assert!(found.hold, "{log}");
             assert!(found.reason.contains(word), "{log}: {}", found.reason);
         }
+    }
+
+    #[test]
+    fn a_context_too_long_for_the_gpu_says_how_much_would_fit() {
+        let log = "(EngineCore pid=1528) ERROR 12-09 21:02:56 [core.py:1808] ValueError: To serve at \
+                   least one request with the model's max seq len (524288), (88.0 GiB KV cache is \
+                   needed, which is larger than the available KV cache memory (0.89 GiB). Based on \
+                   the available memory, the estimated maximum model length is 5248. The extensible \
+                   KV cache already takes all device memory left";
+        let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, log);
+        assert!(found.hold);
+        assert_eq!(
+            found.reason,
+            "the model's context of 524288 tokens does not fit in the GPU memory left after its \
+             weights, where about 5248 would: set the model's context length, or raise its VRAM \
+             per GPU"
+        );
+
+        // Without the figures the advice is the same.
+        let bare = diagnose(None, SERVER_EXITED, CONTEXT_TOO_LONG);
+        assert!(bare.hold);
+        assert!(bare.reason.contains("context length"), "{}", bare.reason);
     }
 
     #[test]

@@ -139,7 +139,7 @@ Optional fields for any type:
 | `args` | Extra arguments for the server command. |
 | `env` | Environment variables for the server. |
 | `port`, `health_path` | Where the server listens and what answers when it is ready. |
-| `context_length` | Passed to the runtime as its context limit. |
+| `context_length` | Passed to the runtime as its context limit. Left unset with the default vLLM image, vLLM serves the longest context that fits in the GPU's memory (`--max-model-len auto`) instead of refusing to start when the model's whole context does not fit. |
 | `enabled` | `false` takes the model out of service; see [the off switch](#spending-limits-and-the-off-switch). |
 
 A Hugging Face token stored as the `huggingface` credential is given to
@@ -359,7 +359,8 @@ What follows from that:
 - **A fault in the model's settings stops the renting.** When the model
   server exits, the relay reads the end of its log. A repository that needs
   `--trust-remote-code`, a gated or missing Hugging Face repository, a model
-  too large for the GPU's memory, and a full disk are recognised: the model
+  or a context too large for the GPU's memory, and a full disk are
+  recognised: the model
   is `blocked` with what to change, and nothing more is rented for it until
   it is saved again, because another machine would fail the same way. Any
   other exit is reported with the exception that caused it, or failing that
@@ -381,7 +382,7 @@ What follows from that:
 |---|---|
 | RunPod | Per-second billing. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. |
-| Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Gives a rental about six minutes to pull its image, so hosts with a download speed under 800 Mbps are not rented. |
+| Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
 

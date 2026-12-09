@@ -294,6 +294,18 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
     }
     if let Some(context) = spec.context_length {
         let _ = write!(plan.command, " --max-model-len {context}");
+    } else if spec.image.is_none()
+        && !spec
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--max-model-len"))
+    {
+        // Left to itself vLLM refuses to start unless a request as long as
+        // the model's whole context fits in the GPU's memory, and many
+        // models declare far more than a rented GPU holds. `auto` serves the
+        // longest context that fits. An image the owner chose may be too
+        // old to know the word, so only the default image is told.
+        plan.command.push_str(" --max-model-len auto");
     }
     if spec.constraints.gpu_count > 1 {
         let _ = write!(
@@ -502,6 +514,34 @@ mod tests {
         );
         assert_eq!(plan.prepare, "");
         assert_eq!(plan.max_concurrency, 16);
+    }
+
+    #[test]
+    fn vllm_fits_its_context_to_the_gpu_unless_told_otherwise() {
+        let command = |change: &dyn Fn(&mut VirtualModelSpec)| {
+            let mut spec = spec(RuntimeKind::Vllm, "org/model");
+            change(&mut spec);
+            plan(&spec).expect("plan").command
+        };
+        let left_alone = command(&|_| {});
+        assert!(
+            left_alone.ends_with("--port 8000 --max-model-len auto"),
+            "{left_alone}"
+        );
+
+        let sized = command(&|spec| spec.context_length = Some(8192));
+        assert!(sized.contains("--max-model-len 8192"), "{sized}");
+        assert!(!sized.contains("auto"), "{sized}");
+
+        // The owner's own argument is not contradicted.
+        let argued = command(&|spec| {
+            spec.args = vec!["--max-model-len".to_string(), "4k".to_string()];
+        });
+        assert!(!argued.contains("--max-model-len auto"), "{argued}");
+
+        // An image of the owner's choosing may predate `auto`.
+        let pinned = command(&|spec| spec.image = Some("vllm/vllm-openai:v0.6.0".to_string()));
+        assert!(!pinned.contains("--max-model-len"), "{pinned}");
     }
 
     #[test]

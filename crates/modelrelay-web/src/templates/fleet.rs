@@ -844,7 +844,7 @@ const FLEET_JS: &str = r#"
     adv.appendChild(el('summary', null, 'Advanced'));
     var advGrid = el('div', 'mr-fl-grid');
     advGrid.appendChild(field('Image', input('mr-fl-f-image', m.image, { mono: true, placeholder: 'default for type' }), 'Overrides the container image.'));
-    advGrid.appendChild(field('Context length', input('mr-fl-f-ctx', m.context_length, { type: 'number', min: 1, placeholder: 'model default' })));
+    advGrid.appendChild(field('Context length', input('mr-fl-f-ctx', m.context_length, { type: 'number', min: 1, placeholder: 'model default' }), 'Empty: the model default. vLLM then serves as much of it as fits the GPU.'));
     advGrid.appendChild(field('Port', input('mr-fl-f-port', m.port, { type: 'number', min: 1, placeholder: 'default' })));
     advGrid.appendChild(field('Health path', input('mr-fl-f-health', m.health_path, { mono: true, placeholder: 'default' })));
     advGrid.appendChild(field('Extra arguments', textarea('mr-fl-f-args', (m.args || []).join('\n'), '--gpu-memory-utilization\n0.92', true), 'One per line, added to the server command.', true));
