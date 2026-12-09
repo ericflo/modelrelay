@@ -382,9 +382,10 @@ What follows from that:
   machine tries, in order, `--fleet-worker-url` (`MODELRELAY_FLEET_WORKER_URL`),
   a binary this relay serves itself when `--fleet-worker-binary`
   (`MODELRELAY_FLEET_WORKER_BINARY`) points at one, the statically linked
-  `modelrelay-worker-linux-amd64-musl` from the latest GitHub release, and
-  then `modelrelay-worker-linux-amd64`, taking the first that runs. Set one
-  of the two flags for a relay that should not depend on GitHub, or that
-  needs its workers pinned to its own version.
+  `modelrelay-worker-linux-amd64-musl` from the GitHub release of this
+  relay's own version and then from the latest release, and last
+  `modelrelay-worker-linux-amd64` from the same two places, taking the first
+  that runs. Set one of the two flags for a relay that should not depend on
+  GitHub, or that is built from a version with no release of its own.
 - **Dockerfiles are replayed, not built**, as described under
   [Model types](#model-types).

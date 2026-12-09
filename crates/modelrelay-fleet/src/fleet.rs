@@ -106,11 +106,23 @@ pub(crate) const RETIRED_PREFIX: &str = "retired:";
 pub const JOIN_TOKEN_PREFIX: &str = "mrj_";
 
 /// The released worker binaries instances download when their image has no
-/// `modelrelay-worker`, in order of preference. The first is linked
-/// statically, so it runs in any Linux image; the second needs a recent
-/// glibc. An instance takes the first one that runs.
-pub const DEFAULT_WORKER_URLS: [&str; 2] = [
+/// `modelrelay-worker`, in order of preference. The statically linked build
+/// comes first because it runs in any Linux image, where the other needs a
+/// recent glibc; and the relay's own release comes before the latest one, so
+/// a worker matches its relay whatever "latest" points at. An instance takes
+/// the first one that runs.
+pub const DEFAULT_WORKER_URLS: [&str; 4] = [
+    concat!(
+        "https://github.com/ericflo/modelrelay/releases/download/v",
+        env!("CARGO_PKG_VERSION"),
+        "/modelrelay-worker-linux-amd64-musl"
+    ),
     "https://github.com/ericflo/modelrelay/releases/latest/download/modelrelay-worker-linux-amd64-musl",
+    concat!(
+        "https://github.com/ericflo/modelrelay/releases/download/v",
+        env!("CARGO_PKG_VERSION"),
+        "/modelrelay-worker-linux-amd64"
+    ),
     "https://github.com/ericflo/modelrelay/releases/latest/download/modelrelay-worker-linux-amd64",
 ];
 
