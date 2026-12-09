@@ -21,6 +21,7 @@ use axum::{
     routing::{delete, get},
 };
 use futures_util::{future, stream};
+use modelrelay_fleet::Fleet;
 use modelrelay_protocol::admin_api::{
     AdminKeysResponse, CreateKeyRequest, CreateKeyResponse, RoutingTelemetryDto,
     UpdateRoutingConfigRequest,
@@ -34,11 +35,13 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 
+use crate::fleet_http::FleetHttpOptions;
 use crate::{
     AdminWorkerInfo, CancelReason, HttpResponseEvent, InMemoryRoutingConfigStore,
-    PendingHttpResponse, PendingStreamingHttpResponse, ProxyServerCore, RequestFailureReason,
-    RequestRoutingHints, RouteDebugInfo, RoutingConfigStore, RoutingStoreError, WorkerSocketApp,
-    api_keys::ApiKeyStore, prefix, validate_and_normalize_config,
+    OnDemandAdmission, PendingHttpResponse, PendingStreamingHttpResponse, ProxyServerCore,
+    RequestFailureReason, RequestRoutingHints, RouteDebugInfo, RoutingConfigStore,
+    RoutingStoreError, WorkerSocketApp, api_keys::ApiKeyStore, prefix,
+    validate_and_normalize_config,
 };
 
 const OPENAI_MODELS_PROVIDER: &str = "openai";
@@ -67,6 +70,7 @@ pub struct ProxyHttpApp {
     public_cors: Option<CorsLayer>,
     admin_cors: Option<CorsLayer>,
     legacy_models_probe: bool,
+    fleet: Option<(Arc<Fleet>, FleetHttpOptions)>,
 }
 
 impl ProxyHttpApp {
@@ -87,7 +91,17 @@ impl ProxyHttpApp {
             public_cors: None,
             admin_cors: None,
             legacy_models_probe: false,
+            fleet: None,
         }
+    }
+
+    /// Mount the GPU fleet: the endpoints that manage virtual models under
+    /// `/v1` and `/admin`, the endpoints rented instances call, and
+    /// join-token authentication for the workers those instances start.
+    #[must_use]
+    pub fn with_fleet(mut self, fleet: Arc<Fleet>, options: FleetHttpOptions) -> Self {
+        self.fleet = Some((fleet, options));
+        self
     }
 
     #[must_use]
@@ -202,6 +216,7 @@ impl ProxyHttpApp {
             core.set_max_ws_message_bytes(effective_max_ws_message_bytes);
         }
 
+        let models_provider = self.models_provider.clone();
         let state = HttpState {
             core: self.core,
             models_provider: self.models_provider,
@@ -215,6 +230,7 @@ impl ProxyHttpApp {
             max_body_bytes: self.max_body_bytes,
             max_ws_message_bytes: effective_max_ws_message_bytes,
             legacy_models_probe: self.legacy_models_probe,
+            fleet: self.fleet.as_ref().map(|(fleet, _)| Arc::clone(fleet)),
         };
 
         let mut admin_router = Router::new()
@@ -234,6 +250,15 @@ impl ProxyHttpApp {
             .route("/admin/keys/{id}", delete(admin_keys_revoke_handler))
             .with_state(state.clone());
 
+        let fleet_routers = self
+            .fleet
+            .as_ref()
+            .map(|(fleet, options)| crate::fleet_http::routers(&state, fleet, options));
+        let fleet_public = fleet_routers.map(|(public, admin)| {
+            admin_router = std::mem::take(&mut admin_router).merge(admin);
+            public
+        });
+
         if let Some(admin_cors) = self.admin_cors {
             admin_router = admin_router.layer(admin_cors);
         }
@@ -252,6 +277,9 @@ impl ProxyHttpApp {
             .fallback(wildcard_handler)
             .layer(DefaultBodyLimit::max(self.max_body_bytes))
             .with_state(state);
+        if let Some(fleet_public) = fleet_public {
+            public_router = public_router.merge(fleet_public);
+        }
 
         if let Some(public_cors) = self.public_cors {
             public_router = public_router.layer(public_cors);
@@ -260,30 +288,36 @@ impl ProxyHttpApp {
         let router = public_router.merge(admin_router);
 
         match self.worker_socket_app {
-            Some(worker_socket_app) => router.merge(
-                worker_socket_app
-                    .with_effective_max_ws_message_bytes(effective_max_ws_message_bytes)
-                    .router(),
-            ),
+            Some(mut worker_socket_app) => {
+                if let Some((fleet, _)) = self.fleet {
+                    worker_socket_app = worker_socket_app.with_fleet(fleet, models_provider);
+                }
+                router.merge(
+                    worker_socket_app
+                        .with_effective_max_ws_message_bytes(effective_max_ws_message_bytes)
+                        .router(),
+                )
+            }
             None => router,
         }
     }
 }
 
 #[derive(Clone)]
-struct HttpState {
+pub(crate) struct HttpState {
     core: Arc<Mutex<ProxyServerCore>>,
     models_provider: String,
     provider_enabled: bool,
     started_at: Instant,
     admin_token: Option<String>,
     require_api_keys: bool,
-    api_key_store: Arc<dyn ApiKeyStore>,
+    pub(crate) api_key_store: Arc<dyn ApiKeyStore>,
     routing_config_store: Arc<dyn RoutingConfigStore>,
     request_timeout: Option<Duration>,
     max_body_bytes: usize,
     max_ws_message_bytes: usize,
     legacy_models_probe: bool,
+    fleet: Option<Arc<Fleet>>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -499,7 +533,10 @@ async fn probe_legacy_workers_metadata(state: &HttpState, owner_key_id: Option<&
     }
 }
 
-fn check_admin_auth(state: &HttpState, headers: &AxumHeaderMap) -> Result<(), StatusCode> {
+pub(crate) fn check_admin_auth(
+    state: &HttpState,
+    headers: &AxumHeaderMap,
+) -> Result<(), StatusCode> {
     let Some(expected) = &state.admin_token else {
         return Err(StatusCode::FORBIDDEN);
     };
@@ -601,7 +638,17 @@ async fn admin_keys_revoke_handler(
     }
 
     match state.api_key_store.revoke_key(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            // A revoked key can no longer manage what it rented, so its
+            // virtual models go with it and their machines are given back.
+            if let Some(fleet) = &state.fleet {
+                let removed = fleet.retire_scope(&Some(id.clone())).await;
+                if removed > 0 {
+                    tracing::info!(key_id = %id, removed, "revoked key's virtual models removed");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!("revoke_key failed: {e}");
@@ -777,7 +824,9 @@ async fn apply_routing_config_update(
 
 /// Extract client API key from `Authorization: Bearer <key>` or `x-api-key: <key>`
 /// (supporting Anthropic SDKs and `OpenAI` SDKs equally).
-fn extract_client_api_key(headers: &AxumHeaderMap) -> Result<Option<&str>, &'static str> {
+pub(crate) fn extract_client_api_key(
+    headers: &AxumHeaderMap,
+) -> Result<Option<&str>, &'static str> {
     if let Some(auth_header) = headers.get(AUTHORIZATION) {
         let Ok(auth_str) = auth_header.to_str() else {
             return Err("Invalid authorization header");
@@ -1072,6 +1121,32 @@ async fn wildcard_handler(
         );
     }
 
+    // A virtual model may have no worker yet. Its requests wait for one to
+    // boot, unless it cannot start, or this is only a probe for metadata.
+    let on_demand = {
+        let core = state.core.lock().await;
+        core.on_demand_admission(owner_key_id.as_deref(), &model)
+    }
+    .map(|admission| OnDemandRequest {
+        owner_key_id: owner_key_id.clone(),
+        model: model.clone(),
+        admission,
+    });
+    if let Some(request) = &on_demand
+        && !request.admission.served
+    {
+        if let Some(reason) = request.admission.refusal() {
+            return model_unavailable_response(&request.model, reason, None);
+        }
+        if is_metadata_probe_path(&endpoint_path) {
+            return model_unavailable_response(
+                &request.model,
+                "it is not running; a request for the model starts it",
+                None,
+            );
+        }
+    }
+
     if is_streaming {
         return stream_worker_backed_http_response(
             state,
@@ -1085,6 +1160,7 @@ async fn wildcard_handler(
             provider_routing,
             routing_hints,
             base_encoded_ws_bytes,
+            on_demand,
         )
         .await;
     }
@@ -1122,7 +1198,7 @@ async fn wildcard_handler(
                 }),
         )
     } else {
-        state.request_timeout
+        with_cold_start(state.request_timeout, on_demand.as_ref())
     };
     let wait_result = match effective_timeout {
         Some(limit) => tokio::time::timeout(limit, pending.response_rx).await.ok(),
@@ -1147,7 +1223,7 @@ async fn wildcard_handler(
         }
         Some(Ok(Err(reason))) => {
             cancellation_guard.disarm();
-            availability_failure_response(reason)
+            on_demand_failure_response(&state, on_demand.as_ref(), reason).await
         }
         Some(Err(_)) => {
             cancellation_guard.disarm();
@@ -1176,6 +1252,7 @@ async fn stream_worker_backed_http_response(
     provider_routing: Option<ProviderRouting>,
     routing_hints: RequestRoutingHints,
     base_encoded_ws_bytes: usize,
+    on_demand: Option<OnDemandRequest>,
 ) -> Response {
     if !state.provider_enabled {
         return availability_failure_response(RequestFailureReason::ProviderDisabled);
@@ -1206,7 +1283,7 @@ async fn stream_worker_backed_http_response(
     let request_id = pending.request_id.clone();
     let mut cancellation_guard =
         HttpRequestCancellationGuard::new_streaming(state.core.clone(), &pending);
-    let first_event = match state.request_timeout {
+    let first_event = match with_cold_start(state.request_timeout, on_demand.as_ref()) {
         Some(limit) => tokio::time::timeout(limit, pending.event_rx.recv())
             .await
             .ok(),
@@ -1251,7 +1328,7 @@ async fn stream_worker_backed_http_response(
         }
         Some(Some(HttpResponseEvent::Failure(reason))) => {
             cancellation_guard.disarm();
-            availability_failure_response(reason)
+            on_demand_failure_response(&state, on_demand.as_ref(), reason).await
         }
         Some(Some(HttpResponseEvent::WorkerError(message))) => {
             cancellation_guard.disarm();
@@ -1732,6 +1809,87 @@ const fn failure_reason_message(reason: RequestFailureReason) -> &'static str {
         }
         RequestFailureReason::RequestAlreadyCanceled => "Request was canceled",
         RequestFailureReason::WorkerDisconnectedMidStream => "Worker disconnected mid-stream",
+        RequestFailureReason::ModelUnavailable => "The model could not be started",
+    }
+}
+
+/// A request for a virtual model: who asked, for what, and how the relay
+/// treats it.
+struct OnDemandRequest {
+    owner_key_id: Option<String>,
+    model: String,
+    admission: OnDemandAdmission,
+}
+
+/// The time to wait for a response, with room for the model's cold start.
+fn with_cold_start(
+    request_timeout: Option<Duration>,
+    on_demand: Option<&OnDemandRequest>,
+) -> Option<Duration> {
+    let extra = on_demand.map_or(Duration::ZERO, |request| request.admission.queue_timeout);
+    request_timeout.map(|limit| limit.saturating_add(extra))
+}
+
+/// `503` for a virtual model that has no worker and will not get one soon.
+fn model_unavailable_response(
+    model: &str,
+    reason: &str,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": {
+                "type": "model_unavailable",
+                "code": "virtual_model_unavailable",
+                "message": format!("Virtual model {model} is unavailable: {reason}"),
+            }
+        })),
+    )
+        .into_response();
+    if let Some(secs) = retry_after_secs {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(secs));
+    }
+    response
+}
+
+/// The response for a request that failed before any worker answered. For a
+/// virtual model it says what is holding the model up.
+async fn on_demand_failure_response(
+    state: &HttpState,
+    on_demand: Option<&OnDemandRequest>,
+    reason: RequestFailureReason,
+) -> Response {
+    let Some(request) = on_demand else {
+        return availability_failure_response(reason);
+    };
+    match reason {
+        RequestFailureReason::ModelUnavailable => {
+            let why = state
+                .core
+                .lock()
+                .await
+                .on_demand_admission(request.owner_key_id.as_deref(), &request.model)
+                .and_then(|admission| admission.blocked);
+            model_unavailable_response(
+                &request.model,
+                why.as_deref().unwrap_or("it could not be started"),
+                None,
+            )
+        }
+        RequestFailureReason::QueueTimedOut if !request.admission.served => {
+            model_unavailable_response(
+                &request.model,
+                &format!(
+                    "it was still starting after {} seconds; it keeps starting, so retry shortly",
+                    request.admission.queue_timeout.as_secs()
+                ),
+                Some(30),
+            )
+        }
+        other => availability_failure_response(other),
     }
 }
 

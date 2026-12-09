@@ -2532,6 +2532,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "modelrelay-fleet"
+version = "0.1.10"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "modelrelay-protocol",
+ "rand 0.10.3",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "modelrelay-protocol"
 version = "0.1.10"
 dependencies = [
@@ -2550,10 +2569,12 @@ dependencies = [
  "clap_complete",
  "futures-util",
  "http",
+ "modelrelay-fleet",
  "modelrelay-protocol",
  "modelrelay-worker",
  "proptest",
  "rand 0.10.3",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.11.1",

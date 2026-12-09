@@ -1,0 +1,32 @@
+[package]
+name = "modelrelay-fleet"
+version = "0.1.10"
+description = "Virtual model orchestration for Model Relay: rents GPUs across clouds on demand and attaches managed workers"
+keywords = ["llm", "gpu", "orchestration", "inference", "autoscaling"]
+categories = ["network-programming"]
+homepage.workspace = true
+readme = "README.md"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+futures-util.workspace = true
+rand = "0.10"
+reqwest.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true
+modelrelay-protocol = { workspace = true, features = ["admin-api"] }
+
+[dev-dependencies]
+axum.workspace = true
+
+[lints]
+workspace = true

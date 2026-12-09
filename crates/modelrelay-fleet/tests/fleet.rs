@@ -1,0 +1,906 @@
+//! The fleet end to end, against an in-memory cloud and a stand-in relay.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
+use modelrelay_fleet::cloud::{CloudError, RentalState};
+use modelrelay_fleet::{
+    ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, Relay, RelayView,
+    Report, Route, Scopes, SecretBox, WorkerLoad,
+};
+use modelrelay_protocol::fleet_api::{
+    CloudKind, CredentialInput, CredentialProvider, FleetSettings, InstanceState, InstanceView,
+    ResourceConstraints, VirtualModelSpec, VirtualModelState,
+};
+
+const START: u64 = 1_800_000_000;
+
+#[derive(Default)]
+struct TestRelay {
+    view: Mutex<RelayView>,
+    routes: Mutex<Vec<Route>>,
+    drained: Mutex<Vec<String>>,
+    disconnected: Mutex<Vec<String>>,
+}
+
+impl TestRelay {
+    fn queue(&self, model: &str, waiting: u32) {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queued
+            .insert((None, model.to_string()), waiting);
+    }
+
+    fn connect(&self, instance_id: &str, in_flight: u32) {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workers
+            .insert(
+                instance_id.to_string(),
+                WorkerLoad {
+                    worker_id: format!("worker-{instance_id}"),
+                    in_flight,
+                    draining: false,
+                },
+            );
+    }
+
+    fn route(&self, model: &str) -> Route {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|route| route.model_id == model)
+            .cloned()
+            .expect("route")
+    }
+}
+
+#[async_trait]
+impl Relay for TestRelay {
+    async fn observe(&self) -> RelayView {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn publish(&self, routes: Vec<Route>) {
+        *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = routes;
+    }
+
+    async fn drain(&self, instance_id: &str, _timeout: Duration) {
+        self.drained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(instance_id.to_string());
+    }
+
+    async fn disconnect(&self, instance_id: &str) {
+        self.disconnected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(instance_id.to_string());
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workers
+            .remove(instance_id);
+    }
+}
+
+struct Harness {
+    fleet: Arc<Fleet>,
+    relay: Arc<TestRelay>,
+    clouds: MockConnector,
+    clock: Arc<AtomicU64>,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        Self::with_store(
+            Arc::new(MemoryFleetStore::new()),
+            Arc::new(AtomicU64::new(START)),
+        )
+        .await
+    }
+
+    async fn with_store(store: Arc<dyn FleetStore>, clock: Arc<AtomicU64>) -> Self {
+        let relay = Arc::new(TestRelay::default());
+        let clouds = MockConnector::new();
+        let config = FleetConfig {
+            public_url: Some("https://relay.example.com".to_string()),
+            listing_secs: 0,
+            sweep_secs: 0,
+            ..FleetConfig::default()
+        };
+        let ticking = Arc::clone(&clock);
+        let fleet = Fleet::open_with_clock(
+            config,
+            store,
+            Arc::new(clouds.clone()),
+            SecretBox::new(Some("test key")),
+            Arc::clone(&relay) as Arc<dyn Relay>,
+            Arc::new(move || ticking.load(Ordering::SeqCst)),
+        )
+        .await
+        .expect("open");
+        Self {
+            fleet,
+            relay,
+            clouds,
+            clock,
+        }
+    }
+
+    fn advance(&self, secs: u64) {
+        self.clock.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    async fn key(&self, cloud: CloudKind) -> MockCloud {
+        self.fleet
+            .put_credential(
+                &None,
+                cloud.into(),
+                CredentialInput {
+                    api_key: Some(format!("{cloud}-key-0123456789")),
+                    organization: Some("org".to_string()),
+                    project: Some("project".to_string()),
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("credential");
+        self.clouds.cloud(cloud)
+    }
+
+    async fn model(&self, id: &str) {
+        self.fleet
+            .put_model(&None, spec(id), true)
+            .await
+            .expect("model");
+    }
+
+    async fn instances(&self) -> Vec<InstanceView> {
+        self.fleet
+            .list_instances(&Scopes::All, true, 100)
+            .await
+            .data
+    }
+
+    async fn only_instance(&self) -> InstanceView {
+        let mut all = self.instances().await;
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+}
+
+fn spec(id: &str) -> VirtualModelSpec {
+    serde_json::from_value(serde_json::json!({
+        "model_id": id,
+        "type": "vllm",
+        "source": "org/model",
+    }))
+    .expect("spec")
+}
+
+/// The join token is only ever written into the stage-1 script.
+fn token_of(cloud: &MockCloud, launch: usize) -> String {
+    let (_, launched) = cloud.launches().into_iter().nth(launch).expect("launch");
+    launched
+        .script
+        .lines()
+        .find_map(|line| line.strip_prefix("T='"))
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("token line")
+        .to_string()
+}
+
+fn report(phase: &str) -> Report {
+    Report {
+        phase: phase.to_string(),
+        ..Report::default()
+    }
+}
+
+#[tokio::test]
+async fn a_request_boots_an_instance_and_idleness_ends_it() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("pricey", "RTX 4090", 24, 0.69),
+        runpod.offer("cheap", "RTX 3090", 24, 0.22),
+    ]);
+    h.model("acme/chat").await;
+
+    // Nothing is rented until a request waits.
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 0);
+    assert_eq!(h.relay.route("acme/chat").queue_timeout_secs, 900);
+    assert_eq!(h.relay.route("acme/chat").block, None);
+
+    h.relay.queue("acme/chat", 1);
+    h.fleet.tick().await;
+    let (offer, launch) = runpod.launches().remove(0);
+    assert_eq!(offer.id, "cheap", "the cheapest fit is taken");
+    assert_eq!(launch.image, "vllm/vllm-openai:latest");
+    assert!(launch.name.starts_with("mr-"));
+    assert!(launch.script.contains("R='https://relay.example.com'"));
+    let instance = h.only_instance().await;
+    assert_eq!(instance.state, InstanceState::Provisioning);
+    assert_eq!(instance.gpu.as_deref(), Some("RTX 3090"));
+    assert!((instance.hourly_usd - 0.22).abs() < 1e-9);
+
+    // While it boots, more ticks rent nothing more.
+    h.advance(30);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+
+    // The instance calls home, and is given its stage 2.
+    let token = token_of(&runpod, 0);
+    let script = h.fleet.bootstrap(&token).await.expect("stage 2");
+    assert!(script.contains("vllm serve 'org/model' --served-model-name 'acme/chat'"));
+    assert!(script.contains(&format!("MR_TOKEN='{token}'")));
+    assert_eq!(h.only_instance().await.state, InstanceState::Booting);
+    assert_eq!(h.fleet.report(&token, report("loading")).await, Some(false));
+    assert_eq!(h.only_instance().await.phase.as_deref(), Some("loading"));
+    assert_eq!(h.fleet.bootstrap("mrj_wrong").await, None);
+    assert_eq!(h.fleet.report("mrj_wrong", report("x")).await, None);
+
+    // Its worker may connect, for that model only.
+    let grant = h.fleet.authorize_worker(&token).await.expect("grant");
+    assert_eq!(grant.model_id, "acme/chat");
+    assert_eq!(grant.instance_id, instance.id);
+    assert!(h.fleet.authorize_worker("mrj_wrong").await.is_none());
+
+    h.relay.connect(&instance.id, 1);
+    h.relay.queue("acme/chat", 0);
+    h.advance(300);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+    let model = h.fleet.get_model(&None, "acme/chat").await.expect("model");
+    h.fleet.tick().await;
+    let model_after = h.fleet.get_model(&None, "acme/chat").await.expect("model");
+    assert!(
+        model.status.state == VirtualModelState::Starting
+            || model.status.state == VirtualModelState::Ready
+    );
+    assert_eq!(model_after.status.state, VirtualModelState::Ready);
+    assert_eq!(model_after.status.in_flight_requests, 1);
+
+    // The request finishes. The instance stays for the idle timeout, then goes.
+    h.relay.connect(&instance.id, 0);
+    h.fleet.tick().await;
+    h.advance(599);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+    h.advance(2);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Draining);
+    assert_eq!(
+        *h.relay.drained.lock().expect("lock"),
+        vec![instance.id.clone()]
+    );
+    h.fleet.tick().await;
+    assert_eq!(runpod.ended().len(), 1, "the cloud was asked to end it");
+    assert!(h.fleet.authorize_worker(&token).await.is_none());
+    assert_eq!(h.fleet.report(&token, report("ready")).await, Some(true));
+    h.fleet.tick().await;
+    let ended = h.only_instance().await;
+    assert_eq!(ended.state, InstanceState::Terminated);
+    assert_eq!(ended.end_reason.as_deref(), Some("idle"));
+    assert!(!ended.failed);
+    assert_eq!(runpod.live().len(), 0);
+
+    // About fifteen minutes at $0.22/h.
+    let spend = h.fleet.spend(&Scopes::All).await;
+    assert!(
+        spend.total_usd > 0.04 && spend.total_usd < 0.07,
+        "{}",
+        spend.total_usd
+    );
+    assert_eq!(spend.total_launches, 1);
+    assert_eq!(spend.active_instances, 0);
+    assert_eq!(spend.by_cloud[0].key, "runpod");
+    let kinds = h
+        .fleet
+        .events(&Scopes::All, 50)
+        .await
+        .data
+        .into_iter()
+        .map(|event| event.kind)
+        .collect::<Vec<_>>();
+    for expected in ["rented", "ready", "draining", "ending", "ended"] {
+        assert!(
+            kinds.iter().any(|kind| kind == expected),
+            "no {expected} in {kinds:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let vast = h.key(CloudKind::Vast).await;
+    runpod.set_offers(vec![runpod.offer("r1", "RTX 4090", 24, 0.60)]);
+    vast.set_offers(vec![
+        vast.offer("v1", "RTX 4090", 24, 0.30),
+        vast.offer("v2", "RTX 4090", 24, 0.35),
+        vast.offer("old", "GTX 1080 Ti", 24, 0.05),
+        vast.offer("small", "RTX 4080", 16, 0.10),
+    ]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".to_string())));
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+
+    let tried = vast
+        .launches()
+        .iter()
+        .map(|(offer, _)| offer.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(tried, vec!["v1", "v2"], "v1 was taken, so v2 is next");
+    assert_eq!(runpod.launches().len(), 0);
+    let instance = h.only_instance().await;
+    assert_eq!(instance.cloud, Some(CloudKind::Vast));
+    assert_eq!(instance.state, InstanceState::Provisioning);
+}
+
+#[tokio::test]
+async fn an_unanswered_rental_is_found_by_name_not_rented_twice() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a", "RTX 4090", 24, 0.5),
+        runpod.offer("b", "RTX 4090", 24, 0.6),
+    ]);
+    runpod.push_rent(MockRent::SucceedButReportAmbiguous);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(
+        runpod.launches().len(),
+        1,
+        "no second rental while one is unknown"
+    );
+    assert_eq!(h.only_instance().await.state, InstanceState::Requested);
+
+    h.advance(10);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+    assert_eq!(instance.state, InstanceState::Provisioning);
+    assert_eq!(
+        instance.cloud_instance_id,
+        Some(runpod.live()[0].id.clone())
+    );
+    assert_eq!(runpod.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_rental_on_a_cloud_without_names_is_found_when_it_calls_home() {
+    let h = Harness::new().await;
+    let clore = h.key(CloudKind::Clore).await;
+    clore.set_offers(vec![clore.offer("42", "RTX 4090", 24, 0.2)]);
+    clore.push_rent(MockRent::SucceedButReportAmbiguous);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    h.advance(10);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Requested);
+
+    let order = clore.live()[0].id.clone();
+    let token = token_of(&clore, 0);
+    let mut hello = report("boot");
+    hello.cloud_id.clone_from(&order);
+    assert_eq!(h.fleet.report(&token, hello).await, Some(false));
+    let instance = h.only_instance().await;
+    assert_eq!(instance.state, InstanceState::Booting);
+    assert_eq!(instance.cloud_instance_id, Some(order.clone()));
+
+    // Now it can be ended like any other.
+    h.fleet
+        .end_instance(&Scopes::All, &instance.id)
+        .await
+        .expect("end");
+    assert_eq!(clore.ended(), vec![order]);
+}
+
+#[tokio::test]
+async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a", "RTX 4090", 24, 0.5),
+        runpod.offer("b", "RTX 4090", 24, 0.6),
+    ]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    let mut failure = report("failed");
+    failure.detail = "CUDA out of memory".to_string();
+    failure.log = "Traceback...\nCUDA out of memory".to_string();
+    h.fleet.report(&token, failure).await;
+
+    h.fleet.tick().await;
+    let failed = h
+        .instances()
+        .await
+        .into_iter()
+        .find(|instance| instance.failed)
+        .expect("failed instance");
+    assert_eq!(failed.end_reason.as_deref(), Some("CUDA out of memory"));
+    assert_eq!(runpod.ended().len(), 1);
+    assert_eq!(runpod.launches().len(), 1, "the retry waits out a pause");
+    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    assert_eq!(
+        model.status.last_error.as_deref(),
+        Some("CUDA out of memory")
+    );
+
+    h.advance(31);
+    h.fleet.tick().await;
+    let launches = runpod.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].0.id, "b", "the host that failed is avoided");
+}
+
+#[tokio::test]
+async fn a_model_with_no_way_to_start_refuses_requests_at_once() {
+    let h = Harness::new().await;
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(
+        h.relay.route("m").block.as_deref(),
+        Some("no GPU cloud key is configured")
+    );
+    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    assert_eq!(model.status.state, VirtualModelState::Blocked);
+    assert_ne!(model.warnings, Vec::<String>::new());
+
+    // A key with nothing to offer: requests wait through the first tries,
+    // and are refused once it keeps failing.
+    let runpod = h.key(CloudKind::Runpod).await;
+    h.fleet.tick().await;
+    assert_eq!(h.relay.route("m").block, None);
+    for _ in 0..3 {
+        h.advance(601);
+        h.fleet.tick().await;
+    }
+    h.advance(1);
+    h.fleet.tick().await;
+    let block = h.relay.route("m").block.expect("block");
+    assert!(block.contains("no cloud has a matching machine"), "{block}");
+
+    // When machines appear and the pause runs out, it starts.
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.advance(601);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(h.relay.route("m").block, None);
+}
+
+#[tokio::test]
+async fn limits_cap_what_is_rented() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.80)]);
+    h.fleet
+        .put_settings(
+            &None,
+            FleetSettings {
+                max_instance_hourly_usd: 0.50,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("settings");
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert!(
+        runpod.launches().is_empty(),
+        "$0.80 is over the $0.50 limit"
+    );
+
+    h.fleet
+        .put_settings(&None, FleetSettings::default())
+        .await
+        .expect("settings");
+    h.advance(31);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+
+    assert!(matches!(
+        h.fleet
+            .put_settings(
+                &None,
+                FleetSettings {
+                    max_hourly_usd: f64::NAN,
+                    ..FleetSettings::default()
+                }
+            )
+            .await,
+        Err(ApiError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn strays_with_the_fleets_name_are_ended_and_others_left_alone() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let mine = runpod.live()[0].clone();
+    let fleet_prefix = mine.name.as_deref().expect("name")[..12].to_string();
+
+    runpod.add_stray("stray-1", &format!("{fleet_prefix}deadbeef0000"));
+    runpod.add_stray("other-1", "someone-elses-pod");
+    runpod.add_stray("other-2", "mr-ffffffff-000000000000");
+    h.advance(5);
+    h.fleet.tick().await;
+    assert_eq!(runpod.ended(), vec!["stray-1".to_string()]);
+    let left = runpod
+        .live()
+        .into_iter()
+        .map(|rental| rental.id)
+        .collect::<Vec<_>>();
+    assert!(left.contains(&mine.id) && left.contains(&"other-1".to_string()));
+    assert!(left.contains(&"other-2".to_string()), "another fleet's pod");
+}
+
+#[tokio::test]
+async fn what_the_cloud_reclaims_is_replaced() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a", "RTX 4090", 24, 0.5),
+        runpod.offer("b", "RTX 4090", 24, 0.6),
+    ]);
+    let mut warm = spec("m");
+    warm.scaling.min_instances = 1;
+    h.fleet.put_model(&None, warm, true).await.expect("model");
+    h.fleet.tick().await;
+    let first = h.only_instance().await;
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.relay.connect(&first.id, 0);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+
+    runpod.set_rental_state(
+        first.cloud_instance_id.as_deref().expect("id"),
+        RentalState::Stopped,
+    );
+    h.advance(5);
+    h.fleet.tick().await;
+    assert!(
+        h.relay
+            .disconnected
+            .lock()
+            .expect("lock")
+            .contains(&first.id)
+    );
+    h.advance(31);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 2, "kept warm, so replaced");
+}
+
+#[tokio::test]
+async fn a_cloud_that_will_not_end_a_rental_is_asked_until_it_does() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+
+    runpod.set_end_error(Some(CloudError::Api {
+        status: 500,
+        detail: "try later".to_string(),
+    }));
+    h.fleet.delete_model(&None, "m").await.expect("delete");
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Terminating);
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+
+    runpod.set_end_error(None);
+    h.advance(31);
+    h.fleet.tick().await;
+    assert_eq!(
+        runpod.ended(),
+        vec![instance.cloud_instance_id.expect("id")]
+    );
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Terminated);
+}
+
+#[tokio::test]
+async fn state_survives_a_restart() {
+    let path = std::env::temp_dir().join(format!(
+        "modelrelay-fleet-restart-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let clock = Arc::new(AtomicU64::new(START));
+    let (token, instance_id, rental_id) = {
+        let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+        let h = Harness::with_store(store, Arc::clone(&clock)).await;
+        let runpod = h.key(CloudKind::Runpod).await;
+        runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        h.fleet.tick().await;
+        let instance = h.only_instance().await;
+        (
+            token_of(&runpod, 0),
+            instance.id,
+            instance.cloud_instance_id.expect("id"),
+        )
+    };
+    let text = std::fs::read_to_string(&path).expect("file");
+    assert!(
+        !text.contains("runpod-key-0123456789"),
+        "keys are sealed at rest"
+    );
+    assert!(!text.contains(&token), "join tokens are stored hashed");
+
+    // A new process: the same records, a cloud that still has the rental.
+    let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+    let h = Harness::with_store(store, clock).await;
+    let runpod = h.clouds.cloud(CloudKind::Runpod);
+    runpod.add_stray(&rental_id, &format!("mr-x-{instance_id}"));
+    assert_eq!(h.fleet.list_models(&Scopes::All).await.data.len(), 1);
+    assert_eq!(h.relay.route("m").queue_timeout_secs, 900);
+    let instance = h.only_instance().await;
+    assert_eq!(instance.id, instance_id);
+    assert_eq!(instance.state, InstanceState::Provisioning);
+
+    // The booting instance still gets its script, and its worker still connects.
+    assert!(h.fleet.bootstrap(&token).await.is_some());
+    h.relay.connect(&instance_id, 0);
+    h.advance(5);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+    assert!(runpod.launches().is_empty(), "nothing is rented again");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn credentials_are_stored_sealed_and_shown_redacted() {
+    let h = Harness::new().await;
+    let listed = h.fleet.list_credentials(&None).await.data;
+    assert_eq!(listed.len(), CredentialProvider::ALL.len());
+    assert!(listed.iter().all(|view| !view.configured));
+
+    assert!(matches!(
+        h.fleet
+            .put_credential(
+                &None,
+                CredentialProvider::Salad,
+                CredentialInput {
+                    api_key: Some("salad-key-abcdef123456".to_string()),
+                    organization: None,
+                    project: None,
+                    enabled: true,
+                },
+            )
+            .await,
+        Err(ApiError::BadRequest(_))
+    ));
+    let view = h
+        .fleet
+        .put_credential(
+            &None,
+            CredentialProvider::Runpod,
+            CredentialInput {
+                api_key: Some("rpa_SECRETSECRET1234".to_string()),
+                organization: None,
+                project: None,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("saved");
+    assert_eq!(view.key_hint.as_deref(), Some("…1234"));
+    assert!(!format!("{view:?}").contains("SECRETSECRET"));
+
+    let checked = h
+        .fleet
+        .verify_credential(&None, CredentialProvider::Runpod)
+        .await
+        .expect("checked");
+    assert!(checked.last_check.expect("check").ok);
+
+    // Changing a setting keeps the key; another scope sees nothing.
+    let disabled = h
+        .fleet
+        .put_credential(
+            &None,
+            CredentialProvider::Runpod,
+            CredentialInput {
+                api_key: None,
+                organization: None,
+                project: None,
+                enabled: false,
+            },
+        )
+        .await
+        .expect("saved");
+    assert!(disabled.configured && !disabled.enabled);
+    assert_eq!(disabled.key_hint.as_deref(), Some("…1234"));
+    let tenant = Some("tenant-1".to_string());
+    assert!(
+        h.fleet
+            .list_credentials(&tenant)
+            .await
+            .data
+            .iter()
+            .all(|view| !view.configured)
+    );
+
+    h.fleet
+        .delete_credential(&None, CredentialProvider::Runpod)
+        .await
+        .expect("deleted");
+    assert!(matches!(
+        h.fleet
+            .delete_credential(&None, CredentialProvider::Runpod)
+            .await,
+        Err(ApiError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_key_cannot_be_deleted_while_its_instances_live() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert!(matches!(
+        h.fleet
+            .delete_credential(&None, CredentialProvider::Runpod)
+            .await,
+        Err(ApiError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn scopes_are_kept_apart() {
+    let h = Harness::new().await;
+    let tenant = Some("tenant-1".to_string());
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.fleet
+        .put_model(&tenant, spec("mine"), true)
+        .await
+        .expect("model");
+    assert!(matches!(
+        h.fleet.put_model(&tenant, spec("mine"), true).await,
+        Err(ApiError::Conflict(_))
+    ));
+    assert!(h.fleet.get_model(&None, "mine").await.is_none());
+    assert_eq!(h.fleet.list_models(&Scopes::One(None)).await.data.len(), 0);
+    assert_eq!(h.fleet.list_models(&Scopes::All).await.data.len(), 1);
+
+    // The tenant has no key of its own, and the shared key is not lent.
+    h.relay
+        .view
+        .lock()
+        .expect("lock")
+        .queued
+        .insert((tenant.clone(), "mine".to_string()), 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 0);
+    let view = h.fleet.get_model(&tenant, "mine").await.expect("model");
+    assert_eq!(view.status.state, VirtualModelState::Blocked);
+}
+
+#[tokio::test]
+async fn offers_can_be_previewed_without_renting() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a", "RTX 4090", 24, 0.5),
+        runpod.offer("b", "A100", 80, 1.2),
+    ]);
+    let constraints: ResourceConstraints =
+        serde_json::from_value(serde_json::json!({"min_vram_gb": 48})).expect("constraints");
+    let preview = h.fleet.offers(&None, &constraints).await;
+    assert_eq!(preview.data.len(), 1);
+    assert_eq!(preview.data[0].gpu, "A100");
+    assert_eq!(preview.skipped.len(), 4);
+    assert_eq!(runpod.launches().len(), 0);
+}
+
+#[tokio::test]
+async fn bad_specs_are_refused_with_a_reason() {
+    let h = Harness::new().await;
+    let mut bad = spec("m");
+    bad.source = String::new();
+    match h.fleet.put_model(&None, bad, true).await {
+        Err(ApiError::BadRequest(reason)) => assert!(reason.contains("needs a source")),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        h.fleet.delete_model(&None, "nope").await,
+        Err(ApiError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_instance_that_should_not_run_is_told_to_end_itself() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let token = token_of(&runpod, 0);
+    let instance = h.only_instance().await;
+    h.fleet
+        .end_instance(&Scopes::All, &instance.id)
+        .await
+        .expect("end");
+    let script = h.fleet.bootstrap(&token).await.expect("script");
+    assert!(script.contains("the relay has ended this instance"));
+    assert!(!script.contains("vllm serve"));
+}
+
+#[tokio::test]
+async fn retiring_a_scope_ends_its_instances_and_then_forgets_its_keys() {
+    let h = Harness::new().await;
+    let tenant = Some("key-1".to_string());
+    h.fleet
+        .put_credential(
+            &tenant,
+            CredentialProvider::Runpod,
+            CredentialInput {
+                api_key: Some("rpa_tenant_0123456789".to_string()),
+                organization: None,
+                project: None,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("credential");
+    let runpod = h.clouds.cloud(CloudKind::Runpod);
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    let mut warm = spec("mine");
+    warm.scaling.min_instances = 1;
+    h.fleet.put_model(&tenant, warm, true).await.expect("model");
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+
+    // The shared scope is never retired; an empty one has nothing to retire.
+    assert_eq!(h.fleet.retire_scope(&None).await, 0);
+    assert_eq!(h.fleet.retire_scope(&Some("nobody".to_string())).await, 0);
+
+    assert_eq!(h.fleet.retire_scope(&tenant).await, 1);
+    assert!(h.fleet.get_model(&tenant, "mine").await.is_none());
+    // The key is kept while it is needed to give the machine back.
+    h.fleet.tick().await;
+    assert_eq!(runpod.ended().len(), 1);
+    let configured = |views: Vec<modelrelay_protocol::fleet_api::CredentialView>| {
+        views.into_iter().filter(|view| view.configured).count()
+    };
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Terminated);
+    h.fleet.tick().await;
+    assert_eq!(configured(h.fleet.list_credentials(&tenant).await.data), 0);
+    assert_eq!(runpod.launches().len(), 1, "nothing is rented again");
+}

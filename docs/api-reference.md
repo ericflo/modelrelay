@@ -18,6 +18,7 @@ Send your ModelRelay API key in either header format:
 | `POST /v1/responses` | OpenAI Responses API | Supports `input` and SSE event pass-through |
 | `POST /v1/messages` | Anthropic Messages API | Send `x-api-key` and `anthropic-version: 2023-06-01` |
 | `GET /health` | Relay health | Unauthenticated JSON status (`status`, `version`, `uptime_secs`) |
+| `/v1/virtual-models`, `/v1/fleet/*` | Virtual models | Register models that rent a GPU on the first request, with your own GPU cloud keys and spending limits. See [Virtual Models](virtual-models.md) |
 
 ## `curl` Examples
 

@@ -1,0 +1,352 @@
+//! The HTTP client the cloud modules share.
+//!
+//! Two rules matter here. Reads are retried on rate limits, server errors and
+//! dropped connections; calls that spend money are sent exactly once, because
+//! a retry could rent twice. And redirects are never followed, because a
+//! redirect would carry the API key to another host.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use modelrelay_protocol::fleet_api::CloudKind;
+use reqwest::Method;
+use serde_json::Value;
+
+use super::CloudError;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_READ_ATTEMPTS: u32 = 3;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) fn build_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("modelrelay-fleet/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_default()
+}
+
+/// A provider's answer: the status and the body as JSON (`Null` when the
+/// body is empty or not JSON).
+#[derive(Debug, Clone)]
+pub(super) struct Reply {
+    pub status: u16,
+    pub json: Value,
+}
+
+impl Reply {
+    pub(super) const fn ok(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    /// The provider's own error text, from whichever field it uses.
+    pub(super) fn detail(&self) -> String {
+        for key in ["detail", "msg", "message", "error", "title"] {
+            match self.json.get(key) {
+                Some(Value::String(text)) if !text.is_empty() => return truncate(text, 400),
+                Some(Value::Null) | None => {}
+                Some(other) => {
+                    let text = other.to_string();
+                    if text != "\"\"" && text != "{}" && text != "[]" {
+                        return truncate(&text, 400);
+                    }
+                }
+            }
+        }
+        match &self.json {
+            Value::Null => "no detail".to_string(),
+            other => truncate(&other.to_string(), 400),
+        }
+    }
+
+    /// Turns a non-2xx reply into the error a read should return.
+    pub(super) fn into_error(self) -> CloudError {
+        let detail = self.detail();
+        match self.status {
+            401 | 403 => CloudError::Auth(detail),
+            status => CloudError::Api { status, detail },
+        }
+    }
+}
+
+/// A request that did not produce an HTTP answer.
+#[derive(Debug, Clone)]
+pub(super) struct SendFailure {
+    /// True when it is certain the request never left: the connection was
+    /// never made. A paid call that failed this way rented nothing.
+    pub not_sent: bool,
+    pub detail: String,
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// One cloud's API: a base URL and the header that carries the key.
+#[derive(Debug)]
+pub(super) struct Api {
+    client: reqwest::Client,
+    cloud: CloudKind,
+    base: String,
+    auth_header: &'static str,
+    auth_value: String,
+    throttle: Option<Throttle>,
+}
+
+impl Api {
+    pub(super) fn new(
+        client: reqwest::Client,
+        cloud: CloudKind,
+        base: &str,
+        auth_header: &'static str,
+        auth_value: String,
+    ) -> Self {
+        Self {
+            client,
+            cloud,
+            base: base.trim_end_matches('/').to_string(),
+            auth_header,
+            auth_value,
+            throttle: None,
+        }
+    }
+
+    /// Spaces every request at least `interval` apart.
+    pub(super) fn with_min_interval(mut self, interval: Duration) -> Self {
+        self.throttle = Some(Throttle::new(interval));
+        self
+    }
+
+    /// Sends one request, once.
+    pub(super) async fn send_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        extra_header: Option<(&str, &str)>,
+    ) -> Result<Reply, SendFailure> {
+        if let Some(throttle) = &self.throttle {
+            throttle.wait().await;
+        }
+        let url = format!("{}{path}", self.base);
+        let mut request = self
+            .client
+            .request(method, &url)
+            .header(self.auth_header, &self.auth_value)
+            .header("accept", "application/json");
+        if let Some((name, value)) = extra_header {
+            request = request.header(name, value);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(|error| SendFailure {
+            not_sent: error.is_connect(),
+            // `without_url` keeps query strings, which can carry IDs, out of logs.
+            detail: error.without_url().to_string(),
+        })?;
+        let status = response.status().as_u16();
+        let bytes = response.bytes().await.map_err(|error| SendFailure {
+            not_sent: false,
+            detail: error.without_url().to_string(),
+        })?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(SendFailure {
+                not_sent: false,
+                detail: format!("{} answered with more than 32 MiB", self.cloud.title()),
+            });
+        }
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Ok(Reply { status, json })
+    }
+
+    /// Sends a read, retrying rate limits, server errors and dropped
+    /// connections. Returns the reply whatever its status once retries are
+    /// spent, so callers that treat 404 as an answer can.
+    pub(super) async fn read_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply, CloudError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.send_once(method.clone(), path, body, None).await {
+                Ok(reply) if (reply.status == 429 || reply.status >= 500) => {
+                    if attempt >= MAX_READ_ATTEMPTS {
+                        return Ok(reply);
+                    }
+                }
+                Ok(reply) => return Ok(reply),
+                Err(failure) => {
+                    if attempt >= MAX_READ_ATTEMPTS {
+                        return Err(CloudError::Transport(failure.detail));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+        }
+    }
+
+    /// Sends a read and requires a 2xx answer.
+    pub(super) async fn read(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, CloudError> {
+        let reply = self.read_raw(method, path, body).await?;
+        if reply.ok() {
+            Ok(reply.json)
+        } else {
+            Err(reply.into_error())
+        }
+    }
+
+    /// `GET path`, retried, 2xx required.
+    pub(super) async fn get(&self, path: &str) -> Result<Value, CloudError> {
+        self.read(Method::GET, path, None).await
+    }
+
+    /// `DELETE path`, where "already gone" (404) counts as done.
+    pub(super) async fn delete_idempotent(&self, path: &str) -> Result<(), CloudError> {
+        let reply = self.read_raw(Method::DELETE, path, None).await?;
+        if reply.ok() || reply.status == 404 {
+            Ok(())
+        } else {
+            Err(reply.into_error())
+        }
+    }
+}
+
+/// Keeps calls at least `interval` apart.
+#[derive(Debug)]
+pub(super) struct Throttle {
+    interval: Duration,
+    next: Mutex<Option<Instant>>,
+}
+
+impl Throttle {
+    pub(super) const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next: Mutex::new(None),
+        }
+    }
+
+    pub(super) async fn wait(&self) {
+        let delay = {
+            let mut next = self
+                .next
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let start = next.map_or(now, |at| at.max(now));
+            *next = Some(start + self.interval);
+            start.saturating_duration_since(now)
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+/// Reads `value[key]` as a number, accepting numeric strings.
+pub(super) fn num(value: &Value, key: &str) -> Option<f64> {
+    match value.get(key)? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Reads `value[key]` as a string, accepting numbers.
+pub(super) fn text(value: &Value, key: &str) -> Option<String> {
+    match value.get(key)? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// A price is usable when it is a positive, finite number.
+pub(super) fn valid_price(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
+/// Rounds a non-negative float to `u32`, saturating.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to u32's range first"
+)]
+pub(super) fn to_u32(value: f64) -> u32 {
+    if value.is_finite() {
+        value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
+
+/// Base64 of the stage-1 script, as carried in [`super::BOOT_ENV`].
+pub(super) fn encode_script(script: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(script.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_prefers_known_fields() {
+        let reply = Reply {
+            status: 400,
+            json: serde_json::json!({"detail": "", "message": "no capacity"}),
+        };
+        assert_eq!(reply.detail(), "no capacity");
+        let empty = Reply {
+            status: 500,
+            json: Value::Null,
+        };
+        assert_eq!(empty.detail(), "no detail");
+    }
+
+    #[test]
+    fn auth_statuses_become_auth_errors() {
+        let reply = Reply {
+            status: 401,
+            json: serde_json::json!({"error": "bad key"}),
+        };
+        assert_eq!(reply.into_error(), CloudError::Auth("bad key".to_string()));
+    }
+
+    #[test]
+    fn num_and_text_accept_either_json_type() {
+        let value = serde_json::json!({"a": "0.45", "b": 7});
+        assert_eq!(num(&value, "a"), Some(0.45));
+        assert_eq!(text(&value, "b"), Some("7".to_string()));
+        assert_eq!(to_u32(23.6), 24);
+        assert_eq!(to_u32(-1.0), 0);
+    }
+
+    #[tokio::test]
+    async fn throttle_spaces_calls() {
+        let throttle = Throttle::new(Duration::from_millis(40));
+        let started = Instant::now();
+        throttle.wait().await;
+        throttle.wait().await;
+        throttle.wait().await;
+        assert!(started.elapsed() >= Duration::from_millis(80));
+    }
+}

@@ -5,10 +5,15 @@ use std::time::{Duration, Instant};
 use axum::http::{HeaderName, HeaderValue, Method};
 use clap::{CommandFactory, Parser};
 use clap_complete::{Shell, generate};
+use modelrelay_fleet::cloud::HttpConnector;
+use modelrelay_fleet::{
+    DEFAULT_WORKER_URLS, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore,
+    SecretBox,
+};
 use modelrelay_server::{
-    ApiKeyStore, FileRoutingConfigStore, InMemoryApiKeyStore, InMemoryRoutingConfigStore,
-    ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore, RoutingConfigStore, WorkerSocketApp,
-    WorkerSocketProviderConfig,
+    ApiKeyStore, CoreRelay, FileRoutingConfigStore, FleetHttpOptions, InMemoryApiKeyStore,
+    InMemoryRoutingConfigStore, ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore,
+    RoutingConfigStore, WorkerSocketApp, WorkerSocketProviderConfig,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -100,6 +105,32 @@ struct Args {
     #[arg(long, env = "MODELRELAY_BOOTSTRAP_API_KEY")]
     bootstrap_api_key: Option<String>,
 
+    /// The URL rented GPU instances use to reach this relay, such as
+    /// `https://relay.example.com`. Virtual models rent nothing without it.
+    #[arg(long, env = "MODELRELAY_PUBLIC_URL")]
+    public_url: Option<String>,
+
+    /// JSON file that holds the GPU fleet's state (virtual models, cloud keys,
+    /// rentals) when `DATABASE_URL` is not set. With neither, the state lives
+    /// in memory and nothing is rented.
+    #[arg(long, env = "MODELRELAY_FLEET_STATE")]
+    fleet_state: Option<String>,
+
+    /// Passphrase that encrypts GPU cloud keys at rest. Without it they are
+    /// stored as given. Changing it makes stored keys unreadable.
+    #[arg(long, env = "MODELRELAY_SECRETS_KEY", hide_env_values = true)]
+    secrets_key: Option<String>,
+
+    /// URL rented instances download `modelrelay-worker` from when their image
+    /// has none, tried before the GitHub release.
+    #[arg(long, env = "MODELRELAY_FLEET_WORKER_URL")]
+    fleet_worker_url: Option<String>,
+
+    /// Path of a `modelrelay-worker` binary for Linux x86-64 that this relay
+    /// serves to its rented instances, tried before the GitHub release.
+    #[arg(long, env = "MODELRELAY_FLEET_WORKER_BINARY")]
+    fleet_worker_binary: Option<String>,
+
     /// Probe the local server's `/health` endpoint and exit 0 if healthy (1 otherwise).
     /// Useful for container `HEALTHCHECK` probes in scratch/distroless images without curl.
     #[arg(long)]
@@ -168,12 +199,28 @@ async fn main() {
         guard.configure_provider_queue(&args.provider, default_policy);
     }
 
-    let (api_key_store, routing_config_store) = build_stores(
+    let (api_key_store, routing_config_store, database_fleet_store) = build_stores(
         args.database_url.as_deref(),
         args.bootstrap_api_key.as_deref(),
         args.routing_config.as_deref(),
     )
     .await;
+
+    let fleet = open_fleet(
+        &core,
+        database_fleet_store,
+        FleetArgs {
+            public_url: args.public_url.as_deref(),
+            state_path: args.fleet_state.as_deref(),
+            secrets_key: args.secrets_key.as_deref(),
+            worker_url: args.fleet_worker_url.as_deref(),
+            worker_binary: args.fleet_worker_binary.as_deref(),
+        },
+    )
+    .await;
+    let fleet_options = FleetHttpOptions {
+        worker_binary: args.fleet_worker_binary.as_deref().map(Into::into),
+    };
 
     match routing_config_store.load_all().await {
         Ok(configs) => {
@@ -232,12 +279,22 @@ async fn main() {
         .with_public_cors(public_cors)
         .with_admin_cors(admin_cors)
         .with_legacy_models_probe(true);
+    let http_app = match &fleet {
+        Some(fleet) => http_app.with_fleet(Arc::clone(fleet), fleet_options),
+        None => http_app,
+    };
 
     let router = http_app.router();
 
     // Always run maintenance loop to expire queued timeouts, reap unacknowledged
     // cancelled requests, and expire graceful shutdown deadlines.
     spawn_maintenance_loop(Arc::clone(&core));
+
+    // The fleet's reconcile loop. Rented instances outlive the relay: they
+    // are found again in the stored state when it comes back.
+    if let Some(fleet) = fleet {
+        tokio::spawn(fleet.run(std::future::pending()));
+    }
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -274,8 +331,14 @@ async fn main() {
 
 #[allow(clippy::too_many_lines)]
 fn build_cors_layers(configured_origins: Option<&str>) -> (Option<CorsLayer>, Option<CorsLayer>) {
-    let public_methods =
-        AllowMethods::list([Method::GET, Method::POST, Method::PUT, Method::OPTIONS]);
+    // DELETE is for `/v1/virtual-models` and `/v1/fleet`, managed with an API key.
+    let public_methods = AllowMethods::list([
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::OPTIONS,
+    ]);
     let public_headers = AllowHeaders::list([
         HeaderName::from_static("accept"),
         HeaderName::from_static("authorization"),
@@ -415,11 +478,103 @@ fn display_timeout(seconds: u64) -> String {
     }
 }
 
+struct FleetArgs<'a> {
+    public_url: Option<&'a str>,
+    state_path: Option<&'a str>,
+    secrets_key: Option<&'a str>,
+    worker_url: Option<&'a str>,
+    worker_binary: Option<&'a str>,
+}
+
+/// Opens the GPU fleet over whichever store this deployment has, and lets
+/// the core wake it when a request waits for a virtual model.
+///
+/// A fleet whose state cannot be read is left out, with an error in the log:
+/// the relay still proxies for its connected workers, which matters more
+/// than virtual models do. Machines it rented earlier end themselves once
+/// they have gone unanswered for long enough.
+async fn open_fleet(
+    core: &Arc<Mutex<ProxyServerCore>>,
+    database_store: Option<Arc<dyn FleetStore>>,
+    args: FleetArgs<'_>,
+) -> Option<Arc<Fleet>> {
+    let filled = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let (store, ephemeral): (Arc<dyn FleetStore>, bool) = match (
+        database_store,
+        filled(args.state_path),
+    ) {
+        (Some(store), _) => {
+            tracing::info!("fleet state: postgres-backed");
+            (store, false)
+        }
+        (None, Some(path)) => match FileFleetStore::open(&path) {
+            Ok(store) => {
+                tracing::info!(path = %path, "fleet state: json file-backed");
+                (Arc::new(store), false)
+            }
+            Err(error) => {
+                tracing::error!(path = %path, error = %error, "virtual models are off: the fleet state file cannot be opened");
+                return None;
+            }
+        },
+        (None, None) => (Arc::new(MemoryFleetStore::new()), true),
+    };
+
+    let public_url = filled(args.public_url).map(|url| url.trim_end_matches('/').to_string());
+    let mut worker_urls = Vec::new();
+    worker_urls.extend(filled(args.worker_url));
+    if filled(args.worker_binary).is_some()
+        && let Some(public_url) = &public_url
+    {
+        worker_urls.push(format!("{public_url}/v1/fleet/worker"));
+    }
+    worker_urls.extend(DEFAULT_WORKER_URLS.map(str::to_string));
+
+    let secrets = SecretBox::new(filled(args.secrets_key).as_deref());
+    let fleet = match Fleet::open(
+        FleetConfig {
+            public_url,
+            ephemeral,
+            worker_urls,
+            ..FleetConfig::default()
+        },
+        store,
+        Arc::new(HttpConnector::new()),
+        secrets,
+        Arc::new(CoreRelay::new(Arc::clone(core))),
+    )
+    .await
+    {
+        Ok(fleet) => fleet,
+        Err(error) => {
+            tracing::error!(error = %error, "virtual models are off: the fleet state cannot be loaded");
+            return None;
+        }
+    };
+
+    if let Some(reason) = fleet.halt() {
+        tracing::info!(reason, "virtual models: nothing will be rented");
+    } else {
+        tracing::info!("virtual models: GPU instances are rented on demand");
+    }
+    core.lock().await.set_demand_notifier(fleet.waker());
+    Some(fleet)
+}
+
 async fn build_stores(
     database_url: Option<&str>,
     bootstrap_api_key: Option<&str>,
     routing_config_path: Option<&str>,
-) -> (Arc<dyn ApiKeyStore>, Arc<dyn RoutingConfigStore>) {
+) -> (
+    Arc<dyn ApiKeyStore>,
+    Arc<dyn RoutingConfigStore>,
+    Option<Arc<dyn FleetStore>>,
+) {
     match database_url {
         #[cfg(feature = "postgres")]
         Some(url) => {
@@ -436,9 +591,14 @@ async fn build_stores(
                     .expect("failed to import MODELRELAY_BOOTSTRAP_API_KEY");
                 tracing::info!("recovery API key is present in the persistent store");
             }
-            let routing_store = modelrelay_server::PostgresRoutingConfigStore::new(pool);
+            let routing_store = modelrelay_server::PostgresRoutingConfigStore::new(pool.clone());
+            let fleet_store = modelrelay_server::PostgresFleetStore::new(pool);
             tracing::info!("stores: api keys + routing configs postgres-backed");
-            (Arc::new(key_store), Arc::new(routing_store))
+            (
+                Arc::new(key_store),
+                Arc::new(routing_store),
+                Some(Arc::new(fleet_store)),
+            )
         }
         #[cfg(not(feature = "postgres"))]
         Some(_) => {
@@ -460,7 +620,7 @@ async fn build_stores(
                 }
                 _ => Arc::new(InMemoryRoutingConfigStore::new()),
             };
-            (Arc::new(InMemoryApiKeyStore::new()), routing_store)
+            (Arc::new(InMemoryApiKeyStore::new()), routing_store, None)
         }
     }
 }

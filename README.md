@@ -321,6 +321,7 @@ Run `./extras/modelrelay-llamafile help` for full usage, or `./extras/modelrelay
 - **Graceful drain** — workers can shut down while replacement workers pick up queued work
 - **Model catalog refresh** — workers can update their model list without reconnecting
 - **Auth cooldown recovery** — workers recover gracefully from authentication failures
+- **Virtual models** — register a model ID with nothing behind it; the first request rents a GPU (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp or your Dockerfile there, attaches a worker, and gives the machine back when idle. See [Virtual models](docs/virtual-models.md)
 
 ## Configuration
 
@@ -337,6 +338,9 @@ Run `./extras/modelrelay-llamafile help` for full usage, or `./extras/modelrelay
 | `--log-level` | `LOG_LEVEL` | `info` | Log level filter (e.g. `info`, `debug`, or `modelrelay_server=debug`). Overridden by `RUST_LOG` if set. |
 | `--admin-token` | `MODELRELAY_ADMIN_TOKEN` | *(none)* | Bearer token for `/admin/*` endpoints. If unset, admin endpoints return 403. |
 | `--require-api-keys` | `MODELRELAY_REQUIRE_API_KEYS` | `false` | When `true`, client inference requests must include a valid API key as Bearer token. |
+| `--public-url` | `MODELRELAY_PUBLIC_URL` | *(none)* | URL rented GPU machines use to reach this relay. [Virtual models](docs/virtual-models.md) rent nothing without it. |
+| `--fleet-state` | `MODELRELAY_FLEET_STATE` | *(none)* | JSON file for virtual model state when `DATABASE_URL` is not set. With neither, nothing is rented. |
+| `--secrets-key` | `MODELRELAY_SECRETS_KEY` | *(none)* | Passphrase that encrypts stored GPU cloud keys at rest. |
 
 ### modelrelay-worker
 
@@ -367,6 +371,7 @@ ModelRelay includes built-in admin endpoints for monitoring and an embedded web 
 | GET | `/admin/keys` | Admin token | List client API key metadata (no secrets) |
 | POST | `/admin/keys` | Admin token | Create a new client API key — returns the secret once |
 | DELETE | `/admin/keys/{id}` | Admin token | Revoke a client API key |
+| * | `/admin/virtual-models`, `/admin/fleet/*` | Admin token | Virtual models, GPU cloud keys, spending limits, rented machines and spend — see [Virtual models](docs/virtual-models.md) |
 
 ### Admin Authentication
 
@@ -524,6 +529,7 @@ Supported shells: `bash`, `zsh`, `fish`, `powershell`, `elvish`.
 - [Architecture sketch](docs/architecture.md) — how the pieces fit together internally
 - [Protocol walkthrough](docs/protocol-walkthrough.md) — ASCII wire traces for every message flow
 - [Operational runbook](docs/runbook.md) — health checks, draining, scaling, troubleshooting
+- [Virtual models](docs/virtual-models.md) — models that rent their own GPU when a request arrives
 
 ## Validation
 

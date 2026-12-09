@@ -1,0 +1,1815 @@
+//! The fleet: a loop that keeps rented GPUs matched to demand.
+//!
+//! Each tick observes (the relay's queue and workers, the clouds' listings),
+//! orients (merges what it saw into its records), decides ([`planner::plan`],
+//! a pure function), and acts (rents, drains, ends). Everything a cloud can
+//! do behind the fleet's back shows up as an observation on a later tick, so
+//! no step has to succeed for the loop to stay correct: it only has to be
+//! tried again.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use futures_util::future::join_all;
+use modelrelay_protocol::fleet_api::{
+    CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex, Notify};
+
+use crate::bootstrap::{self, BootSpec};
+use crate::cloud::rank::rank;
+use crate::cloud::{
+    Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
+    caps_of,
+};
+use crate::planner::{self, Action, Outlook, PlannerConfig, World};
+use crate::runtime::{self, fingerprint};
+use crate::secrets::{SecretBox, random_hex, sha256_hex};
+use crate::spend::spent_today;
+use crate::state::{
+    CredentialRecord, EventRecord, InstanceRecord, ModelKey, ModelNote, ModelRecord, RemoteView,
+    Scope, SettingsRecord, WorkerLoad, scoped_key,
+};
+use crate::store::{FleetStore, RecordKind, StoreError};
+
+/// How long one read-only cloud call may take.
+const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a rental call may take. Some clouds poll before they answer.
+const RENT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Lines of history kept.
+const MAX_EVENTS: usize = 2000;
+/// Ended instances kept as history.
+const MAX_HISTORY: usize = 3000;
+/// Offers tried for one launch before giving up until the next round.
+const RENT_ATTEMPTS: usize = 5;
+/// How long an offer that was just taken by someone else is skipped.
+const OFFER_COOLDOWN_SECS: u64 = 600;
+/// How long a host whose instance failed is skipped.
+const BAD_HOST_COOLDOWN_SECS: u64 = 3600;
+/// How long a cloud is skipped after it refuses the fleet's key.
+const AUTH_COOLDOWN_SECS: u64 = 600;
+/// How long a cloud is skipped after any other error.
+const ERROR_COOLDOWN_SECS: u64 = 60;
+/// How long a rental that has ended may linger in a listing before it
+/// counts as a stray.
+const STRAY_GRACE_SECS: u64 = 180;
+
+/// How the fleet is set up.
+#[derive(Debug, Clone)]
+pub struct FleetConfig {
+    /// The URL instances use to reach this relay. Without one nothing is rented.
+    pub public_url: Option<String>,
+    /// True when the store forgets everything on a restart. Nothing is
+    /// rented then: a restart would lose track of machines that keep billing.
+    pub ephemeral: bool,
+    /// Where instances download `modelrelay-worker`, in order of preference.
+    pub worker_urls: Vec<String>,
+    /// The longest the loop sleeps between ticks.
+    pub tick: Duration,
+    /// Seconds between listings of a cloud that has live instances.
+    pub listing_secs: u64,
+    /// Seconds between sweeps of a cloud for rentals the fleet lost track of.
+    pub sweep_secs: u64,
+    /// Seconds an instance waits without reaching the relay before it ends itself.
+    pub deadman_secs: u64,
+    /// The planner's patience.
+    pub planner: PlannerConfig,
+    /// Hugging Face's base URL, for checking tokens.
+    pub hf_url: String,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            public_url: None,
+            ephemeral: false,
+            worker_urls: DEFAULT_WORKER_URLS.map(str::to_string).to_vec(),
+            tick: Duration::from_secs(5),
+            listing_secs: 30,
+            sweep_secs: 600,
+            deadman_secs: 1800,
+            planner: PlannerConfig::default(),
+            hf_url: "https://huggingface.co".to_string(),
+        }
+    }
+}
+
+/// The key prefix of the stored markers for retired scopes.
+pub(crate) const RETIRED_PREFIX: &str = "retired:";
+
+/// What every join token starts with. A join token is the one secret an
+/// instance holds: it fetches the boot script, reports progress, and
+/// connects the instance's worker.
+pub const JOIN_TOKEN_PREFIX: &str = "mrj_";
+
+/// The released worker binaries instances download when their image has no
+/// `modelrelay-worker`, in order of preference. The first is linked
+/// statically, so it runs in any Linux image; the second needs a recent
+/// glibc. An instance takes the first one that runs.
+pub const DEFAULT_WORKER_URLS: [&str; 2] = [
+    "https://github.com/ericflo/modelrelay/releases/latest/download/modelrelay-worker-linux-amd64-musl",
+    "https://github.com/ericflo/modelrelay/releases/latest/download/modelrelay-worker-linux-amd64",
+];
+
+/// What the fleet sees of the relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelayView {
+    /// Requests waiting in the queue for each virtual model.
+    pub queued: HashMap<ModelKey, u32>,
+    /// Connected managed workers, by instance ID.
+    pub workers: HashMap<String, WorkerLoad>,
+}
+
+/// How the relay should treat requests for one virtual model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The scope the model belongs to.
+    pub owner: Scope,
+    /// The model ID.
+    pub model_id: String,
+    /// How long a request may wait in the queue for an instance to boot.
+    pub queue_timeout_secs: u64,
+    /// When set, refuse requests at once with this reason unless a worker
+    /// is already serving the model.
+    pub block: Option<String>,
+    /// Whether to show the model in the relay's model list.
+    pub listed: bool,
+}
+
+/// The relay, as the fleet needs it. The server implements this over its core.
+#[async_trait]
+pub trait Relay: Send + Sync {
+    /// What is waiting and who is connected.
+    async fn observe(&self) -> RelayView;
+    /// Replaces the set of virtual models the relay holds requests for.
+    async fn publish(&self, routes: Vec<Route>);
+    /// Stops new requests going to an instance's worker; those in flight finish.
+    async fn drain(&self, instance_id: &str, timeout: Duration);
+    /// Drops an instance's worker now.
+    async fn disconnect(&self, instance_id: &str);
+}
+
+/// What a join token lets a connecting worker do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerGrant {
+    /// The instance the worker runs on.
+    pub instance_id: String,
+    /// The scope it serves.
+    pub owner: Scope,
+    /// The one model it may serve.
+    pub model_id: String,
+}
+
+/// An instance's report on itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The step it is on.
+    pub phase: String,
+    /// Detail for the step.
+    pub detail: String,
+    /// The end of its log.
+    pub log: String,
+    /// The cloud's ID for the rental, as seen from inside.
+    pub cloud_id: String,
+}
+
+/// A change to write through to the store.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Write {
+    Put(RecordKind, String, Value),
+    Delete(RecordKind, String),
+}
+
+/// The fleet's memory. Guarded by one lock, never held across a cloud call.
+#[derive(Debug, Default)]
+pub(crate) struct Inner {
+    pub(crate) fleet_id: String,
+    /// Scopes closed for good, whose keys and limits are deleted once the
+    /// last thing rented with them has ended.
+    pub(crate) retired: BTreeSet<String>,
+    pub(crate) models: BTreeMap<ModelKey, ModelRecord>,
+    pub(crate) credentials: BTreeMap<(Scope, CredentialProvider), CredentialRecord>,
+    pub(crate) settings: HashMap<Scope, FleetSettings>,
+    pub(crate) instances: BTreeMap<String, InstanceRecord>,
+    pub(crate) tokens: HashMap<String, String>,
+    pub(crate) events: VecDeque<EventRecord>,
+    pub(crate) next_event_id: u64,
+    pub(crate) notes: HashMap<ModelKey, ModelNote>,
+    pub(crate) outlooks: HashMap<ModelKey, Outlook>,
+    pub(crate) queued: HashMap<ModelKey, u32>,
+    pub(crate) offer_cooldowns: HashMap<String, u64>,
+    pub(crate) cloud_cooldowns: HashMap<(Scope, CloudKind), u64>,
+    pub(crate) listed_at: HashMap<(Scope, CloudKind), u64>,
+    pub(crate) list_failed_at: HashMap<(Scope, CloudKind), u64>,
+    pub(crate) started_at: u64,
+    pub(crate) pending: Vec<Write>,
+}
+
+impl Inner {
+    pub(crate) fn save_model(&mut self, key: &ModelKey) {
+        if let Some(record) = self.models.get(key)
+            && let Ok(value) = serde_json::to_value(record)
+        {
+            self.pending.push(Write::Put(
+                RecordKind::Model,
+                scoped_key(&key.0, &key.1),
+                value,
+            ));
+        }
+    }
+
+    pub(crate) fn save_credential(&mut self, key: &(Scope, CredentialProvider)) {
+        if let Some(record) = self.credentials.get(key)
+            && let Ok(value) = serde_json::to_value(record)
+        {
+            self.pending.push(Write::Put(
+                RecordKind::Credential,
+                scoped_key(&key.0, key.1.as_str()),
+                value,
+            ));
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self, owner: &Scope) {
+        if let Some(settings) = self.settings.get(owner)
+            && let Ok(value) = serde_json::to_value(SettingsRecord {
+                owner: owner.clone(),
+                settings: settings.clone(),
+            })
+        {
+            self.pending.push(Write::Put(
+                RecordKind::Settings,
+                scoped_key(owner, ""),
+                value,
+            ));
+        }
+    }
+
+    pub(crate) fn save_instance(&mut self, id: &str) {
+        if let Some(record) = self.instances.get(id)
+            && let Ok(value) = serde_json::to_value(record)
+        {
+            self.pending
+                .push(Write::Put(RecordKind::Instance, id.to_string(), value));
+        }
+    }
+
+    /// Adds a line of history.
+    pub(crate) fn event(
+        &mut self,
+        now: u64,
+        owner: &Scope,
+        kind: &str,
+        model_id: Option<&str>,
+        instance: Option<&InstanceRecord>,
+        message: String,
+    ) {
+        let record = EventRecord {
+            id: self.next_event_id,
+            at: now,
+            owner: owner.clone(),
+            kind: kind.to_string(),
+            model_id: model_id
+                .map(str::to_string)
+                .or_else(|| instance.map(|instance| instance.model_id.clone())),
+            instance_id: instance.map(|instance| instance.id.clone()),
+            cloud: instance.and_then(|instance| instance.cloud),
+            message,
+        };
+        self.next_event_id += 1;
+        tracing::info!(
+            kind = %record.kind,
+            model = record.model_id.as_deref().unwrap_or(""),
+            instance = record.instance_id.as_deref().unwrap_or(""),
+            "fleet: {}",
+            record.message
+        );
+        if let Ok(value) = serde_json::to_value(&record) {
+            self.pending
+                .push(Write::Put(RecordKind::Event, event_key(record.id), value));
+        }
+        self.events.push_back(record);
+        while self.events.len() > MAX_EVENTS {
+            if let Some(old) = self.events.pop_front() {
+                self.pending
+                    .push(Write::Delete(RecordKind::Event, event_key(old.id)));
+            }
+        }
+    }
+
+    pub(crate) fn settings_for(&self, owner: &Scope) -> FleetSettings {
+        self.settings.get(owner).cloned().unwrap_or_default()
+    }
+
+    /// Instances that have not ended.
+    pub(crate) fn live(&self) -> impl Iterator<Item = &InstanceRecord> {
+        self.instances
+            .values()
+            .filter(|instance| instance.state != InstanceState::Terminated)
+    }
+
+    /// The clouds a scope holds an enabled key for.
+    pub(crate) fn usable_clouds(&self, owner: &Scope) -> Vec<CloudKind> {
+        self.credentials
+            .iter()
+            .filter(|((scope, _), record)| scope == owner && record.enabled)
+            .filter_map(|((_, provider), _)| provider.cloud())
+            .collect()
+    }
+
+    /// Records a failed launch or a failed instance against its model, and
+    /// pushes back the next try.
+    fn note_failure(&mut self, key: &ModelKey, reason: &str, now: u64) {
+        let note = self.notes.entry(key.clone()).or_default();
+        note.failures += 1;
+        note.last_error = Some(reason.to_string());
+        let backoff = (30_u64 << note.failures.saturating_sub(1).min(5)).min(600);
+        note.retry_at = now + backoff;
+        // After a few in a row, stop making callers wait on each new try.
+        if note.failures >= 3 {
+            note.blocked_until = Some(now + backoff);
+        }
+    }
+
+    fn routes(&self, halt: Option<&str>) -> Vec<Route> {
+        self.models
+            .values()
+            .map(|model| {
+                let key = model.key();
+                let block = self
+                    .outlooks
+                    .get(&key)
+                    .and_then(|outlook| outlook.block.clone())
+                    .or_else(|| {
+                        (!model.spec.enabled).then(|| "this virtual model is disabled".to_string())
+                    })
+                    .or_else(|| {
+                        // Until the first plan covers a new model, only what
+                        // is known for certain blocks it.
+                        halt.filter(|_| !self.outlooks.contains_key(&key))
+                            .map(str::to_string)
+                    });
+                Route {
+                    owner: model.owner.clone(),
+                    model_id: model.spec.model_id.clone(),
+                    queue_timeout_secs: model.spec.scaling.cold_start_timeout_secs,
+                    block,
+                    listed: model.spec.enabled,
+                }
+            })
+            .collect()
+    }
+}
+
+fn event_key(id: u64) -> String {
+    format!("{id:020}")
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Cloud clients by account, each with a stamp of the credential it was
+/// built from.
+type ClientCache = HashMap<(Scope, CloudKind), (String, Arc<dyn Cloud>)>;
+
+/// The fleet. Make one with [`Fleet::open`], run it with [`Fleet::run`].
+pub struct Fleet {
+    pub(crate) config: FleetConfig,
+    pub(crate) store: Arc<dyn FleetStore>,
+    pub(crate) connector: Arc<dyn CloudConnector>,
+    pub(crate) secrets: SecretBox,
+    pub(crate) relay: Arc<dyn Relay>,
+    pub(crate) state: Mutex<Inner>,
+    pub(crate) http: reqwest::Client,
+    clients: Mutex<ClientCache>,
+    ticking: Mutex<()>,
+    waker: Arc<Notify>,
+    clock: Clock,
+}
+
+impl std::fmt::Debug for Fleet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fleet")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn system_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+impl Fleet {
+    /// Loads the fleet's records from `store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the records cannot be read.
+    pub async fn open(
+        config: FleetConfig,
+        store: Arc<dyn FleetStore>,
+        connector: Arc<dyn CloudConnector>,
+        secrets: SecretBox,
+        relay: Arc<dyn Relay>,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::open_with_clock(
+            config,
+            store,
+            connector,
+            secrets,
+            relay,
+            Arc::new(system_now),
+        )
+        .await
+    }
+
+    /// Like [`Fleet::open`], with a clock the caller controls. For tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the records cannot be read.
+    pub async fn open_with_clock(
+        config: FleetConfig,
+        store: Arc<dyn FleetStore>,
+        connector: Arc<dyn CloudConnector>,
+        secrets: SecretBox,
+        relay: Arc<dyn Relay>,
+        clock: Clock,
+    ) -> Result<Arc<Self>, StoreError> {
+        let mut inner = Inner {
+            started_at: clock(),
+            ..Inner::default()
+        };
+        for record in store.load().await? {
+            match record.kind {
+                RecordKind::Meta => {
+                    if record.key == "fleet_id"
+                        && let Some(id) = record.value.as_str()
+                    {
+                        inner.fleet_id = id.to_string();
+                    } else if let Some(owner) = record.key.strip_prefix(RETIRED_PREFIX) {
+                        inner.retired.insert(owner.to_string());
+                    }
+                }
+                RecordKind::Model => {
+                    if let Ok(model) = serde_json::from_value::<ModelRecord>(record.value) {
+                        inner.models.insert(model.key(), model);
+                    }
+                }
+                RecordKind::Credential => {
+                    if let Ok(credential) = serde_json::from_value::<CredentialRecord>(record.value)
+                    {
+                        inner
+                            .credentials
+                            .insert((credential.owner.clone(), credential.provider), credential);
+                    }
+                }
+                RecordKind::Settings => {
+                    if let Ok(settings) = serde_json::from_value::<SettingsRecord>(record.value) {
+                        inner.settings.insert(settings.owner, settings.settings);
+                    }
+                }
+                RecordKind::Instance => {
+                    if let Ok(instance) = serde_json::from_value::<InstanceRecord>(record.value) {
+                        inner
+                            .tokens
+                            .insert(instance.token_hash.clone(), instance.id.clone());
+                        inner.instances.insert(instance.id.clone(), instance);
+                    }
+                }
+                RecordKind::Event => {
+                    if let Ok(event) = serde_json::from_value::<EventRecord>(record.value) {
+                        inner.events.push_back(event);
+                    }
+                }
+            }
+        }
+        inner.events.make_contiguous().sort_by_key(|event| event.id);
+        inner.next_event_id = inner.events.back().map_or(1, |event| event.id + 1);
+        if inner.fleet_id.is_empty() {
+            inner.fleet_id = random_hex(4);
+            store
+                .put(
+                    RecordKind::Meta,
+                    "fleet_id",
+                    &Value::String(inner.fleet_id.clone()),
+                )
+                .await?;
+        }
+        let fleet = Arc::new(Self {
+            config,
+            store,
+            connector,
+            secrets,
+            relay,
+            state: Mutex::new(inner),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            clients: Mutex::new(HashMap::new()),
+            ticking: Mutex::new(()),
+            waker: Arc::new(Notify::new()),
+            clock,
+        });
+        fleet.publish().await;
+        Ok(fleet)
+    }
+
+    /// Unix seconds now.
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// A handle that makes the loop tick now instead of at its next interval.
+    /// The relay rings it when a request starts waiting on a virtual model.
+    #[must_use]
+    pub fn waker(&self) -> Arc<Notify> {
+        Arc::clone(&self.waker)
+    }
+
+    /// Makes the loop tick soon.
+    pub fn wake(&self) {
+        self.waker.notify_one();
+    }
+
+    /// Why nothing can be rented at all, when that is so.
+    #[must_use]
+    pub fn halt(&self) -> Option<&'static str> {
+        if self.config.public_url.is_none() {
+            return Some(
+                "the relay has no public URL; set MODELRELAY_PUBLIC_URL so instances can reach it",
+            );
+        }
+        self.config.ephemeral.then_some(
+            "the relay keeps fleet state in memory only; set DATABASE_URL or \
+             MODELRELAY_FLEET_STATE so rentals are not lost track of on a restart",
+        )
+    }
+
+    /// Runs `change` on the fleet's memory, then writes what it changed
+    /// through to the store.
+    pub(crate) async fn with<R>(&self, change: impl FnOnce(&mut Inner) -> R) -> R {
+        let (result, writes) = {
+            let mut inner = self.state.lock().await;
+            let result = change(&mut inner);
+            (result, std::mem::take(&mut inner.pending))
+        };
+        for write in writes {
+            let outcome = match &write {
+                Write::Put(kind, key, value) => self.store.put(*kind, key, value).await,
+                Write::Delete(kind, key) => self.store.delete(*kind, key).await,
+            };
+            if let Err(error) = outcome {
+                tracing::error!(%error, "fleet: could not write to the store");
+            }
+        }
+        result
+    }
+
+    /// Tells the relay which models to hold requests for.
+    pub(crate) async fn publish(&self) {
+        let halt = self.halt();
+        let routes = self.state.lock().await.routes(halt);
+        self.relay.publish(routes).await;
+    }
+
+    /// A client for one scope's account on one cloud. Clients are kept, so
+    /// each one's rate limiting sees every call.
+    pub(crate) async fn client(
+        &self,
+        owner: &Scope,
+        cloud: CloudKind,
+    ) -> Result<Arc<dyn Cloud>, String> {
+        let record = self
+            .state
+            .lock()
+            .await
+            .credentials
+            .get(&(owner.clone(), cloud.into()))
+            .cloned()
+            .ok_or_else(|| format!("no {} key is stored", cloud.title()))?;
+        let stamp = format!(
+            "{}|{}|{}",
+            record.secret,
+            record.organization.as_deref().unwrap_or(""),
+            record.project.as_deref().unwrap_or("")
+        );
+        let key = (owner.clone(), cloud);
+        let mut clients = self.clients.lock().await;
+        if let Some((known, client)) = clients.get(&key)
+            && *known == stamp
+        {
+            return Ok(Arc::clone(client));
+        }
+        let secret = CloudSecret {
+            api_key: self.secrets.open(&record.secret)?,
+            organization: record.organization,
+            project: record.project,
+        };
+        let client = self
+            .connector
+            .connect(cloud, &secret)
+            .map_err(|error| error.to_string())?;
+        clients.insert(key, (stamp, Arc::clone(&client)));
+        Ok(client)
+    }
+
+    /// Runs the loop until `shutdown` resolves. Instances are left running:
+    /// a relay that restarts finds them again.
+    pub async fn run(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
+        tokio::pin!(shutdown);
+        loop {
+            self.tick().await;
+            tokio::select! {
+                () = &mut shutdown => return,
+                () = self.waker.notified() => {
+                    // Let a burst of requests arrive as one wake.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                () = tokio::time::sleep(self.config.tick) => {}
+            }
+        }
+    }
+
+    /// One pass of the loop: observe, orient, decide, act.
+    pub async fn tick(&self) {
+        let _ticking = self.ticking.lock().await;
+        let now = self.now();
+
+        // Observe.
+        let view = self.relay.observe().await;
+        let targets = self.state.lock().await.listing_targets(now, &self.config);
+        let listings = join_all(targets.into_iter().map(|(owner, cloud)| async move {
+            let result = match self.client(&owner, cloud).await {
+                Ok(client) => match tokio::time::timeout(CLOUD_TIMEOUT, client.rentals()).await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err("the cloud did not answer in time".to_string()),
+                },
+                Err(error) => Err(error),
+            };
+            (owner, cloud, result)
+        }))
+        .await;
+
+        // Orient and decide.
+        let halt = self.halt();
+        let (actions, strays) = self
+            .with(|inner| {
+                inner.absorb_relay(&view, now);
+                let strays = inner.absorb_listings(listings, now);
+                let models = inner.models.values().cloned().collect::<Vec<_>>();
+                let instances = inner.live().cloned().collect::<Vec<_>>();
+                let mut clouds: HashMap<Scope, Vec<CloudKind>> = HashMap::new();
+                let mut spent: HashMap<Scope, f64> = HashMap::new();
+                for model in &models {
+                    if !clouds.contains_key(&model.owner) {
+                        clouds.insert(model.owner.clone(), inner.usable_clouds(&model.owner));
+                        let mine = inner
+                            .instances
+                            .values()
+                            .filter(|instance| instance.owner == model.owner);
+                        spent.insert(model.owner.clone(), spent_today(mine, now));
+                    }
+                }
+                let plan = planner::plan(&World {
+                    now,
+                    started_at: inner.started_at,
+                    config: &self.config.planner,
+                    halt,
+                    models: &models,
+                    instances: &instances,
+                    notes: &inner.notes,
+                    queued: &inner.queued,
+                    settings: &inner.settings,
+                    clouds: &clouds,
+                    spent_today: &spent,
+                });
+                inner.outlooks.clear();
+                for outlook in plan.outlooks {
+                    let note = inner.notes.entry(outlook.key.clone()).or_default();
+                    note.surplus_since = outlook.surplus_since;
+                    inner.outlooks.insert(outlook.key.clone(), outlook);
+                }
+                inner.notes.retain(|key, _| inner.models.contains_key(key));
+                inner.forget_retired(now);
+                inner.prune_history();
+                (plan.actions, strays)
+            })
+            .await;
+
+        // Act.
+        for action in actions {
+            self.act(action).await;
+        }
+        for (owner, cloud, rental) in strays {
+            self.end_stray(&owner, cloud, &rental).await;
+        }
+        self.publish().await;
+    }
+
+    async fn act(&self, action: Action) {
+        let now = self.now();
+        match action {
+            Action::Ready { instance_id } => {
+                self.with(|inner| inner.mark_ready(&instance_id, now)).await;
+            }
+            Action::Drain {
+                instance_id,
+                reason,
+            } => {
+                let draining = self
+                    .with(|inner| inner.mark_draining(&instance_id, &reason, now))
+                    .await;
+                if draining {
+                    let timeout = Duration::from_secs(self.config.planner.drain_secs);
+                    self.relay.drain(&instance_id, timeout).await;
+                }
+            }
+            Action::End {
+                instance_id,
+                reason,
+                failed,
+            } => self.end(&instance_id, &reason, failed).await,
+            Action::RetryEnd { instance_id } => self.try_end(&instance_id).await,
+            Action::Close { instance_id } => {
+                self.with(|inner| inner.close(&instance_id, now)).await;
+            }
+            Action::Launch { key, price_cap } => self.launch(key, price_cap).await,
+        }
+    }
+
+    /// Starts ending an instance: its worker is dropped and its cloud is
+    /// asked to end the rental. The record closes once a listing agrees.
+    pub(crate) async fn end(&self, instance_id: &str, reason: &str, failed: bool) {
+        let now = self.now();
+        let started = self
+            .with(|inner| {
+                let Some(instance) = inner.instances.get_mut(instance_id) else {
+                    return false;
+                };
+                if matches!(
+                    instance.state,
+                    InstanceState::Terminating | InstanceState::Terminated
+                ) {
+                    return false;
+                }
+                instance.state = InstanceState::Terminating;
+                instance.ending_at = Some(now);
+                instance.failed = failed;
+                if failed || instance.end_reason.is_none() {
+                    instance.end_reason = Some(reason.to_string());
+                }
+                let instance = instance.clone();
+                if failed {
+                    inner.note_failure(&instance.model_key(), reason, now);
+                    if let Some(host) = &instance.offer_key {
+                        inner
+                            .offer_cooldowns
+                            .insert(host.clone(), now + BAD_HOST_COOLDOWN_SECS);
+                    }
+                }
+                let kind = if failed { "failed" } else { "ending" };
+                inner.event(
+                    now,
+                    &instance.owner,
+                    kind,
+                    None,
+                    Some(&instance),
+                    format!("ending instance {}: {reason}", instance.id),
+                );
+                inner.save_instance(instance_id);
+                true
+            })
+            .await;
+        if started {
+            self.relay.disconnect(instance_id).await;
+            self.try_end(instance_id).await;
+        }
+    }
+
+    /// Asks the cloud to end an instance's rental.
+    async fn try_end(&self, instance_id: &str) {
+        let now = self.now();
+        let target = self
+            .with(|inner| {
+                let instance = inner.instances.get_mut(instance_id)?;
+                instance.end_tried_at = Some(now);
+                match (instance.cloud, instance.cloud_instance_id.clone()) {
+                    (Some(cloud), Some(rental)) => Some(Some((
+                        instance.owner.clone(),
+                        cloud,
+                        rental,
+                        instance.cloud_aux.clone(),
+                    ))),
+                    _ => Some(None),
+                }
+            })
+            .await;
+        let Some(target) = target else { return };
+        let Some((owner, cloud, rental, aux)) = target else {
+            // Nothing was ever rented, so there is nothing to wait for.
+            self.with(|inner| inner.close(instance_id, now)).await;
+            return;
+        };
+        let outcome = match self.client(&owner, cloud).await {
+            Ok(client) => {
+                match tokio::time::timeout(CLOUD_TIMEOUT, client.end(&rental, aux.as_deref())).await
+                {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err("the cloud did not answer in time".to_string()),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        self.with(|inner| {
+            let Some(instance) = inner.instances.get_mut(instance_id) else {
+                return;
+            };
+            match outcome {
+                Ok(()) => {
+                    if instance.ended_at.is_none() {
+                        instance.ended_at = Some(now);
+                        instance.end_failures = 0;
+                        inner.save_instance(instance_id);
+                    }
+                }
+                Err(error) => {
+                    instance.end_failures += 1;
+                    // Say so at once, then only now and then: this is
+                    // retried every few seconds for as long as it takes.
+                    if instance.end_failures == 1 || instance.end_failures % 40 == 0 {
+                        let instance = instance.clone();
+                        inner.event(
+                            now,
+                            &instance.owner,
+                            "end_failed",
+                            None,
+                            Some(&instance),
+                            format!(
+                                "could not end instance {} on {} (try {}): {error}. It may still be billing.",
+                                instance.id,
+                                cloud.title(),
+                                instance.end_failures
+                            ),
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Ends a rental that carries this fleet's name but matches no live record.
+    async fn end_stray(&self, owner: &Scope, cloud: CloudKind, rental: &Rental) {
+        let now = self.now();
+        let outcome = match self.client(owner, cloud).await {
+            Ok(client) => {
+                tokio::time::timeout(CLOUD_TIMEOUT, client.end(&rental.id, rental.aux.as_deref()))
+                    .await
+                    .map_or_else(
+                        |_| Err("the cloud did not answer in time".to_string()),
+                        |result| result.map_err(|error| error.to_string()),
+                    )
+            }
+            Err(error) => Err(error),
+        };
+        let name = rental.name.as_deref().unwrap_or(&rental.id).to_string();
+        self.with(|inner| {
+            let message = match outcome {
+                Ok(()) => format!(
+                    "ended {name} on {}: it carried this fleet's name but matched no live instance",
+                    cloud.title()
+                ),
+                Err(error) => format!(
+                    "found {name} on {} with no matching instance, and could not end it: {error}",
+                    cloud.title()
+                ),
+            };
+            inner.event(now, owner, "stray", None, None, message);
+        })
+        .await;
+    }
+
+    /// Rents one instance for a model: asks every usable cloud what it has,
+    /// ranks the answers together, and takes the best that will have it.
+    #[allow(clippy::too_many_lines)]
+    async fn launch(&self, key: ModelKey, price_cap: f64) {
+        let now = self.now();
+        let Some(public_url) = self.config.public_url.clone() else {
+            return;
+        };
+        let prepared = self
+            .with(|inner| {
+                let model = inner.models.get(&key)?.clone();
+                let settings = inner.settings_for(&key.0);
+                let committed = inner
+                    .live()
+                    .filter(|instance| {
+                        instance.owner == key.0 && instance.state != InstanceState::Terminating
+                    })
+                    .map(|instance| instance.hourly_usd)
+                    .sum::<f64>();
+                let cap = price_cap.min(settings.max_hourly_usd - committed);
+                let wanted = &model.spec.constraints.clouds;
+                let clouds = inner
+                    .usable_clouds(&key.0)
+                    .into_iter()
+                    .filter(|cloud| wanted.is_empty() || wanted.contains(cloud))
+                    .filter(|cloud| {
+                        inner
+                            .cloud_cooldowns
+                            .get(&(key.0.clone(), *cloud))
+                            .is_none_or(|until| now >= *until)
+                    })
+                    .collect::<Vec<_>>();
+                inner.offer_cooldowns.retain(|_, until| *until > now);
+                let cooling = inner.offer_cooldowns.keys().cloned().collect::<Vec<_>>();
+                Some((model, cap, clouds, cooling, inner.fleet_id.clone()))
+            })
+            .await;
+        let Some((model, cap, clouds, cooling, fleet_id)) = prepared else {
+            return;
+        };
+        let spec = &model.spec;
+        if cap < 0.01 {
+            return self
+                .fail_launch(
+                    &key,
+                    "the scope's hourly spending limit is reached".to_string(),
+                )
+                .await;
+        }
+        let plan = match runtime::plan(spec) {
+            Ok(plan) => plan,
+            Err(reason) => return self.fail_launch(&key, reason).await,
+        };
+        let need = Need {
+            gpu_count: spec.constraints.gpu_count,
+            min_vram_gb: spec.constraints.min_vram_gb,
+            min_cpu_cores: spec.constraints.min_cpu_cores,
+            min_ram_gb: spec.constraints.min_ram_gb,
+            disk_gb: spec.constraints.disk_gb,
+            max_hourly_usd: cap,
+        };
+        let clouds = clouds
+            .into_iter()
+            .filter(|cloud| need.gpu_count == 1 || caps_of(*cloud).multi_gpu)
+            .collect::<Vec<_>>();
+        if clouds.is_empty() {
+            let reason = "every usable cloud is being skipped after errors, \
+                          or cannot rent this many GPUs in one instance";
+            return self.fail_launch(&key, reason.to_string()).await;
+        }
+
+        // Ask every cloud at once.
+        let owner = &key.0;
+        let need_ref = &need;
+        let answers = join_all(clouds.iter().map(|cloud| async move {
+            let client = match self.client(owner, *cloud).await {
+                Ok(client) => client,
+                Err(error) => return (*cloud, Err(CloudError::Rejected(error))),
+            };
+            let offers = tokio::time::timeout(CLOUD_TIMEOUT, client.offers(need_ref))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CloudError::Transport(
+                        "the cloud did not answer in time".to_string(),
+                    ))
+                });
+            (*cloud, offers.map(|offers| (client, offers)))
+        }))
+        .await;
+        let mut clients: HashMap<CloudKind, Arc<dyn Cloud>> = HashMap::new();
+        let mut offers = Vec::new();
+        let mut problems = Vec::new();
+        for (cloud, answer) in answers {
+            match answer {
+                Ok((client, found)) => {
+                    clients.insert(cloud, client);
+                    offers.extend(found);
+                }
+                Err(error) => {
+                    problems.push(format!("{}: {error}", cloud.title()));
+                    self.cloud_trouble(owner, cloud, &error).await;
+                }
+            }
+        }
+        let ranked = rank(offers, &need, &spec.constraints.gpu_models, &|offer| {
+            cooling.contains(&offer.cooldown_key())
+        });
+        if ranked.is_empty() {
+            let searched = clouds
+                .iter()
+                .map(|cloud| cloud.title())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut reason =
+                format!("no cloud has a matching machine under ${cap:.2}/h (asked {searched})");
+            if !problems.is_empty() {
+                reason = format!("{reason}; {}", problems.join("; "));
+            }
+            return self.fail_launch(&key, reason).await;
+        }
+
+        // Write the instance down before any money is spent, so a crash
+        // between here and the cloud's answer leaves a record to reconcile.
+        let instance_id = random_hex(6);
+        let token = format!("{JOIN_TOKEN_PREFIX}{}", random_hex(24));
+        let name = format!("mr-{fleet_id}-{instance_id}");
+        let launch = Launch {
+            name: name.clone(),
+            image: plan.image.clone(),
+            script: bootstrap::stage1(&public_url, &token, &instance_id),
+            env: BTreeMap::new(),
+            need: need.clone(),
+        };
+        self.with(|inner| {
+            let record = InstanceRecord {
+                id: instance_id.clone(),
+                owner: key.0.clone(),
+                model_id: key.1.clone(),
+                runtime: spec.runtime,
+                fingerprint: fingerprint(spec),
+                name,
+                token_hash: sha256_hex(&token),
+                cloud: None,
+                cloud_instance_id: None,
+                cloud_aux: None,
+                offer_key: None,
+                state: InstanceState::Requested,
+                phase: None,
+                detail: None,
+                gpu: None,
+                gpu_count: need.gpu_count,
+                vram_gb: None,
+                region: None,
+                hourly_usd: 0.0,
+                fixed_usd: 0.0,
+                created_at: now,
+                rented_at: None,
+                contact_at: None,
+                ready_at: None,
+                draining_at: None,
+                ending_at: None,
+                ended_at: None,
+                end_reason: None,
+                failed: false,
+                last_report_at: None,
+                log_tail: None,
+                remote: None,
+                missing: 0,
+                worker: None,
+                worker_lost_at: None,
+                end_tried_at: None,
+                end_failures: 0,
+            };
+            inner
+                .tokens
+                .insert(record.token_hash.clone(), record.id.clone());
+            inner.instances.insert(record.id.clone(), record);
+            inner.save_instance(&instance_id);
+        })
+        .await;
+
+        let mut skip = Vec::new();
+        let mut last_error = "no offer could be rented".to_string();
+        let mut attempts = 0;
+        for offer in ranked {
+            if attempts >= RENT_ATTEMPTS {
+                break;
+            }
+            let Some(client) = clients
+                .get(&offer.cloud)
+                .filter(|_| !skip.contains(&offer.cloud))
+            else {
+                continue;
+            };
+            attempts += 1;
+            self.with(|inner| inner.aim(&instance_id, &offer)).await;
+            let outcome = tokio::time::timeout(RENT_TIMEOUT, client.rent(&offer, &launch))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CloudError::Ambiguous(
+                        "the cloud did not answer in time".to_string(),
+                    ))
+                });
+            let rented_at = self.now();
+            match outcome {
+                Ok(rental) => {
+                    self.with(|inner| inner.rented(&instance_id, &offer, &rental, rented_at))
+                        .await;
+                    return;
+                }
+                // The request may have gone through. Renting elsewhere now
+                // could pay for two machines, so wait for a listing, or for
+                // the instance itself to call home, to say which it was.
+                Err(CloudError::Ambiguous(detail) | CloudError::Decode(detail)) => {
+                    self.with(|inner| {
+                        let Some(instance) = inner.instances.get(&instance_id).cloned() else {
+                            return;
+                        };
+                        inner.event(
+                            rented_at,
+                            &instance.owner,
+                            "rent_unknown",
+                            None,
+                            Some(&instance),
+                            format!(
+                                "{} did not say whether instance {} was rented ({detail}); waiting to find out",
+                                offer.cloud.title(),
+                                instance.id
+                            ),
+                        );
+                    })
+                    .await;
+                    return;
+                }
+                Err(CloudError::NoRoom(detail)) => {
+                    last_error = format!("{}: {detail}", offer.cloud.title());
+                    self.with(|inner| {
+                        inner
+                            .offer_cooldowns
+                            .insert(offer.cooldown_key(), rented_at + OFFER_COOLDOWN_SECS);
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    last_error = format!("{}: {error}", offer.cloud.title());
+                    skip.push(offer.cloud);
+                    self.cloud_trouble(owner, offer.cloud, &error).await;
+                    self.with(|inner| {
+                        inner
+                            .offer_cooldowns
+                            .insert(offer.cooldown_key(), rented_at + OFFER_COOLDOWN_SECS);
+                    })
+                    .await;
+                }
+            }
+        }
+
+        // Nothing was rented: close the record as a failed launch.
+        self.with(|inner| {
+            if let Some(instance) = inner.instances.get_mut(&instance_id) {
+                instance.state = InstanceState::Terminated;
+                instance.failed = true;
+                instance.end_reason = Some(format!("no machine could be rented: {last_error}"));
+                inner.save_instance(&instance_id);
+            }
+        })
+        .await;
+        self.fail_launch(&key, format!("no machine could be rented ({last_error})"))
+            .await;
+    }
+
+    /// Records that no instance could be started for a model this round.
+    async fn fail_launch(&self, key: &ModelKey, reason: String) {
+        let now = self.now();
+        self.with(|inner| {
+            inner.note_failure(key, &reason, now);
+            inner.event(
+                now,
+                &key.0,
+                "launch_failed",
+                Some(&key.1),
+                None,
+                format!("could not start an instance for {}: {reason}", key.1),
+            );
+        })
+        .await;
+    }
+
+    /// Skips a cloud for a while after it errors, and records a refused key
+    /// on the credential so the owner sees it.
+    async fn cloud_trouble(&self, owner: &Scope, cloud: CloudKind, error: &CloudError) {
+        let now = self.now();
+        let refused = matches!(error, CloudError::Auth(_));
+        let pause = if refused {
+            AUTH_COOLDOWN_SECS
+        } else {
+            ERROR_COOLDOWN_SECS
+        };
+        self.with(|inner| {
+            inner
+                .cloud_cooldowns
+                .insert((owner.clone(), cloud), now + pause);
+            if refused {
+                let key = (owner.clone(), CredentialProvider::from(cloud));
+                if let Some(credential) = inner.credentials.get_mut(&key) {
+                    credential.last_check = Some(CredentialCheck {
+                        ok: false,
+                        message: error.to_string(),
+                        balance_usd: None,
+                        checked_at: now,
+                    });
+                    inner.save_credential(&key);
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Stage 2 for the instance that holds `token`, or a script that ends
+    /// the instance when it should not be running. `None` when the token is
+    /// not one of this fleet's.
+    pub async fn bootstrap(&self, token: &str) -> Option<String> {
+        let now = self.now();
+        let hash = sha256_hex(token);
+        let found = self
+            .with(|inner| {
+                let id = inner.tokens.get(&hash)?.clone();
+                let alive = inner.call_home(&id, now, None);
+                let instance = inner.instances.get(&id)?.clone();
+                let model = inner.models.get(&instance.model_key()).cloned();
+                let hf = inner
+                    .credentials
+                    .get(&(instance.owner.clone(), CredentialProvider::Huggingface))
+                    .filter(|credential| credential.enabled)
+                    .map(|credential| credential.secret.clone());
+                Some((alive, instance, model, hf))
+            })
+            .await;
+        let (alive, instance, model, hf) = found?;
+        self.wake();
+        let public_url = self.config.public_url.as_deref()?;
+        let model = model.filter(|model| alive && model.spec.enabled);
+        let Some(model) = model else {
+            return Some(bootstrap::goodbye());
+        };
+        let Ok(plan) = runtime::plan(&model.spec) else {
+            return Some(bootstrap::goodbye());
+        };
+        let hf_token = hf.and_then(|sealed| self.secrets.open(&sealed).ok());
+        Some(bootstrap::stage2(&BootSpec {
+            relay_url: public_url,
+            token,
+            instance_id: &instance.id,
+            model_id: &instance.model_id,
+            plan: &plan,
+            hf_token: hf_token.as_deref(),
+            worker_urls: &self.config.worker_urls,
+            deadman_secs: self.config.deadman_secs,
+        }))
+    }
+
+    /// Takes an instance's report. `Some(true)` tells it to end itself;
+    /// `None` means the token is not one of this fleet's.
+    pub async fn report(&self, token: &str, report: Report) -> Option<bool> {
+        let now = self.now();
+        let hash = sha256_hex(token);
+        let (alive, changed) = self
+            .with(|inner| {
+                let id = inner.tokens.get(&hash)?.clone();
+                let before = inner
+                    .instances
+                    .get(&id)
+                    .map(|instance| (instance.state, instance.phase.clone()));
+                let alive = inner.call_home(&id, now, Some(report));
+                let after = inner
+                    .instances
+                    .get(&id)
+                    .map(|instance| (instance.state, instance.phase.clone()));
+                Some((alive, before != after))
+            })
+            .await?;
+        if changed {
+            self.wake();
+        }
+        Some(!alive)
+    }
+
+    /// What the worker presenting `token` may do, when it may connect.
+    pub async fn authorize_worker(&self, token: &str) -> Option<WorkerGrant> {
+        let hash = sha256_hex(token);
+        let inner = self.state.lock().await;
+        let instance = inner.instances.get(inner.tokens.get(&hash)?)?;
+        let serving = matches!(
+            instance.state,
+            InstanceState::Provisioning | InstanceState::Booting | InstanceState::Ready
+        );
+        let wanted = inner
+            .models
+            .get(&instance.model_key())
+            .is_some_and(|model| model.spec.enabled);
+        (serving && wanted).then(|| WorkerGrant {
+            instance_id: instance.id.clone(),
+            owner: instance.owner.clone(),
+            model_id: instance.model_id.clone(),
+        })
+    }
+}
+
+impl Inner {
+    /// Which accounts to list this tick: those with instances the fleet is
+    /// watching, and now and then every account, to catch strays.
+    fn listing_targets(&self, now: u64, config: &FleetConfig) -> Vec<(Scope, CloudKind)> {
+        self.credentials
+            .keys()
+            .filter_map(|(owner, provider)| Some((owner.clone(), provider.cloud()?)))
+            .filter(|(owner, cloud)| {
+                let watching = self
+                    .live()
+                    .any(|instance| instance.owner == *owner && instance.cloud == Some(*cloud));
+                let every = if watching {
+                    config.listing_secs
+                } else if caps_of(*cloud).named {
+                    config.sweep_secs
+                } else {
+                    return false;
+                };
+                self.listed_at
+                    .get(&(owner.clone(), *cloud))
+                    .is_none_or(|at| now.saturating_sub(*at) >= every)
+            })
+            .collect()
+    }
+
+    /// Merges what the relay sees into the instance records.
+    fn absorb_relay(&mut self, view: &RelayView, now: u64) {
+        self.queued.clone_from(&view.queued);
+        for instance in self.instances.values_mut() {
+            if instance.state == InstanceState::Terminated {
+                continue;
+            }
+            instance.worker = view.workers.get(&instance.id).cloned();
+            if instance.worker.is_some() {
+                instance.worker_lost_at = None;
+            } else if instance.state == InstanceState::Ready {
+                instance.worker_lost_at.get_or_insert(now);
+            }
+            let busy = instance
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.in_flight > 0);
+            if busy {
+                self.notes
+                    .entry(instance.model_key())
+                    .or_default()
+                    .last_request_at = Some(now);
+            }
+        }
+        for (key, waiting) in &view.queued {
+            if *waiting > 0 && self.models.contains_key(key) {
+                self.notes.entry(key.clone()).or_default().last_request_at = Some(now);
+            }
+        }
+    }
+
+    /// Merges cloud listings into the instance records, and returns rentals
+    /// that carry this fleet's name but belong to no live instance.
+    fn absorb_listings(
+        &mut self,
+        listings: Vec<(Scope, CloudKind, Result<Vec<Rental>, String>)>,
+        now: u64,
+    ) -> Vec<(Scope, CloudKind, Rental)> {
+        let mut strays = Vec::new();
+        let prefix = format!("mr-{}-", self.fleet_id);
+        for (owner, cloud, result) in listings {
+            let account = (owner.clone(), cloud);
+            let rentals = match result {
+                Ok(rentals) => rentals,
+                Err(error) => {
+                    // Say so, but not on every tick.
+                    let quiet = self
+                        .list_failed_at
+                        .get(&account)
+                        .is_some_and(|at| now.saturating_sub(*at) < 600);
+                    if !quiet {
+                        self.list_failed_at.insert(account, now);
+                        self.event(
+                            now,
+                            &owner,
+                            "list_failed",
+                            None,
+                            None,
+                            format!("could not list rentals on {}: {error}", cloud.title()),
+                        );
+                    }
+                    continue;
+                }
+            };
+            self.listed_at.insert(account.clone(), now);
+            self.list_failed_at.remove(&account);
+
+            self.merge_listing(&owner, cloud, &rentals, now);
+
+            if !caps_of(cloud).named {
+                continue;
+            }
+            for rental in rentals {
+                let Some(name) = rental
+                    .name
+                    .as_deref()
+                    .filter(|name| name.starts_with(&prefix))
+                else {
+                    continue;
+                };
+                if rental.state == RentalState::Gone {
+                    continue;
+                }
+                let owned = self.instances.values().any(|instance| {
+                    instance.name == name
+                        && (instance.state != InstanceState::Terminated
+                            || instance
+                                .ended_at
+                                .or(instance.ending_at)
+                                .is_some_and(|at| now.saturating_sub(at) < STRAY_GRACE_SECS))
+                });
+                if !owned {
+                    strays.push((owner.clone(), cloud, rental));
+                }
+            }
+        }
+        strays
+    }
+
+    /// Updates the instances rented from one account with what its listing
+    /// says, and adopts rentals whose outcome was unknown.
+    fn merge_listing(&mut self, owner: &Scope, cloud: CloudKind, rentals: &[Rental], now: u64) {
+        let ids = self
+            .instances
+            .values()
+            .filter(|instance| instance.owner == *owner && instance.cloud == Some(cloud))
+            .filter(|instance| instance.state != InstanceState::Terminated)
+            .map(|instance| instance.id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            let Some(instance) = self.instances.get_mut(&id) else {
+                continue;
+            };
+            let found = match &instance.cloud_instance_id {
+                Some(rental_id) => rentals.iter().find(|rental| rental.id == *rental_id),
+                // A rental whose outcome was unknown is found by name.
+                None => rentals.iter().find(|rental| {
+                    rental.name.as_deref() == Some(instance.name.as_str())
+                        && rental.state != RentalState::Gone
+                }),
+            };
+            let Some(rental) = found else {
+                if instance.cloud_instance_id.is_some() {
+                    instance.missing += 1;
+                    instance.remote = None;
+                }
+                continue;
+            };
+            instance.missing = 0;
+            instance.remote = Some(RemoteView {
+                state: rental.state,
+                status: rental.status.clone(),
+            });
+            let mut changed = false;
+            if instance.cloud_instance_id.is_none() {
+                instance.cloud_instance_id = Some(rental.id.clone());
+                instance.cloud_aux.clone_from(&rental.aux);
+                instance.rented_at.get_or_insert(instance.created_at);
+                if instance.state == InstanceState::Requested {
+                    instance.state = InstanceState::Provisioning;
+                }
+                changed = true;
+            }
+            if instance.state == InstanceState::Provisioning && rental.detail.is_some() {
+                instance.detail.clone_from(&rental.detail);
+            }
+            if changed {
+                let instance = instance.clone();
+                self.event(
+                    now,
+                    owner,
+                    "adopted",
+                    None,
+                    Some(&instance),
+                    format!(
+                        "found instance {} on {} after its rental went unanswered",
+                        instance.id,
+                        cloud.title()
+                    ),
+                );
+                self.save_instance(&id);
+            }
+        }
+    }
+
+    /// Handles a call from an instance: its first contact moves it to
+    /// booting, and a report updates what it says it is doing. Returns
+    /// whether the instance should keep running.
+    fn call_home(&mut self, id: &str, now: u64, report: Option<Report>) -> bool {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return false;
+        };
+        if matches!(
+            instance.state,
+            InstanceState::Terminating | InstanceState::Terminated
+        ) {
+            // A rental thought lost has turned up, alive. Learn its ID so
+            // the cloud can be told to end it.
+            if let Some(report) = &report
+                && instance.cloud_instance_id.is_none()
+                && valid_cloud_id(&report.cloud_id)
+                && instance.cloud.is_some()
+            {
+                instance.cloud_instance_id = Some(report.cloud_id.clone());
+                instance.state = InstanceState::Terminating;
+                instance.rented_at.get_or_insert(instance.created_at);
+                instance.ended_at = None;
+                self.save_instance(id);
+            }
+            return false;
+        }
+        let mut changed = false;
+        instance.last_report_at = Some(now);
+        if instance.contact_at.is_none() {
+            instance.contact_at = Some(now);
+            changed = true;
+        }
+        if matches!(
+            instance.state,
+            InstanceState::Requested | InstanceState::Provisioning
+        ) {
+            instance.state = InstanceState::Booting;
+            instance.rented_at.get_or_insert(instance.created_at);
+            instance.phase = Some("boot".to_string());
+            instance.detail = None;
+            changed = true;
+        }
+        if let Some(report) = report {
+            if instance.cloud_instance_id.is_none() && valid_cloud_id(&report.cloud_id) {
+                instance.cloud_instance_id = Some(report.cloud_id);
+                changed = true;
+            }
+            let phase = clip(&report.phase, 40);
+            if !phase.is_empty() && instance.phase.as_deref() != Some(phase.as_str()) {
+                instance.phase = Some(phase);
+                changed = true;
+            }
+            let detail = clip(&report.detail, 300);
+            instance.detail = (!detail.is_empty()).then_some(detail);
+            let log = clip_tail(&report.log, 4000);
+            instance.log_tail = (!log.is_empty()).then_some(log);
+        }
+        if changed {
+            self.save_instance(id);
+        }
+        true
+    }
+
+    /// Records which offer a launch is about to try.
+    fn aim(&mut self, id: &str, offer: &Offer) {
+        if let Some(instance) = self.instances.get_mut(id) {
+            instance.cloud = Some(offer.cloud);
+            instance.offer_key = Some(offer.cooldown_key());
+            instance.gpu = Some(offer.gpu.clone());
+            instance.gpu_count = offer.gpu_count;
+            instance.vram_gb = Some(offer.vram_gb);
+            instance.region.clone_from(&offer.region);
+            instance.hourly_usd = offer.hourly_usd;
+            instance.fixed_usd = offer.fixed_usd;
+            self.save_instance(id);
+        }
+    }
+
+    fn rented(&mut self, id: &str, offer: &Offer, rental: &Rental, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        instance.cloud_instance_id = Some(rental.id.clone());
+        instance.cloud_aux.clone_from(&rental.aux);
+        instance.rented_at = Some(now);
+        // The instance may have called home before the cloud answered.
+        if instance.state == InstanceState::Requested {
+            instance.state = InstanceState::Provisioning;
+        }
+        let instance = instance.clone();
+        self.event(
+            now,
+            &instance.owner,
+            "rented",
+            None,
+            Some(&instance),
+            format!(
+                "rented {} on {} at ${:.3}/h for {} (instance {})",
+                offer.gpu_label(),
+                offer.cloud.title(),
+                offer.hourly_usd,
+                instance.model_id,
+                instance.id
+            ),
+        );
+        self.save_instance(id);
+    }
+
+    fn mark_ready(&mut self, id: &str, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        if instance.state != InstanceState::Booting {
+            return;
+        }
+        instance.state = InstanceState::Ready;
+        instance.ready_at = Some(now);
+        instance.phase = Some("ready".to_string());
+        instance.detail = None;
+        let instance = instance.clone();
+        let note = self.notes.entry(instance.model_key()).or_default();
+        note.failures = 0;
+        note.retry_at = 0;
+        note.last_error = None;
+        note.blocked_until = None;
+        let took = now.saturating_sub(instance.rented_at.unwrap_or(instance.created_at));
+        self.event(
+            now,
+            &instance.owner,
+            "ready",
+            None,
+            Some(&instance),
+            format!(
+                "instance {} is serving {} ({} after rental)",
+                instance.id,
+                instance.model_id,
+                duration_text(took)
+            ),
+        );
+        self.save_instance(id);
+    }
+
+    fn mark_draining(&mut self, id: &str, reason: &str, now: u64) -> bool {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return false;
+        };
+        if instance.state != InstanceState::Ready {
+            return false;
+        }
+        instance.state = InstanceState::Draining;
+        instance.draining_at = Some(now);
+        instance.end_reason = Some(reason.to_string());
+        let instance = instance.clone();
+        self.event(
+            now,
+            &instance.owner,
+            "draining",
+            None,
+            Some(&instance),
+            format!("draining instance {}: {reason}", instance.id),
+        );
+        self.save_instance(id);
+        true
+    }
+
+    /// Closes an instance's record: the cloud agrees it is gone, or nothing
+    /// was ever rented.
+    pub(crate) fn close(&mut self, id: &str, now: u64) {
+        let Some(instance) = self.instances.get_mut(id) else {
+            return;
+        };
+        if instance.state == InstanceState::Terminated {
+            return;
+        }
+        instance.state = InstanceState::Terminated;
+        if instance.rented_at.is_some() {
+            instance.ended_at.get_or_insert(now);
+        }
+        instance.worker = None;
+        instance.remote = None;
+        let instance = instance.clone();
+        let ran = instance
+            .rented_at
+            .map_or(0, |at| instance.ended_at.unwrap_or(now).saturating_sub(at));
+        self.event(
+            now,
+            &instance.owner,
+            "ended",
+            None,
+            Some(&instance),
+            format!(
+                "instance {} ended after {}, about ${:.2}: {}",
+                instance.id,
+                duration_text(ran),
+                instance.cost(now),
+                instance
+                    .end_reason
+                    .as_deref()
+                    .unwrap_or("no reason recorded")
+            ),
+        );
+        self.save_instance(id);
+    }
+
+    /// Drops the oldest ended instances once there are too many.
+    /// Deletes the keys and limits of retired scopes that have nothing left
+    /// alive. Until then the keys are needed to end what they rented.
+    fn forget_retired(&mut self, now: u64) {
+        let done = self
+            .retired
+            .iter()
+            .filter(|owner| {
+                !self
+                    .live()
+                    .any(|instance| instance.owner.as_deref() == Some(owner.as_str()))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for owner in done {
+            let scope = Some(owner.clone());
+            let keys = self
+                .credentials
+                .keys()
+                .filter(|(holder, _)| *holder == scope)
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                self.credentials.remove(&key);
+                self.pending.push(Write::Delete(
+                    RecordKind::Credential,
+                    scoped_key(&key.0, key.1.as_str()),
+                ));
+            }
+            if self.settings.remove(&scope).is_some() {
+                self.pending
+                    .push(Write::Delete(RecordKind::Settings, scoped_key(&scope, "")));
+            }
+            self.pending.push(Write::Delete(
+                RecordKind::Meta,
+                format!("{RETIRED_PREFIX}{owner}"),
+            ));
+            self.retired.remove(&owner);
+            self.event(
+                now,
+                &scope,
+                "scope_closed",
+                None,
+                None,
+                "the scope's stored cloud keys and limits were deleted".to_string(),
+            );
+        }
+    }
+
+    fn prune_history(&mut self) {
+        let mut ended = self
+            .instances
+            .values()
+            .filter(|instance| instance.state == InstanceState::Terminated)
+            .map(|instance| {
+                (
+                    instance.ended_at.unwrap_or(instance.created_at),
+                    instance.id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if ended.len() <= MAX_HISTORY {
+            return;
+        }
+        ended.sort();
+        let excess = ended.len() - MAX_HISTORY;
+        for (_, id) in ended.into_iter().take(excess) {
+            if let Some(instance) = self.instances.remove(&id) {
+                self.tokens.remove(&instance.token_hash);
+                self.pending.push(Write::Delete(RecordKind::Instance, id));
+            }
+        }
+    }
+}
+
+/// Whether text an instance sent could be a cloud's rental ID.
+fn valid_cloud_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 80
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The first `limit` characters of `text`, without control characters.
+fn clip(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The last `limit` characters of `text`, keeping line breaks.
+fn clip_tail(text: &str, limit: usize) -> String {
+    let clean = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect::<Vec<_>>();
+    clean[clean.len().saturating_sub(limit)..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// A duration as people say it: `"45s"`, `"12m"`, `"3h 5m"`.
+#[must_use]
+pub fn duration_text(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}

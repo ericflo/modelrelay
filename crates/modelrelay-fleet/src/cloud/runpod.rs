@@ -1,0 +1,304 @@
+//! `RunPod`: pods rented by GPU type from the secure or community cloud.
+
+use async_trait::async_trait;
+use modelrelay_protocol::fleet_api::CloudKind;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::http::{Api, encode_script, num, text, to_u32, valid_price};
+use super::{
+    Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
+    RentalState, caps_of, short_gpu,
+};
+
+const MAX_LIST_PAGES: usize = 50;
+
+/// A `RunPod` account.
+#[derive(Debug)]
+pub struct RunPod {
+    api: Api,
+}
+
+impl RunPod {
+    /// A client for the API at `base` with `key`.
+    #[must_use]
+    pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
+        Self {
+            api: Api::new(
+                client,
+                CloudKind::Runpod,
+                base,
+                "authorization",
+                format!("Bearer {key}"),
+            ),
+        }
+    }
+
+    async fn catalog(&self, cloud: &str) -> Result<Vec<Value>, CloudError> {
+        let body = self
+            .api
+            .get(&format!(
+                "/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}"
+            ))
+            .await?;
+        body.get("gpus")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| CloudError::Decode("RunPod catalog has no `gpus` list".to_string()))
+    }
+
+    async fn find_by_name(&self, name: &str) -> Result<Option<Rental>, CloudError> {
+        let mut matches = self
+            .rentals()
+            .await?
+            .into_iter()
+            .filter(|rental| {
+                rental.name.as_deref() == Some(name)
+                    && matches!(rental.state, RentalState::Starting | RentalState::Running)
+            })
+            .collect::<Vec<_>>();
+        if matches.len() == 1 {
+            Ok(matches.pop())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn pod_state(status: &str) -> RentalState {
+    match status.to_ascii_uppercase().as_str() {
+        "RUNNING" => RentalState::Running,
+        "PROVISIONING" | "STARTING" | "CREATED" => RentalState::Starting,
+        "EXITED" | "ERROR" | "STOPPED" | "FAILED" => RentalState::Stopped,
+        "TERMINATED" => RentalState::Gone,
+        _ => RentalState::Unknown,
+    }
+}
+
+fn pod_to_rental(pod: &Value) -> Option<Rental> {
+    let id = text(pod, "id")?;
+    let status = text(pod, "status")
+        .or_else(|| text(pod, "desiredStatus"))
+        .unwrap_or_default();
+    Some(Rental {
+        id,
+        name: text(pod, "name"),
+        state: pod_state(&status),
+        status,
+        hourly_usd: num(pod, "cost").filter(|cost| valid_price(*cost)),
+        detail: None,
+        aux: None,
+    })
+}
+
+fn sounds_like_no_capacity(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    ["no available", "out of stock", "capacity", "no instances"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+#[async_trait]
+impl Cloud for RunPod {
+    fn kind(&self) -> CloudKind {
+        CloudKind::Runpod
+    }
+
+    fn caps(&self) -> CloudCaps {
+        caps_of(CloudKind::Runpod)
+    }
+
+    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        let mut offers = Vec::new();
+        for (cloud, price_key) in [("SECURE", "secure"), ("COMMUNITY", "community")] {
+            for gpu in self.catalog(cloud).await? {
+                let Some(id) = text(&gpu, "id") else {
+                    continue;
+                };
+                let availability = text(&gpu, "availability").unwrap_or_default();
+                if availability.is_empty() || availability.eq_ignore_ascii_case("NONE") {
+                    continue;
+                }
+                let Some(price) = gpu
+                    .get("price")
+                    .and_then(|prices| num(prices, price_key))
+                    .filter(|price| valid_price(*price))
+                else {
+                    continue;
+                };
+                let maker = text(&gpu, "manufacturer").unwrap_or_default();
+                if !maker.is_empty() && !maker.eq_ignore_ascii_case("nvidia") {
+                    continue;
+                }
+                let name = text(&gpu, "name").unwrap_or_else(|| id.clone());
+                offers.push(Offer {
+                    cloud: CloudKind::Runpod,
+                    gpu: short_gpu(&name),
+                    gpu_count: need.gpu_count,
+                    vram_gb: to_u32(num(&gpu, "memory").unwrap_or(0.0)),
+                    // The catalog prices a GPU type, not a machine. CPU and
+                    // memory are asked for at rental instead.
+                    cpu_cores: None,
+                    ram_gb: None,
+                    hourly_usd: price * f64::from(need.gpu_count),
+                    fixed_usd: 0.0,
+                    region: None,
+                    trust: Some(price_key.to_string()),
+                    availability: Some(availability.to_ascii_lowercase()),
+                    host: Some(format!("{id}@{price_key}")),
+                    ask: Some(price),
+                    max_hours: None,
+                    id,
+                });
+            }
+        }
+        Ok(offers)
+    }
+
+    async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
+        let gpus = launch.need.gpu_count.max(1);
+        let mut env = serde_json::Map::new();
+        for (key, value) in &launch.env {
+            env.insert(key.clone(), Value::String(value.clone()));
+        }
+        env.insert(
+            BOOT_ENV.to_string(),
+            Value::String(encode_script(&launch.script)),
+        );
+        let body = json!({
+            "name": launch.name,
+            "image": launch.image,
+            "cloud": offer.trust.as_deref().unwrap_or("secure").to_ascii_uppercase(),
+            "gpu": {
+                "id": offer.id,
+                "count": gpus,
+                "minRamPerGpu": launch.need.min_ram_gb.div_ceil(gpus),
+                "minVcpuCountPerGpu": launch.need.min_cpu_cores.div_ceil(gpus),
+            },
+            "disk": launch.need.disk_gb.max(20),
+            "env": env,
+            "entrypoint": ["bash", "-c"],
+            "cmd": [BOOT_COMMAND],
+        });
+
+        let reply = match self
+            .api
+            .send_once(Method::POST, "/pods", Some(&body), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => {
+                return Err(CloudError::Rejected(failure.detail));
+            }
+            Err(failure) => {
+                return match self.find_by_name(&launch.name).await {
+                    Ok(Some(rental)) => Ok(rental),
+                    _ => Err(CloudError::Ambiguous(failure.detail)),
+                };
+            }
+        };
+
+        let detail = reply.detail();
+        match reply.status {
+            200..=299 => {
+                if let Some(rental) = pod_to_rental(&reply.json) {
+                    return Ok(Rental {
+                        name: Some(launch.name.clone()),
+                        state: RentalState::Starting,
+                        ..rental
+                    });
+                }
+                match self.find_by_name(&launch.name).await {
+                    Ok(Some(rental)) => Ok(rental),
+                    _ => Err(CloudError::Ambiguous(
+                        "RunPod accepted the pod but returned no ID".to_string(),
+                    )),
+                }
+            }
+            401 => Err(CloudError::Auth(detail)),
+            // 400: no machine fits. 403: this GPU type is not open to the
+            // account. 404/409/422: the type or its stock moved.
+            400 | 403 | 404 | 409 | 422 => Err(CloudError::NoRoom(detail)),
+            408 | 500..=599 => {
+                if sounds_like_no_capacity(&detail) {
+                    return Err(CloudError::NoRoom(detail));
+                }
+                match self.find_by_name(&launch.name).await {
+                    Ok(Some(rental)) => Ok(rental),
+                    _ => Err(CloudError::Ambiguous(detail)),
+                }
+            }
+            _ => Err(CloudError::Rejected(detail)),
+        }
+    }
+
+    async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
+        let mut rentals = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let path = match &cursor {
+                Some(cursor) => format!("/pods?limit=1000&cursor={cursor}"),
+                None => "/pods?limit=1000".to_string(),
+            };
+            let body = self.api.get(&path).await?;
+            let pods = body
+                .get("pods")
+                .and_then(Value::as_array)
+                .ok_or_else(|| CloudError::Decode("RunPod pod list has no `pods`".to_string()))?;
+            rentals.extend(pods.iter().filter_map(pod_to_rental));
+            let pagination = body.get("pagination");
+            let has_next = pagination
+                .and_then(|page| page.get("hasNextPage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next = pagination.and_then(|page| text(page, "nextCursor"));
+            match next {
+                Some(next) if has_next && cursor.as_deref() != Some(&next) => cursor = Some(next),
+                _ => return Ok(rentals),
+            }
+        }
+        Err(CloudError::Decode(
+            "RunPod pod list did not end".to_string(),
+        ))
+    }
+
+    async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
+        self.api
+            .delete_idempotent(&format!("/pods/{rental_id}"))
+            .await
+    }
+
+    async fn check(&self) -> Result<Account, CloudError> {
+        self.catalog("SECURE").await?;
+        self.api.get("/pods?limit=1").await?;
+        Ok(Account {
+            balance_usd: None,
+            note: "Key accepted. RunPod does not report a balance through this API.".to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_states_map_to_rental_states() {
+        assert_eq!(pod_state("RUNNING"), RentalState::Running);
+        assert_eq!(pod_state("provisioning"), RentalState::Starting);
+        assert_eq!(pod_state("EXITED"), RentalState::Stopped);
+        assert_eq!(pod_state("TERMINATED"), RentalState::Gone);
+        assert_eq!(pod_state("SOMETHING_NEW"), RentalState::Unknown);
+    }
+
+    #[test]
+    fn pod_without_id_is_not_a_rental() {
+        assert!(pod_to_rental(&json!({"name": "x"})).is_none());
+        let rental = pod_to_rental(&json!({
+            "id": "abc", "name": "mr-1", "status": "RUNNING", "cost": 0.69
+        }))
+        .expect("rental");
+        assert_eq!(rental.id, "abc");
+        assert_eq!(rental.hourly_usd, Some(0.69));
+    }
+}

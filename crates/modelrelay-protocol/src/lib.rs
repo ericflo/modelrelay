@@ -8,6 +8,8 @@
 
 #[cfg(feature = "admin-api")]
 pub mod admin_api;
+#[cfg(feature = "admin-api")]
+pub mod fleet_api;
 
 use std::collections::BTreeMap;
 

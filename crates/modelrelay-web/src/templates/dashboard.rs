@@ -1,4 +1,6 @@
-use super::{RoutingPanelConfig, page_shell_full, render_routing_panel};
+use super::{
+    FleetPanelConfig, RoutingPanelConfig, page_shell_full, render_fleet_panel, render_routing_panel,
+};
 
 /// Build the live OSS admin dashboard page (used by `modelrelay-web` standalone
 /// and mounted under `/admin/dashboard`).
@@ -434,6 +436,7 @@ pub fn dashboard_page() -> String {
   function pollAll() {
     const tasks = [pollHealth(), pollWorkers(), pollStats(), pollKeys()];
     if (typeof window.__mrPollRouting === 'function') tasks.push(window.__mrPollRouting());
+    if (typeof window.__mrPollFleet === 'function') tasks.push(window.__mrPollFleet());
     return Promise.all(tasks);
   }
   initConfig();
@@ -442,6 +445,12 @@ pub fn dashboard_page() -> String {
 })();
     "#;
 
+    let fleet_panel = render_fleet_panel(&FleetPanelConfig {
+        api_base: String::new(),
+        csrf_token: None,
+        use_oss_admin_auth: true,
+        all_scopes: true,
+    });
     let routing_panel = render_routing_panel(&RoutingPanelConfig {
         get_url: String::new(),
         save_url: String::new(),
@@ -479,6 +488,10 @@ pub fn dashboard_page() -> String {
             <button type="button" class="oss-tab js-oss-tab" role="tab" aria-selected="false" data-oss-tab="keys">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/></svg>
               <span>API Keys</span>
+            </button>
+            <button type="button" class="oss-tab js-oss-tab" role="tab" aria-selected="false" data-oss-tab="virtual-models">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12.5h7a3 3 0 0 0 .4-5.97 4 4 0 0 0-7.7-.9A3.5 3.5 0 0 0 4.5 12.5Z"/><path d="M8 7.2v3.3M6.5 9l1.5 1.5L9.5 9"/></svg>
+              <span>Virtual Models</span>
             </button>
             <button type="button" class="oss-tab js-oss-tab" role="tab" aria-selected="false" data-oss-tab="settings">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5h11M2.5 11h11"/><circle cx="6" cy="5" r="1.5"/><circle cx="10.5" cy="11" r="1.5"/></svg>
@@ -520,6 +533,10 @@ pub fn dashboard_page() -> String {
           </div>
         </div>
 
+        <div class="oss-panel" data-tab-panel="virtual-models" role="tabpanel" hidden>
+          {}
+        </div>
+
         <div class="oss-panel" data-tab-panel="settings" role="tabpanel" hidden>
           <div class="config-bar">
             <div class="config-field">
@@ -539,11 +556,17 @@ pub fn dashboard_page() -> String {
       </div>
     </div>
     </div>"#,
-        routing_panel.html
+        routing_panel.html, fleet_panel.html
     );
 
-    let extra_css = format!("<style>{dashboard_css}</style>\n{}", routing_panel.css);
-    let extra_body_end = format!("{}\n<script>{dashboard_js}</script>", routing_panel.js);
+    let extra_css = format!(
+        "<style>{dashboard_css}</style>\n{}\n{}",
+        routing_panel.css, fleet_panel.css
+    );
+    let extra_body_end = format!(
+        "{}\n{}\n<script>{dashboard_js}</script>",
+        routing_panel.js, fleet_panel.js
+    );
 
     page_shell_full(
         "Dashboard",
@@ -566,5 +589,15 @@ mod tests {
         assert!(html.contains("+ Tie Models Together"));
         assert!(html.contains("mr-rt-telemetry"));
         assert!(html.contains(r#""useOssAdminAuth":true"#));
+    }
+
+    #[test]
+    fn oss_dashboard_has_a_virtual_models_tab_with_the_fleet_panel() {
+        let html = dashboard_page();
+        assert!(html.contains(r#"data-oss-tab="virtual-models""#));
+        assert!(html.contains(r#"data-tab-panel="virtual-models""#));
+        assert!(html.contains("mr-fl-section"));
+        assert!(html.contains("__mrFleetPanelConfig"));
+        assert!(html.contains("__mrPollFleet"));
     }
 }

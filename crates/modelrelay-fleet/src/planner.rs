@@ -1,0 +1,1128 @@
+//! Deciding what the fleet should do next.
+//!
+//! [`plan`] is a pure function from what was observed to a list of actions.
+//! It rents nothing and ends nothing itself, which is what makes the fleet's
+//! behaviour testable: every way a GPU cloud can misbehave is a `World` that
+//! can be written down, and the right response is an [`Action`] to assert.
+
+use std::collections::HashMap;
+
+use modelrelay_protocol::fleet_api::{
+    CloudKind, FleetSettings, InstanceState, VirtualModelState, VirtualModelStatus,
+};
+
+use crate::cloud::RentalState;
+use crate::runtime::{default_concurrency, fingerprint};
+use crate::state::{InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
+
+/// How patient the fleet is, in seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerConfig {
+    /// From rental to the instance's first call home. Covers the image pull.
+    pub first_contact_secs: u64,
+    /// Silence from a booting instance before it is given up on.
+    pub report_lost_secs: u64,
+    /// How long a serving instance may be without its worker.
+    pub worker_lost_secs: u64,
+    /// How long a draining instance may take to finish its requests.
+    pub drain_secs: u64,
+    /// How long a rental whose outcome is unknown is waited for.
+    pub reconcile_secs: u64,
+    /// Listings in a row that must omit a rental before it is taken as gone.
+    pub missing_listings: u32,
+    /// Seconds between attempts to end a rental that will not end.
+    pub end_retry_secs: u64,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            first_contact_secs: 1200,
+            report_lost_secs: 300,
+            worker_lost_secs: 90,
+            drain_secs: 330,
+            reconcile_secs: 600,
+            missing_listings: 2,
+            end_retry_secs: 30,
+        }
+    }
+}
+
+/// Everything the planner is told.
+#[derive(Debug, Clone)]
+pub struct World<'a> {
+    /// Unix seconds now.
+    pub now: u64,
+    /// Unix seconds when this process began observing. Nothing observed
+    /// before then counts as silence.
+    pub started_at: u64,
+    /// The planner's patience.
+    pub config: &'a PlannerConfig,
+    /// A reason nothing can be rented at all, such as a relay with no public URL.
+    pub halt: Option<&'a str>,
+    /// Every registered model.
+    pub models: &'a [ModelRecord],
+    /// Every instance that has not ended, as last observed.
+    pub instances: &'a [InstanceRecord],
+    /// What is remembered about each model.
+    pub notes: &'a HashMap<ModelKey, ModelNote>,
+    /// Requests waiting in the relay's queue for each model.
+    pub queued: &'a HashMap<ModelKey, u32>,
+    /// Each scope's limits. A scope without an entry has the defaults.
+    pub settings: &'a HashMap<Scope, FleetSettings>,
+    /// The clouds each scope has a usable key for.
+    pub clouds: &'a HashMap<Scope, Vec<CloudKind>>,
+    /// Dollars each scope has spent since midnight UTC.
+    pub spent_today: &'a HashMap<Scope, f64>,
+}
+
+/// One thing to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// The instance's worker is connected: it is serving.
+    Ready {
+        /// The instance.
+        instance_id: String,
+    },
+    /// Stop sending the instance new requests, then end it.
+    Drain {
+        /// The instance.
+        instance_id: String,
+        /// Why.
+        reason: String,
+    },
+    /// Ask the cloud to end the instance.
+    End {
+        /// The instance.
+        instance_id: String,
+        /// Why.
+        reason: String,
+        /// Whether this counts as a failure of the instance.
+        failed: bool,
+    },
+    /// Ask again for an instance the cloud has not ended yet.
+    RetryEnd {
+        /// The instance.
+        instance_id: String,
+    },
+    /// The cloud confirms the instance is gone: close its record.
+    Close {
+        /// The instance.
+        instance_id: String,
+    },
+    /// Rent one more instance for a model.
+    Launch {
+        /// The model.
+        key: ModelKey,
+        /// The most it may cost, in dollars an hour.
+        price_cap: f64,
+    },
+}
+
+/// How one model stands after planning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outlook {
+    /// The model.
+    pub key: ModelKey,
+    /// Its status, for the API.
+    pub status: VirtualModelStatus,
+    /// Since when it has had more instances than it needs.
+    pub surplus_since: Option<u64>,
+    /// Why requests for it should be refused at once rather than queued.
+    pub block: Option<String>,
+}
+
+/// The planner's answer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    /// What to do, in order.
+    pub actions: Vec<Action>,
+    /// How each model stands.
+    pub outlooks: Vec<Outlook>,
+}
+
+/// Decides what to do about the world as observed.
+#[must_use]
+pub fn plan(world: &World<'_>) -> Plan {
+    let mut out = Plan::default();
+    let models = world
+        .models
+        .iter()
+        .map(|model| (model.key(), model))
+        .collect::<HashMap<_, _>>();
+
+    // Instances the lifecycle rules have already dealt with this tick; the
+    // scaling rules leave them alone.
+    let mut settled = Vec::new();
+    // Models with an instance failing right now. Their replacement waits for
+    // the next tick, by when the failure has set the pause before a retry.
+    let mut failing = Vec::new();
+    for instance in world.instances {
+        let model = models.get(&instance.model_key()).copied();
+        if let Some(action) = judge(world, instance, model) {
+            if !matches!(action, Action::Ready { .. }) {
+                settled.push(instance.id.as_str());
+            }
+            if matches!(action, Action::End { failed: true, .. }) {
+                failing.push(instance.model_key());
+            }
+            out.actions.push(action);
+        }
+    }
+
+    let mut scope_usage: HashMap<&Scope, (u32, f64)> = HashMap::new();
+    for instance in world.instances {
+        if instance.state != InstanceState::Terminating && !settled.contains(&instance.id.as_str())
+        {
+            let usage = scope_usage.entry(&instance.owner).or_default();
+            usage.0 += 1;
+            usage.1 += instance.hourly_usd;
+        }
+    }
+
+    for model in world.models {
+        let pause = failing.contains(&model.key());
+        scale(world, model, &settled, pause, &mut scope_usage, &mut out);
+    }
+    out
+}
+
+/// The lifecycle rules: what one instance's own state calls for.
+#[allow(clippy::too_many_lines)]
+fn judge(
+    world: &World<'_>,
+    instance: &InstanceRecord,
+    model: Option<&ModelRecord>,
+) -> Option<Action> {
+    let now = world.now;
+    let config = world.config;
+    let id = || instance.id.clone();
+    let end = |reason: &str, failed: bool| {
+        Some(Action::End {
+            instance_id: instance.id.clone(),
+            reason: reason.to_string(),
+            failed,
+        })
+    };
+    let since = |at: Option<u64>| now.saturating_sub(at.unwrap_or(now).max(world.started_at));
+
+    match instance.state {
+        InstanceState::Terminated => return None,
+        InstanceState::Terminating => {
+            let gone = instance.cloud_instance_id.is_none()
+                || instance
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.state == RentalState::Gone)
+                || (instance.ended_at.is_some() && instance.missing >= 1);
+            if gone {
+                return Some(Action::Close { instance_id: id() });
+            }
+            let due = instance
+                .end_tried_at
+                .is_none_or(|at| now.saturating_sub(at) >= config.end_retry_secs);
+            return due.then(|| Action::RetryEnd { instance_id: id() });
+        }
+        InstanceState::Requested => {
+            // Either the rent call is in flight, or its outcome was unknown
+            // and the rental is being looked for by name.
+            if now.saturating_sub(instance.created_at.max(world.started_at)) > config.reconcile_secs
+            {
+                return end("the cloud never confirmed the rental", true);
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    // From here the instance is rented and has not been asked to end.
+    let draining = instance.state == InstanceState::Draining;
+    if let Some(remote) = &instance.remote
+        && matches!(remote.state, RentalState::Gone | RentalState::Stopped)
+    {
+        return end(
+            &format!("the cloud stopped the instance ({})", remote.status),
+            !draining,
+        );
+    }
+    if instance.missing >= config.missing_listings {
+        return end("the instance disappeared from the cloud", !draining);
+    }
+    if instance.phase.as_deref() == Some("failed") {
+        let detail = instance
+            .detail
+            .as_deref()
+            .unwrap_or("the boot script failed");
+        return end(detail, !draining);
+    }
+
+    let stale = model.is_some_and(|model| fingerprint(&model.spec) != instance.fingerprint);
+    let unwanted = match model {
+        None => Some("the virtual model was deleted"),
+        Some(model) if !model.spec.enabled => Some("the virtual model was disabled"),
+        Some(_) if stale => Some("the virtual model's configuration changed"),
+        Some(_) => None,
+    };
+
+    match instance.state {
+        InstanceState::Provisioning => {
+            if let Some(reason) = unwanted {
+                return end(reason, false);
+            }
+            if since(instance.rented_at) > config.first_contact_secs {
+                return end(
+                    "the instance never contacted the relay; the image may have failed to pull or start",
+                    true,
+                );
+            }
+        }
+        InstanceState::Booting => {
+            if let Some(reason) = unwanted {
+                return end(reason, false);
+            }
+            if instance.worker.is_some() {
+                return Some(Action::Ready { instance_id: id() });
+            }
+            let limit = model.map_or(0, |model| model.spec.scaling.boot_timeout_secs);
+            if since(instance.rented_at.or(instance.contact_at)) > limit {
+                return end("the instance took longer than the boot timeout", true);
+            }
+            if since(instance.last_report_at.or(instance.contact_at)) > config.report_lost_secs {
+                return end("the instance stopped reporting while booting", true);
+            }
+        }
+        InstanceState::Ready => {
+            if instance.worker.is_none() {
+                if since(instance.worker_lost_at) > config.worker_lost_secs {
+                    return end("the instance's worker disconnected", true);
+                }
+                return None;
+            }
+            if let Some(reason) = unwanted {
+                return Some(Action::Drain {
+                    instance_id: id(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        InstanceState::Draining => {
+            let idle = instance
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.in_flight == 0);
+            if idle || since(instance.draining_at) > config.drain_secs {
+                let reason = instance
+                    .end_reason
+                    .clone()
+                    .unwrap_or_else(|| "no longer needed".to_string());
+                return end(&reason, false);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The scaling rules: how many instances one model should have.
+#[allow(clippy::too_many_lines)]
+fn scale<'a>(
+    world: &World<'a>,
+    model: &'a ModelRecord,
+    settled: &[&str],
+    pause: bool,
+    scope_usage: &mut HashMap<&'a Scope, (u32, f64)>,
+    out: &mut Plan,
+) {
+    let now = world.now;
+    let key = model.key();
+    let spec = &model.spec;
+    let note = world.notes.get(&key).cloned().unwrap_or_default();
+    let default_settings = FleetSettings::default();
+    let settings = world
+        .settings
+        .get(&model.owner)
+        .unwrap_or(&default_settings);
+
+    let mine = world
+        .instances
+        .iter()
+        .filter(|instance| instance.owner == model.owner && instance.model_id == spec.model_id)
+        .collect::<Vec<_>>();
+    let mut capacity = mine
+        .iter()
+        .filter(|instance| instance.state.is_capacity() && !settled.contains(&instance.id.as_str()))
+        .copied()
+        .collect::<Vec<_>>();
+    let ready = mine
+        .iter()
+        .filter(|instance| instance.state == InstanceState::Ready && instance.worker.is_some())
+        .count();
+    let in_flight = mine
+        .iter()
+        .filter_map(|instance| instance.worker.as_ref())
+        .map(|worker| worker.in_flight)
+        .sum::<u32>();
+    // Requests on an instance that is draining are already being seen to.
+    let load = capacity
+        .iter()
+        .filter_map(|instance| instance.worker.as_ref())
+        .map(|worker| worker.in_flight)
+        .sum::<u32>();
+    let queued = world.queued.get(&key).copied().unwrap_or(0);
+    let demand = queued + load;
+    let concurrency = spec
+        .scaling
+        .max_concurrency
+        .unwrap_or_else(|| default_concurrency(spec.runtime))
+        .max(1);
+    // Switched off, by the model's own switch or the scope's: nothing new is
+    // rented, requests are refused, and what runs is wound down at once.
+    let off = if !spec.enabled {
+        Some("this virtual model is disabled")
+    } else if !settings.enabled {
+        Some("the fleet is turned off for this scope")
+    } else {
+        None
+    };
+    let desired = if off.is_some() {
+        0
+    } else {
+        demand
+            .div_ceil(concurrency)
+            .clamp(spec.scaling.min_instances, spec.scaling.max_instances)
+    };
+    let have = u32::try_from(capacity.len()).unwrap_or(u32::MAX);
+
+    let mut block = off.map(str::to_string);
+    let mut surplus_since = None;
+    if have < desired {
+        let usable = world.clouds.get(&model.owner).is_some_and(|clouds| {
+            clouds.iter().any(|cloud| {
+                spec.constraints.clouds.is_empty() || spec.constraints.clouds.contains(cloud)
+            })
+        });
+        let usage = scope_usage.entry(&model.owner).or_default();
+        let per_instance = spec
+            .constraints
+            .max_hourly_usd
+            .unwrap_or(settings.max_instance_hourly_usd);
+        let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+        let over_budget = settings.daily_budget_usd.is_some_and(|budget| {
+            world.spent_today.get(&model.owner).copied().unwrap_or(0.0) >= budget
+        });
+
+        // A hard reason holds until the owner changes something; a limit
+        // holds until an instance ends; a backoff holds until its time.
+        let hard = if let Some(reason) = world.halt {
+            Some(reason.to_string())
+        } else if !usable {
+            Some(
+                if world
+                    .clouds
+                    .get(&model.owner)
+                    .is_some_and(|c| !c.is_empty())
+                {
+                    "none of the clouds this model allows has a usable key".to_string()
+                } else {
+                    "no GPU cloud key is configured".to_string()
+                },
+            )
+        } else if over_budget {
+            Some("today's spending budget is used up".to_string())
+        } else {
+            None
+        };
+        let limit = if usage.0 >= settings.max_instances {
+            Some("the scope's instance limit is reached".to_string())
+        } else if price_cap < 0.01 {
+            Some("the scope's hourly spending limit is reached".to_string())
+        } else {
+            None
+        };
+
+        if let Some(reason) = hard.or(limit) {
+            // With nothing on the way, waiting in the queue would be for nothing.
+            if have == 0 {
+                block = Some(reason);
+            }
+        } else if pause {
+            // An instance of this model failed this very tick.
+        } else if now >= note.retry_at {
+            usage.0 += 1;
+            out.actions.push(Action::Launch {
+                key: key.clone(),
+                price_cap,
+            });
+        } else if have == 0 && note.blocked_until.is_some_and(|until| now < until) {
+            block = Some(
+                note.last_error
+                    .clone()
+                    .unwrap_or_else(|| "no machine could be rented".to_string()),
+            );
+        }
+    } else if have > desired {
+        let since = note.surplus_since.unwrap_or(now);
+        if off.is_some() || now.saturating_sub(since) >= spec.scaling.idle_timeout_secs {
+            // Those not yet serving go first, newest first; then the least
+            // busy; then the most expensive.
+            capacity.sort_by(|a, b| {
+                let rank = |instance: &InstanceRecord| {
+                    (
+                        instance.state == InstanceState::Ready,
+                        instance
+                            .worker
+                            .as_ref()
+                            .map_or(0, |worker| worker.in_flight),
+                    )
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            for instance in capacity.iter().take((have - desired) as usize) {
+                out.actions.push(if instance.state == InstanceState::Ready {
+                    Action::Drain {
+                        instance_id: instance.id.clone(),
+                        reason: off.map_or("idle", |_| "switched off").to_string(),
+                    }
+                } else {
+                    Action::End {
+                        instance_id: instance.id.clone(),
+                        reason: "no longer needed".to_string(),
+                        failed: false,
+                    }
+                });
+            }
+        } else {
+            surplus_since = Some(since);
+        }
+    }
+
+    let starting = u32::try_from(
+        capacity
+            .iter()
+            .filter(|instance| instance.state != InstanceState::Ready)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let state = if !spec.enabled {
+        VirtualModelState::Disabled
+    } else if off.is_some() {
+        VirtualModelState::Blocked
+    } else if ready > 0 {
+        VirtualModelState::Ready
+    } else if have > 0 {
+        VirtualModelState::Starting
+    } else if block.is_some() || (demand > 0 && now < note.retry_at) {
+        VirtualModelState::Blocked
+    } else {
+        VirtualModelState::Cold
+    };
+    out.outlooks.push(Outlook {
+        status: VirtualModelStatus {
+            state,
+            instances_ready: u32::try_from(ready).unwrap_or(u32::MAX),
+            instances_starting: starting,
+            queued_requests: queued,
+            in_flight_requests: in_flight,
+            last_error: block.clone().or_else(|| note.last_error.clone()),
+            last_request_at: note.last_request_at,
+        },
+        key,
+        surplus_since,
+        block,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use modelrelay_protocol::fleet_api::RuntimeKind;
+
+    use super::*;
+    use crate::state::{RemoteView, WorkerLoad};
+
+    const NOW: u64 = 1_000_000;
+
+    fn model(id: &str) -> ModelRecord {
+        ModelRecord {
+            owner: None,
+            spec: serde_json::from_value(serde_json::json!({
+                "model_id": id,
+                "runtime": RuntimeKind::Vllm,
+                "source": "org/model",
+            }))
+            .expect("spec"),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn instance(id: &str, model: &ModelRecord, state: InstanceState) -> InstanceRecord {
+        let mut record: InstanceRecord = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "owner": model.owner,
+            "model_id": model.spec.model_id,
+            "runtime": model.spec.runtime,
+            "fingerprint": fingerprint(&model.spec),
+            "name": format!("mr-test-{id}"),
+            "token_hash": "h",
+            "state": state,
+            "created_at": NOW - 100,
+            "cloud": "runpod",
+            "cloud_instance_id": format!("pod-{id}"),
+            "rented_at": NOW - 90,
+            "hourly_usd": 0.5,
+        }))
+        .expect("instance");
+        if state == InstanceState::Ready {
+            record.worker = Some(worker(0));
+            record.ready_at = Some(NOW - 10);
+        }
+        record
+    }
+
+    fn worker(in_flight: u32) -> WorkerLoad {
+        WorkerLoad {
+            worker_id: "worker-1".to_string(),
+            in_flight,
+            draining: false,
+        }
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        models: Vec<ModelRecord>,
+        instances: Vec<InstanceRecord>,
+        notes: HashMap<ModelKey, ModelNote>,
+        queued: HashMap<ModelKey, u32>,
+        settings: HashMap<Scope, FleetSettings>,
+        clouds: HashMap<Scope, Vec<CloudKind>>,
+        spent: HashMap<Scope, f64>,
+        halt: Option<&'static str>,
+    }
+
+    impl Fixture {
+        fn new(models: Vec<ModelRecord>) -> Self {
+            Self {
+                models,
+                clouds: HashMap::from([(None, vec![CloudKind::Runpod])]),
+                ..Self::default()
+            }
+        }
+
+        fn queue(mut self, id: &str, count: u32) -> Self {
+            self.queued.insert((None, id.to_string()), count);
+            self
+        }
+
+        fn plan(&self) -> Plan {
+            let config = PlannerConfig::default();
+            plan(&World {
+                now: NOW,
+                started_at: 0,
+                config: &config,
+                halt: self.halt,
+                models: &self.models,
+                instances: &self.instances,
+                notes: &self.notes,
+                queued: &self.queued,
+                settings: &self.settings,
+                clouds: &self.clouds,
+                spent_today: &self.spent,
+            })
+        }
+    }
+
+    fn launches(plan: &Plan) -> usize {
+        plan.actions
+            .iter()
+            .filter(|action| matches!(action, Action::Launch { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_cold_model_with_no_demand_costs_nothing() {
+        let plan = Fixture::new(vec![model("m")]).plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Cold);
+        assert_eq!(plan.outlooks[0].block, None);
+    }
+
+    #[test]
+    fn a_waiting_request_launches_one_instance() {
+        let plan = Fixture::new(vec![model("m")]).queue("m", 1).plan();
+        assert_eq!(
+            plan.actions,
+            vec![Action::Launch {
+                key: (None, "m".to_string()),
+                price_cap: 4.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_instance_on_the_way_is_not_launched_twice() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 3);
+        fixture.instances = vec![instance("a", &m, InstanceState::Provisioning)];
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Starting);
+    }
+
+    #[test]
+    fn demand_beyond_one_instance_scales_up_to_the_limit() {
+        let mut m = model("m");
+        m.spec.scaling.max_instances = 2;
+        m.spec.scaling.max_concurrency = Some(4);
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 20);
+        let mut busy = instance("a", &m, InstanceState::Ready);
+        busy.worker = Some(worker(4));
+        fixture.instances = vec![busy];
+        assert_eq!(launches(&fixture.plan()), 1);
+
+        fixture
+            .instances
+            .push(instance("b", &m, InstanceState::Booting));
+        assert_eq!(launches(&fixture.plan()), 0, "max_instances is 2");
+    }
+
+    #[test]
+    fn min_instances_keeps_a_model_warm() {
+        let mut m = model("m");
+        m.spec.scaling.min_instances = 1;
+        assert_eq!(launches(&Fixture::new(vec![m]).plan()), 1);
+    }
+
+    #[test]
+    fn hard_blocks_refuse_requests_instead_of_queueing_them() {
+        let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
+        fixture.clouds.clear();
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert_eq!(
+            plan.outlooks[0].block.as_deref(),
+            Some("no GPU cloud key is configured")
+        );
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Blocked);
+
+        let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
+        fixture.halt = Some("set MODELRELAY_PUBLIC_URL");
+        assert_eq!(
+            fixture.plan().outlooks[0].block.as_deref(),
+            Some("set MODELRELAY_PUBLIC_URL")
+        );
+
+        let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
+        fixture.settings.insert(
+            None,
+            FleetSettings {
+                daily_budget_usd: Some(5.0),
+                ..FleetSettings::default()
+            },
+        );
+        fixture.spent.insert(None, 5.01);
+        assert_eq!(launches(&fixture.plan()), 0);
+    }
+
+    #[test]
+    fn a_model_restricted_to_clouds_without_keys_is_blocked() {
+        let mut m = model("m");
+        m.spec.constraints.clouds = vec![CloudKind::Lium];
+        let plan = Fixture::new(vec![m]).queue("m", 1).plan();
+        assert_eq!(
+            plan.outlooks[0].block.as_deref(),
+            Some("none of the clouds this model allows has a usable key")
+        );
+    }
+
+    #[test]
+    fn scope_limits_cap_launches_across_models() {
+        let (a, b) = (model("a"), model("b"));
+        let mut fixture = Fixture::new(vec![a.clone(), b]).queue("a", 1).queue("b", 1);
+        fixture.settings.insert(
+            None,
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 1, "only one fits under the limit");
+        assert_eq!(
+            plan.outlooks[1].block.as_deref(),
+            Some("the scope's instance limit is reached")
+        );
+
+        // The hourly limit leaves less room than the model would pay.
+        let mut fixture = Fixture::new(vec![a.clone(), model("b")]).queue("b", 1);
+        fixture.settings.insert(
+            None,
+            FleetSettings {
+                max_hourly_usd: 1.25,
+                ..FleetSettings::default()
+            },
+        );
+        fixture.instances = vec![instance("x", &a, InstanceState::Ready)];
+        let plan = fixture.plan();
+        assert!(plan.actions.contains(&Action::Launch {
+            key: (None, "b".to_string()),
+            price_cap: 0.75,
+        }));
+    }
+
+    #[test]
+    fn a_failed_launch_backs_off_and_then_blocks() {
+        let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
+        fixture.notes.insert(
+            (None, "m".to_string()),
+            ModelNote {
+                retry_at: NOW + 60,
+                failures: 1,
+                last_error: Some("no cloud has a matching machine".to_string()),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert_eq!(plan.outlooks[0].block, None, "requests keep waiting");
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Blocked);
+
+        fixture
+            .notes
+            .get_mut(&(None, "m".to_string()))
+            .expect("note")
+            .blocked_until = Some(NOW + 60);
+        assert_eq!(
+            fixture.plan().outlooks[0].block.as_deref(),
+            Some("no cloud has a matching machine")
+        );
+    }
+
+    #[test]
+    fn an_idle_instance_is_drained_only_after_the_idle_timeout() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        fixture.instances = vec![instance("a", &m, InstanceState::Ready)];
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].surplus_since, Some(NOW));
+
+        fixture.notes.insert(
+            (None, "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 600),
+                ..ModelNote::default()
+            },
+        );
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::Drain {
+                instance_id: "a".to_string(),
+                reason: "idle".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn demand_resets_the_idle_clock() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut busy = instance("a", &m, InstanceState::Ready);
+        busy.worker = Some(worker(1));
+        fixture.instances = vec![busy];
+        fixture.notes.insert(
+            (None, "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 9999),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].surplus_since, None);
+    }
+
+    #[test]
+    fn surplus_ends_what_is_not_serving_before_what_is() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut busy = instance("busy", &m, InstanceState::Ready);
+        busy.worker = Some(worker(1));
+        fixture.instances = vec![
+            busy,
+            instance("idle", &m, InstanceState::Ready),
+            instance("booting", &m, InstanceState::Booting),
+        ];
+        fixture.instances[2].last_report_at = Some(NOW);
+        fixture.notes.insert(
+            (None, "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 600),
+                ..ModelNote::default()
+            },
+        );
+        // Demand is one request in flight: one instance is enough.
+        assert_eq!(
+            fixture.plan().actions,
+            vec![
+                Action::End {
+                    instance_id: "booting".to_string(),
+                    reason: "no longer needed".to_string(),
+                    failed: false,
+                },
+                Action::Drain {
+                    instance_id: "idle".to_string(),
+                    reason: "idle".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_booting_instance_becomes_ready_when_its_worker_connects() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+        let mut booting = instance("a", &m, InstanceState::Booting);
+        booting.worker = Some(worker(0));
+        fixture.instances = vec![booting];
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::Ready {
+                instance_id: "a".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn instances_that_never_call_home_or_go_quiet_are_ended_as_failures() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+        let mut silent = instance("a", &m, InstanceState::Provisioning);
+        silent.rented_at = Some(NOW - 1201);
+        fixture.instances = vec![silent];
+        let plan = fixture.plan();
+        assert!(matches!(
+            &plan.actions[0],
+            Action::End { instance_id, failed: true, .. } if instance_id == "a"
+        ));
+        // Its replacement waits a tick, for the failure to set a pause.
+        assert_eq!(launches(&plan), 0);
+
+        let mut quiet = instance("b", &m, InstanceState::Booting);
+        quiet.last_report_at = Some(NOW - 301);
+        fixture.instances = vec![quiet];
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, reason, .. } if reason.contains("stopped reporting")
+        ));
+
+        let mut slow = instance("c", &m, InstanceState::Booting);
+        slow.rented_at = Some(NOW - 2401);
+        slow.last_report_at = Some(NOW);
+        fixture.instances = vec![slow];
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, reason, .. } if reason.contains("boot timeout")
+        ));
+    }
+
+    #[test]
+    fn a_restart_does_not_count_as_silence() {
+        let m = model("m");
+        let mut booting = instance("a", &m, InstanceState::Booting);
+        booting.rented_at = Some(NOW - 500);
+        booting.contact_at = Some(NOW - 400);
+        let config = PlannerConfig::default();
+        let models = [m];
+        let instances = [booting];
+        let empty_notes = HashMap::new();
+        let queued = HashMap::from([((None, "m".to_string()), 1)]);
+        let settings = HashMap::new();
+        let clouds = HashMap::from([(None, vec![CloudKind::Runpod])]);
+        let spent = HashMap::new();
+        let plan = plan(&World {
+            now: NOW,
+            started_at: NOW - 30,
+            config: &config,
+            halt: None,
+            models: &models,
+            instances: &instances,
+            notes: &empty_notes,
+            queued: &queued,
+            settings: &settings,
+            clouds: &clouds,
+            spent_today: &spent,
+        });
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+    }
+
+    #[test]
+    fn what_the_cloud_takes_away_is_noticed() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut reclaimed = instance("a", &m, InstanceState::Ready);
+        reclaimed.remote = Some(RemoteView {
+            state: RentalState::Stopped,
+            status: "EXITED".to_string(),
+        });
+        let mut vanished = instance("b", &m, InstanceState::Booting);
+        vanished.last_report_at = Some(NOW);
+        vanished.missing = 2;
+        let mut blip = instance("c", &m, InstanceState::Booting);
+        blip.last_report_at = Some(NOW);
+        blip.missing = 1;
+        fixture.instances = vec![reclaimed, vanished, blip];
+        let plan = fixture.plan();
+        let ended = plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::End {
+                    instance_id,
+                    failed: true,
+                    ..
+                } => Some(instance_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ended, vec!["a", "b"], "one missed listing is not enough");
+    }
+
+    #[test]
+    fn a_lost_worker_gets_a_grace_period() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut lost = instance("a", &m, InstanceState::Ready);
+        lost.worker = None;
+        lost.worker_lost_at = Some(NOW - 30);
+        fixture.instances = vec![lost];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        fixture.instances[0].worker_lost_at = Some(NOW - 91);
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, reason, .. } if reason.contains("worker disconnected")
+        ));
+    }
+
+    #[test]
+    fn changing_or_removing_a_model_replaces_its_instances() {
+        let m = model("m");
+        let ready = instance("ready", &m, InstanceState::Ready);
+        let mut booting = instance("booting", &m, InstanceState::Booting);
+        booting.last_report_at = Some(NOW);
+
+        let mut changed = m.clone();
+        changed.spec.source = "org/model@v2".to_string();
+        let mut fixture = Fixture::new(vec![changed]).queue("m", 1);
+        fixture.instances = vec![ready.clone(), booting.clone()];
+        let plan = fixture.plan();
+        assert!(plan.actions.contains(&Action::Drain {
+            instance_id: "ready".to_string(),
+            reason: "the virtual model's configuration changed".to_string(),
+        }));
+        assert!(plan.actions.contains(&Action::End {
+            instance_id: "booting".to_string(),
+            reason: "the virtual model's configuration changed".to_string(),
+            failed: false,
+        }));
+        assert_eq!(
+            launches(&plan),
+            1,
+            "a replacement starts under the new spec"
+        );
+
+        let mut fixture = Fixture::new(vec![]);
+        fixture.instances = vec![ready, booting];
+        let plan = fixture.plan();
+        assert_eq!(plan.actions.len(), 2);
+        assert_eq!(plan.outlooks, Vec::<Outlook>::new());
+    }
+
+    #[test]
+    fn a_disabled_model_is_drained_and_refuses_requests() {
+        let mut m = model("m");
+        let ready = instance("a", &m, InstanceState::Ready);
+        m.spec.enabled = false;
+        let mut fixture = Fixture::new(vec![m]).queue("m", 2);
+        fixture.instances = vec![ready];
+        let plan = fixture.plan();
+        assert!(matches!(&plan.actions[0], Action::Drain { .. }));
+        assert_eq!(launches(&plan), 0);
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Disabled);
+        assert!(plan.outlooks[0].block.is_some());
+    }
+
+    #[test]
+    fn draining_ends_when_the_last_request_finishes_or_time_runs_out() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut draining = instance("a", &m, InstanceState::Draining);
+        draining.worker = Some(worker(2));
+        draining.draining_at = Some(NOW - 10);
+        draining.end_reason = Some("idle".to_string());
+        fixture.instances = vec![draining];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        fixture.instances[0].worker = Some(worker(0));
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::End {
+                instance_id: "a".to_string(),
+                reason: "idle".to_string(),
+                failed: false,
+            }]
+        );
+
+        fixture.instances[0].worker = Some(worker(2));
+        fixture.instances[0].draining_at = Some(NOW - 331);
+        assert_eq!(fixture.plan().actions.len(), 1);
+    }
+
+    #[test]
+    fn ending_is_retried_until_the_cloud_confirms() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut ending = instance("a", &m, InstanceState::Terminating);
+        ending.end_tried_at = Some(NOW - 5);
+        fixture.instances = vec![ending];
+        assert!(fixture.plan().actions.is_empty(), "too soon to ask again");
+
+        fixture.instances[0].end_tried_at = Some(NOW - 31);
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::RetryEnd {
+                instance_id: "a".to_string()
+            }]
+        );
+
+        fixture.instances[0].ended_at = Some(NOW - 20);
+        fixture.instances[0].missing = 1;
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::Close {
+                instance_id: "a".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_rental_the_cloud_never_confirmed_is_given_up_on() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut unknown = instance("a", &m, InstanceState::Requested);
+        unknown.cloud_instance_id = None;
+        unknown.rented_at = None;
+        unknown.created_at = NOW - 60;
+        fixture.instances = vec![unknown];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        fixture.instances[0].created_at = NOW - 601;
+        assert!(matches!(
+            &fixture.plan().actions[0],
+            Action::End { failed: true, .. }
+        ));
+    }
+}

@@ -1,0 +1,748 @@
+//! The GPU fleet inside the relay.
+//!
+//! Three things live here: [`CoreRelay`], which is what the fleet sees of the
+//! relay (the queue to read demand from, the workers to drain and drop); the
+//! endpoints that manage virtual models, cloud keys and instances, mounted
+//! under both `/v1` and `/admin`; and the three endpoints a rented instance
+//! calls with its join token.
+//!
+//! Managing the fleet spends money on someone's cloud account, so unlike
+//! `/v1/routing` these endpoints are never open: a caller presents the admin
+//! token, or an API key and acts on that key's own scope.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, RawForm, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use modelrelay_fleet::{
+    ApiError, Fleet, Relay, RelayView, Report, Route, Scope, Scopes, WorkerLoad,
+};
+use modelrelay_protocol::fleet_api::{
+    CredentialInput, CredentialProvider, FleetSettings, ResourceConstraints, VirtualModelSpec,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::http::{HttpState, check_admin_auth, extract_client_api_key};
+use crate::{OnDemandModel, ProxyServerCore};
+
+/// The longest list of instances or events one call returns.
+const MAX_LIST: usize = 1000;
+
+/// What the fleet sees of the relay.
+pub struct CoreRelay {
+    core: Arc<Mutex<ProxyServerCore>>,
+}
+
+impl CoreRelay {
+    #[must_use]
+    pub const fn new(core: Arc<Mutex<ProxyServerCore>>) -> Self {
+        Self { core }
+    }
+}
+
+#[async_trait]
+impl Relay for CoreRelay {
+    async fn observe(&self) -> RelayView {
+        let core = self.core.lock().await;
+        RelayView {
+            queued: core
+                .on_demand_queue_depths()
+                .into_iter()
+                .map(|(key, waiting)| (key, u32::try_from(waiting).unwrap_or(u32::MAX)))
+                .collect(),
+            workers: core
+                .managed_workers()
+                .into_iter()
+                .map(|worker| {
+                    (
+                        worker.instance_id,
+                        WorkerLoad {
+                            worker_id: worker.worker_id,
+                            in_flight: u32::try_from(worker.in_flight_count).unwrap_or(u32::MAX),
+                            draining: worker.is_draining,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    async fn publish(&self, routes: Vec<Route>) {
+        let models = routes
+            .into_iter()
+            .map(|route| {
+                (
+                    (route.owner, route.model_id),
+                    OnDemandModel {
+                        queue_timeout: Duration::from_secs(route.queue_timeout_secs),
+                        blocked: route.block,
+                        listed: route.listed,
+                    },
+                )
+            })
+            .collect();
+        // Requests the change refuses have already been answered.
+        let _ = self.core.lock().await.set_on_demand_models(models);
+    }
+
+    async fn drain(&self, instance_id: &str, timeout: Duration) {
+        let mut core = self.core.lock().await;
+        if let Some(worker_id) = core.managed_worker_id(instance_id) {
+            core.begin_worker_drain(&worker_id, Some("the instance is idle"), timeout);
+        }
+    }
+
+    async fn disconnect(&self, instance_id: &str) {
+        let mut core = self.core.lock().await;
+        while let Some(worker_id) = core.managed_worker_id(instance_id) {
+            if core.evict_worker(&worker_id).is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// How the relay hands instances a worker binary, when it does.
+#[derive(Debug, Clone, Default)]
+pub struct FleetHttpOptions {
+    /// A `modelrelay-worker` binary for Linux x86-64 to serve at
+    /// `/v1/fleet/worker`. Instances are sent there only when the fleet's
+    /// worker URLs name that path.
+    pub worker_binary: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct FleetState {
+    http: HttpState,
+    fleet: Arc<Fleet>,
+    options: FleetHttpOptions,
+    /// True for the `/admin` mount, which takes the admin token only.
+    admin_only: bool,
+}
+
+/// The fleet's routers: the first for the public listener's `/v1`, the
+/// second for `/admin`.
+pub(crate) fn routers(
+    http: &HttpState,
+    fleet: &Arc<Fleet>,
+    options: &FleetHttpOptions,
+) -> (Router, Router) {
+    let state = |admin_only| FleetState {
+        http: http.clone(),
+        fleet: Arc::clone(fleet),
+        options: options.clone(),
+        admin_only,
+    };
+    let public = management("/v1")
+        .route("/v1/fleet/bootstrap", get(bootstrap_handler))
+        .route("/v1/fleet/report", post(report_handler))
+        .route("/v1/fleet/worker", get(worker_binary_handler))
+        .with_state(state(false));
+    let admin = management("/admin").with_state(state(true));
+    (public, admin)
+}
+
+fn management(prefix: &str) -> Router<FleetState> {
+    let at = |path: &str| format!("{prefix}{path}");
+    Router::new()
+        .route(
+            &at("/virtual-models"),
+            get(list_models_handler).post(create_model_handler),
+        )
+        .route(
+            &at("/virtual-models/{*model_id}"),
+            get(get_model_handler)
+                .put(put_model_handler)
+                .delete(delete_model_handler),
+        )
+        .route(&at("/fleet/credentials"), get(list_credentials_handler))
+        .route(
+            &at("/fleet/credentials/{provider}"),
+            put(put_credential_handler).delete(delete_credential_handler),
+        )
+        .route(
+            &at("/fleet/credentials/{provider}/verify"),
+            post(verify_credential_handler),
+        )
+        .route(
+            &at("/fleet/settings"),
+            get(get_settings_handler).put(put_settings_handler),
+        )
+        .route(&at("/fleet/instances"), get(list_instances_handler))
+        .route(&at("/fleet/instances/{id}"), delete(end_instance_handler))
+        .route(&at("/fleet/events"), get(events_handler))
+        .route(&at("/fleet/spend"), get(spend_handler))
+        .route(&at("/fleet/offers"), post(offers_handler))
+}
+
+/// Which scope a call acts on. The admin names one, or the shared scope by
+/// naming none; an API key always acts on its own.
+#[derive(Debug, Default, Deserialize)]
+struct ScopeQuery {
+    #[serde(default)]
+    owner_key_id: Option<String>,
+    /// `all`, for the admin, to list across every scope.
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+struct Access {
+    /// The scope writes go to.
+    owner: Scope,
+    /// The scopes reads cover.
+    scopes: Scopes,
+}
+
+fn error_response(status: StatusCode, kind: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": { "type": kind, "message": message } })),
+    )
+        .into_response()
+}
+
+fn api_error(error: ApiError) -> Response {
+    match error {
+        ApiError::BadRequest(message) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_request", &message)
+        }
+        ApiError::NotFound(message) => error_response(StatusCode::NOT_FOUND, "not_found", &message),
+        ApiError::Conflict(message) => error_response(StatusCode::CONFLICT, "conflict", &message),
+    }
+}
+
+impl FleetState {
+    /// Who is calling and what they may touch, or the refusal to send back
+    /// (boxed: a response is far larger than an [`Access`]).
+    async fn access(
+        &self,
+        headers: &HeaderMap,
+        query: &ScopeQuery,
+    ) -> Result<Access, Box<Response>> {
+        if check_admin_auth(&self.http, headers).is_ok() {
+            let owner = query
+                .owner_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|owner| !owner.is_empty())
+                .map(ToOwned::to_owned);
+            let scopes = if owner.is_none() && query.scope.as_deref() == Some("all") {
+                Scopes::All
+            } else {
+                Scopes::One(owner.clone())
+            };
+            return Ok(Access { owner, scopes });
+        }
+        if self.admin_only {
+            return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+        }
+        let Ok(Some(token)) = extract_client_api_key(headers) else {
+            return Err(Box::new(error_response(
+                StatusCode::UNAUTHORIZED,
+                "auth_error",
+                "Managing virtual models needs the admin token or an API key",
+            )));
+        };
+        match self.http.api_key_store.validate_key(token).await {
+            Ok(Some(key_id)) => Ok(Access {
+                owner: Some(key_id.clone()),
+                scopes: Scopes::One(Some(key_id)),
+            }),
+            Ok(None) => Err(Box::new(error_response(
+                StatusCode::UNAUTHORIZED,
+                "auth_error",
+                "Invalid API key",
+            ))),
+            Err(error) => {
+                tracing::error!("validate_key failed: {error}");
+                Err(Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+            }
+        }
+    }
+}
+
+async fn list_models_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    match state.access(&headers, &query).await {
+        Ok(access) => Json(state.fleet.list_models(&access.scopes).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn create_model_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(spec): Json<VirtualModelSpec>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.put_model(&access.owner, spec, true).await {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn get_model_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(model_id): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.get_model(&access.owner, &model_id).await {
+        Some(view) => Json(view).into_response(),
+        None => api_error(ApiError::NotFound(format!(
+            "there is no virtual model named {model_id}"
+        ))),
+    }
+}
+
+/// `PUT` registers or replaces. The body's `model_id` may be left out; when
+/// given it must match the path.
+async fn put_model_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(model_id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let Some(fields) = body.as_object_mut() else {
+        return api_error(ApiError::BadRequest(
+            "the body must be a JSON object".to_string(),
+        ));
+    };
+    match fields.get("model_id").and_then(Value::as_str) {
+        Some(named) if named.trim() != model_id => {
+            return api_error(ApiError::BadRequest(format!(
+                "the body names {named}, the path {model_id}"
+            )));
+        }
+        Some(_) => {}
+        None => {
+            fields.insert("model_id".to_string(), Value::String(model_id.clone()));
+        }
+    }
+    let spec = match serde_json::from_value::<VirtualModelSpec>(body) {
+        Ok(spec) => spec,
+        Err(error) => return api_error(ApiError::BadRequest(error.to_string())),
+    };
+    match state.fleet.put_model(&access.owner, spec, false).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn delete_model_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(model_id): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.delete_model(&access.owner, &model_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn list_credentials_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    match state.access(&headers, &query).await {
+        Ok(access) => Json(state.fleet.list_credentials(&access.owner).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+fn provider_named(name: &str) -> Result<CredentialProvider, ApiError> {
+    CredentialProvider::ALL
+        .into_iter()
+        .find(|provider| provider.as_str() == name)
+        .ok_or_else(|| ApiError::NotFound(format!("there is no provider named {name}")))
+}
+
+async fn put_credential_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(provider): Path<String>,
+    Json(input): Json<CredentialInput>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let provider = match provider_named(&provider) {
+        Ok(provider) => provider,
+        Err(error) => return api_error(error),
+    };
+    match state
+        .fleet
+        .put_credential(&access.owner, provider, input)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn delete_credential_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(provider): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let provider = match provider_named(&provider) {
+        Ok(provider) => provider,
+        Err(error) => return api_error(error),
+    };
+    match state.fleet.delete_credential(&access.owner, provider).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn verify_credential_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(provider): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let provider = match provider_named(&provider) {
+        Ok(provider) => provider,
+        Err(error) => return api_error(error),
+    };
+    match state.fleet.verify_credential(&access.owner, provider).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn get_settings_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    match state.access(&headers, &query).await {
+        Ok(access) => Json(state.fleet.settings(&access.owner).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn put_settings_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(settings): Json<FleetSettings>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.put_settings(&access.owner, settings).await {
+        Ok(saved) => Json(saved).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    owner_key_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    /// Whether instances that have ended are listed too.
+    #[serde(default)]
+    include_ended: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl ListQuery {
+    fn scope(&self) -> ScopeQuery {
+        ScopeQuery {
+            owner_key_id: self.owner_key_id.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+
+    fn limit(&self, default: usize) -> usize {
+        self.limit.unwrap_or(default).clamp(1, MAX_LIST)
+    }
+}
+
+async fn list_instances_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    match state.access(&headers, &query.scope()).await {
+        Ok(access) => Json(
+            state
+                .fleet
+                .list_instances(
+                    &access.scopes,
+                    query.include_ended.unwrap_or(true),
+                    query.limit(200),
+                )
+                .await,
+        )
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn end_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(instance_id): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.end_instance(&access.scopes, &instance_id).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn events_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    match state.access(&headers, &query.scope()).await {
+        Ok(access) => {
+            Json(state.fleet.events(&access.scopes, query.limit(200)).await).into_response()
+        }
+        Err(response) => *response,
+    }
+}
+
+async fn spend_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    match state.access(&headers, &query).await {
+        Ok(access) => Json(state.fleet.spend(&access.scopes).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// What the scope's keys could rent right now for the given constraints.
+/// Nothing is rented.
+async fn offers_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(constraints): Json<ResourceConstraints>,
+) -> Response {
+    match state.access(&headers, &query).await {
+        Ok(access) => Json(state.fleet.offers(&access.owner, &constraints).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// The join token an instance presents.
+fn join_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+fn plain_text(status: StatusCode, body: impl Into<Body>) -> Response {
+    let mut response = Response::new(body.into());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Stage 2 of an instance's boot: the script that serves the model and
+/// starts its worker.
+async fn bootstrap_handler(State(state): State<FleetState>, headers: HeaderMap) -> Response {
+    let Some(token) = join_token(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match state.fleet.bootstrap(token).await {
+        Some(script) => plain_text(StatusCode::OK, script),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// An instance's report on itself. The reply `terminate` tells it to stop.
+async fn report_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    RawForm(form): RawForm,
+) -> Response {
+    let Some(token) = join_token(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut report = Report::default();
+    for (name, value) in form_fields(&form) {
+        match name.as_str() {
+            "phase" => report.phase = value,
+            "detail" => report.detail = value,
+            "log" => report.log = value,
+            "cloud_id" => report.cloud_id = value,
+            _ => {}
+        }
+    }
+    match state.fleet.report(token, report).await {
+        Some(true) => plain_text(StatusCode::OK, "terminate"),
+        Some(false) => plain_text(StatusCode::OK, "ok"),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Decodes an `application/x-www-form-urlencoded` body. Bytes that are not
+/// UTF-8, as in a log cut mid-character, are replaced rather than refused.
+fn form_fields(body: &[u8]) -> Vec<(String, String)> {
+    body.split(|byte| *byte == b'&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let mut halves = pair.splitn(2, |byte| *byte == b'=');
+            let name = halves.next().unwrap_or_default();
+            let value = halves.next().unwrap_or_default();
+            (form_decode(name), form_decode(value))
+        })
+        .collect()
+}
+
+fn form_decode(raw: &[u8]) -> String {
+    let hex = |byte: u8| {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|n| u8::try_from(n).ok())
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let pair = raw
+                    .get(index + 1)
+                    .copied()
+                    .and_then(hex)
+                    .zip(raw.get(index + 2).copied().and_then(hex));
+                if let Some((high, low)) = pair {
+                    out.push(high * 16 + low);
+                    index += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The worker binary, for instances whose image has none. Only a caller
+/// with a live join token gets it.
+async fn worker_binary_handler(State(state): State<FleetState>, headers: HeaderMap) -> Response {
+    let Some(token) = join_token(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if state.fleet.authorize_worker(token).await.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(path) = &state.options.worker_binary else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let mut response = Response::new(Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            response
+        }
+        Err(error) => {
+            tracing::error!(path = %path.display(), %error, "cannot read the worker binary to serve");
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_bodies_decode() {
+        let fields =
+            form_fields(b"phase=loading&detail=50%25+done&log=a%0Ab&empty=&cloud_id=abc-1");
+        assert_eq!(
+            fields,
+            vec![
+                ("phase".to_string(), "loading".to_string()),
+                ("detail".to_string(), "50% done".to_string()),
+                ("log".to_string(), "a\nb".to_string()),
+                ("empty".to_string(), String::new()),
+                ("cloud_id".to_string(), "abc-1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_escape_or_a_cut_character_is_kept_not_refused() {
+        assert_eq!(form_decode(b"100%"), "100%");
+        assert_eq!(form_decode(b"%zz"), "%zz");
+        // The first byte of a two-byte character, alone.
+        assert_eq!(form_decode(b"ok%C3"), "ok\u{fffd}");
+    }
+}

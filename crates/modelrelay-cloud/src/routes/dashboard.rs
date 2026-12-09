@@ -2,11 +2,14 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use modelrelay_protocol::admin_api::{RoutingStateResponse, UpdateRoutingConfigRequest};
-use modelrelay_web::templates::{RoutingPanelConfig, render_routing_panel};
+use modelrelay_web::templates::{
+    FleetPanelConfig, RoutingPanelConfig, render_fleet_panel, render_routing_panel,
+};
 use tower_sessions::Session;
 
 use crate::state::CloudState;
@@ -109,6 +112,12 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
         .await
         .unwrap_or_default();
 
+        let fleet_panel = render_fleet_panel(&FleetPanelConfig {
+            api_base: FLEET_PROXY_BASE.to_string(),
+            csrf_token: Some(csrf_token.clone()),
+            use_oss_admin_auth: false,
+            all_scopes: true,
+        });
         let routing_panel = render_routing_panel(&RoutingPanelConfig {
             get_url: "/dashboard/routing".to_string(),
             save_url: "/dashboard/routing".to_string(),
@@ -124,9 +133,20 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
             &keys,
             &csrf_field,
             &routing_panel.html,
+            &fleet_panel.html,
         );
-        let extra_css = format!("{}\n{}", dashboard_css(), routing_panel.css);
-        let extra_js = format!("{}\n{}", routing_panel.js, dashboard_shared_js());
+        let extra_css = format!(
+            "{}\n{}\n{}",
+            dashboard_css(),
+            routing_panel.css,
+            fleet_panel.css
+        );
+        let extra_js = format!(
+            "{}\n{}\n{}",
+            routing_panel.js,
+            fleet_panel.js,
+            dashboard_shared_js()
+        );
         Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
     } else {
         let subscription = sqlx::query_as::<_, SubscriptionRow>(
@@ -849,6 +869,141 @@ async fn load_cloud_config(
         api_key,
         workers_poll_url: "/dashboard/workers".to_string(),
     })
+}
+
+// ─── /dashboard/fleet/* ─────────────────────────────────────────────────────
+
+/// Where the Virtual Models panel sends its requests.
+const FLEET_PROXY_BASE: &str = "/dashboard/fleet";
+
+/// Query parameters of the relay's fleet API that the dashboard may pass on.
+const FLEET_QUERY_KEYS: [&str; 4] = ["scope", "owner_key_id", "include_ended", "limit"];
+
+/// How long the relay may take. Checking a key or listing offers asks the
+/// GPU clouds, which answer slowly.
+const FLEET_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn fleet_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": { "message": message } })),
+    )
+        .into_response()
+}
+
+/// The relay URL for one fleet API call, or `None` when the path is not part
+/// of the fleet API. Only `virtual-models` and `fleet` are reachable, so the
+/// proxy cannot be pointed at the rest of the relay's admin API.
+fn build_server_fleet_url(admin_url: &str, path: &str, query: Option<&str>) -> Option<String> {
+    let mut segments = path.split('/');
+    if !matches!(segments.next(), Some("virtual-models" | "fleet")) {
+        return None;
+    }
+    let mut url = format!("{}/admin", admin_url.trim_end_matches('/'));
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        url.push('/');
+        url.push_str(&percent_encode_query_value(segment));
+    }
+    let kept: Vec<&str> = query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            FLEET_QUERY_KEYS.contains(&key)
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'%')
+                })
+        })
+        .collect();
+    if !kept.is_empty() {
+        url.push('?');
+        url.push_str(&kept.join("&"));
+    }
+    Some(url)
+}
+
+/// `GET|POST|PUT|DELETE /dashboard/fleet/{*path}` — proxy to the relay's
+/// virtual model and fleet API for administrators.
+///
+/// Virtual models rent machines with the GPU cloud keys stored on the relay,
+/// so only administrators reach this, and every write needs the session's
+/// CSRF token (the CSRF middleware covers `POST` only).
+pub async fn fleet_proxy(
+    session: Session,
+    State(state): State<Arc<CloudState>>,
+    method: Method,
+    Path(path): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user_id: Option<uuid::Uuid> = session
+        .get::<String>("user_id")
+        .await
+        .unwrap_or(None)
+        .and_then(|id| id.parse().ok());
+    let Some(user_id) = user_id else {
+        return fleet_error(StatusCode::UNAUTHORIZED, "Sign in again to continue.");
+    };
+    if !user_is_admin(&state, user_id).await {
+        return fleet_error(
+            StatusCode::FORBIDDEN,
+            "Virtual models are managed by administrators.",
+        );
+    }
+    if method != Method::GET {
+        let token = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !csrf::validate(&session, token.trim()).await {
+            return fleet_error(
+                StatusCode::FORBIDDEN,
+                "This page is out of date. Reload it and try again.",
+            );
+        }
+    }
+    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
+        return fleet_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The relay's admin API is not configured.",
+        );
+    };
+    let Some(url) = build_server_fleet_url(admin_url, &path, query.as_deref()) else {
+        return fleet_error(StatusCode::NOT_FOUND, "No such fleet endpoint.");
+    };
+
+    let mut request = state
+        .http_client
+        .request(method, &url)
+        .bearer_auth(admin_token)
+        .timeout(FLEET_PROXY_TIMEOUT);
+    if !body.is_empty() {
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
+    }
+    let upstream = match request.send().await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            tracing::error!("fleet proxy request error: {error}");
+            return fleet_error(StatusCode::BAD_GATEWAY, "Could not reach the relay server.");
+        }
+    };
+    let status = upstream.status();
+    match upstream.bytes().await {
+        Ok(bytes) => (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(error) => {
+            tracing::error!("fleet proxy read error: {error}");
+            fleet_error(
+                StatusCode::BAD_GATEWAY,
+                "The relay server's answer was cut short.",
+            )
+        }
+    }
 }
 
 // ─── GET /setup ─────────────────────────────────────────────────────────────
@@ -1741,6 +1896,7 @@ fn dashboard_shared_js() -> &'static str {
 
 const ICON_OVERVIEW: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>"#;
 const ICON_KEY: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/></svg>"#;
+const ICON_CLOUD: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12.5h7a3 3 0 0 0 .4-5.97 4 4 0 0 0-7.7-.9A3.5 3.5 0 0 0 4.5 12.5Z"/><path d="M8 7.2v3.3M6.5 9l1.5 1.5L9.5 9"/></svg>"#;
 const ICON_TERMINAL: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6.5 8l-4 3.5"/><path d="M8.5 11.5h5"/></svg>"#;
 
 #[allow(clippy::too_many_lines)]
@@ -1912,11 +2068,19 @@ fn admin_dashboard_html(
     keys: &[ApiKeyRow],
     csrf_field: &str,
     routing_panel_html: &str,
+    fleet_panel_html: &str,
 ) -> String {
     let email_escaped = html_escape(email);
     let relay_escaped = html_escape(relay_url);
     let key_count = keys.len();
     let first_key = keys.first().map(|k| k.raw_key.as_str());
+    let fleet_tab = if fleet_panel_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="virtual-models">{ICON_CLOUD}<span>Virtual Models</span></button>"#
+        )
+    };
 
     let mut out = String::new();
 
@@ -1961,6 +2125,7 @@ fn admin_dashboard_html(
                 <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="keys">
                   {ICON_KEY}<span>API Keys</span><span class="dash-tab-badge">{key_count}</span>
                 </button>
+                {fleet_tab}
                 <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
                   {ICON_TERMINAL}<span>Quick Connect</span>
                 </button>
@@ -2118,6 +2283,15 @@ fn admin_dashboard_html(
         </div>
       </div>"#,
     );
+
+    // ── Virtual Models (models, GPU cloud keys, fleet and spend) ──
+    if !fleet_panel_html.is_empty() {
+        out.push_str(
+            r#"<div class="dash-panel" data-tab-panel="virtual-models" role="tabpanel" hidden>"#,
+        );
+        out.push_str(fleet_panel_html);
+        out.push_str("</div>");
+    }
 
     // ── Tab 3: Quick Connect & Diagnostics ──
     out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
@@ -2490,6 +2664,7 @@ mod tests {
             &[],
             "",
             &panel.html,
+            "",
         );
         let sub_html = subscriber_dashboard_html(
             "user@example.com",
@@ -2505,6 +2680,90 @@ mod tests {
             assert!(html.contains("+ Tie Models Together"));
             assert!(html.contains("mr-rt-telemetry"));
         }
+    }
+
+    #[test]
+    fn admin_dashboard_mounts_the_virtual_models_panel_and_subscribers_do_not() {
+        let panel = render_fleet_panel(&FleetPanelConfig {
+            api_base: FLEET_PROXY_BASE.to_string(),
+            csrf_token: Some("tok-test".to_string()),
+            use_oss_admin_auth: false,
+            all_scopes: true,
+        });
+        let admin_html = admin_dashboard_html(
+            "admin@example.com",
+            "https://api.modelrelay.io",
+            &[],
+            "",
+            "",
+            &panel.html,
+        );
+        assert!(admin_html.contains(r#"data-dash-tab="virtual-models""#));
+        assert!(admin_html.contains(r#"data-tab-panel="virtual-models""#));
+        assert!(admin_html.contains("mr-fl-section"));
+        assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
+
+        let without = admin_dashboard_html(
+            "admin@example.com",
+            "https://api.modelrelay.io",
+            &[],
+            "",
+            "",
+            "",
+        );
+        assert!(!without.contains("virtual-models"));
+
+        let sub_html = subscriber_dashboard_html(
+            "user@example.com",
+            "https://api.modelrelay.io",
+            None,
+            false,
+            Some("mr_live_1234567890abcdef"),
+            "",
+            "",
+        );
+        assert!(!sub_html.contains("virtual-models"));
+        assert!(!sub_html.contains("mr-fl-section"));
+    }
+
+    #[test]
+    fn fleet_proxy_reaches_only_the_fleet_api() {
+        let base = "http://127.0.0.1:8080/";
+        assert_eq!(
+            build_server_fleet_url(base, "virtual-models", None).as_deref(),
+            Some("http://127.0.0.1:8080/admin/virtual-models")
+        );
+        assert_eq!(
+            build_server_fleet_url(base, "virtual-models/acme/chat v3", Some("")).as_deref(),
+            Some("http://127.0.0.1:8080/admin/virtual-models/acme/chat%20v3")
+        );
+        assert_eq!(
+            build_server_fleet_url(
+                base,
+                "fleet/instances",
+                Some("include_ended=true&limit=300&scope=all&evil=1&owner_key_id=a b")
+            )
+            .as_deref(),
+            Some(
+                "http://127.0.0.1:8080/admin/fleet/instances?include_ended=true&limit=300&scope=all"
+            )
+        );
+        for path in [
+            "keys",
+            "routing",
+            "",
+            "fleet/../keys",
+            "virtual-models/../../v1/models",
+            "fleet//instances",
+            "fleetx/instances",
+        ] {
+            assert_eq!(build_server_fleet_url(base, path, None), None, "{path}");
+        }
+        // A model ID cannot smuggle a query string or a fragment upstream.
+        assert_eq!(
+            build_server_fleet_url(base, "virtual-models/a?scope=all#x", None).as_deref(),
+            Some("http://127.0.0.1:8080/admin/virtual-models/a%3Fscope%3Dall%23x")
+        );
     }
 
     #[test]
@@ -2535,6 +2794,7 @@ mod tests {
             "admin@example.com",
             "https://api.modelrelay.io",
             &keys,
+            "",
             "",
             "",
         );

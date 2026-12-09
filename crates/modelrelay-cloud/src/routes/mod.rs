@@ -93,6 +93,13 @@ pub fn router(state: Arc<CloudState>) -> Router {
             "/dashboard/routing",
             get(dashboard::routing_get).post(dashboard::routing_save),
         )
+        .route(
+            "/dashboard/fleet/{*path}",
+            get(dashboard::fleet_proxy)
+                .post(dashboard::fleet_proxy)
+                .put(dashboard::fleet_proxy)
+                .delete(dashboard::fleet_proxy),
+        )
         .route("/setup", get(dashboard::setup))
         .route("/integrate", get(dashboard::integrate))
         .route("/webhook/stripe", post(webhook::handle))

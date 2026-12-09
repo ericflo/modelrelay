@@ -24,6 +24,13 @@ jobs:
             os: ubuntu-latest
             artifact_suffix: linux-arm64
             cross: true
+          # A static worker for the machines virtual models rent: it runs in
+          # any container image, whatever libc the image ships.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            artifact_suffix: linux-amd64-musl
+            cross: true
+            worker_only: true
           - target: x86_64-apple-darwin
             os: macos-latest
             artifact_suffix: darwin-amd64
@@ -58,6 +65,7 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Build modelrelay-server
+        if: ${{ !matrix.worker_only }}
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
             cross build --release --target ${{ matrix.target }} -p modelrelay-server
@@ -81,6 +89,8 @@ jobs:
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp target/${{ matrix.target }}/release/modelrelay-server.exe dist/modelrelay-server-${{ matrix.artifact_suffix }}.exe
             cp target/${{ matrix.target }}/release/modelrelay-worker.exe dist/modelrelay-worker-${{ matrix.artifact_suffix }}.exe
+          elif [ "${{ matrix.worker_only }}" = "true" ]; then
+            cp target/${{ matrix.target }}/release/modelrelay-worker dist/modelrelay-worker-${{ matrix.artifact_suffix }}
           else
             cp target/${{ matrix.target }}/release/modelrelay-server dist/modelrelay-server-${{ matrix.artifact_suffix }}
             cp target/${{ matrix.target }}/release/modelrelay-worker dist/modelrelay-worker-${{ matrix.artifact_suffix }}
@@ -115,6 +125,8 @@ jobs:
             exit 0
           fi
           cargo publish -p modelrelay-protocol --no-verify
+          sleep 30
+          cargo publish -p modelrelay-fleet --no-verify
           sleep 30
           cargo publish -p modelrelay-server --no-verify
           sleep 30
@@ -170,6 +182,7 @@ jobs:
             | `modelrelay-server-windows-amd64.exe` | Windows x86_64 |
             | `modelrelay-server-windows-arm64.exe` | Windows arm64 |
             | `modelrelay-worker-linux-amd64` | Linux x86_64 |
+            | `modelrelay-worker-linux-amd64-musl` | Linux x86_64, static (any container image) |
             | `modelrelay-worker-linux-arm64` | Linux arm64 |
             | `modelrelay-worker-darwin-amd64` | macOS Intel |
             | `modelrelay-worker-darwin-arm64` | macOS Apple Silicon |

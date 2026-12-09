@@ -1,0 +1,557 @@
+//! The scripts a rented machine runs.
+//!
+//! Booting happens in two stages. Stage 1 is tiny, because clouds cap the
+//! size of a start command: it makes sure `curl` exists and fetches stage 2
+//! from the relay. Stage 2 is generated per instance and does the work: it
+//! fetches the worker binary and the model, starts the model server on
+//! localhost, waits for it to answer, and then starts `modelrelay-worker`,
+//! which dials back to the relay. From then on it supervises both, reports
+//! in, and ends the rental from the inside if the relay tells it to or goes
+//! silent for too long.
+
+use std::fmt::Write as _;
+
+use crate::runtime::RuntimePlan;
+use crate::shell::quote;
+
+/// Everything stage 2 needs to know about one instance.
+#[derive(Debug, Clone)]
+pub struct BootSpec<'a> {
+    /// The relay's public base URL, without a trailing slash.
+    pub relay_url: &'a str,
+    /// The instance's join token.
+    pub token: &'a str,
+    /// The instance ID.
+    pub instance_id: &'a str,
+    /// The virtual model the worker will serve.
+    pub model_id: &'a str,
+    /// The runtime's part of the script.
+    pub plan: &'a RuntimePlan,
+    /// A Hugging Face token to export, when the owner stored one.
+    pub hf_token: Option<&'a str>,
+    /// Where to download `modelrelay-worker` from, in order of preference.
+    pub worker_urls: &'a [String],
+    /// Seconds without reaching the relay after which the instance ends itself.
+    pub deadman_secs: u64,
+}
+
+/// The stage-1 script: small enough for every cloud's start command.
+#[must_use]
+pub fn stage1(relay_url: &str, token: &str, instance_id: &str) -> String {
+    STAGE1
+        .replace("@@RELAY@@", &quote(relay_url))
+        .replace("@@TOKEN@@", &quote(token))
+        .replace("@@INSTANCE@@", &quote(instance_id))
+}
+
+/// The stage-2 script for one instance.
+#[must_use]
+pub fn stage2(spec: &BootSpec<'_>) -> String {
+    let mut exports = String::new();
+    if let Some(token) = spec.hf_token.filter(|token| !token.is_empty()) {
+        let token = quote(token);
+        let _ = writeln!(
+            exports,
+            "  export HF_TOKEN={token} HUGGING_FACE_HUB_TOKEN={token}"
+        );
+    }
+    for (name, value) in &spec.plan.env {
+        let _ = writeln!(exports, "  export {name}={}", quote(value));
+    }
+    let worker_urls = spec
+        .worker_urls
+        .iter()
+        .map(|url| quote(url))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // One pass over the template, so text substituted in is never itself
+    // searched for markers.
+    let mut out = String::with_capacity(STAGE2.len() + 4096);
+    for (index, piece) in STAGE2.split("@@").enumerate() {
+        if index % 2 == 0 {
+            out.push_str(piece);
+            continue;
+        }
+        match piece {
+            "RELAY" => out.push_str(&quote(spec.relay_url)),
+            "TOKEN" => out.push_str(&quote(spec.token)),
+            "INSTANCE" => out.push_str(&quote(spec.instance_id)),
+            "MODEL_ID" => out.push_str(&quote(spec.model_id)),
+            "PORT" => out.push_str(&spec.plan.port.to_string()),
+            "HEALTH_PATH" => out.push_str(&quote(&spec.plan.health_path)),
+            "HEALTH_LENIENT" => out.push(if spec.plan.health_lenient { '1' } else { '0' }),
+            "CONCURRENCY" => out.push_str(&spec.plan.max_concurrency.to_string()),
+            "DEADMAN" => out.push_str(&spec.deadman_secs.to_string()),
+            "WORKER_URLS" => out.push_str(&worker_urls),
+            "EXPORTS" => out.push_str(&exports),
+            // Not indented: these blocks may hold heredocs.
+            "PREPARE" => out.push_str(&spec.plan.prepare),
+            "SETUP" => out.push_str(&spec.plan.setup),
+            "COMMAND" => out.push_str(&spec.plan.command),
+            other => unreachable!("unknown marker {other} in the stage-2 template"),
+        }
+    }
+    out
+}
+
+/// What an instance is sent instead of stage 2 when it should not be
+/// running: it ends its own rental where the cloud allows, and exits.
+#[must_use]
+pub fn goodbye() -> String {
+    GOODBYE.to_string()
+}
+
+const GOODBYE: &str = r#"#!/usr/bin/env bash
+# Model Relay fleet: the relay has ended this instance.
+echo "mr: the relay has ended this instance"
+if [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null 2>&1; then
+  runpodctl remove pod "$RUNPOD_POD_ID" >/dev/null 2>&1
+fi
+if [ -n "${CONTAINER_ID:-}" ] && [ -n "${CONTAINER_API_KEY:-}" ]; then
+  curl -sS -m 30 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" \
+    "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1
+fi
+exit 0
+"#;
+
+const STAGE1: &str = r#"#!/usr/bin/env bash
+# Model Relay fleet bootstrap, stage 1: fetch stage 2 from the relay and run it.
+R=@@RELAY@@
+T=@@TOKEN@@
+I=@@INSTANCE@@
+if ! command -v curl >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } >/dev/null 2>&1 ||
+    apk add --no-cache curl ca-certificates >/dev/null 2>&1 ||
+    dnf install -y curl >/dev/null 2>&1 ||
+    yum install -y curl >/dev/null 2>&1
+fi
+n=0
+until curl -fsSL -m 60 -H "Authorization: Bearer $T" -o /tmp/mr-stage2.sh "$R/v1/fleet/bootstrap?instance=$I"; do
+  n=$((n + 1))
+  if [ "$n" -ge 60 ]; then
+    echo "mr: could not reach $R; giving up"
+    if [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null 2>&1; then
+      runpodctl remove pod "$RUNPOD_POD_ID"
+    fi
+    if [ -n "${CONTAINER_ID:-}" ] && [ -n "${CONTAINER_API_KEY:-}" ]; then
+      curl -sS -m 30 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"
+    fi
+    exit 1
+  fi
+  sleep 15
+done
+exec bash /tmp/mr-stage2.sh
+"#;
+
+const STAGE2: &str = r#"#!/usr/bin/env bash
+# Model Relay fleet bootstrap, stage 2. Generated by the relay for one instance.
+set -u
+MR_RELAY=@@RELAY@@
+MR_TOKEN=@@TOKEN@@
+MR_INSTANCE=@@INSTANCE@@
+MR_MODEL_ID=@@MODEL_ID@@
+MR_PORT=@@PORT@@
+MR_HEALTH_PATH=@@HEALTH_PATH@@
+MR_HEALTH_LENIENT=@@HEALTH_LENIENT@@
+MR_CONCURRENCY=@@CONCURRENCY@@
+MR_DEADMAN_SECS=@@DEADMAN@@
+MR_WORKER_URLS=(@@WORKER_URLS@@)
+MR_LAST_OK=$(date +%s)
+MR_DENIED=0
+MR_SERVER_PID=""
+MR_WORKER_PID=""
+export MR_MODEL_ID MR_PORT
+
+# The cloud's own ID for this rental, where the container can tell. If the
+# relay lost track of the rental while it was being made, this is how it
+# finds it again.
+MR_CLOUD_ID="${RUNPOD_POD_ID:-${CONTAINER_ID:-}}"
+if [ -z "$MR_CLOUD_ID" ]; then
+  for mr_file in /init-clore-order-*.sh; do
+    if [ -e "$mr_file" ]; then MR_CLOUD_ID=$(basename "$mr_file" .sh | sed 's/^init-clore-order-//'); fi
+  done
+fi
+
+mr_log() { echo "[mr $(date -u +%H:%M:%S)] $*"; }
+
+# Ends this rental from the inside where the cloud allows it, then stops.
+mr_end() {
+  mr_log "ending: $1"
+  [ -n "$MR_WORKER_PID" ] && kill "$MR_WORKER_PID" 2>/dev/null
+  [ -n "$MR_SERVER_PID" ] && kill "$MR_SERVER_PID" 2>/dev/null
+  if [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null 2>&1; then
+    runpodctl remove pod "$RUNPOD_POD_ID" >/dev/null 2>&1
+  fi
+  if [ -n "${CONTAINER_ID:-}" ] && [ -n "${CONTAINER_API_KEY:-}" ]; then
+    curl -sS -m 30 -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" \
+      "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1
+  fi
+  exit 0
+}
+
+# Ends the rental when the relay has been out of reach for too long: a relay
+# that is gone for good must not leave a GPU billing.
+mr_deadman() {
+  local now
+  now=$(date +%s)
+  if [ $((now - MR_LAST_OK)) -ge "$MR_DEADMAN_SECS" ]; then
+    mr_end "the relay has been unreachable for too long"
+  fi
+}
+
+# Tells the relay where this instance is. The relay may answer "terminate".
+mr_report() {
+  local phase="$1" detail="${2:-}" log="${3:-}" code args
+  args=(--data-urlencode "phase=$phase" --data-urlencode "detail=$detail" --data-urlencode "cloud_id=$MR_CLOUD_ID")
+  if [ -n "$log" ] && [ -f "$log" ] && tail -c 4000 "$log" > /tmp/mr-tail.txt 2>/dev/null; then
+    args+=(--data-urlencode "log@/tmp/mr-tail.txt")
+  fi
+  code=$(curl -sS -m 20 -o /tmp/mr-reply.txt -w '%{http_code}' -H "Authorization: Bearer $MR_TOKEN" \
+    "${args[@]}" "$MR_RELAY/v1/fleet/report" 2>/dev/null) || return 1
+  case "$code" in
+    200)
+      MR_LAST_OK=$(date +%s)
+      MR_DENIED=0
+      if [ "$(cat /tmp/mr-reply.txt 2>/dev/null)" = "terminate" ]; then
+        mr_end "the relay asked this instance to end"
+      fi
+      ;;
+    401 | 403 | 404)
+      MR_DENIED=$((MR_DENIED + 1))
+      if [ "$MR_DENIED" -ge 5 ]; then mr_end "the relay no longer knows this instance"; fi
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Records the step the instance is on. Safe to call from the server's subshell.
+mr_phase() {
+  printf '%s\n%s\n' "$1" "${2:-}" > "$MR_STATE"
+  mr_log "$1: ${2:-}"
+}
+
+# Reports the step last recorded, and checks the dead man's switch.
+mr_beat() {
+  local phase="" detail=""
+  { read -r phase && read -r detail; } < "$MR_STATE" 2>/dev/null
+  mr_report "${phase:-boot}" "$detail" "$MR_LOG"
+  mr_deadman
+}
+
+# The main shell's way to fail: stop everything, tell the relay, wait to be ended.
+mr_die() {
+  local reason="$1" log="${2:-$MR_LOG}"
+  mr_log "FAILED: $reason"
+  [ -n "$MR_WORKER_PID" ] && kill "$MR_WORKER_PID" 2>/dev/null
+  [ -n "$MR_SERVER_PID" ] && kill "$MR_SERVER_PID" 2>/dev/null
+  while true; do
+    mr_report failed "$reason" "$log"
+    mr_deadman
+    sleep 30
+  done
+}
+
+# Downloads URL to DEST, resuming where it can. Hugging Face gets the token.
+mr_fetch() {
+  local url="$1" dest="$2" try=0 auth=()
+  case "$url" in
+    https://huggingface.co/* | https://hf.co/*)
+      if [ -n "${HF_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $HF_TOKEN"); fi
+      ;;
+  esac
+  [ -s "$dest" ] && return 0
+  mkdir -p "$(dirname "$dest")"
+  until curl -fL -sS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} -o "$dest.part" "$url"; do
+    try=$((try + 1))
+    if [ "$try" -ge 4 ]; then return 1; fi
+    if [ "$try" -ge 2 ]; then rm -f "$dest.part"; fi
+    sleep $((try * 5))
+  done
+  mv "$dest.part" "$dest"
+}
+
+# Downloads a model file or an archive of a model directory and sets
+# MR_MODEL_PATH to the file, or to the directory the archive unpacked to.
+mr_download_model() {
+  local url="$1" name file dir="$MR_DATA/model" magic entries
+  name=$(basename "${url%%[?#]*}")
+  [ -n "$name" ] || name=model
+  file="$MR_DATA/download/$name"
+  mr_phase downloading "$name"
+  mr_fetch "$url" "$file" || mr_fail "could not download the model from its source URL"
+  magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
+  MR_MODEL_PATH="$file"
+  if [ "$magic" = 47475546 ]; then
+    : # A GGUF file is used as it is.
+  elif [ "$magic" = 504b0304 ]; then
+    mr_phase unpacking "$name"
+    mkdir -p "$dir"
+    unzip -q -o "$file" -d "$dir" 2>/dev/null ||
+      python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$file" "$dir" ||
+      mr_fail "could not unpack the model archive"
+    rm -f "$file"
+    MR_MODEL_PATH="$dir"
+  elif tar -tf "$file" >/dev/null 2>&1; then
+    mr_phase unpacking "$name"
+    mkdir -p "$dir"
+    tar -xf "$file" -C "$dir" || mr_fail "could not unpack the model archive"
+    rm -f "$file"
+    MR_MODEL_PATH="$dir"
+  fi
+  # An archive of one folder is that folder.
+  if [ -d "$MR_MODEL_PATH" ]; then
+    entries=("$MR_MODEL_PATH"/*)
+    if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then MR_MODEL_PATH="${entries[0]}"; fi
+  fi
+}
+
+# For runtimes that load a model directory. With "gguf", one GGUF file will do too.
+mr_require_model_dir() {
+  [ -d "$MR_MODEL_PATH" ] && return 0
+  if [ "${1:-}" = gguf ] && [ "$(head -c 4 "$MR_MODEL_PATH" | od -An -tx1 | tr -d ' \n')" = 47475546 ]; then
+    return 0
+  fi
+  mr_fail "the source must be a tar or zip archive of a model directory"
+}
+
+# For llama.cpp: when an archive was unpacked, serve its largest GGUF file.
+mr_pick_gguf() {
+  local found
+  [ -d "$MR_MODEL_PATH" ] || return 0
+  found=$(find "$MR_MODEL_PATH" -type f -name '*.gguf' -printf '%s\t%p\n' | sort -rn | head -n 1 | cut -f 2-)
+  [ -n "$found" ] || mr_fail "the archive holds no .gguf file"
+  MR_MODEL_PATH="$found"
+}
+
+# Work on whichever disk has the most room: clouds mount their big volume in
+# different places.
+MR_DATA=/tmp/modelrelay
+mr_best=0
+for mr_dir in /workspace /data /root /tmp; do
+  if [ -d "$mr_dir" ] && [ -w "$mr_dir" ]; then
+    mr_free=$(df -Pk "$mr_dir" 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ "${mr_free:-0}" -gt "$mr_best" ] 2>/dev/null; then
+      mr_best=$mr_free
+      MR_DATA="$mr_dir/modelrelay"
+    fi
+  fi
+done
+mkdir -p "$MR_DATA" 2>/dev/null || { MR_DATA=/tmp/modelrelay && mkdir -p "$MR_DATA"; }
+MR_LOG="$MR_DATA/server.log"
+MR_STATE="$MR_DATA/phase"
+: > "$MR_LOG"
+rm -f "$MR_DATA/failure"
+export MR_DATA HF_HOME="$MR_DATA/hf" LLAMA_CACHE="$MR_DATA/llama"
+mr_phase boot "the container is up"
+mr_beat
+
+# The worker: one already in the image, or else downloaded.
+mr_worker_ok() { "$1" --version >/dev/null 2>&1; }
+MR_WORKER=$(command -v modelrelay-worker 2>/dev/null || true)
+if [ -z "$MR_WORKER" ] || ! mr_worker_ok "$MR_WORKER"; then
+  MR_WORKER=""
+  for mr_url in ${MR_WORKER_URLS[@]+"${MR_WORKER_URLS[@]}"}; do
+    mr_auth=()
+    case "$mr_url" in "$MR_RELAY"/*) mr_auth=(-H "Authorization: Bearer $MR_TOKEN") ;; esac
+    if curl -fsSL --retry 3 -m 900 ${mr_auth[@]+"${mr_auth[@]}"} -o "$MR_DATA/modelrelay-worker" "$mr_url" &&
+      chmod +x "$MR_DATA/modelrelay-worker" && mr_worker_ok "$MR_DATA/modelrelay-worker"; then
+      MR_WORKER="$MR_DATA/modelrelay-worker"
+      break
+    fi
+    mr_log "no usable worker binary at $mr_url"
+  done
+  [ -n "$MR_WORKER" ] || mr_die "could not get a modelrelay-worker binary that runs in this image"
+fi
+
+# The model server runs in a subshell, so its environment, its working
+# directory, and its failures stay its own.
+mr_serve() {
+  set +u
+  mr_fail() {
+    mr_log "FAILED: $*"
+    echo "$*" > "$MR_DATA/failure"
+    exit 1
+  }
+@@EXPORTS@@
+@@PREPARE@@
+@@SETUP@@
+  mr_phase loading "starting the model server"
+  exec @@COMMAND@@
+}
+(mr_serve) >> "$MR_LOG" 2>&1 &
+MR_SERVER_PID=$!
+
+mr_healthy() {
+  local code
+  code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$MR_PORT$MR_HEALTH_PATH" 2>/dev/null) || return 1
+  if [ "$MR_HEALTH_LENIENT" = 1 ]; then
+    [ "$code" -ge 100 ] && [ "$code" -lt 500 ]
+  else
+    [ "$code" -ge 200 ] && [ "$code" -lt 300 ]
+  fi
+}
+
+mr_ticks=0
+until mr_healthy; do
+  if ! kill -0 "$MR_SERVER_PID" 2>/dev/null; then
+    mr_reason=$(cat "$MR_DATA/failure" 2>/dev/null)
+    mr_die "${mr_reason:-the model server exited before it was ready}"
+  fi
+  mr_ticks=$((mr_ticks + 1))
+  if [ $((mr_ticks % 5)) -eq 0 ]; then mr_beat; fi
+  sleep 2
+done
+
+mr_start_worker() {
+  PROXY_URL="$MR_RELAY" WORKER_SECRET="$MR_TOKEN" WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID" \
+    BACKEND_URL="http://127.0.0.1:$MR_PORT" MAX_CONCURRENCY="$MR_CONCURRENCY" \
+    "$MR_WORKER" >> "$MR_DATA/worker.log" 2>&1 &
+  MR_WORKER_PID=$!
+}
+mr_start_worker
+mr_phase ready "the model server is up and the worker is connecting"
+
+mr_restarts=0
+while true; do
+  if ! kill -0 "$MR_SERVER_PID" 2>/dev/null; then mr_die "the model server stopped"; fi
+  if ! kill -0 "$MR_WORKER_PID" 2>/dev/null; then
+    mr_restarts=$((mr_restarts + 1))
+    if [ "$mr_restarts" -gt 20 ]; then mr_die "the worker keeps exiting" "$MR_DATA/worker.log"; fi
+    mr_log "the worker exited; starting it again"
+    mr_start_worker
+  fi
+  mr_beat
+  sleep 15
+done
+"#;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
+
+    use super::*;
+    use crate::runtime::plan;
+
+    fn spec(runtime: RuntimeKind, source: &str) -> VirtualModelSpec {
+        serde_json::from_value(serde_json::json!({
+            "model_id": "acme/chat",
+            "runtime": runtime,
+            "source": source,
+        }))
+        .expect("spec")
+    }
+
+    /// `bash -n` parses a script without running it.
+    fn assert_parses(script: &str) {
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash is needed for this test");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write");
+        let output = child.wait_with_output().expect("bash -n");
+        assert!(
+            output.status.success(),
+            "bash rejected the script: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn stage1_is_small_enough_for_every_cloud() {
+        let script = stage1(
+            "https://relay.example.com",
+            "mrj_0123456789abcdef0123456789abcdef0123456789abcdef",
+            "i-0123456789abcdef",
+        );
+        assert_parses(&script);
+        // Vast caps a start script at 4,048 characters.
+        assert!(script.len() < 2000, "stage 1 is {} bytes", script.len());
+        // Clore carries it base64-encoded in at most 30 values of 1,536.
+        assert!(script.len().div_ceil(3) * 4 < 4 * 1536);
+        assert!(script.contains("R='https://relay.example.com'"));
+        assert!(script.contains("/v1/fleet/bootstrap?instance=$I"));
+    }
+
+    #[test]
+    fn goodbye_parses() {
+        assert_parses(&goodbye());
+    }
+
+    #[test]
+    fn stage2_parses_for_every_runtime() {
+        let mut docker = spec(RuntimeKind::Dockerfile, "https://example.com/weights.tar");
+        docker.dockerfile = Some(
+            "FROM python:3.12\nENV MODE=fast\nWORKDIR /srv\nCOPY <<EOF /srv/app.py\nprint('hi')\nEOF\n\
+             RUN pip install flask\nCMD [\"python3\", \"/srv/app.py\"]\n"
+                .to_string(),
+        );
+        let mut with_env = spec(RuntimeKind::Vllm, "org/model");
+        with_env.env = BTreeMap::from([("QUOTE".to_string(), "it's @@TOKEN@@".to_string())]);
+        let specs = [
+            with_env,
+            spec(RuntimeKind::Vllm, "https://example.com/ckpt.tar.gz"),
+            spec(RuntimeKind::Sglang, "org/model@rev"),
+            spec(RuntimeKind::LlamaCpp, "org/repo-GGUF:Q4_K_M"),
+            spec(RuntimeKind::LlamaCpp, "https://example.com/model.gguf"),
+            docker,
+        ];
+        for spec in specs {
+            let plan = plan(&spec).expect("plan");
+            let urls = vec![
+                "https://relay.example.com/v1/fleet/worker".to_string(),
+                "https://example.com/modelrelay-worker-linux-amd64".to_string(),
+            ];
+            let script = stage2(&BootSpec {
+                relay_url: "https://relay.example.com",
+                token: "mrj_secret",
+                instance_id: "i-1",
+                model_id: &spec.model_id,
+                plan: &plan,
+                hf_token: Some("hf_abc"),
+                worker_urls: &urls,
+                deadman_secs: 1800,
+            });
+            assert_parses(&script);
+            assert!(
+                !script.contains("@@PORT"),
+                "a marker was left in the script"
+            );
+            assert!(script.contains("MR_TOKEN='mrj_secret'"));
+            assert!(script.contains("export HF_TOKEN='hf_abc'"));
+            assert!(script.contains(&format!("exec {}", plan.command)));
+        }
+    }
+
+    #[test]
+    fn substituted_text_is_not_searched_for_markers() {
+        let mut spec = spec(RuntimeKind::Vllm, "org/model");
+        spec.env = BTreeMap::from([("NOTE".to_string(), "@@TOKEN@@".to_string())]);
+        let plan = plan(&spec).expect("plan");
+        let script = stage2(&BootSpec {
+            relay_url: "https://relay.example.com",
+            token: "mrj_secret",
+            instance_id: "i-1",
+            model_id: "acme/chat",
+            plan: &plan,
+            hf_token: None,
+            worker_urls: &[],
+            deadman_secs: 1800,
+        });
+        assert!(script.contains("export NOTE='@@TOKEN@@'"));
+        assert!(!script.contains("HF_TOKEN="));
+    }
+}

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Virtual models:** a model ID can be registered with no machine behind it. The first request for it rents a GPU from a configured cloud (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp or a pasted Dockerfile there, and attaches a managed `modelrelay-worker` that serves only that model; the machine is given back after an idle timeout. New `modelrelay-fleet` crate (pure planner, observe/decide/act loop, write-through state in Postgres or a JSON file, cloud keys sealed with `--secrets-key`), per-scope spending limits with an off switch, and per-instance join tokens. See `docs/virtual-models.md`
+- **Virtual model API:** `/v1/virtual-models`, `/v1/fleet/{credentials,settings,instances,events,spend,offers}` for an API key acting on its own scope, and the same paths under `/admin` for the admin token. These endpoints always require a credential
+- **Virtual Models dashboard tab:** register and edit models with a machine preview, store and verify GPU cloud keys, set spending limits, and see rented machines with their boot logs, launch history, and spend by day, cloud and model. In the hosted dashboard it is shown to administrators through a CSRF-protected proxy
+- **Static worker release asset:** `modelrelay-worker-linux-amd64-musl`, which runs in any container image regardless of its libc; rented machines prefer it
+- `modelrelay-server` flags `--public-url`, `--fleet-state`, `--secrets-key`, `--fleet-worker-url`, `--fleet-worker-binary`, and a `fleet_demo` example that runs the whole feature against a pretend cloud
+
+### Changed
+
+- Requests for a virtual model that is cold wait for the model's own cold-start timeout rather than the provider queue timeout, are refused at once with `503 virtual_model_unavailable` when the model cannot start, and metadata probes (`/props`, `/api/show`, `/api/v1/models`, `/api/v0/models`) never start a machine
+- Revoking an API key also removes its virtual models, ends their machines, and deletes its stored GPU cloud keys
+- Public CORS now allows `DELETE`, for `/v1/virtual-models` and `/v1/fleet`
+
 ## Desktop [0.1.10] — 2026-12-02
 
 ### Fixed

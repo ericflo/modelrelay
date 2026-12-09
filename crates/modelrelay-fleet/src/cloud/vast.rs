@@ -1,0 +1,396 @@
+//! Vast.ai: a marketplace of individual machines, each rented by its ask.
+
+use async_trait::async_trait;
+use modelrelay_protocol::fleet_api::CloudKind;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::http::{Api, Reply, num, text, to_u32, valid_price};
+use super::{
+    Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental, RentalState, caps_of,
+    short_gpu,
+};
+
+/// Vast caps the `onstart` script at 4048 characters.
+const ONSTART_LIMIT: usize = 4048;
+
+/// Gigabytes of download priced into an offer's one-time cost: the image and
+/// the weights, roughly.
+const ESTIMATED_DOWNLOAD_GB: f64 = 20.0;
+
+/// A Vast.ai account.
+#[derive(Debug)]
+pub struct Vast {
+    api: Api,
+}
+
+impl Vast {
+    /// A client for the console at `base` with `key`.
+    #[must_use]
+    pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
+        Self {
+            api: Api::new(
+                client,
+                CloudKind::Vast,
+                base,
+                "authorization",
+                format!("Bearer {key}"),
+            ),
+        }
+    }
+
+    async fn find_by_label(&self, label: &str) -> Result<Option<Rental>, CloudError> {
+        let mut matches = self
+            .rentals()
+            .await?
+            .into_iter()
+            .filter(|rental| {
+                rental.name.as_deref() == Some(label)
+                    && matches!(rental.state, RentalState::Starting | RentalState::Running)
+            })
+            .collect::<Vec<_>>();
+        if matches.len() == 1 {
+            Ok(matches.pop())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Vast answers some failures with HTTP 200 and `success: false`.
+fn envelope_error(json: &Value) -> Option<String> {
+    if json.get("success").and_then(Value::as_bool) == Some(false) {
+        return Some(
+            text(json, "msg")
+                .or_else(|| text(json, "error"))
+                .unwrap_or_else(|| "Vast.ai reported failure".to_string()),
+        );
+    }
+    match json.get("error") {
+        Some(Value::String(error)) if !error.is_empty() => {
+            Some(text(json, "msg").map_or_else(|| error.clone(), |msg| format!("{error}: {msg}")))
+        }
+        _ => None,
+    }
+}
+
+fn query(need: &Need) -> Value {
+    let mut query = json!({
+        "type": "ondemand",
+        "limit": 200,
+        "order": [["dph_total", "asc"]],
+        "verified": {"eq": true},
+        "rentable": {"eq": true},
+        "rented": {"eq": false},
+        "external": {"eq": false},
+        "num_gpus": {"eq": need.gpu_count},
+        "gpu_arch": {"eq": "nvidia"},
+        "reliability": {"gte": 0.97},
+        "inet_down": {"gte": 100},
+        "duration": {"gte": 3 * 3600},
+        "gpu_ram": {"gte": u64::from(need.min_vram_gb) * 1000},
+        "cpu_cores_effective": {"gte": need.min_cpu_cores},
+        "cpu_ram": {"gte": u64::from(need.min_ram_gb) * 1000},
+        "disk_space": {"gte": need.disk_gb},
+        "allocated_storage": need.disk_gb,
+    });
+    if need.max_hourly_usd.is_finite()
+        && let Some(map) = query.as_object_mut()
+    {
+        map.insert("dph_total".to_string(), json!({"lte": need.max_hourly_usd}));
+    }
+    query
+}
+
+fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
+    let id = text(ask, "id")?;
+    let hourly = num(ask, "dph_total").filter(|price| valid_price(*price))?;
+    // `storage_cost` is dollars a GB a month. `dph_total` already counts the
+    // disk asked for; the floor guards against listings that leave it out.
+    let with_disk = num(ask, "dph_base").unwrap_or(0.0)
+        + f64::from(need.disk_gb) * num(ask, "storage_cost").unwrap_or(0.0) / 720.0;
+    let country = text(ask, "geolocation").and_then(|place| {
+        place
+            .rsplit(',')
+            .next()
+            .map(|code| code.trim().to_ascii_uppercase())
+            .filter(|code| !code.is_empty())
+    });
+    let datacenter = num(ask, "hosting_type").is_some_and(|kind| (kind - 1.0).abs() < 0.5);
+    Some(Offer {
+        cloud: CloudKind::Vast,
+        gpu: short_gpu(&text(ask, "gpu_name").unwrap_or_default()),
+        gpu_count: to_u32(num(ask, "num_gpus").unwrap_or(1.0)).max(1),
+        vram_gb: to_u32(num(ask, "gpu_ram").unwrap_or(0.0) / 1024.0),
+        cpu_cores: num(ask, "cpu_cores_effective").map(to_u32),
+        ram_gb: num(ask, "cpu_ram").map(|megabytes| to_u32(megabytes / 1024.0)),
+        hourly_usd: hourly.max(with_disk),
+        fixed_usd: ESTIMATED_DOWNLOAD_GB * num(ask, "inet_down_cost").unwrap_or(0.0).max(0.0),
+        region: country,
+        trust: Some(if datacenter { "datacenter" } else { "verified" }.to_string()),
+        availability: None,
+        host: text(ask, "machine_id").or_else(|| text(ask, "host_id")),
+        ask: Some(hourly),
+        max_hours: None,
+        id,
+    })
+}
+
+fn instance_state(instance: &Value) -> (RentalState, String) {
+    let actual = text(instance, "actual_status")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let intended = text(instance, "intended_status")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let current = text(instance, "cur_state")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let state = match actual.as_str() {
+        "running" => RentalState::Running,
+        "destroyed" | "deleted" => RentalState::Gone,
+        "exited" | "offline" | "stopped" => RentalState::Stopped,
+        _ if intended == "stopped" || current == "stopped" => RentalState::Stopped,
+        "" | "loading" | "created" | "creating" | "scheduling" | "starting" => {
+            RentalState::Starting
+        }
+        _ => RentalState::Unknown,
+    };
+    (state, actual)
+}
+
+fn instance_to_rental(instance: &Value) -> Option<Rental> {
+    let id = text(instance, "id")?;
+    let (state, status) = instance_state(instance);
+    Some(Rental {
+        id,
+        name: text(instance, "label"),
+        state,
+        status,
+        hourly_usd: num(instance, "dph_total").filter(|price| valid_price(*price)),
+        detail: text(instance, "status_msg"),
+        aux: None,
+    })
+}
+
+#[async_trait]
+impl Cloud for Vast {
+    fn kind(&self) -> CloudKind {
+        CloudKind::Vast
+    }
+
+    fn caps(&self) -> CloudCaps {
+        caps_of(CloudKind::Vast)
+    }
+
+    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        let body = self
+            .api
+            .read(Method::POST, "/api/v0/bundles/", Some(&query(need)))
+            .await?;
+        if let Some(error) = envelope_error(&body) {
+            return Err(CloudError::Api {
+                status: 200,
+                detail: error,
+            });
+        }
+        let asks = body
+            .get("offers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CloudError::Decode("Vast.ai search has no `offers`".to_string()))?;
+        Ok(asks
+            .iter()
+            .filter_map(|ask| offer_from(ask, need))
+            .collect())
+    }
+
+    async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
+        if launch.script.len() > ONSTART_LIMIT {
+            return Err(CloudError::Rejected(format!(
+                "start script is {} characters; Vast.ai allows {ONSTART_LIMIT}",
+                launch.script.len()
+            )));
+        }
+        // `runtype: ssh` makes Vast replace the image's ENTRYPOINT with its
+        // own init and then run `onstart`, so the script runs whatever the
+        // image would have started. The script is self-contained; it does not
+        // rely on `env` reaching it.
+        let body = json!({
+            "client_id": "me",
+            "image": launch.image,
+            "label": launch.name,
+            "disk": launch.need.disk_gb,
+            "env": launch.env,
+            "runtype": "ssh",
+            "onstart": launch.script,
+            "cancel_unavail": true,
+            "target_state": "running",
+        });
+        let path = format!("/api/v0/asks/{}/", offer.id);
+        let reply: Reply = match self
+            .api
+            .send_once(Method::PUT, &path, Some(&body), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => {
+                return Err(CloudError::Rejected(failure.detail));
+            }
+            Err(failure) => {
+                return match self.find_by_label(&launch.name).await {
+                    Ok(Some(rental)) => Ok(rental),
+                    _ => Err(CloudError::Ambiguous(failure.detail)),
+                };
+            }
+        };
+
+        let detail = reply.detail();
+        match reply.status {
+            200..=299 => {
+                if let Some(error) = envelope_error(&reply.json) {
+                    return Err(CloudError::Rejected(error));
+                }
+                let contract = num(&reply.json, "new_contract").filter(|id| *id > 0.0);
+                if let Some(contract) = contract {
+                    return Ok(Rental {
+                        id: format!("{contract:.0}"),
+                        name: Some(launch.name.clone()),
+                        state: RentalState::Starting,
+                        status: "created".to_string(),
+                        hourly_usd: Some(offer.hourly_usd),
+                        detail: None,
+                        aux: None,
+                    });
+                }
+                match self.find_by_label(&launch.name).await {
+                    Ok(Some(rental)) => Ok(rental),
+                    _ => Err(CloudError::Ambiguous(
+                        "Vast.ai accepted the rental but returned no contract".to_string(),
+                    )),
+                }
+            }
+            401 | 403 => Err(CloudError::Auth(detail)),
+            // The ask disappears between search and rental often enough that
+            // Vast has a name for it.
+            404 | 410 => Err(CloudError::NoRoom(detail)),
+            400 if reply.json.to_string().contains("no_such_ask") => {
+                Err(CloudError::NoRoom(detail))
+            }
+            408 | 500..=599 => match self.find_by_label(&launch.name).await {
+                Ok(Some(rental)) => Ok(rental),
+                _ => Err(CloudError::Ambiguous(detail)),
+            },
+            _ => Err(CloudError::Rejected(detail)),
+        }
+    }
+
+    async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
+        // The trailing slash is required; without it Vast answers 301.
+        let body = self.api.get("/api/v0/instances/").await?;
+        if let Some(error) = envelope_error(&body) {
+            return Err(CloudError::Api {
+                status: 200,
+                detail: error,
+            });
+        }
+        let instances = body
+            .get("instances")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CloudError::Decode("Vast.ai list has no `instances`".to_string()))?;
+        Ok(instances.iter().filter_map(instance_to_rental).collect())
+    }
+
+    async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
+        // Destroy, never stop: a stopped instance keeps billing for its disk.
+        self.api
+            .delete_idempotent(&format!("/api/v0/instances/{rental_id}/"))
+            .await
+    }
+
+    async fn check(&self) -> Result<Account, CloudError> {
+        let body = self.api.get("/api/v0/users/current/").await?;
+        let balance = num(&body, "credit");
+        Ok(Account {
+            balance_usd: balance,
+            note: balance.map_or_else(
+                || "Key accepted.".to_string(),
+                |credit| format!("Key accepted. ${credit:.2} of credit."),
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn need() -> Need {
+        Need {
+            gpu_count: 1,
+            min_vram_gb: 24,
+            min_cpu_cores: 4,
+            min_ram_gb: 16,
+            disk_gb: 80,
+            max_hourly_usd: 2.0,
+        }
+    }
+
+    #[test]
+    fn offer_prices_disk_and_reads_country() {
+        let ask = json!({
+            "id": 123, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24564,
+            "cpu_cores_effective": 16.0, "cpu_ram": 64000, "dph_total": 0.40,
+            "dph_base": 0.39, "storage_cost": 0.18, "inet_down_cost": 0.002,
+            "geolocation": "Stockholm, SE", "hosting_type": 1, "machine_id": 77
+        });
+        let offer = offer_from(&ask, &need()).expect("offer");
+        assert_eq!(offer.id, "123");
+        assert_eq!(offer.vram_gb, 24);
+        assert_eq!(offer.region.as_deref(), Some("SE"));
+        assert_eq!(offer.trust.as_deref(), Some("datacenter"));
+        // 0.39 + 80 * 0.18 / 720 = 0.41, above the listed 0.40.
+        assert!((offer.hourly_usd - 0.41).abs() < 1e-9);
+        assert!((offer.fixed_usd - 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn instance_states_cover_vast_words() {
+        let state = |json: Value| instance_state(&json).0;
+        assert_eq!(
+            state(json!({"actual_status": "running"})),
+            RentalState::Running
+        );
+        assert_eq!(
+            state(json!({"actual_status": "loading"})),
+            RentalState::Starting
+        );
+        assert_eq!(state(json!({"actual_status": null})), RentalState::Starting);
+        assert_eq!(
+            state(json!({"actual_status": "exited"})),
+            RentalState::Stopped
+        );
+        assert_eq!(
+            state(json!({"actual_status": "loading", "intended_status": "stopped"})),
+            RentalState::Stopped
+        );
+        assert_eq!(
+            state(json!({"actual_status": "weird"})),
+            RentalState::Unknown
+        );
+    }
+
+    #[test]
+    fn envelope_errors_are_found_in_200_bodies() {
+        assert!(envelope_error(&json!({"success": false, "msg": "nope"})).is_some());
+        assert!(envelope_error(&json!({"error": "bad", "msg": "why"})).is_some());
+        assert!(envelope_error(&json!({"success": true, "new_contract": 5})).is_none());
+    }
+
+    #[test]
+    fn query_caps_price_only_when_finite() {
+        assert!(query(&need()).get("dph_total").is_some());
+        let mut open = need();
+        open.max_hourly_usd = f64::INFINITY;
+        assert!(query(&open).get("dph_total").is_none());
+    }
+}

@@ -367,6 +367,11 @@ proxy.
 | `LOG_LEVEL` | `info` | Log verbosity |
 | `MODELRELAY_ADMIN_TOKEN` | *(none)* | Bearer token for `/admin/*` endpoints (if unset, admin returns 403) |
 | `MODELRELAY_REQUIRE_API_KEYS` | `false` | When `true`, client requests require a valid API key |
+| `MODELRELAY_PUBLIC_URL` | *(none)* | URL rented GPU machines use to reach the relay; [virtual models](virtual-models.md) rent nothing without it |
+| `MODELRELAY_FLEET_STATE` | *(none)* | JSON file for virtual model state when `DATABASE_URL` is not set |
+| `MODELRELAY_SECRETS_KEY` | *(none)* | Passphrase that encrypts stored GPU cloud keys |
+| `MODELRELAY_FLEET_WORKER_URL` | *(none)* | Where rented machines download `modelrelay-worker`, tried before the GitHub release |
+| `MODELRELAY_FLEET_WORKER_BINARY` | *(none)* | A Linux x86-64 `modelrelay-worker` this relay serves to its rented machines |
 
 ### Worker Daemon
 

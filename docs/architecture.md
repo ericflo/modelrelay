@@ -13,6 +13,9 @@ This document describes the internal architecture of ModelRelay: how the compone
 - `crates/modelrelay-server`
   Central HTTP proxy. Owns the client-facing OpenAI and Anthropic compatibility layers, worker auth, provider config, worker registry, queueing, smart prefix-aware routing (`routing.rs`, `prefix.rs`, `routing_store.rs`), cancellation, failover, and graceful drain.
 
+- `crates/modelrelay-fleet`
+  Virtual model orchestration. Holds the virtual models, GPU cloud keys and rentals, and runs one loop: observe the relay's queue and each cloud's listing, decide with a pure planner what should exist, then rent, drain or end. A rented machine boots a runtime (vLLM, SGLang, llama.cpp, or a replayed Dockerfile) and a `modelrelay-worker` that dials back with a per-instance token, so everything after boot is the ordinary worker path. The server reaches it through a small `Relay` trait and exposes it under `/v1/virtual-models`, `/v1/fleet/*` and the same paths under `/admin`. See [Virtual Models](virtual-models.md).
+
 - `crates/modelrelay-worker`
   Remote worker process. Authenticates to the server, advertises models and capacity, forwards requests to a local backend such as `llama-server`, streams chunks back, refreshes advertised models, reports live load in heartbeats, and honors cancellation plus graceful shutdown.
 

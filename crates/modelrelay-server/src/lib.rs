@@ -1,4 +1,7 @@
 pub mod api_keys;
+pub mod fleet_http;
+#[cfg(feature = "postgres")]
+pub mod fleet_store;
 pub mod http;
 pub mod prefix;
 pub mod routing;
@@ -25,6 +28,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 #[cfg(feature = "postgres")]
 pub use api_keys::PostgresApiKeyStore;
 pub use api_keys::{ApiKeyMetadata, ApiKeyStore, InMemoryApiKeyStore, StoreError};
+pub use fleet_http::{CoreRelay, FleetHttpOptions};
+#[cfg(feature = "postgres")]
+pub use fleet_store::PostgresFleetStore;
 pub use http::ProxyHttpApp;
 pub use prefix::{ParsedProxyRequest, PrefixCheckpoint, RequestRoutingHints};
 pub use routing::{
@@ -67,6 +73,10 @@ pub struct ProxyServerCore {
     worker_models_refresh_signals: Vec<WorkerModelsRefreshSignal>,
     graceful_shutdown_disconnect_reasons: HashMap<String, GracefulShutdownDisconnectReason>,
     max_ws_message_bytes: Option<usize>,
+    on_demand_models: HashMap<(Option<String>, String), OnDemandModel>,
+    demand_notifier: Option<Arc<Notify>>,
+    /// Set only for the duration of [`Self::register_managed_worker`].
+    pending_managed_instance: Option<String>,
 }
 
 impl ProxyServerCore {
@@ -466,6 +476,223 @@ impl ProxyServerCore {
             .sweep_expired(now, self.default_routing_policy.prefix_ttl);
     }
 
+    /// Replace the set of on-demand models: models the relay holds requests
+    /// for even when no worker serves them yet, because something (the GPU
+    /// fleet) starts a worker when a request waits. Keys are
+    /// `(owner scope, model ID)`.
+    ///
+    /// Requests already waiting follow the new set: one whose model has
+    /// become blocked with no worker to serve it fails now with
+    /// [`RequestFailureReason::ModelUnavailable`], and one whose model is no
+    /// longer on-demand goes back to the provider's queue timeout.
+    pub fn set_on_demand_models(
+        &mut self,
+        models: HashMap<(Option<String>, String), OnDemandModel>,
+    ) -> Vec<RequestFailure> {
+        if self.on_demand_models == models {
+            return Vec::new();
+        }
+        self.on_demand_models = models;
+
+        let mut refused = Vec::new();
+        let mut queues = std::mem::take(&mut self.provider_queues);
+        for queue in queues.values_mut() {
+            queue.retain_mut(|request| {
+                let admission =
+                    self.on_demand_admission(request.owner_key_id.as_deref(), &request.model);
+                request.queue_timeout = admission.as_ref().map(|found| found.queue_timeout);
+                let refuse = admission.is_some_and(|found| found.refusal().is_some());
+                if refuse {
+                    refused.push(request.request_id.clone());
+                }
+                !refuse
+            });
+        }
+        queues.retain(|_, queue| !queue.is_empty());
+        self.provider_queues = queues;
+
+        refused
+            .into_iter()
+            .map(|request_id| {
+                self.active_requests.remove(&request_id);
+                self.fail_pending_http_response(
+                    &request_id,
+                    RequestFailureReason::ModelUnavailable,
+                );
+                RequestFailure {
+                    request_id,
+                    reason: RequestFailureReason::ModelUnavailable,
+                }
+            })
+            .collect()
+    }
+
+    /// Attach a [`Notify`] handle rung whenever a request starts waiting in
+    /// the queue for an on-demand model.
+    pub fn set_demand_notifier(&mut self, notify: Arc<Notify>) {
+        self.demand_notifier = Some(notify);
+    }
+
+    /// The on-demand model a request from `owner_key_id` for `model` falls
+    /// under. A tenant's own model wins over a shared one of the same name.
+    /// A request with no owner (API keys not enforced) may use any scope's,
+    /// as it may use any scope's workers.
+    fn on_demand_key(
+        &self,
+        owner_key_id: Option<&str>,
+        model: &str,
+    ) -> Option<(Option<String>, String)> {
+        if self.on_demand_models.is_empty() {
+            return None;
+        }
+        if let Some(owner) = owner_key_id {
+            let own = (Some(owner.to_string()), model.to_string());
+            if self.on_demand_models.contains_key(&own) {
+                return Some(own);
+            }
+        }
+        let shared = (None, model.to_string());
+        if self.on_demand_models.contains_key(&shared) {
+            return Some(shared);
+        }
+        if owner_key_id.is_none() {
+            return self
+                .on_demand_models
+                .keys()
+                .filter(|(_, id)| id == model)
+                .min()
+                .cloned();
+        }
+        None
+    }
+
+    /// How a request from `owner_key_id` for `model` is treated as a request
+    /// for an on-demand model, or `None` when `model` is not on-demand for
+    /// this owner.
+    #[must_use]
+    pub fn on_demand_admission(
+        &self,
+        owner_key_id: Option<&str>,
+        model: &str,
+    ) -> Option<OnDemandAdmission> {
+        let key = self.on_demand_key(owner_key_id, model)?;
+        let entry = self.on_demand_models.get(&key)?;
+        let served = self.workers.values().any(|worker| {
+            !worker.is_draining
+                && worker.visible_to_owner(owner_key_id)
+                && resolve_worker_native_model(worker, model, None).is_some()
+        });
+        Some(OnDemandAdmission {
+            queue_timeout: entry.queue_timeout,
+            blocked: entry.blocked.clone(),
+            served,
+        })
+    }
+
+    /// Requests waiting in the queue for each on-demand model.
+    #[must_use]
+    pub fn on_demand_queue_depths(&self) -> HashMap<(Option<String>, String), usize> {
+        let mut depths = HashMap::new();
+        if self.on_demand_models.is_empty() {
+            return depths;
+        }
+        for request in self.provider_queues.values().flatten() {
+            if let Some(key) = self.on_demand_key(request.owner_key_id.as_deref(), &request.model) {
+                *depths.entry(key).or_insert(0) += 1;
+            }
+        }
+        depths
+    }
+
+    /// Connected workers that were started by the fleet, with their load.
+    #[must_use]
+    pub fn managed_workers(&self) -> Vec<ManagedWorkerInfo> {
+        self.worker_order
+            .iter()
+            .filter_map(|worker_id| {
+                let worker = self.workers.get(worker_id)?;
+                Some(ManagedWorkerInfo {
+                    instance_id: worker.managed_instance.clone()?,
+                    worker_id: worker_id.clone(),
+                    in_flight_count: worker.in_flight_requests.len(),
+                    is_draining: worker.is_draining,
+                })
+            })
+            .collect()
+    }
+
+    /// The connected worker of a fleet instance, if any. When an instance
+    /// reconnects before its old socket is noticed dead, the newest wins.
+    #[must_use]
+    pub fn managed_worker_id(&self, instance_id: &str) -> Option<String> {
+        self.worker_order
+            .iter()
+            .rev()
+            .find(|worker_id| {
+                self.workers
+                    .get(*worker_id)
+                    .is_some_and(|worker| worker.managed_instance.as_deref() == Some(instance_id))
+            })
+            .cloned()
+    }
+
+    /// Register a worker started by the fleet on instance `instance_id`. It
+    /// serves `model` and nothing else, whatever it asks for.
+    pub fn register_managed_worker(
+        &mut self,
+        provider: impl Into<String>,
+        mut register: RegisterMessage,
+        owner_key_id: Option<String>,
+        instance_id: &str,
+        model: &str,
+    ) -> RegisteredWorker {
+        register.models = vec![model.to_string()];
+        // Mark it before anything is dispatched to it; registration itself
+        // drains the queue.
+        let provider = provider.into();
+        let stale = self
+            .workers
+            .iter()
+            .filter(|(_, worker)| worker.managed_instance.as_deref() == Some(instance_id))
+            .map(|(worker_id, _)| worker_id.clone())
+            .collect::<Vec<_>>();
+        // A reconnect replaces the instance's earlier connection.
+        for worker_id in stale {
+            let _ = self.disconnect_worker(&worker_id);
+        }
+        self.pending_managed_instance = Some(instance_id.to_string());
+        let registered = self.register_worker_for_owner(provider, register, owner_key_id);
+        self.pending_managed_instance = None;
+        registered
+    }
+
+    /// Stop sending new requests to one worker and tell it to finish what it
+    /// has, as [`Self::begin_graceful_shutdown`] does for all of them.
+    /// Returns `false` when the worker is unknown or already draining.
+    pub fn begin_worker_drain(
+        &mut self,
+        worker_id: &str,
+        reason: Option<&str>,
+        drain_timeout: Duration,
+    ) -> bool {
+        let Some(worker) = self.workers.get_mut(worker_id) else {
+            return false;
+        };
+        if worker.is_draining {
+            return false;
+        }
+        worker.is_draining = true;
+        worker.graceful_shutdown_deadline = Some(Instant::now() + drain_timeout);
+        self.worker_graceful_shutdown_signals
+            .push(GracefulShutdownSignal {
+                worker_id: worker_id.to_string(),
+                reason: reason.map(ToOwned::to_owned),
+                drain_timeout,
+            });
+        self.notify_worker(worker_id);
+        true
+    }
+
     pub fn configure_provider_queue(
         &mut self,
         provider: impl Into<String>,
@@ -592,6 +819,7 @@ impl ProxyServerCore {
                 in_flight_requests: Vec::new(),
                 is_draining: false,
                 graceful_shutdown_deadline: None,
+                managed_instance: self.pending_managed_instance.clone(),
             },
         );
 
@@ -625,7 +853,10 @@ impl ProxyServerCore {
             return Vec::new();
         };
 
-        worker.models = sanitize_models(update.models);
+        // A fleet worker serves the one model it was started for.
+        if worker.managed_instance.is_none() {
+            worker.models = sanitize_models(update.models);
+        }
         if !update.model_metadata.is_empty() {
             worker.model_metadata = sanitize_model_metadata(update.model_metadata, &worker.models);
             worker.native_metadata_reported = true;
@@ -846,6 +1077,9 @@ impl ProxyServerCore {
             });
         }
 
+        let queue_timeout = self
+            .on_demand_admission(owner_key_id.as_deref(), &model)
+            .map(|admission| admission.queue_timeout);
         let request = RequestRecord {
             request_id,
             provider,
@@ -863,6 +1097,7 @@ impl ProxyServerCore {
             provider_routing,
             routing_hints,
             requeue_count: 0,
+            queue_timeout,
         };
         self.active_requests.insert(
             request.request_id.clone(),
@@ -966,6 +1201,12 @@ impl ProxyServerCore {
             queue_len,
             "request queued"
         );
+        // A request waiting on an on-demand model is what starts its worker.
+        if request.queue_timeout.is_some()
+            && let Some(notify) = &self.demand_notifier
+        {
+            notify.notify_one();
+        }
         SubmissionOutcome::Queued(QueuedAssignment {
             request_id: request.request_id,
             queue_len,
@@ -1942,21 +2183,26 @@ impl ProxyServerCore {
         let default_policy = self.default_queue_policy;
 
         for (provider, queue) in &mut self.provider_queues {
-            let Some(timeout) = self
+            let provider_timeout = self
                 .provider_queue_policies
                 .get(provider)
                 .copied()
                 .unwrap_or(default_policy)
                 .queue_timeout_ticks
-                .map(Duration::from_secs)
-            else {
+                .map(Duration::from_secs);
+            if provider_timeout.is_none()
+                && queue.iter().all(|request| request.queue_timeout.is_none())
+            {
                 continue;
-            };
+            }
 
             let mut retained_queue = VecDeque::with_capacity(queue.len());
 
             while let Some(request) = queue.pop_front() {
-                if now.saturating_duration_since(request.queued_at) >= timeout {
+                let timeout = request.queue_timeout.or(provider_timeout);
+                if timeout
+                    .is_some_and(|limit| now.saturating_duration_since(request.queued_at) >= limit)
+                {
                     self.active_requests.remove(&request.request_id);
                     expired_request_ids.push(request.request_id.clone());
                     failures.push(RequestFailure {
@@ -2027,6 +2273,19 @@ impl ProxyServerCore {
 
     pub fn disconnect_worker(&mut self, worker_id: &str) -> Option<WorkerDisconnectOutcome> {
         self.disconnect_worker_inner(worker_id, DisconnectKind::Normal)
+    }
+
+    /// Disconnect a worker from the relay's side, as when the machine it
+    /// runs on is being given back. Requests it was serving are requeued as
+    /// for any disconnect, and its socket task is woken to close the
+    /// connection.
+    pub fn evict_worker(&mut self, worker_id: &str) -> Option<WorkerDisconnectOutcome> {
+        let notify = self.worker_notifiers.get(worker_id).cloned();
+        let outcome = self.disconnect_worker(worker_id)?;
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+        Some(outcome)
     }
 
     /// Disconnect a worker that closed with RFC 6455 close code `1009`
@@ -2504,6 +2763,27 @@ impl ProxyServerCore {
             }
         }
 
+        // On-demand models can be asked for before any worker serves them.
+        let mut on_demand = self
+            .on_demand_models
+            .iter()
+            .filter(|((scope, _), entry)| {
+                entry.listed
+                    && match (scope.as_deref(), owner_key_id) {
+                        (Some(scope), Some(owner)) => scope == owner,
+                        _ => true,
+                    }
+            })
+            .map(|((_, id), _)| id.clone())
+            .collect::<Vec<_>>();
+        on_demand.sort();
+        for id in on_demand {
+            if let std::collections::hash_map::Entry::Vacant(slot) = model_metadata.entry(id) {
+                model_order.push(slot.key().clone());
+                slot.insert(None);
+            }
+        }
+
         model_order
             .into_iter()
             .map(|id| {
@@ -2646,6 +2926,7 @@ impl ProxyServerCore {
             provider_routing: None,
             routing_hints: RequestRoutingHints::default(),
             requeue_count: 0,
+            queue_timeout: None,
         };
         let (tx, rx) = oneshot::channel();
         self.pending_http_response_senders
@@ -3457,6 +3738,54 @@ pub struct AdminWorkerInfo {
     pub is_draining: bool,
 }
 
+/// A model the relay holds requests for before any worker serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnDemandModel {
+    /// How long a request may wait in the queue for a worker to boot.
+    pub queue_timeout: Duration,
+    /// When set, requests are refused at once with this reason unless a
+    /// connected worker already serves the model.
+    pub blocked: Option<String>,
+    /// Whether the model appears in `/v1/models`.
+    pub listed: bool,
+}
+
+/// How the relay treats a request for an on-demand model right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnDemandAdmission {
+    /// How long the request may wait in the queue for a worker to boot.
+    pub queue_timeout: Duration,
+    /// Why the model cannot be started, when it cannot.
+    pub blocked: Option<String>,
+    /// Whether a connected worker already serves the model.
+    pub served: bool,
+}
+
+impl OnDemandAdmission {
+    /// Why the request should be refused at once, if it should: the model
+    /// cannot be started and no worker serves it.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&str> {
+        if self.served {
+            return None;
+        }
+        self.blocked.as_deref()
+    }
+}
+
+/// A connected worker that the fleet started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedWorkerInfo {
+    /// The fleet instance it runs on.
+    pub instance_id: String,
+    /// The relay's ID for the worker.
+    pub worker_id: String,
+    /// Requests it is serving.
+    pub in_flight_count: usize,
+    /// Whether it has been told to finish and stop.
+    pub is_draining: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderQueuePolicy {
     pub max_queue_len: usize,
@@ -3596,11 +3925,16 @@ pub enum RequestFailureReason {
     QueueFull,
     NoWorkersAvailable,
     EndpointNotSupported,
-    PayloadTooLarge { size_bytes: usize, max_bytes: usize },
+    PayloadTooLarge {
+        size_bytes: usize,
+        max_bytes: usize,
+    },
     ProviderDisabled,
     ProviderDeleted,
     GracefulShutdownTimedOut,
     WorkerDisconnectedMidStream,
+    /// The request's on-demand model cannot be started, and nothing serves it.
+    ModelUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3619,6 +3953,8 @@ struct WorkerState {
     in_flight_requests: Vec<String>,
     is_draining: bool,
     graceful_shutdown_deadline: Option<Instant>,
+    /// The fleet instance this worker runs on, when the fleet started it.
+    managed_instance: Option<String>,
 }
 
 impl WorkerState {
@@ -3676,6 +4012,9 @@ struct RequestRecord {
     provider_routing: Option<ProviderRouting>,
     routing_hints: RequestRoutingHints,
     requeue_count: usize,
+    /// Overrides the provider's queue timeout. Set for on-demand models,
+    /// whose requests wait for a worker to boot.
+    queue_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

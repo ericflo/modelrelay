@@ -1,0 +1,443 @@
+//! Lium: GPUs rented from individual executors, started from a template.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use modelrelay_protocol::fleet_api::CloudKind;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::http::{Api, Throttle, encode_script, num, text, to_u32, valid_price};
+use super::{
+    Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
+    RentalState, caps_of, short_gpu, throwaway_ssh_key,
+};
+use crate::secrets::random_hex;
+
+/// Hours after which Lium ends the pod on its own (it allows 1 to 720). The
+/// fleet ends pods long before this; it is a backstop for a relay that has
+/// lost track, because a Lium pod cannot end itself.
+const TERMINATION_HOURS: u32 = 24;
+
+/// Lium allows three rent calls in five seconds.
+const RENT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A Lium account.
+#[derive(Debug)]
+pub struct Lium {
+    api: Api,
+    rent_gate: Throttle,
+}
+
+impl Lium {
+    /// A client for the API at `base` with `key`.
+    #[must_use]
+    pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
+        Self {
+            api: Api::new(client, CloudKind::Lium, base, "x-api-key", key.to_string()),
+            rent_gate: Throttle::new(RENT_INTERVAL),
+        }
+    }
+
+    async fn find_by_name(&self, name: &str) -> Result<Option<Rental>, CloudError> {
+        let mut matches = self
+            .rentals()
+            .await?
+            .into_iter()
+            .filter(|rental| {
+                rental.name.as_deref() == Some(name)
+                    && matches!(rental.state, RentalState::Starting | RentalState::Running)
+            })
+            .collect::<Vec<_>>();
+        if matches.len() == 1 {
+            Ok(matches.pop())
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn delete_template(&self, template_id: &str) {
+        if let Err(error) = self
+            .api
+            .delete_idempotent(&format!("/templates/{template_id}"))
+            .await
+        {
+            tracing::warn!(template_id, error = %error, "could not delete Lium template");
+        }
+    }
+
+    /// Creates the one-time template a rental starts from. Lium takes the
+    /// environment and the start command only through a template. Nothing is
+    /// rented yet, so any failure here is safe to walk away from.
+    async fn create_template(&self, launch: &Launch) -> Result<String, CloudError> {
+        let (image, tag) = split_image(&launch.image);
+        let mut environment = serde_json::Map::new();
+        for (key, value) in &launch.env {
+            environment.insert(key.clone(), Value::String(value.clone()));
+        }
+        environment.insert(
+            BOOT_ENV.to_string(),
+            Value::String(encode_script(&launch.script)),
+        );
+        let template = json!({
+            "name": format!("{}-{}", launch.name, random_hex(4)),
+            "docker_image": image,
+            "docker_image_tag": tag,
+            "category": "DOCKER",
+            "volumes": ["/workspace"],
+            "environment": environment,
+            // Without `entrypoint`, Lium keeps the image's own ENTRYPOINT and
+            // hands it the start command as arguments, so an image such as
+            // vLLM's would run `vllm serve bash -c ...` and exit. Naming one
+            // replaces the image's; `env` then runs the command as PID 1.
+            "entrypoint": "/usr/bin/env",
+            // Single-quoted on purpose: Lium refuses shell metacharacters
+            // outside a quoted `bash -c` argument.
+            "startup_commands": format!("bash -c '{BOOT_COMMAND}'"),
+            "is_private": true,
+            "one_time_template": true,
+        });
+        match self
+            .api
+            .send_once(Method::POST, "/templates", Some(&template), None)
+            .await
+        {
+            Ok(reply) if reply.ok() => text(&reply.json, "id").ok_or_else(|| {
+                CloudError::Rejected("Lium created a template without an ID".to_string())
+            }),
+            Ok(reply) if matches!(reply.status, 401 | 403) => Err(CloudError::Auth(reply.detail())),
+            Ok(reply) => Err(CloudError::Rejected(reply.detail())),
+            Err(failure) => Err(CloudError::Rejected(failure.detail)),
+        }
+    }
+}
+
+/// Splits `repo/name:tag` into the image and its tag.
+fn split_image(image: &str) -> (&str, &str) {
+    match image.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') && !name.is_empty() => (name, tag),
+        _ => (image, "latest"),
+    }
+}
+
+fn pod_state(status: &str) -> RentalState {
+    match status.to_ascii_uppercase().as_str() {
+        "RUNNING" => RentalState::Running,
+        "PENDING" | "START_PENDING" | "REBOOT_PENDING" | "CREATING" | "STARTING" => {
+            RentalState::Starting
+        }
+        "STOPPED" | "STOP_PENDING" | "FAILED" | "CREATION_FAILED" | "BROKEN" | "REBOOT_FAILED" => {
+            RentalState::Stopped
+        }
+        "DELETING" | "DELETED" | "TERMINATED" => RentalState::Gone,
+        _ => RentalState::Unknown,
+    }
+}
+
+fn pod_to_rental(pod: &Value) -> Option<Rental> {
+    let id = text(pod, "id").or_else(|| text(pod, "pod_id"))?;
+    let status = text(pod, "status").unwrap_or_default();
+    Some(Rental {
+        id,
+        name: text(pod, "pod_name"),
+        state: pod_state(&status),
+        status,
+        hourly_usd: num(pod, "price").filter(|price| valid_price(*price)),
+        // While a pod is being created Lium names the step it is on.
+        detail: text(pod, "phase"),
+        // A one-time template is deleted along with its pod.
+        aux: None,
+    })
+}
+
+fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
+    let id = text(executor, "id")?;
+    // Spot nodes can be reclaimed; only the secure tier is rented.
+    if text(executor, "tier").as_deref() != Some("secure") {
+        return None;
+    }
+    if executor
+        .get("frequent_rent_failures")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let total = to_u32(num(executor, "gpu_count").unwrap_or(1.0)).max(1);
+    let available = to_u32(num(executor, "available_gpu_count").unwrap_or(0.0));
+    if available < need.gpu_count {
+        return None;
+    }
+    // A node with no minimum rents whole; one with a minimum rents at least
+    // that many GPUs.
+    match num(executor, "min_gpu_count_for_rental").map(to_u32) {
+        Some(minimum) if minimum > need.gpu_count => return None,
+        None if total != need.gpu_count => return None,
+        _ => {}
+    }
+    let per_gpu = num(executor, "price_per_gpu").filter(|price| valid_price(*price))?;
+    let specs = executor.get("specs")?;
+    let gpu = specs.get("gpu")?.get("details")?.get(0)?;
+    let share = f64::from(need.gpu_count) / f64::from(total);
+    let cores = specs
+        .get("cpu")
+        .and_then(|cpu| num(cpu, "count"))
+        .map(|count| to_u32((count * share).floor()));
+    // Memory and disk are reported in kilobytes for the whole node.
+    let ram = specs
+        .get("ram")
+        .and_then(|ram| num(ram, "total"))
+        .map(|kilobytes| to_u32((kilobytes / 1e6 * share).floor()));
+    let disk = specs
+        .get("hard_disk")
+        .and_then(|disk| num(disk, "free"))
+        .map(|kilobytes| to_u32((kilobytes / 1e6 * share).floor()));
+    if cores.is_some_and(|cores| cores < need.min_cpu_cores)
+        || ram.is_some_and(|ram| ram < need.min_ram_gb)
+        || disk.is_some_and(|disk| disk < need.disk_gb)
+    {
+        return None;
+    }
+    Some(Offer {
+        cloud: CloudKind::Lium,
+        gpu: short_gpu(
+            &text(gpu, "name")
+                .or_else(|| text(executor, "machine_name"))
+                .unwrap_or_default(),
+        ),
+        gpu_count: need.gpu_count,
+        vram_gb: to_u32(num(gpu, "capacity").unwrap_or(0.0) / 1024.0),
+        cpu_cores: cores,
+        ram_gb: ram,
+        hourly_usd: per_gpu * f64::from(need.gpu_count),
+        fixed_usd: 0.0,
+        region: executor
+            .get("location")
+            .and_then(|location| text(location, "country_code"))
+            .map(|code| code.to_ascii_uppercase()),
+        trust: Some("secure".to_string()),
+        availability: Some(format!("{available} free")),
+        host: Some(id.clone()),
+        ask: Some(per_gpu),
+        max_hours: None,
+        id,
+    })
+}
+
+#[async_trait]
+impl Cloud for Lium {
+    fn kind(&self) -> CloudKind {
+        CloudKind::Lium
+    }
+
+    fn caps(&self) -> CloudCaps {
+        caps_of(CloudKind::Lium)
+    }
+
+    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        let body = self
+            .api
+            .get("/executors?view=summary&reliable_only=true")
+            .await?;
+        let executors = body
+            .as_array()
+            .ok_or_else(|| CloudError::Decode("Lium executors is not a list".to_string()))?;
+        Ok(executors
+            .iter()
+            .filter_map(|executor| offer_from(executor, need))
+            .collect())
+    }
+
+    async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
+        let ssh_key = throwaway_ssh_key()?;
+
+        let template_id = self.create_template(launch).await?;
+
+        let body = json!({
+            "pod_name": launch.name,
+            "template_id": template_id,
+            "user_public_key": ssh_key,
+            "gpu_count": launch.need.gpu_count,
+            "termination_hours": TERMINATION_HOURS,
+            "expected_price_per_gpu_hour": offer.ask.unwrap_or(offer.hourly_usd),
+            "enable_backups": false,
+            "enable_jupyter": false,
+            "enable_volume_encryption": false,
+        });
+        self.rent_gate.wait().await;
+        let idempotency_key = random_hex(16);
+        let reply = match self
+            .api
+            .send_once(
+                Method::POST,
+                &format!("/executors/{}/rent", offer.id),
+                Some(&body),
+                Some(("idempotency-key", &idempotency_key)),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => {
+                self.delete_template(&template_id).await;
+                return Err(CloudError::Rejected(failure.detail));
+            }
+            Err(failure) => {
+                return match self.find_by_name(&launch.name).await {
+                    Ok(Some(rental)) => Ok(Rental {
+                        aux: Some(template_id),
+                        ..rental
+                    }),
+                    _ => Err(CloudError::Ambiguous(failure.detail)),
+                };
+            }
+        };
+
+        let detail = reply.detail();
+        let refused = reply.json.get("success").and_then(Value::as_bool) == Some(false);
+        match reply.status {
+            200..=299 if !refused => {
+                if let Some(pod_id) = text(&reply.json, "pod_id") {
+                    return Ok(Rental {
+                        id: pod_id,
+                        name: Some(launch.name.clone()),
+                        state: RentalState::Starting,
+                        status: "PENDING".to_string(),
+                        hourly_usd: Some(offer.hourly_usd),
+                        detail: None,
+                        aux: Some(template_id),
+                    });
+                }
+                match self.find_by_name(&launch.name).await {
+                    Ok(Some(rental)) => Ok(Rental {
+                        aux: Some(template_id),
+                        ..rental
+                    }),
+                    _ => Err(CloudError::Ambiguous(
+                        "Lium accepted the rental but returned no pod".to_string(),
+                    )),
+                }
+            }
+            408 | 500..=599 => match self.find_by_name(&launch.name).await {
+                Ok(Some(rental)) => Ok(Rental {
+                    aux: Some(template_id),
+                    ..rental
+                }),
+                _ => Err(CloudError::Ambiguous(detail)),
+            },
+            status => {
+                self.delete_template(&template_id).await;
+                Err(match status {
+                    401 | 403 => CloudError::Auth(detail),
+                    // 409: the price rose. The rest: the executor is taken.
+                    400 | 404 | 409 | 410 => CloudError::NoRoom(detail),
+                    _ => CloudError::Rejected(detail),
+                })
+            }
+        }
+    }
+
+    async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
+        let body = self.api.get("/pods").await?;
+        let pods = body
+            .as_array()
+            .ok_or_else(|| CloudError::Decode("Lium pods is not a list".to_string()))?;
+        Ok(pods.iter().filter_map(pod_to_rental).collect())
+    }
+
+    async fn end(&self, rental_id: &str, aux: Option<&str>) -> Result<(), CloudError> {
+        self.api
+            .delete_idempotent(&format!("/pods/{rental_id}"))
+            .await?;
+        if let Some(template_id) = aux {
+            self.delete_template(template_id).await;
+        }
+        Ok(())
+    }
+
+    async fn check(&self) -> Result<Account, CloudError> {
+        let body = self.api.get("/users/me").await?;
+        let balance = num(&body, "balance");
+        Ok(Account {
+            balance_usd: balance,
+            note: balance.map_or_else(
+                || "Key accepted.".to_string(),
+                |balance| format!("Key accepted. ${balance:.2} balance."),
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn need(gpus: u32) -> Need {
+        Need {
+            gpu_count: gpus,
+            min_vram_gb: 24,
+            min_cpu_cores: 4,
+            min_ram_gb: 16,
+            disk_gb: 40,
+            max_hourly_usd: 5.0,
+        }
+    }
+
+    fn executor(gpu_count: u32, available: u32, minimum: &Value) -> Value {
+        json!({
+            "id": "exec-1", "machine_name": "NVIDIA GeForce RTX 4090", "price_per_gpu": 0.5,
+            "gpu_count": gpu_count, "available_gpu_count": available,
+            "min_gpu_count_for_rental": minimum, "tier": "secure",
+            "frequent_rent_failures": false,
+            "specs": {
+                "cpu": {"count": 64},
+                "gpu": {"details": [{"name": "NVIDIA GeForce RTX 4090", "capacity": 24564}]},
+                "ram": {"total": 256_000_000.0},
+                "hard_disk": {"free": 800_000_000.0}
+            },
+            "location": {"country_code": "us"}
+        })
+    }
+
+    #[test]
+    fn whole_node_only_matches_exact_gpu_count() {
+        assert!(offer_from(&executor(1, 1, &Value::Null), &need(1)).is_some());
+        assert!(offer_from(&executor(4, 4, &Value::Null), &need(1)).is_none());
+        assert!(offer_from(&executor(4, 4, &Value::Null), &need(4)).is_some());
+    }
+
+    #[test]
+    fn partial_node_shares_resources_per_gpu() {
+        let offer = offer_from(&executor(4, 3, &json!(1)), &need(2)).expect("offer");
+        assert_eq!(offer.gpu, "RTX 4090");
+        assert_eq!(offer.gpu_count, 2);
+        assert_eq!(offer.cpu_cores, Some(32));
+        assert_eq!(offer.ram_gb, Some(128));
+        assert!((offer.hourly_usd - 1.0).abs() < 1e-9);
+        assert_eq!(offer.region.as_deref(), Some("US"));
+        assert!(offer_from(&executor(4, 1, &json!(1)), &need(2)).is_none());
+    }
+
+    #[test]
+    fn image_tag_splits_only_after_the_last_slash() {
+        assert_eq!(
+            split_image("vllm/vllm-openai:latest"),
+            ("vllm/vllm-openai", "latest")
+        );
+        assert_eq!(
+            split_image("lmsysorg/sglang"),
+            ("lmsysorg/sglang", "latest")
+        );
+        assert_eq!(
+            split_image("registry.local:5000/team/image"),
+            ("registry.local:5000/team/image", "latest")
+        );
+    }
+
+    #[test]
+    fn pod_states_cover_lium_words() {
+        assert_eq!(pod_state("RUNNING"), RentalState::Running);
+        assert_eq!(pod_state("PENDING"), RentalState::Starting);
+        assert_eq!(pod_state("CREATION_FAILED"), RentalState::Stopped);
+        assert_eq!(pod_state("DELETING"), RentalState::Gone);
+    }
+}

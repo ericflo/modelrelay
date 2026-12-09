@@ -14,6 +14,7 @@ use axum::{
     http::request::Parts,
     routing::get,
 };
+use modelrelay_fleet::{Fleet, JOIN_TOKEN_PREFIX};
 use modelrelay_protocol::{
     CancelMessage, CancelReason, DEFAULT_MAX_WS_MESSAGE_BYTES, GracefulShutdownMessage,
     ModelsUpdateMessage, PingMessage, PongMessage, ResponseChunkMessage, ServerToWorkerMessage,
@@ -37,6 +38,7 @@ const CLOSE_REASON_AUTH_RATE_LIMITED: &str = "worker authentication temporarily 
 const CLOSE_REASON_GRACEFUL_SHUTDOWN_COMPLETE: &str = "graceful shutdown complete";
 const CLOSE_REASON_GRACEFUL_SHUTDOWN_TIMED_OUT: &str = "graceful shutdown timed out";
 const CLOSE_REASON_STALE_HEARTBEAT: &str = "worker heartbeat timed out";
+const CLOSE_REASON_EVICTED: &str = "worker disconnected by the relay";
 const CLOSE_CODE_POLICY_VIOLATION: u16 = 1008;
 const CLOSE_CODE_MESSAGE_TOO_BIG: u16 = 1009;
 const CLOSE_CODE_PROTOCOL_ERROR: u16 = 1002;
@@ -98,6 +100,7 @@ impl WorkerSocketApp {
                 trust_proxy_headers: false,
                 max_ws_message_bytes: None,
                 failed_auth_by_client: Arc::new(Mutex::new(HashMap::new())),
+                fleet: None,
             },
         }
     }
@@ -163,6 +166,15 @@ impl WorkerSocketApp {
         self
     }
 
+    /// Accept workers started by `fleet` on rented instances. Such a worker
+    /// presents its instance's join token as the worker secret, joins
+    /// `provider`, and serves only the model its instance was rented for.
+    #[must_use]
+    pub fn with_fleet(mut self, fleet: Arc<Fleet>, provider: impl Into<String>) -> Self {
+        self.state.fleet = Some((fleet, provider.into()));
+        self
+    }
+
     pub fn router(self) -> Router {
         if let Some(limit) = self.state.max_ws_message_bytes
             && let Ok(mut core) = self.state.core.try_lock()
@@ -186,6 +198,9 @@ struct WorkerSocketState {
     trust_proxy_headers: bool,
     max_ws_message_bytes: Option<usize>,
     failed_auth_by_client: Arc<Mutex<HashMap<String, FailedAuthState>>>,
+    /// The GPU fleet, whose instances connect workers with join tokens, and
+    /// the provider those workers serve.
+    fleet: Option<(Arc<Fleet>, String)>,
 }
 
 impl WorkerSocketState {
@@ -207,10 +222,19 @@ enum AuthOutcome {
     Authenticated {
         provider: String,
         owner_key_id: Option<String>,
+        /// Set when a fleet instance's join token was presented.
+        managed: Option<ManagedWorker>,
     },
     Rejected {
         reason: &'static str,
     },
+}
+
+/// What a fleet worker is bound to: its instance and that instance's model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagedWorker {
+    instance_id: String,
+    model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -286,8 +310,9 @@ async fn worker_connect_handler(
         AuthOutcome::Authenticated {
             provider,
             owner_key_id,
+            managed,
         } => ws.on_upgrade(move |socket| async move {
-            handle_authenticated_socket(socket, state, provider, owner_key_id).await;
+            handle_authenticated_socket(socket, state, provider, owner_key_id, managed).await;
         }),
         AuthOutcome::Rejected { reason } => {
             tracing::warn!(
@@ -327,6 +352,28 @@ async fn authenticate_connection(
         };
     };
 
+    // 0. A fleet instance's join token. It names its own scope and model, so
+    // whatever provider the worker asked for is ignored.
+    if presented_secret.starts_with(JOIN_TOKEN_PREFIX) {
+        if let Some((fleet, provider)) = &state.fleet
+            && let Some(grant) = fleet.authorize_worker(&presented_secret).await
+        {
+            clear_failed_auth(state, client_identity).await;
+            return AuthOutcome::Authenticated {
+                provider: provider.clone(),
+                owner_key_id: grant.owner,
+                managed: Some(ManagedWorker {
+                    instance_id: grant.instance_id,
+                    model: grant.model_id,
+                }),
+            };
+        }
+        record_failed_auth(state, client_identity.to_string()).await;
+        return AuthOutcome::Rejected {
+            reason: CLOSE_REASON_AUTH_FAILED,
+        };
+    }
+
     let provider = query.provider.as_deref().unwrap_or("local");
 
     // 1. Try static provider match (self-hosted / shared fleet mode)
@@ -342,6 +389,7 @@ async fn authenticate_connection(
             return AuthOutcome::Authenticated {
                 provider: provider.to_string(),
                 owner_key_id: None,
+                managed: None,
             };
         }
     }
@@ -355,6 +403,7 @@ async fn authenticate_connection(
                 return AuthOutcome::Authenticated {
                     provider: provider.to_string(),
                     owner_key_id: Some(key_id),
+                    managed: None,
                 };
             }
             Ok(None) => {}
@@ -449,9 +498,14 @@ async fn handle_authenticated_socket(
     state: WorkerSocketState,
     provider: String,
     owner_key_id: Option<String>,
+    managed: Option<ManagedWorker>,
 ) {
+    let fleet = managed
+        .as_ref()
+        .and(state.fleet.as_ref())
+        .map(|(fleet, _)| Arc::clone(fleet));
     let Ok((worker_id, payload, notify)) =
-        register_authenticated_worker(&mut socket, &state, provider, owner_key_id).await
+        register_authenticated_worker(&mut socket, &state, provider, owner_key_id, managed).await
     else {
         tracing::warn!("worker registration failed or timed out");
         close_socket(
@@ -467,6 +521,10 @@ async fn handle_authenticated_socket(
         tracing::warn!(worker_id = %worker_id, "failed to send RegisterAck to worker");
         disconnect_worker(&state, &worker_id).await;
         return;
+    }
+    // A fleet instance is ready the moment its worker is connected.
+    if let Some(fleet) = fleet {
+        fleet.wake();
     }
 
     // Independent application-level JSON Ping schedule. Inbound transport-level
@@ -496,6 +554,13 @@ async fn handle_authenticated_socket(
                 "closing worker websocket after graceful shutdown"
             );
             close_socket(socket, code, reason).await;
+            return;
+        }
+
+        // The relay itself dropped this worker (its fleet instance is ending).
+        if !state.core.lock().await.has_worker(&worker_id) {
+            tracing::info!(worker_id = %worker_id, "closing websocket of a worker the relay disconnected");
+            close_socket(socket, CLOSE_CODE_NORMAL, CLOSE_REASON_EVICTED).await;
             return;
         }
 
@@ -654,6 +719,7 @@ async fn register_authenticated_worker(
     state: &WorkerSocketState,
     provider: String,
     owner_key_id: Option<String>,
+    managed: Option<ManagedWorker>,
 ) -> Result<(String, String, Arc<Notify>), ()> {
     let deadline = tokio::time::Instant::now() + REGISTRATION_TIMEOUT;
     let payload = loop {
@@ -680,7 +746,16 @@ async fn register_authenticated_worker(
     let notify = Arc::new(Notify::new());
     let registered = {
         let mut core = state.core.lock().await;
-        let registered = core.register_worker_for_owner(provider, register, owner_key_id);
+        let registered = match managed {
+            Some(managed) => core.register_managed_worker(
+                provider,
+                register,
+                owner_key_id,
+                &managed.instance_id,
+                &managed.model,
+            ),
+            None => core.register_worker_for_owner(provider, register, owner_key_id),
+        };
         core.register_worker_notifier(&registered.worker_id, Arc::clone(&notify));
         registered
     };

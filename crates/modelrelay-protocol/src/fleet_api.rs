@@ -1,0 +1,916 @@
+//! Wire types for virtual models and the GPU fleet that serves them.
+//!
+//! A *virtual model* is a model ID with no worker behind it until a request
+//! arrives. The relay then rents a GPU from a configured cloud, boots the
+//! chosen runtime there, and attaches a managed worker to the model's
+//! channel. These structs are the request and response bodies of the
+//! `/v1/virtual-models`, `/v1/fleet/*`, `/admin/virtual-models`, and
+//! `/admin/fleet/*` endpoints, shared by the server, the dashboards, and the
+//! cloud control plane.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// The software that serves a virtual model once its instance is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    /// vLLM's OpenAI-compatible server.
+    Vllm,
+    /// `SGLang`'s OpenAI-compatible server.
+    Sglang,
+    /// llama.cpp's `llama-server`, for GGUF files and quantizations.
+    #[serde(alias = "llamacpp", alias = "llama.cpp")]
+    LlamaCpp,
+    /// A user-supplied Dockerfile, replayed at boot inside its base image.
+    Dockerfile,
+}
+
+impl RuntimeKind {
+    /// Every runtime, in display order.
+    pub const ALL: [Self; 4] = [Self::Vllm, Self::Sglang, Self::LlamaCpp, Self::Dockerfile];
+
+    /// The wire name (`"vllm"`, `"sglang"`, `"llama_cpp"`, `"dockerfile"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::LlamaCpp => "llama_cpp",
+            Self::Dockerfile => "dockerfile",
+        }
+    }
+
+    /// A human-readable name for dashboards.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Vllm => "vLLM",
+            Self::Sglang => "SGLang",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Dockerfile => "Dockerfile",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A GPU cloud the fleet can rent instances from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudKind {
+    /// `RunPod`.
+    Runpod,
+    /// Vast.ai.
+    Vast,
+    /// Lium.
+    Lium,
+    /// `SaladCloud`.
+    Salad,
+    /// Clore.ai.
+    Clore,
+}
+
+impl CloudKind {
+    /// Every cloud, in the order the fleet asks them.
+    pub const ALL: [Self; 5] = [
+        Self::Runpod,
+        Self::Vast,
+        Self::Lium,
+        Self::Salad,
+        Self::Clore,
+    ];
+
+    /// The wire name (`"runpod"`, `"vast"`, `"lium"`, `"salad"`, `"clore"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Runpod => "runpod",
+            Self::Vast => "vast",
+            Self::Lium => "lium",
+            Self::Salad => "salad",
+            Self::Clore => "clore",
+        }
+    }
+
+    /// A human-readable name for dashboards.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Runpod => "RunPod",
+            Self::Vast => "Vast.ai",
+            Self::Lium => "Lium",
+            Self::Salad => "SaladCloud",
+            Self::Clore => "Clore.ai",
+        }
+    }
+}
+
+impl fmt::Display for CloudKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CloudKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|cloud| cloud.as_str() == value.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("unknown GPU cloud `{value}`"))
+    }
+}
+
+/// An account the fleet holds a secret for: a GPU cloud, or Hugging Face for
+/// gated model downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialProvider {
+    /// `RunPod` API key.
+    Runpod,
+    /// Vast.ai API key.
+    Vast,
+    /// Lium API key.
+    Lium,
+    /// `SaladCloud` API key (also needs an organization and a project).
+    Salad,
+    /// Clore.ai API key.
+    Clore,
+    /// Hugging Face access token, exported to instances as `HF_TOKEN`.
+    Huggingface,
+}
+
+impl CredentialProvider {
+    /// Every provider, clouds first.
+    pub const ALL: [Self; 6] = [
+        Self::Runpod,
+        Self::Vast,
+        Self::Lium,
+        Self::Salad,
+        Self::Clore,
+        Self::Huggingface,
+    ];
+
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Runpod => "runpod",
+            Self::Vast => "vast",
+            Self::Lium => "lium",
+            Self::Salad => "salad",
+            Self::Clore => "clore",
+            Self::Huggingface => "huggingface",
+        }
+    }
+
+    /// A human-readable name for dashboards.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Huggingface => "Hugging Face",
+            other => match other.cloud() {
+                Some(cloud) => cloud.title(),
+                None => "",
+            },
+        }
+    }
+
+    /// The GPU cloud this credential rents from, if it is one.
+    #[must_use]
+    pub const fn cloud(self) -> Option<CloudKind> {
+        match self {
+            Self::Runpod => Some(CloudKind::Runpod),
+            Self::Vast => Some(CloudKind::Vast),
+            Self::Lium => Some(CloudKind::Lium),
+            Self::Salad => Some(CloudKind::Salad),
+            Self::Clore => Some(CloudKind::Clore),
+            Self::Huggingface => None,
+        }
+    }
+}
+
+impl From<CloudKind> for CredentialProvider {
+    fn from(cloud: CloudKind) -> Self {
+        match cloud {
+            CloudKind::Runpod => Self::Runpod,
+            CloudKind::Vast => Self::Vast,
+            CloudKind::Lium => Self::Lium,
+            CloudKind::Salad => Self::Salad,
+            CloudKind::Clore => Self::Clore,
+        }
+    }
+}
+
+impl fmt::Display for CredentialProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CredentialProvider {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.as_str() == value.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("unknown credential provider `{value}`"))
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_gpu_count() -> u32 {
+    1
+}
+
+const fn default_min_vram_gb() -> u32 {
+    24
+}
+
+const fn default_min_cpu_cores() -> u32 {
+    4
+}
+
+const fn default_min_ram_gb() -> u32 {
+    16
+}
+
+const fn default_disk_gb() -> u32 {
+    80
+}
+
+/// What a machine must have to serve a virtual model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceConstraints {
+    /// Number of GPUs in one instance.
+    #[serde(default = "default_gpu_count")]
+    pub gpu_count: u32,
+    /// Minimum memory of each GPU, in GB.
+    #[serde(default = "default_min_vram_gb")]
+    pub min_vram_gb: u32,
+    /// Optional allow-list of GPU names (case-insensitive substrings such as
+    /// `"RTX 4090"` or `"A100"`). Empty accepts any fit NVIDIA card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_models: Vec<String>,
+    /// Minimum CPU cores.
+    #[serde(default = "default_min_cpu_cores")]
+    pub min_cpu_cores: u32,
+    /// Minimum system memory, in GB.
+    #[serde(default = "default_min_ram_gb")]
+    pub min_ram_gb: u32,
+    /// Disk to request, in GB. Must hold the image and the model weights.
+    #[serde(default = "default_disk_gb")]
+    pub disk_gb: u32,
+    /// Highest all-in price to pay for one instance, in dollars an hour.
+    /// Unset falls back to the scope's `max_instance_hourly_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hourly_usd: Option<f64>,
+    /// Clouds this model may rent from. Empty means every cloud with a key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clouds: Vec<CloudKind>,
+}
+
+impl Default for ResourceConstraints {
+    fn default() -> Self {
+        Self {
+            gpu_count: default_gpu_count(),
+            min_vram_gb: default_min_vram_gb(),
+            gpu_models: Vec::new(),
+            min_cpu_cores: default_min_cpu_cores(),
+            min_ram_gb: default_min_ram_gb(),
+            disk_gb: default_disk_gb(),
+            max_hourly_usd: None,
+            clouds: Vec::new(),
+        }
+    }
+}
+
+const fn default_max_instances() -> u32 {
+    1
+}
+
+const fn default_idle_timeout_secs() -> u64 {
+    600
+}
+
+const fn default_cold_start_timeout_secs() -> u64 {
+    900
+}
+
+const fn default_boot_timeout_secs() -> u64 {
+    2400
+}
+
+/// How many instances a virtual model may run, and when they come and go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScalingPolicy {
+    /// Instances kept running with no demand. Zero means scale to zero.
+    #[serde(default)]
+    pub min_instances: u32,
+    /// Most instances this model may run at once.
+    #[serde(default = "default_max_instances")]
+    pub max_instances: u32,
+    /// Seconds of spare capacity before the spare instances are ended.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Requests one instance serves at a time. It is the managed worker's
+    /// concurrency and the unit the fleet scales by. Unset uses the runtime's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+    /// Seconds a request may wait in the queue for an instance to boot.
+    /// Zero keeps the relay's ordinary queue timeout.
+    #[serde(default = "default_cold_start_timeout_secs")]
+    pub cold_start_timeout_secs: u64,
+    /// Seconds an instance may take from rental to a connected worker before
+    /// it is ended as failed.
+    #[serde(default = "default_boot_timeout_secs")]
+    pub boot_timeout_secs: u64,
+}
+
+impl Default for ScalingPolicy {
+    fn default() -> Self {
+        Self {
+            min_instances: 0,
+            max_instances: default_max_instances(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            max_concurrency: None,
+            cold_start_timeout_secs: default_cold_start_timeout_secs(),
+            boot_timeout_secs: default_boot_timeout_secs(),
+        }
+    }
+}
+
+/// A virtual model as its owner registers it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualModelSpec {
+    /// The model ID clients put in the `model` field. Any name is allowed.
+    pub model_id: String,
+    /// The runtime that serves it.
+    #[serde(alias = "type")]
+    pub runtime: RuntimeKind,
+    /// Where the weights come from: a Hugging Face path (`org/repo`), or an
+    /// `http(s)` URL to a model file or archive. Anything that does not parse
+    /// as an `http(s)` URL is treated as a Hugging Face path. Optional for
+    /// the Dockerfile runtime, which receives it as `MODELRELAY_MODEL_SOURCE`.
+    #[serde(default)]
+    pub source: String,
+    /// The Dockerfile text, for the Dockerfile runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    /// Container image to use instead of the runtime's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Extra arguments appended to the runtime's server command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables for the server process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Port the server listens on. Only the Dockerfile runtime needs it; the
+    /// others have a fixed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Path that answers 200 once the server is ready. Only the Dockerfile
+    /// runtime needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    /// Context length to configure, in tokens. Unset uses the model's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
+    /// What a machine must have.
+    #[serde(default)]
+    pub constraints: ResourceConstraints,
+    /// How many instances, and when.
+    #[serde(default)]
+    pub scaling: ScalingPolicy,
+    /// A disabled model keeps its registration but rents nothing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// What the fleet is doing for a virtual model right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualModelState {
+    /// No instances and no demand. Costs nothing.
+    Cold,
+    /// Instances are being rented or are booting.
+    Starting,
+    /// At least one instance is serving.
+    Ready,
+    /// Demand exists but the fleet cannot rent for it; see `last_error`.
+    Blocked,
+    /// The owner disabled it.
+    Disabled,
+}
+
+/// Live status of a virtual model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualModelStatus {
+    /// The summary state.
+    pub state: VirtualModelState,
+    /// Instances with a connected worker.
+    pub instances_ready: u32,
+    /// Instances rented or booting.
+    pub instances_starting: u32,
+    /// Requests waiting in the queue for this model.
+    pub queued_requests: u32,
+    /// Requests being served by this model's instances.
+    pub in_flight_requests: u32,
+    /// Why the last launch failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Unix seconds of the most recent request for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_at: Option<u64>,
+}
+
+/// A registered virtual model with its scope and live status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualModelView {
+    /// The registration.
+    #[serde(flatten)]
+    pub spec: VirtualModelSpec,
+    /// The API key ID that owns it, or `None` for the shared (admin) scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
+    /// Unix seconds when it was first registered.
+    pub created_at: u64,
+    /// Unix seconds when it was last changed.
+    pub updated_at: u64,
+    /// What the fleet is doing for it.
+    pub status: VirtualModelStatus,
+    /// Problems with the registration that do not stop it from being saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Response body for listing virtual models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualModelsResponse {
+    /// The models in the requested scope.
+    pub data: Vec<VirtualModelView>,
+    /// Whether the fleet can rent, and if not, why.
+    pub fleet: FleetHealth,
+}
+
+/// Whether the orchestrator is able to rent instances at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetHealth {
+    /// True when the reconcile loop is running.
+    pub enabled: bool,
+    /// Why it is not, when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request body for `PUT …/fleet/credentials/{provider}`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialInput {
+    /// The secret. Omit it to change the other fields and keep the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// `SaladCloud` organization name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// `SaladCloud` project name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// A disabled credential is kept but never rented with.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl fmt::Debug for CredentialInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialInput")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("organization", &self.organization)
+            .field("project", &self.project)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+/// The result of asking a provider whether a stored key works.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialCheck {
+    /// Whether the provider accepted the key.
+    pub ok: bool,
+    /// The provider's answer, or the error.
+    pub message: String,
+    /// The account balance in dollars, where the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_usd: Option<f64>,
+    /// Unix seconds when the check ran.
+    pub checked_at: u64,
+}
+
+/// A credential slot as the API shows it. The secret is never returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialView {
+    /// Which account this is.
+    pub provider: CredentialProvider,
+    /// Display name of the provider.
+    pub title: String,
+    /// Whether a secret is stored.
+    pub configured: bool,
+    /// Whether the fleet may use it.
+    pub enabled: bool,
+    /// The last four characters of the secret, to tell keys apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hint: Option<String>,
+    /// `SaladCloud` organization name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// `SaladCloud` project name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Unix seconds when it was last saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    /// The most recent verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<CredentialCheck>,
+    /// Why the fleet will not rent from this cloud for some runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response body for listing credentials.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialsResponse {
+    /// One entry per provider, configured or not.
+    pub data: Vec<CredentialView>,
+}
+
+const fn default_fleet_max_instances() -> u32 {
+    8
+}
+
+const fn default_fleet_max_hourly_usd() -> f64 {
+    10.0
+}
+
+const fn default_max_instance_hourly_usd() -> f64 {
+    4.0
+}
+
+/// Spending limits for one scope. The fleet refuses to rent past them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FleetSettings {
+    /// Master switch. When off, nothing new is rented in this scope.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Most instances alive at once across all models in the scope.
+    #[serde(default = "default_fleet_max_instances")]
+    pub max_instances: u32,
+    /// Highest combined hourly rate of all live instances, in dollars.
+    #[serde(default = "default_fleet_max_hourly_usd")]
+    pub max_hourly_usd: f64,
+    /// Highest price for any one instance, in dollars an hour, for models
+    /// that do not set their own.
+    #[serde(default = "default_max_instance_hourly_usd")]
+    pub max_instance_hourly_usd: f64,
+    /// Dollars the scope may spend in one UTC day. Unset means no daily cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_budget_usd: Option<f64>,
+}
+
+impl Default for FleetSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_instances: default_fleet_max_instances(),
+            max_hourly_usd: default_fleet_max_hourly_usd(),
+            max_instance_hourly_usd: default_max_instance_hourly_usd(),
+            daily_budget_usd: None,
+        }
+    }
+}
+
+/// Where a rented instance is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceState {
+    /// Recorded, and a cloud is being asked for a machine.
+    Requested,
+    /// Rented. The cloud is pulling the image and starting the container.
+    Provisioning,
+    /// The bootstrap script is running: downloading weights, loading the model.
+    Booting,
+    /// The managed worker is connected and serving.
+    Ready,
+    /// No new requests are sent to it; in-flight ones are finishing.
+    Draining,
+    /// The cloud has been asked to end it, and has not confirmed.
+    Terminating,
+    /// Ended. The record is kept as history.
+    Terminated,
+}
+
+impl InstanceState {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Provisioning => "provisioning",
+            Self::Booting => "booting",
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+            Self::Terminating => "terminating",
+            Self::Terminated => "terminated",
+        }
+    }
+
+    /// True while the instance may still be billed.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        !matches!(self, Self::Terminated)
+    }
+
+    /// True while the instance counts as capacity for its model: it serves,
+    /// or is on its way to serving.
+    #[must_use]
+    pub const fn is_capacity(self) -> bool {
+        matches!(
+            self,
+            Self::Requested | Self::Provisioning | Self::Booting | Self::Ready
+        )
+    }
+}
+
+impl fmt::Display for InstanceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One rented instance, live or historical.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstanceView {
+    /// The fleet's own ID for it.
+    pub id: String,
+    /// The scope that pays for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
+    /// The virtual model it serves.
+    pub model_id: String,
+    /// The runtime it runs.
+    pub runtime: RuntimeKind,
+    /// The cloud it is rented from, once one is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudKind>,
+    /// The cloud's own ID for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_instance_id: Option<String>,
+    /// The name it carries on the cloud.
+    pub name: String,
+    /// Where it is in its life.
+    pub state: InstanceState,
+    /// The bootstrap script's own word for what it is doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Detail for the phase, such as download progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The GPU, such as `"RTX 4090"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// Number of GPUs.
+    pub gpu_count: u32,
+    /// Memory of each GPU, in GB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_gb: Option<u32>,
+    /// Where the machine is, as the cloud says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// The all-in rate, in dollars an hour.
+    pub hourly_usd: f64,
+    /// One-time fees charged at rental.
+    pub fixed_usd: f64,
+    /// What it has cost so far, estimated from the rate and time rented.
+    pub cost_usd: f64,
+    /// Unix seconds when the fleet decided to launch it.
+    pub created_at: u64,
+    /// Unix seconds when the cloud accepted the rental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rented_at: Option<u64>,
+    /// Unix seconds when its worker first connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<u64>,
+    /// Unix seconds when it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// Why it ended, or is ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    /// True when it ended without ever serving, or was lost while serving.
+    pub failed: bool,
+    /// The relay worker ID of its connected worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    /// Requests it is serving now.
+    pub in_flight: u32,
+    /// The last lines of its boot log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+}
+
+/// Response body for listing instances.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstancesResponse {
+    /// Instances, newest first.
+    pub data: Vec<InstanceView>,
+}
+
+/// One line of the fleet's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEventView {
+    /// Monotonic ID within this relay.
+    pub id: u64,
+    /// Unix seconds when it happened.
+    pub at: u64,
+    /// The scope it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
+    /// What happened, such as `"instance_rented"` or `"launch_failed"`.
+    pub kind: String,
+    /// The virtual model involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// The instance involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// The cloud involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudKind>,
+    /// A sentence for people.
+    pub message: String,
+}
+
+/// Response body for listing events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEventsResponse {
+    /// Events, newest first.
+    pub data: Vec<FleetEventView>,
+}
+
+/// Spend grouped under one key (a cloud, a model, or a day).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendBucket {
+    /// The cloud name, model ID, or `YYYY-MM-DD` date.
+    pub key: String,
+    /// Dollars.
+    pub usd: f64,
+    /// Instance-hours rented.
+    pub instance_hours: f64,
+    /// Instances launched.
+    pub launches: u32,
+}
+
+/// What the fleet has spent, estimated from rates and rental time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendSummary {
+    /// Dollars spent since midnight UTC.
+    pub today_usd: f64,
+    /// Dollars spent in the last 7 days.
+    pub last_7d_usd: f64,
+    /// Dollars spent in the last 30 days.
+    pub last_30d_usd: f64,
+    /// Dollars spent since records began.
+    pub total_usd: f64,
+    /// Combined hourly rate of every live instance.
+    pub current_hourly_usd: f64,
+    /// Instances alive now.
+    pub active_instances: u32,
+    /// Instances ever launched.
+    pub total_launches: u32,
+    /// Instances that ended as failed.
+    pub failed_launches: u32,
+    /// Spend by cloud.
+    pub by_cloud: Vec<SpendBucket>,
+    /// Spend by virtual model.
+    pub by_model: Vec<SpendBucket>,
+    /// Spend by UTC day, oldest first, for the last 30 days.
+    pub daily: Vec<SpendBucket>,
+}
+
+/// One rentable machine, as shown in an offer preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OfferView {
+    /// The cloud offering it.
+    pub cloud: CloudKind,
+    /// The GPU, such as `"RTX 4090"`.
+    pub gpu: String,
+    /// Number of GPUs.
+    pub gpu_count: u32,
+    /// Memory of each GPU, in GB.
+    pub vram_gb: u32,
+    /// CPU cores, where the cloud says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// System memory in GB, where the cloud says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_gb: Option<u32>,
+    /// All-in dollars an hour.
+    pub hourly_usd: f64,
+    /// One-time fees at rental.
+    pub fixed_usd: f64,
+    /// Where it is, as the cloud says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// The cloud's word for its hosts: secure, verified, community.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    /// The cloud's word for how many are free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<String>,
+}
+
+/// A cloud the fleet did not ask, or could not use, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCloud {
+    /// The cloud.
+    pub cloud: CloudKind,
+    /// Why it contributed no offers.
+    pub reason: String,
+}
+
+/// Response body for an offer preview: what the fleet would choose from
+/// right now for a given virtual model, best first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffersResponse {
+    /// Fit offers, in the order the fleet would try them.
+    pub data: Vec<OfferView>,
+    /// Clouds that contributed nothing.
+    pub skipped: Vec<SkippedCloud>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_accepts_type_alias_and_fills_defaults() {
+        let spec: VirtualModelSpec = serde_json::from_str(
+            r#"{"model_id":"my-checkpoint","type":"vllm","source":"org/repo"}"#,
+        )
+        .expect("spec parses");
+        assert_eq!(spec.runtime, RuntimeKind::Vllm);
+        assert_eq!(spec.constraints.gpu_count, 1);
+        assert_eq!(spec.constraints.min_vram_gb, 24);
+        assert_eq!(spec.scaling.max_instances, 1);
+        assert_eq!(spec.scaling.min_instances, 0);
+        assert!(spec.enabled);
+    }
+
+    #[test]
+    fn runtime_kind_accepts_llama_cpp_spellings() {
+        for raw in ["\"llama_cpp\"", "\"llamacpp\"", "\"llama.cpp\""] {
+            let kind: RuntimeKind = serde_json::from_str(raw).expect("kind parses");
+            assert_eq!(kind, RuntimeKind::LlamaCpp);
+        }
+    }
+
+    #[test]
+    fn credential_provider_round_trips_and_maps_to_cloud() {
+        for provider in CredentialProvider::ALL {
+            assert_eq!(
+                provider.as_str().parse::<CredentialProvider>(),
+                Ok(provider)
+            );
+        }
+        assert_eq!(CredentialProvider::Huggingface.cloud(), None);
+        assert_eq!(
+            CredentialProvider::from(CloudKind::Salad).cloud(),
+            Some(CloudKind::Salad)
+        );
+    }
+
+    #[test]
+    fn credential_input_debug_never_prints_the_secret() {
+        let input = CredentialInput {
+            api_key: Some("super-secret".to_string()),
+            organization: None,
+            project: None,
+            enabled: true,
+        };
+        assert!(!format!("{input:?}").contains("super-secret"));
+    }
+}

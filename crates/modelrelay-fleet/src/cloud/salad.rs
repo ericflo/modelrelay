@@ -1,0 +1,384 @@
+//! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
+
+use async_trait::async_trait;
+use modelrelay_protocol::fleet_api::CloudKind;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::http::{Api, encode_script, num, text, valid_price};
+use super::{
+    Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
+    RentalState, caps_of, short_gpu,
+};
+
+/// The most a Salad container may ask for.
+const MAX_CPU: u32 = 16;
+const MAX_RAM_GB: u32 = 60;
+const MAX_DISK_GB: u32 = 250;
+
+/// Stock is asked for one class at a time, so only the cheapest few are asked.
+const MAX_STOCK_CHECKS: usize = 6;
+
+/// A `SaladCloud` organization and project.
+#[derive(Debug)]
+pub struct Salad {
+    api: Api,
+    organization: String,
+    project: String,
+}
+
+impl Salad {
+    /// A client for the API at `base` with `key`, renting into `project` of
+    /// `organization`.
+    #[must_use]
+    pub fn new(
+        client: reqwest::Client,
+        base: &str,
+        key: &str,
+        organization: &str,
+        project: &str,
+    ) -> Self {
+        Self {
+            api: Api::new(
+                client,
+                CloudKind::Salad,
+                base,
+                "salad-api-key",
+                key.to_string(),
+            ),
+            organization: organization.to_string(),
+            project: project.to_string(),
+        }
+    }
+
+    fn containers_path(&self) -> String {
+        format!(
+            "/organizations/{}/projects/{}/containers",
+            self.organization, self.project
+        )
+    }
+
+    /// How many machines of a class are free right now, or `None` when Salad
+    /// will not say.
+    async fn stock(&self, class_id: &str, need: &Need) -> Option<u32> {
+        let body = json!({
+            "gpu_classes": [class_id],
+            "cpu": need.min_cpu_cores.clamp(1, MAX_CPU),
+            "memory": need.min_ram_gb.clamp(1, MAX_RAM_GB) * 1024,
+            "storage_amount": u64::from(need.disk_gb.clamp(1, MAX_DISK_GB)) << 30,
+        });
+        let path = format!(
+            "/organizations/{}/availability/sce-gpu-availability",
+            self.organization
+        );
+        let reply = self.api.read(Method::POST, &path, Some(&body)).await.ok()?;
+        num(&reply, "available_gpu_high").map(super::http::to_u32)
+    }
+}
+
+/// Splits `"RTX 4090 (24 GB)"` into the card and its memory.
+fn parse_class_name(name: &str) -> Option<(String, u32)> {
+    let (card, rest) = name.trim().rsplit_once('(')?;
+    let gigabytes = rest
+        .trim_end_matches(')')
+        .trim()
+        .strip_suffix("GB")?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((card.trim().to_string(), gigabytes))
+}
+
+fn high_priority_price(class: &Value) -> Option<f64> {
+    class
+        .get("prices")?
+        .as_array()?
+        .iter()
+        .find(|price| text(price, "priority").as_deref() == Some("high"))
+        .and_then(|price| num(price, "price"))
+        .filter(|price| valid_price(*price))
+}
+
+fn group_state(group: &Value) -> (RentalState, String) {
+    let current = group.get("current_state");
+    let status = current
+        .and_then(|state| text(state, "status"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let running = current
+        .and_then(|state| state.get("instance_status_counts"))
+        .and_then(|counts| num(counts, "running_count"))
+        .unwrap_or(0.0);
+    let state = match status.as_str() {
+        "running" => RentalState::Running,
+        "pending" | "deploying" | "preparing" => RentalState::Starting,
+        "stopped" | "succeeded" | "failed" => RentalState::Stopped,
+        _ if running > 0.0 => RentalState::Running,
+        _ => RentalState::Unknown,
+    };
+    (state, status)
+}
+
+fn group_to_rental(group: &Value) -> Option<Rental> {
+    // The group's `name` is what the API addresses it by, so it is the ID.
+    let id = text(group, "name")?;
+    let (state, status) = group_state(group);
+    Some(Rental {
+        name: text(group, "display_name").or_else(|| Some(id.clone())),
+        id,
+        state,
+        status,
+        hourly_usd: None,
+        detail: group
+            .get("current_state")
+            .and_then(|state| text(state, "description")),
+        aux: None,
+    })
+}
+
+#[async_trait]
+impl Cloud for Salad {
+    fn kind(&self) -> CloudKind {
+        CloudKind::Salad
+    }
+
+    fn caps(&self) -> CloudCaps {
+        caps_of(CloudKind::Salad)
+    }
+
+    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        // A Salad container holds one GPU and has fixed ceilings.
+        if need.gpu_count != 1
+            || need.min_cpu_cores > MAX_CPU
+            || need.min_ram_gb > MAX_RAM_GB
+            || need.disk_gb > MAX_DISK_GB
+        {
+            return Ok(Vec::new());
+        }
+        let body = self
+            .api
+            .get(&format!("/organizations/{}/gpu-classes", self.organization))
+            .await?;
+        let classes = body
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CloudError::Decode("Salad GPU classes has no `items`".to_string()))?;
+
+        let mut candidates = classes
+            .iter()
+            .filter_map(|class| {
+                let id = text(class, "id")?;
+                let (card, vram_gb) = parse_class_name(&text(class, "name")?)?;
+                if card.to_ascii_uppercase().starts_with("AMD") || vram_gb < need.min_vram_gb {
+                    return None;
+                }
+                let price = high_priority_price(class)?;
+                (price <= need.max_hourly_usd).then(|| Offer {
+                    cloud: CloudKind::Salad,
+                    gpu: short_gpu(&card),
+                    gpu_count: 1,
+                    vram_gb,
+                    cpu_cores: Some(need.min_cpu_cores.clamp(1, MAX_CPU)),
+                    ram_gb: Some(need.min_ram_gb.clamp(1, MAX_RAM_GB)),
+                    hourly_usd: price,
+                    fixed_usd: 0.0,
+                    region: None,
+                    trust: text(class, "gpu_class_type").or_else(|| Some("community".to_string())),
+                    availability: None,
+                    host: Some(id.clone()),
+                    ask: Some(price),
+                    max_hours: None,
+                    id,
+                })
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
+        candidates.truncate(MAX_STOCK_CHECKS);
+
+        let mut offers = Vec::with_capacity(candidates.len());
+        for mut offer in candidates {
+            match self.stock(&offer.id, need).await {
+                Some(0) => {}
+                Some(free) => {
+                    offer.availability = Some(format!("{free} free"));
+                    offers.push(offer);
+                }
+                None => {
+                    offer.availability = Some("unknown".to_string());
+                    offers.push(offer);
+                }
+            }
+        }
+        Ok(offers)
+    }
+
+    async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
+        let mut environment = serde_json::Map::new();
+        for (key, value) in &launch.env {
+            environment.insert(key.clone(), Value::String(value.clone()));
+        }
+        environment.insert(
+            BOOT_ENV.to_string(),
+            Value::String(encode_script(&launch.script)),
+        );
+        let body = json!({
+            "name": launch.name,
+            "display_name": launch.name,
+            "replicas": 1,
+            "autostart_policy": true,
+            "restart_policy": "never",
+            "container": {
+                "image": launch.image,
+                // Overrides both ENTRYPOINT and CMD of the image.
+                "command": ["bash", "-c", BOOT_COMMAND],
+                "environment_variables": environment,
+                "priority": "high",
+                "resources": {
+                    "cpu": launch.need.min_cpu_cores.clamp(1, MAX_CPU),
+                    "memory": launch.need.min_ram_gb.clamp(1, MAX_RAM_GB) * 1024,
+                    "gpu_classes": [offer.id],
+                    "storage_amount": u64::from(launch.need.disk_gb.clamp(1, MAX_DISK_GB)) << 30,
+                },
+            },
+        });
+        let started = |status: &str| Rental {
+            id: launch.name.clone(),
+            name: Some(launch.name.clone()),
+            state: RentalState::Starting,
+            status: status.to_string(),
+            hourly_usd: Some(offer.hourly_usd),
+            detail: None,
+            aux: None,
+        };
+        let lookup = format!("{}/{}", self.containers_path(), launch.name);
+        let reply = match self
+            .api
+            .send_once(Method::POST, &self.containers_path(), Some(&body), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => {
+                return Err(CloudError::Rejected(failure.detail));
+            }
+            Err(failure) => {
+                return match self.api.read_raw(Method::GET, &lookup, None).await {
+                    Ok(found) if found.ok() => Ok(started("pending")),
+                    Ok(found) if found.status == 404 => Err(CloudError::Rejected(failure.detail)),
+                    _ => Err(CloudError::Ambiguous(failure.detail)),
+                };
+            }
+        };
+
+        let detail = reply.detail();
+        match reply.status {
+            200..=299 => Ok(started("pending")),
+            401 | 403 => Err(CloudError::Auth(detail)),
+            408 | 500..=599 => match self.api.read_raw(Method::GET, &lookup, None).await {
+                Ok(found) if found.ok() => Ok(started("pending")),
+                Ok(found) if found.status == 404 => Err(CloudError::Rejected(detail)),
+                _ => Err(CloudError::Ambiguous(detail)),
+            },
+            _ => Err(CloudError::Rejected(detail)),
+        }
+    }
+
+    async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
+        let body = self.api.get(&self.containers_path()).await?;
+        let groups = body
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CloudError::Decode("Salad containers has no `items`".to_string()))?;
+        Ok(groups.iter().filter_map(group_to_rental).collect())
+    }
+
+    async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
+        self.api
+            .delete_idempotent(&format!("{}/{rental_id}", self.containers_path()))
+            .await
+    }
+
+    async fn check(&self) -> Result<Account, CloudError> {
+        let quotas = self
+            .api
+            .read_raw(
+                Method::GET,
+                &format!("/organizations/{}/quotas", self.organization),
+                None,
+            )
+            .await?;
+        if quotas.status == 404 {
+            return Err(CloudError::Rejected(format!(
+                "organization `{}` was not found",
+                self.organization
+            )));
+        }
+        if !quotas.ok() {
+            return Err(quotas.into_error());
+        }
+        // There is no "get project" call; listing its containers is the check.
+        let listing = self
+            .api
+            .read_raw(Method::GET, &self.containers_path(), None)
+            .await?;
+        if listing.status == 404 {
+            return Err(CloudError::Rejected(format!(
+                "project `{}` was not found in `{}`",
+                self.project, self.organization
+            )));
+        }
+        if !listing.ok() {
+            return Err(listing.into_error());
+        }
+        Ok(Account {
+            balance_usd: None,
+            note: "Key, organization and project accepted. SaladCloud does not report a balance."
+                .to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_names_split_into_card_and_memory() {
+        assert_eq!(
+            parse_class_name("RTX 4090 (24 GB)"),
+            Some(("RTX 4090".to_string(), 24))
+        );
+        assert_eq!(
+            parse_class_name("RTX A5000 (24GB)"),
+            Some(("RTX A5000".to_string(), 24))
+        );
+        assert_eq!(parse_class_name("Mystery card"), None);
+    }
+
+    #[test]
+    fn price_is_read_from_the_high_priority_string() {
+        let class = json!({"prices": [
+            {"priority": "batch", "price": "0.10"},
+            {"priority": "high", "price": "0.45"}
+        ]});
+        assert_eq!(high_priority_price(&class), Some(0.45));
+        assert_eq!(high_priority_price(&json!({"prices": []})), None);
+    }
+
+    #[test]
+    fn group_states_cover_salad_words() {
+        let state = |json: Value| group_state(&json).0;
+        assert_eq!(
+            state(json!({"current_state": {"status": "running"}})),
+            RentalState::Running
+        );
+        assert_eq!(
+            state(json!({"current_state": {"status": "deploying"}})),
+            RentalState::Starting
+        );
+        assert_eq!(
+            state(json!({"current_state": {"status": "failed"}})),
+            RentalState::Stopped
+        );
+        assert_eq!(state(json!({})), RentalState::Unknown);
+    }
+}

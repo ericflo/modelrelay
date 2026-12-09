@@ -1,0 +1,390 @@
+# Virtual Models
+
+A virtual model is a model ID with no machine behind it. When a request for
+it arrives, the relay rents a GPU from one of your cloud accounts, boots the
+model there, and starts a `modelrelay-worker` on that machine which connects
+back like any other worker. Requests then flow through the normal queue and
+load balancing. When the model has had nothing to do for a while, the relay
+gives the machine back.
+
+Nothing is rented, and nothing is spent, until a request names the model.
+
+- [Turn it on](#turn-it-on)
+- [Five-minute tour](#five-minute-tour)
+- [Model types](#model-types)
+- [Machine and scaling](#machine-and-scaling)
+- [What a request sees](#what-a-request-sees)
+- [Spending limits and the off switch](#spending-limits-and-the-off-switch)
+- [Who can manage what](#who-can-manage-what)
+- [API](#api)
+- [Dashboard](#dashboard)
+- [How the fleet is kept in line](#how-the-fleet-is-kept-in-line)
+- [Cloud notes](#cloud-notes)
+- [Limits](#limits)
+
+## Turn it on
+
+Virtual models are part of `modelrelay-server`. Three settings matter:
+
+| Flag | Environment | What it is for |
+|---|---|---|
+| `--public-url` | `MODELRELAY_PUBLIC_URL` | The URL rented machines use to reach this relay, such as `https://relay.example.com`. **Nothing is rented without it.** |
+| `--fleet-state` | `MODELRELAY_FLEET_STATE` | A JSON file for the fleet's state (models, cloud keys, rentals) when `DATABASE_URL` is not set. With `DATABASE_URL`, the state lives in Postgres instead. |
+| `--secrets-key` | `MODELRELAY_SECRETS_KEY` | A passphrase that encrypts cloud keys at rest. Without it they are stored as given, and the relay says so at startup. Changing it makes stored keys unreadable. |
+
+```bash
+modelrelay-server \
+  --admin-token "$ADMIN_TOKEN" \
+  --public-url https://relay.example.com \
+  --fleet-state /var/lib/modelrelay/fleet.json \
+  --secrets-key "$FLEET_PASSPHRASE"
+```
+
+With neither `DATABASE_URL` nor `--fleet-state`, the state is kept in memory.
+You can register models and look around, but the relay refuses to rent: after
+a restart it would no longer know which machines it is paying for. The models
+list says why under `fleet.reason`.
+
+The public URL must be reachable from the open internet over HTTP(S) and
+WebSocket, because the rented machine dials in. It makes no inbound
+connections to the machine.
+
+Two more settings choose where a rented machine gets its worker binary; see
+[Limits](#limits).
+
+## Five-minute tour
+
+Store a cloud key, register a model, send a request.
+
+```bash
+RELAY=https://relay.example.com
+AUTH="Authorization: Bearer $ADMIN_TOKEN"
+
+# 1. A GPU cloud key. The relay checks it and never shows it again.
+curl -X PUT $RELAY/admin/fleet/credentials/runpod -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"api_key":"rpa_..."}'
+
+# 2. A virtual model.
+curl -X POST $RELAY/admin/virtual-models -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{
+    "model_id": "acme/chat",
+    "type": "vllm",
+    "source": "Qwen/Qwen2.5-7B-Instruct",
+    "constraints": {"min_vram_gb": 24}
+  }'
+
+# 3. Ask for it. The first request waits while a machine boots.
+curl $RELAY/v1/chat/completions -H 'Content-Type: application/json' -d '{
+    "model": "acme/chat",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
+
+To see what would be rented before anything is, ask for offers:
+
+```bash
+curl -X POST $RELAY/admin/fleet/offers -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"min_vram_gb": 24}'
+```
+
+To try all of this without a cloud account, run the demo relay. It uses a
+pretend cloud whose machines are simulated in the same process:
+
+```bash
+cargo run -p modelrelay-server --example fleet_demo
+```
+
+## Model types
+
+`type` says what serves the model on the rented machine. `source` is one
+field: if it parses as an `http://` or `https://` URL it is a URL to a model
+file, and anything else is a Hugging Face path. A link copied from a Hugging
+Face page is turned back into its path.
+
+| `type` | Serves with | `source` |
+|---|---|---|
+| `vllm` | `vllm/vllm-openai:latest` | A repo, `org/model`, or `org/model@revision` to pin one. |
+| `sglang` | `lmsysorg/sglang:latest` | The same. |
+| `llama_cpp` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | A GGUF repo with a quant, `org/model-GGUF:Q4_K_M`; a path to one file in a repo; or a URL to a `.gguf` file. |
+| `dockerfile` | The image named by `FROM` | Optional. A URL is downloaded and its path given to your server as `$MR_MODEL_PATH`; a Hugging Face path is given as `$MR_MODEL_REPO` (with `$MR_MODEL_REVISION` or `$MR_MODEL_QUANT` when present). |
+
+The Dockerfile type is for everything else: an embeddings server, an image or
+audio model, your own inference code.
+
+```json
+{
+  "model_id": "acme/embed",
+  "type": "dockerfile",
+  "dockerfile": "FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD [\"--model-id\", \"BAAI/bge-small-en-v1.5\", \"--port\", \"8080\"]"
+}
+```
+
+GPU clouds start a container from an image and a command; none of them runs
+`docker build`. So the Dockerfile is not built. Its `FROM` image is what gets
+rented, and the rest is replayed at boot inside that image, in order: `ENV`
+and `ARG` become exports, `WORKDIR` a `cd`, `RUN` a command, and
+`CMD`/`ENTRYPOINT` the server to start. `EXPOSE` names the port the worker
+talks to (8000 if absent). What needs a build context (`COPY` of local files)
+or a builder (several stages) is refused when the model is registered, with a
+message that says which line. Push an image and use `FROM` for those.
+
+Whatever the type, the model server listens on localhost on the rented
+machine. Only the worker talks to it.
+
+Optional fields for any type:
+
+| Field | Meaning |
+|---|---|
+| `image` | A different container image. Not for `dockerfile`, where it comes from `FROM`. |
+| `args` | Extra arguments for the server command. |
+| `env` | Environment variables for the server. |
+| `port`, `health_path` | Where the server listens and what answers when it is ready. |
+| `context_length` | Passed to the runtime as its context limit. |
+| `enabled` | `false` takes the model out of service; see [the off switch](#spending-limits-and-the-off-switch). |
+
+A Hugging Face token stored as the `huggingface` credential is given to
+instances as `HF_TOKEN`, for gated and private repos.
+
+## Machine and scaling
+
+`constraints` says what to rent. Everything is a minimum except the price.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `gpu_count` | 1 | GPUs in the machine. |
+| `min_vram_gb` | 24 | VRAM per GPU. |
+| `gpu_models` | any | Only these GPUs, such as `["RTX 4090", "A6000"]`. |
+| `min_cpu_cores` | 4 | CPU cores. |
+| `min_ram_gb` | 16 | System memory. |
+| `disk_gb` | 80 | Disk. Model weights are downloaded onto it. |
+| `max_hourly_usd` | scope limit | The most this model's machine may cost per hour. |
+| `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
+
+The relay asks every cloud with a working key, and takes the cheapest machine
+that fits. If that one turns out to be gone, it tries the next.
+
+`scaling` says how many and for how long.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
+| `max_instances` | 1 | The most machines at once. |
+| `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Requests one machine is sent at once. One more machine is wanted for each multiple of this. |
+| `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
+| `cold_start_timeout_secs` | 900 | How long a request waits for a machine to boot. |
+| `boot_timeout_secs` | 2400 | How long a machine may take to boot before it is ended as failed. |
+
+## What a request sees
+
+A request for a virtual model that is already running is an ordinary request.
+
+A request for one that is cold is queued, and that is what starts a machine.
+It waits up to `cold_start_timeout_secs`. A cold start is as long as the
+cloud takes to hand over a machine plus the download and load of the weights:
+often a few minutes, more for large models.
+
+Many clients give up before that. Nothing is lost: the machine keeps booting,
+and stays for the idle timeout once it is up, so the retry is answered. When
+the relay itself gives up waiting it answers `503` with `Retry-After: 30` and
+says the model is still starting.
+
+A model that cannot start is refused at once rather than left in the queue,
+with the reason:
+
+```json
+{"error": {"type": "model_unavailable", "code": "virtual_model_unavailable",
+  "message": "Virtual model acme/chat is unavailable: no GPU cloud key is configured"}}
+```
+
+The reasons are the ones shown as the model's state in the dashboard: no
+usable cloud key, a spending limit reached, the model or the fleet switched
+off, or three failed launches in a row.
+
+Two things do not start a machine:
+
+- **Listing models.** `/v1/models` lists enabled virtual models whether or
+  not anything is running.
+- **Metadata probes.** `/props`, `/api/show`, `/api/v1/models` and
+  `/api/v0/models` for a cold model answer `503`. Tools that poll these in
+  the background would otherwise keep a GPU rented.
+
+## Spending limits and the off switch
+
+Each scope has limits, enforced before anything is rented:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | The off switch. |
+| `max_instances` | 8 | Machines at once, across all the scope's models. |
+| `max_hourly_usd` | 10 | Total hourly price of everything rented. |
+| `max_instance_hourly_usd` | 4 | The most any one machine may cost per hour. |
+| `daily_budget_usd` | none | Spend per UTC day after which nothing new is rented. |
+
+```bash
+curl -X PUT $RELAY/admin/fleet/settings -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "max_instances": 2, "max_hourly_usd": 3, "max_instance_hourly_usd": 1.5, "daily_budget_usd": 20}'
+```
+
+Setting `enabled` to `false`, on the scope or on one model, is a kill switch
+and not a pause: nothing new is rented, requests for the affected models are
+refused, and machines already running are ended right away rather than after
+their idle timeout.
+
+The costs the relay reports are each machine's hourly price for the time it
+was rented, plus any fixed fee the cloud charges per rental. They are an
+estimate. The cloud's bill is the final word.
+
+## Who can manage what
+
+These endpoints spend money and can run arbitrary code on your cloud account,
+so they always need a credential, even on a relay that otherwise runs open.
+
+| Caller | Reaches | Scope |
+|---|---|---|
+| Admin token | `/admin/...` and `/v1/...` | The shared scope. Add `?owner_key_id=<id>` to act for one API key, or `?scope=all` on the list endpoints to see every scope. |
+| API key | `/v1/...` only | Its own scope. |
+
+A scope has its own models, cloud keys, limits and spend. A model in the
+shared scope answers anyone who may use the relay. A model registered with an
+API key answers only requests made with that key, is listed in `/v1/models`
+only for that key, and rents with the cloud keys stored under that key. When
+both scopes have a model of the same name, a key gets its own.
+
+Revoking an API key retires its scope: its virtual models are removed, its
+machines are ended, and its cloud keys and limits are deleted once nothing
+rented with them is still alive.
+
+Cloud keys are never returned by any endpoint. Listings show the last four
+characters.
+
+## API
+
+Paths are given for `/v1`. The same paths exist under `/admin` for the admin
+token.
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/v1/virtual-models` | List models with their state. `fleet.enabled` and `fleet.reason` say whether anything can be rented. |
+| `POST` | `/v1/virtual-models` | Register a model. `409` if the ID is taken. |
+| `GET` | `/v1/virtual-models/{id}` | One model. The ID may contain slashes. |
+| `PUT` | `/v1/virtual-models/{id}` | Create or replace. |
+| `DELETE` | `/v1/virtual-models/{id}` | Remove it and end its machines. |
+| `GET` | `/v1/fleet/credentials` | Which clouds have a key, and the result of the last check. |
+| `PUT` | `/v1/fleet/credentials/{provider}` | Store a key: `{"api_key": "...", "enabled": true}`. SaladCloud also takes `organization` and `project`. |
+| `POST` | `/v1/fleet/credentials/{provider}/verify` | Check the stored key against the cloud. |
+| `DELETE` | `/v1/fleet/credentials/{provider}` | Remove it. `409` while a machine rented with it is alive. |
+| `GET` `PUT` | `/v1/fleet/settings` | The scope's limits and off switch. |
+| `GET` | `/v1/fleet/instances` | Machines rented now. `?include_ended=true&limit=N` adds history. |
+| `DELETE` | `/v1/fleet/instances/{id}` | End one machine now. Answers `202`. |
+| `GET` | `/v1/fleet/events` | What the fleet did and why, newest last. `?limit=N`. |
+| `GET` | `/v1/fleet/spend` | Spend today, over 7 and 30 days and in total, by cloud, by model and by day. |
+| `POST` | `/v1/fleet/offers` | Machines available right now for a `constraints` body, cheapest first. Rents nothing. |
+
+`{provider}` is one of `runpod`, `vast`, `lium`, `salad`, `clore`, or
+`huggingface`.
+
+Registering a model is safe to automate. A training job that has just written
+a checkpoint to some URL can `PUT` a model that points at it and send its
+first request; the request is what brings up the machine.
+
+```python
+import requests
+
+relay, headers = "https://relay.example.com", {"Authorization": f"Bearer {API_KEY}"}
+requests.put(f"{relay}/v1/virtual-models/runs/step-4000", headers=headers, json={
+    "type": "llama_cpp",
+    "source": "https://storage.example.com/runs/step-4000.gguf",
+    "scaling": {"idle_timeout_secs": 300},
+}).raise_for_status()
+```
+
+A model's `status.state` is one of:
+
+| State | Meaning |
+|---|---|
+| `cold` | Nothing rented. The next request starts a machine. |
+| `starting` | A machine is renting or booting. |
+| `ready` | At least one machine is serving. |
+| `blocked` | It cannot start; `status.last_error` says why. |
+| `disabled` | Switched off. |
+
+## Dashboard
+
+The dashboard has a **Virtual Models** tab with three views:
+
+- **Models** registers and edits models. *Preview machines* in the form shows
+  what the current constraints would rent, and from where.
+- **GPU Clouds** stores and checks cloud keys, and sets the spending limits.
+- **Fleet & Spend** shows what is rented now and what each machine is doing
+  (with the tail of its boot log), spend by day, cloud and model, the launch
+  history, and a log of what the fleet did.
+
+In the self-hosted dashboard it talks to the relay with the admin token from
+Queue & Settings. In the hosted dashboard it is shown to administrators.
+
+## How the fleet is kept in line
+
+GPU clouds are unreliable in every way a remote machine can be: offers
+vanish between listing and renting, rentals come up without a GPU, hosts
+disappear, and an API call that timed out may or may not have rented
+something. The fleet does not trust its own memory of what it did. Every few
+seconds it runs one loop:
+
+1. **Observe.** Read the relay (requests waiting, workers connected and how
+   busy they are) and list what each cloud says is rented.
+2. **Decide.** Compare that with what should exist. The decision is a pure
+   function of what was observed, so it is the same after a restart.
+3. **Act.** Rent, drain, or end, one step per instance per round.
+
+What follows from that:
+
+- **Each machine gets its own token**, which fetches its boot script, lets it
+  report progress, and connects its worker. The worker it connects can serve
+  only that machine's model. The token dies with the machine.
+- **A rental the relay is unsure about is found again.** Every machine is
+  named after the relay and the instance, so a rental that succeeded after
+  the call timed out is recognised in the next listing, or when it calls
+  home.
+- **Strays are ended.** A machine carrying this relay's name that the relay
+  has no record of is ended. Machines without that name are never touched.
+- **Failures back off.** A machine that never calls home, stops reporting, or
+  whose model server exits is ended and replaced after a pause that doubles
+  from 30 seconds to 10 minutes. After three in a row the model is `blocked`
+  for the length of the pause, so requests are refused instead of queued. The
+  host that failed is avoided for an hour.
+- **A machine ends itself** if the relay tells it to, or if it has not been
+  able to reach the relay for 30 minutes. A relay that is down or has lost
+  its state does not leave machines running forever.
+- **Ending is retried** until the cloud confirms the machine is gone, and it
+  keeps counting toward spend until then.
+- **Idle machines drain first.** The worker stops taking new requests,
+  finishes the ones it has, and then the rental is ended.
+
+## Cloud notes
+
+| Cloud | Worth knowing |
+|---|---|
+| RunPod | Per-second billing. |
+| Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. |
+| Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. |
+| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. |
+| Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
+
+## Limits
+
+- **One relay process per state store.** The loop has no leader election. Two
+  relays pointed at the same database or file would each rent.
+- **The model must be named exactly.** A request starts a virtual model only
+  when its `model` field is that model's ID. Aliases and pooled names route
+  among workers that are already connected.
+- **Linux x86-64 machines only**, which is what the supported clouds rent.
+- **The worker binary is downloaded at boot** unless the image has one. The
+  machine tries, in order, `--fleet-worker-url` (`MODELRELAY_FLEET_WORKER_URL`),
+  a binary this relay serves itself when `--fleet-worker-binary`
+  (`MODELRELAY_FLEET_WORKER_BINARY`) points at one, the statically linked
+  `modelrelay-worker-linux-amd64-musl` from the latest GitHub release, and
+  then `modelrelay-worker-linux-amd64`, taking the first that runs. Set one
+  of the two flags for a relay that should not depend on GitHub, or that
+  needs its workers pinned to its own version.
+- **Dockerfiles are replayed, not built**, as described under
+  [Model types](#model-types).

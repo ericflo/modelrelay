@@ -1,0 +1,244 @@
+//! Choosing among offers: which are fit, and in what order to try them.
+
+use modelrelay_protocol::fleet_api::CloudKind;
+
+use super::{Need, Offer};
+
+/// Countries the fleet does not rent in.
+const BLOCKED_REGIONS: [&str; 9] = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"];
+
+/// Cards that are too old, too small, or not what they claim, unless the
+/// owner asks for them by name.
+const UNFIT_GPU_WORDS: [&str; 15] = [
+    "GTX", "TITAN", "QUADRO", "LAPTOP", "MOBILE", "MIG", "P100", "V100", "K80", "M60", "P40",
+    "P104", "RADEON", "AMD", "INTEL",
+];
+
+/// Why an offer cannot be used, or `None` when it can.
+#[must_use]
+pub fn unfit_reason(offer: &Offer, need: &Need, gpu_models: &[String]) -> Option<&'static str> {
+    if !offer.hourly_usd.is_finite() || offer.hourly_usd <= 0.0 {
+        return Some("no usable price");
+    }
+    if offer.hourly_usd > need.max_hourly_usd {
+        return Some("above the price limit");
+    }
+    if offer.gpu_count != need.gpu_count {
+        return Some("wrong number of GPUs");
+    }
+    if offer.vram_gb < need.min_vram_gb {
+        return Some("too little GPU memory");
+    }
+    if offer
+        .cpu_cores
+        .is_some_and(|cores| cores < need.min_cpu_cores)
+    {
+        return Some("too few CPU cores");
+    }
+    if offer.ram_gb.is_some_and(|ram| ram < need.min_ram_gb) {
+        return Some("too little memory");
+    }
+    if offer
+        .region
+        .as_deref()
+        .is_some_and(|region| BLOCKED_REGIONS.contains(&region.to_ascii_uppercase().as_str()))
+    {
+        return Some("blocked region");
+    }
+    let name = normalize(&offer.gpu);
+    if gpu_models.is_empty() {
+        if is_unfit_gpu(&name) {
+            return Some("unfit GPU");
+        }
+    } else if !gpu_models
+        .iter()
+        .map(|wanted| normalize(wanted))
+        .any(|wanted| !wanted.is_empty() && name.contains(&wanted))
+    {
+        return Some("not a requested GPU model");
+    }
+    None
+}
+
+/// Uppercases and drops spaces, so `"rtx4090"` matches `"RTX 4090"`.
+fn normalize(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+fn is_unfit_gpu(normalized: &str) -> bool {
+    if UNFIT_GPU_WORDS.iter().any(|word| normalized.contains(word)) {
+        return true;
+    }
+    // The 20-series, and the small Tesla cards, by exact model.
+    normalized.contains("RTX20") || matches!(normalized, "T4" | "TESLAT4" | "P4" | "TESLAP4")
+}
+
+/// The price to compare offers by: the hourly rate, the one-time fee spread
+/// over a first hour, and a markup for what the listing does not show.
+#[must_use]
+pub fn effective_price(offer: &Offer) -> f64 {
+    // Salad runs on home machines: image pulls are slow and nodes come and go.
+    let cloud_factor = if offer.cloud == CloudKind::Salad {
+        1.5
+    } else {
+        1.0
+    };
+    let trust_factor = match offer.trust.as_deref() {
+        Some("secure" | "datacenter") => 1.0,
+        Some("verified") => 1.05,
+        _ => 1.15,
+    };
+    (offer.hourly_usd + offer.fixed_usd) * cloud_factor * trust_factor
+}
+
+/// Keeps the fit offers that are not cooling down, best first.
+#[must_use]
+pub fn rank(
+    offers: Vec<Offer>,
+    need: &Need,
+    gpu_models: &[String],
+    cooling_down: &dyn Fn(&Offer) -> bool,
+) -> Vec<Offer> {
+    let mut fit = offers
+        .into_iter()
+        .filter(|offer| unfit_reason(offer, need, gpu_models).is_none() && !cooling_down(offer))
+        .collect::<Vec<_>>();
+    fit.sort_by(|a, b| {
+        effective_price(a)
+            .total_cmp(&effective_price(b))
+            .then_with(|| b.vram_gb.cmp(&a.vram_gb))
+            .then_with(|| a.cloud.cmp(&b.cloud))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    fit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn need() -> Need {
+        Need {
+            gpu_count: 1,
+            min_vram_gb: 24,
+            min_cpu_cores: 4,
+            min_ram_gb: 16,
+            disk_gb: 80,
+            max_hourly_usd: 1.0,
+        }
+    }
+
+    fn offer(cloud: CloudKind, gpu: &str, vram: u32, price: f64) -> Offer {
+        Offer {
+            cloud,
+            id: format!("{cloud}-{gpu}-{price}"),
+            gpu: gpu.to_string(),
+            gpu_count: 1,
+            vram_gb: vram,
+            cpu_cores: Some(8),
+            ram_gb: Some(32),
+            hourly_usd: price,
+            fixed_usd: 0.0,
+            region: Some("US".to_string()),
+            trust: Some("secure".to_string()),
+            availability: None,
+            host: None,
+            ask: None,
+            max_hours: None,
+        }
+    }
+
+    #[test]
+    fn filters_by_need() {
+        let fits = offer(CloudKind::Runpod, "RTX 4090", 24, 0.5);
+        assert_eq!(unfit_reason(&fits, &need(), &[]), None);
+
+        let small = offer(CloudKind::Runpod, "RTX 4080", 16, 0.3);
+        assert_eq!(
+            unfit_reason(&small, &need(), &[]),
+            Some("too little GPU memory")
+        );
+
+        let pricey = offer(CloudKind::Runpod, "A100", 80, 1.9);
+        assert_eq!(
+            unfit_reason(&pricey, &need(), &[]),
+            Some("above the price limit")
+        );
+
+        let mut blocked = offer(CloudKind::Vast, "RTX 4090", 24, 0.4);
+        blocked.region = Some("ru".to_string());
+        assert_eq!(unfit_reason(&blocked, &need(), &[]), Some("blocked region"));
+
+        let mut weak = offer(CloudKind::Vast, "RTX 4090", 24, 0.4);
+        weak.cpu_cores = Some(2);
+        assert_eq!(unfit_reason(&weak, &need(), &[]), Some("too few CPU cores"));
+    }
+
+    #[test]
+    fn old_cards_are_unfit_unless_asked_for() {
+        let titan = offer(CloudKind::Vast, "TITAN RTX", 24, 0.2);
+        assert_eq!(unfit_reason(&titan, &need(), &[]), Some("unfit GPU"));
+        assert_eq!(
+            unfit_reason(&titan, &need(), &["titan rtx".to_string()]),
+            None
+        );
+
+        let mut low = need();
+        low.min_vram_gb = 8;
+        assert_eq!(
+            unfit_reason(&offer(CloudKind::Vast, "RTX 2080 Ti", 11, 0.1), &low, &[]),
+            Some("unfit GPU")
+        );
+        assert_eq!(
+            unfit_reason(&offer(CloudKind::Vast, "T4", 16, 0.1), &low, &[]),
+            Some("unfit GPU")
+        );
+        // "T4" must not catch cards that merely contain it.
+        assert_eq!(
+            unfit_reason(&offer(CloudKind::Vast, "RTX 4000 Ada", 20, 0.1), &low, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn model_allow_list_matches_loosely() {
+        let card = offer(CloudKind::Runpod, "RTX 4090", 24, 0.5);
+        assert_eq!(unfit_reason(&card, &need(), &["rtx4090".to_string()]), None);
+        assert_eq!(
+            unfit_reason(&card, &need(), &["A100".to_string()]),
+            Some("not a requested GPU model")
+        );
+    }
+
+    #[test]
+    fn ranks_by_effective_price_and_skips_cooldowns() {
+        let cheap_salad = offer(CloudKind::Salad, "RTX 4090", 24, 0.30);
+        let runpod = offer(CloudKind::Runpod, "RTX 4090", 24, 0.40);
+        let cooling = offer(CloudKind::Vast, "RTX 4090", 24, 0.10);
+        let cooling_id = cooling.id.clone();
+        let ranked = rank(
+            vec![cheap_salad, runpod, cooling],
+            &need(),
+            &[],
+            &|candidate| candidate.id == cooling_id,
+        );
+        // Salad's 0.30 is marked up to 0.45, so RunPod's 0.40 goes first.
+        assert_eq!(
+            ranked.iter().map(|o| o.cloud).collect::<Vec<_>>(),
+            vec![CloudKind::Runpod, CloudKind::Salad]
+        );
+    }
+
+    #[test]
+    fn fixed_fee_counts_toward_the_ranking() {
+        let mut clore = offer(CloudKind::Clore, "RTX 4090", 24, 0.30);
+        clore.fixed_usd = 0.10;
+        clore.trust = Some("secure".to_string());
+        let plain = offer(CloudKind::Runpod, "RTX 4090", 24, 0.35);
+        let ranked = rank(vec![clore, plain], &need(), &[], &|_| false);
+        assert_eq!(ranked[0].cloud, CloudKind::Runpod);
+    }
+}
