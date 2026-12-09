@@ -974,7 +974,7 @@ mod tests {
         assert!(matches!(
             &fixture.plan().actions[0],
             Action::End { failed: true, hold: false, reason, .. }
-                if reason.ends_with("its log ends: Segmentation fault (core dumped)")
+                if reason.ends_with("its log says: Segmentation fault (core dumped)")
         ));
     }
 

@@ -82,6 +82,7 @@ pub fn stage2(spec: &BootSpec<'_>) -> String {
             "HEALTH_LENIENT" => out.push(if spec.plan.health_lenient { '1' } else { '0' }),
             "CONCURRENCY" => out.push_str(&spec.plan.max_concurrency.to_string()),
             "DEADMAN" => out.push_str(&spec.deadman_secs.to_string()),
+            "LOG_TAIL" => out.push_str(&crate::diagnose::LOG_TAIL_CHARS.to_string()),
             "WORKER_URLS" => out.push_str(&worker_urls),
             "EXPORTS" => out.push_str(&exports),
             // Not indented: these blocks may hold heredocs.
@@ -204,7 +205,7 @@ mr_deadman() {
 mr_report() {
   local phase="$1" detail="${2:-}" log="${3:-}" code args
   args=(--data-urlencode "phase=$phase" --data-urlencode "detail=$detail" --data-urlencode "cloud_id=$MR_CLOUD_ID")
-  if [ -n "$log" ] && [ -f "$log" ] && tail -c 4000 "$log" > /tmp/mr-tail.txt 2>/dev/null; then
+  if [ -n "$log" ] && [ -f "$log" ] && tail -c @@LOG_TAIL@@ "$log" > /tmp/mr-tail.txt 2>/dev/null; then
     args+=(--data-urlencode "log@/tmp/mr-tail.txt")
   fi
   code=$(curl -sS -m 20 -o /tmp/mr-reply.txt -w '%{http_code}' -H "Authorization: Bearer $MR_TOKEN" \

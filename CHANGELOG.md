@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A virtual model whose server exits at start-up is no longer reported only as "the model server exited before it was ready". The relay reads the end of the server's log: a repository that needs `--trust-remote-code`, a gated or missing Hugging Face repository, a model too large for the GPU, and a full disk are named with what to change, and any other exit quotes the server's last line
+- A virtual model whose server exits at start-up is no longer reported only as "the model server exited before it was ready". The relay reads the end of the server's log: a repository that needs `--trust-remote-code`, a gated or missing Hugging Face repository, a model too large for the GPU, and a full disk are named with what to change, and any other exit quotes the exception that caused it, for which the relay now keeps the last 16,000 characters of an instance's log instead of 4,000
 - Lium hosts with a download speed under 800 Mbps are no longer rented. Lium ends a rental (`CREATION_FAILED`) whose image is not pulled about six minutes in, which slower hosts do not manage for the vLLM and SGLang images
 
 ### Changed

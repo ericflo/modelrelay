@@ -25,6 +25,7 @@ use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
     caps_of,
 };
+use crate::diagnose::LOG_TAIL_CHARS;
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
 use crate::runtime::{self, fingerprint};
 use crate::secrets::{SecretBox, random_hex, sha256_hex};
@@ -1628,7 +1629,7 @@ impl Inner {
             }
             let detail = clip(&report.detail, 300);
             instance.detail = (!detail.is_empty()).then_some(detail);
-            let log = clip_tail(&report.log, 4000);
+            let log = clip_tail(&report.log, LOG_TAIL_CHARS);
             instance.log_tail = (!log.is_empty()).then_some(log);
         }
         // The cloud has started this one, so its run of failures is over.

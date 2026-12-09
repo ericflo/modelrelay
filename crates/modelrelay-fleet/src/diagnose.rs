@@ -12,7 +12,15 @@ use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
 pub const SERVER_EXITED: &str = "the model server exited before it was ready";
 
 /// How much of a log line is quoted in a reason.
-const QUOTE_CHARS: usize = 200;
+const QUOTE_CHARS: usize = 300;
+
+/// How much of the end of an instance's log is kept, in characters. A Python
+/// server that dies prints the cause first and then a traceback or two of
+/// what gave up because of it, each a few thousand characters long.
+pub const LOG_TAIL_CHARS: usize = 16_000;
+
+/// Exceptions that only say another process failed, and point at its log.
+const WRAPPERS: [&str; 2] = ["Engine core initialization failed", "See root cause above"];
 
 /// Why an instance failed, as far as its report tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +51,12 @@ const GATED: [&str; 3] = [
 const NOT_FOUND: [&str; 2] = ["RepositoryNotFoundError", "Repository Not Found for url"];
 
 /// The model, or the context asked of it, not fitting in the GPU.
-const OUT_OF_MEMORY: [&str; 4] = [
+const OUT_OF_MEMORY: [&str; 5] = [
     "CUDA out of memory",
     "torch.OutOfMemoryError",
     "No available memory for the cache blocks",
     "larger than the maximum number of tokens that can be stored in KV cache",
+    "larger than the available KV cache memory",
 ];
 
 /// The disk filling up.
@@ -106,9 +115,9 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
         return hold("the instance ran out of disk space: raise the model's disk size");
     }
 
-    let reason = match last_line(log) {
+    let reason = match cause_line(log) {
         Some(line) if reported == SERVER_EXITED => {
-            format!("{SERVER_EXITED}; its log ends: {line}")
+            format!("{SERVER_EXITED}; its log says: {line}")
         }
         _ => reported.to_string(),
     };
@@ -118,25 +127,80 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
     }
 }
 
-/// The last thing the model server itself said.
-fn last_line(log: &str) -> Option<String> {
-    log.lines()
-        .rev()
+/// The line that best says why the server stopped: the last exception it
+/// raised that is not just pointing at another, or failing that the last
+/// line it printed.
+fn cause_line(log: &str) -> Option<String> {
+    let lines = log
+        .lines()
         .map(str::trim)
-        .find(|line| {
+        .filter(|line| {
             !line.is_empty()
                 // The boot script's own lines.
                 && !line.starts_with("[mr ")
                 // The pointer pydantic adds under the error it describes.
                 && !line.starts_with("For further information visit")
         })
-        .map(|line| {
-            let mut quoted = line.chars().take(QUOTE_CHARS).collect::<String>();
-            if line.chars().count() > QUOTE_CHARS {
-                quoted.push('…');
-            }
-            quoted
-        })
+        .collect::<Vec<_>>();
+    let raised = lines
+        .iter()
+        .rposition(|line| raises(line) && !WRAPPERS.iter().any(|wrapper| line.contains(wrapper)));
+    let text = match raised {
+        // Pydantic names the error on one line and says what is wrong on the next.
+        Some(at) if lines[at].contains("validation error") && at + 1 < lines.len() => {
+            format!("{} {}", message(lines[at]), lines[at + 1])
+        }
+        Some(at) => message(lines[at]).to_string(),
+        None => message(lines.last()?).to_string(),
+    };
+    let mut quoted = text.chars().take(QUOTE_CHARS).collect::<String>();
+    if text.chars().count() > QUOTE_CHARS {
+        quoted.push('…');
+    }
+    Some(quoted)
+}
+
+/// A log line without the process and logger prefixes vLLM puts in front,
+/// as in `(EngineCore pid=1389) ERROR 12-09 20:51:14 [core.py:1100] ...`.
+fn message(line: &str) -> &str {
+    let mut rest = line;
+    if rest.starts_with('(')
+        && let Some(end) = rest.find(") ")
+    {
+        rest = &rest[end + 2..];
+    }
+    if ["ERROR ", "WARNING ", "INFO ", "CRITICAL "]
+        .iter()
+        .any(|level| rest.starts_with(level))
+        && let Some(end) = rest.find("] ")
+    {
+        rest = &rest[end + 2..];
+    }
+    rest.trim()
+}
+
+/// Whether a line is where Python names an exception: `ValueError: ...`, or
+/// with its module, `torch._dynamo.exc.Unsupported: ...`.
+fn raises(line: &str) -> bool {
+    let Some((name, _)) = message(line).split_once(':') else {
+        return false;
+    };
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return false;
+    }
+    let class = name.rsplit('.').next().unwrap_or(name);
+    let named_like_one = ["Error", "Exception", "Interrupt", "Exit"]
+        .iter()
+        .any(|ending| class.ends_with(ending));
+    // A class named with its module is an exception whatever it is called;
+    // a bare word before a colon is more often a label.
+    let qualified = name.contains('.')
+        && class.starts_with(|c: char| c.is_ascii_uppercase())
+        && class.contains(|c: char| c.is_ascii_lowercase());
+    named_like_one || qualified
 }
 
 #[cfg(test)]
@@ -240,14 +304,55 @@ mod tests {
         assert_eq!(
             found.reason,
             format!(
-                "{SERVER_EXITED}; its log ends: vllm serve: error: unrecognized arguments: --nope"
+                "{SERVER_EXITED}; its log says: vllm serve: error: unrecognized arguments: --nope"
             )
         );
 
         let endless = "x".repeat(500);
         let clipped = diagnose(None, SERVER_EXITED, &endless).reason;
         assert!(clipped.ends_with('…'));
-        assert!(clipped.chars().count() < 300);
+        assert!(clipped.chars().count() < 400);
+    }
+
+    #[test]
+    fn the_exception_that_caused_the_exit_is_quoted_not_the_one_that_reports_it() {
+        // vLLM's engine process dies of the cause; the server process then
+        // dies of that, under a traceback of its own.
+        let log = "\
+(EngineCore pid=1389) ERROR 12-09 20:51:13 [core.py:1100] EngineCore failed to start.
+(EngineCore pid=1389) ERROR 12-09 20:51:13 [core.py:1100] Traceback (most recent call last):
+(EngineCore pid=1389) ERROR 12-09 20:51:13 [core.py:1100]   File \"core.py\", line 1, in run
+(EngineCore pid=1389) ERROR 12-09 20:51:13 [core.py:1100] torch._dynamo.exc.Unsupported: the model's code cannot be compiled
+(APIServer pid=148) Traceback (most recent call last):
+(APIServer pid=148)   File \"utils.py\", line 1494, in wait_for_engine_startup
+(APIServer pid=148)     raise RuntimeError(
+(APIServer pid=148) RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}
+";
+        let found = diagnose(None, SERVER_EXITED, log);
+        assert!(!found.hold);
+        assert_eq!(
+            found.reason,
+            format!(
+                "{SERVER_EXITED}; its log says: torch._dynamo.exc.Unsupported: the model's code \
+                 cannot be compiled"
+            )
+        );
+
+        // Pydantic's own line names only the kind of error.
+        let pydantic = "\
+pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
+  Value error, max_model_len must be positive [type=value_error]
+    For further information visit https://errors.pydantic.dev/2.14/v/value_error
+";
+        let found = diagnose(None, SERVER_EXITED, pydantic);
+        assert!(
+            found.reason.ends_with(
+                "1 validation error for ModelConfig Value error, max_model_len must be positive \
+                 [type=value_error]"
+            ),
+            "{}",
+            found.reason
+        );
     }
 
     #[test]

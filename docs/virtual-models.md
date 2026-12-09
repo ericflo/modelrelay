@@ -362,7 +362,8 @@ What follows from that:
   too large for the GPU's memory, and a full disk are recognised: the model
   is `blocked` with what to change, and nothing more is rented for it until
   it is saved again, because another machine would fail the same way. Any
-  other exit is reported with the last line the server printed.
+  other exit is reported with the exception that caused it, or failing that
+  the last line the server printed.
 - **A cloud that keeps failing a model is tried last.** When two rentals in a
   row on one cloud end before the machine has started, that cloud's offers go
   to the back of the line for that model for 30 minutes.
