@@ -157,6 +157,9 @@ pub struct Route {
     pub block: Option<String>,
     /// Whether to show the model in the relay's model list.
     pub listed: bool,
+    /// Whether an instance is rented or booting for it: one on its way that
+    /// does not serve yet.
+    pub starting: bool,
     /// What the list says of it.
     pub listing: Listing,
 }
@@ -533,6 +536,13 @@ impl Inner {
     }
 
     fn routes(&self, halt: Option<&str>) -> Vec<Route> {
+        let starting = self
+            .live()
+            .filter(|instance| {
+                instance.state.is_capacity() && instance.state != InstanceState::Ready
+            })
+            .map(InstanceRecord::model_key)
+            .collect::<BTreeSet<_>>();
         self.models
             .values()
             .map(|model| {
@@ -556,6 +566,7 @@ impl Inner {
                     queue_timeout_secs: model.spec.scaling.cold_start_timeout_secs,
                     block,
                     listed: model.spec.enabled,
+                    starting: starting.contains(&key),
                     listing: model.listing(),
                 }
             })

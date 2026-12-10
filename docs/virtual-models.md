@@ -350,9 +350,25 @@ things, the later over the earlier:
    }
    ```
 
-   Any field may be set but `id` and `object`, up to 16 KiB in all. The relay
-   does not read them: they are for the client, and which ones a client goes
-   by is the client's to say. [Pi's](pi-setup.md) are listed in its guide.
+   Any field may be set but `id`, `object` and `virtual_model`, up to 16 KiB
+   in all. The relay does not read them: they are for the client, and which
+   ones a client goes by is the client's to say. [Pi's](pi-setup.md) are
+   listed in its guide.
+
+Beside what the model is, the entry says what the relay is doing for it, as
+`virtual_model`, so a client can tell someone what picking the model will
+meet before anything is sent:
+
+| `virtual_model.state` | A request now |
+|---|---|
+| `ready` | is answered at once: a worker serves the model. |
+| `starting` | waits for the rest of a cold start: a machine is rented or booting. |
+| `cold` | starts a machine and waits for the whole of a cold start. |
+| `blocked` | is refused with `503`. `virtual_model.reason` says why, in the words the refusal uses. |
+
+These are the states the [API](#api) gives for a model, seen from the side of
+whoever asks: a model held back while a machine still serves it is `ready`.
+Only the relay sets the field, and only virtual models have it.
 
 ```bash
 curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELAY_API_KEY"
@@ -361,7 +377,8 @@ curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELA
 ```json
 {"object": "list", "data": [
   {"id": "acme/chat", "object": "model", "owned_by": "vllm",
-   "root": "Qwen/Qwen3-8B", "max_model_len": 32768, "reasoning": true}
+   "root": "Qwen/Qwen3-8B", "max_model_len": 32768, "reasoning": true,
+   "virtual_model": {"state": "cold"}}
 ]}
 ```
 

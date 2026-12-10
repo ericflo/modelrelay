@@ -97,6 +97,7 @@ impl Relay for CoreRelay {
                         queue_timeout: Duration::from_secs(route.queue_timeout_secs),
                         blocked: route.block,
                         listed: route.listed,
+                        starting: route.starting,
                         listing: OnDemandListing {
                             set: route.listing.set,
                             last: route.listing.last,

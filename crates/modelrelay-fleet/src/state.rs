@@ -58,7 +58,15 @@ pub struct Reported {
 
 /// Fields of a server's model list that belong to one run of the server,
 /// or to one asking: they say nothing of the model once that run is over.
-const PASSING_FIELDS: [&str; 6] = ["id", "object", "created", "permission", "status", "state"];
+const PASSING_FIELDS: [&str; 7] = [
+    "id",
+    "object",
+    "created",
+    "permission",
+    "status",
+    "state",
+    "virtual_model",
+];
 
 /// The least time between two rewrites of what a model's server says, for
 /// a server whose answer never comes out the same twice.

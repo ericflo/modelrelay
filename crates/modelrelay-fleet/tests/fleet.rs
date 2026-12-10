@@ -1538,6 +1538,42 @@ async fn a_machine_serving_a_model_as_it_was_is_not_heard_on_the_model_as_it_is(
     assert_eq!(listing.last, None, "{listing:?}");
 }
 
+/// The relay's model list says whether asking for a model would wait for a
+/// whole cold start or for the rest of one. Whether a machine serves is the
+/// relay's own to see; that one is on its way, only the fleet knows.
+#[tokio::test]
+async fn the_relay_is_told_when_a_machine_is_on_its_way() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("gpu", "RTX 4090", 24, 0.40)]);
+    h.model("m").await;
+    h.model("other").await;
+    assert!(!h.relay.route("m").starting, "nothing is rented for it");
+
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert!(h.relay.route("m").starting, "rented, and not serving yet");
+    assert!(
+        !h.relay.route("other").starting,
+        "nor is one for another model"
+    );
+
+    let instance = h.only_instance().await;
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Booting);
+    assert!(h.relay.route("m").starting, "booting");
+
+    h.relay.connect(&instance.id, 1);
+    h.relay.queue("m", 0);
+    h.advance(120);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+    assert!(!h.relay.route("m").starting, "it serves");
+}
+
 #[tokio::test]
 async fn credentials_are_stored_sealed_and_shown_redacted() {
     let h = Harness::new().await;

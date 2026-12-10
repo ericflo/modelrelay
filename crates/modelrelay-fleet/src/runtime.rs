@@ -398,7 +398,7 @@ fn validate_files(spec: &VirtualModelSpec) -> Result<(), String> {
 
 /// Checks the fields a model sets for the relay's model list.
 fn validate_metadata(spec: &VirtualModelSpec) -> Result<(), String> {
-    for name in ["id", "object"] {
+    for name in ["id", "object", "virtual_model"] {
         if spec.metadata.contains_key(name) {
             return Err(format!(
                 "`{name}` is the relay's to set in the model list: leave it out of `metadata`"
@@ -920,7 +920,7 @@ mod tests {
             fingerprint(&plain),
             "a machine serves the same whatever the list says of it"
         );
-        for name in ["id", "object"] {
+        for name in ["id", "object", "virtual_model"] {
             let reason = plan(&with(serde_json::json!({name: "x"}))).expect_err(name);
             assert!(reason.contains("the relay's to set"), "{reason}");
         }

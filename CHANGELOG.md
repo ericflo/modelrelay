@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/v1/models` says whether a virtual model has a machine up. Each virtual model's entry has `virtual_model.state`: `ready` when a worker serves it and a request is answered at once, `starting` when a machine is rented or booting, `cold` when a request would start one, and `blocked`, with `virtual_model.reason`, when a request would be refused. The list has always shown a virtual model whether or not anything ran for it, so a client had no way to tell a warm model from a cold one short of asking for it, and one that took "listed" to mean "running" showed every cold model as warm.
 - A virtual model can say what the model list is to say of it. `metadata` on a model takes any fields, as a JSON object, and each is put in the model's entry in `/v1/models` as given, over the same field from anywhere else: `"reasoning": true`, `"input_modalities": ["text", "image"]`, a `max_output_tokens`. It is for what a server does not say of itself and a client such as Pi needs to know before it sends anything. Changing it restarts nothing. The dashboard's model form has it under Advanced, as "Model list fields".
 
 ### Changed

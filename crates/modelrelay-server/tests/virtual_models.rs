@@ -302,19 +302,36 @@ async fn spawn_listing_backend(entry: Value) -> SocketAddr {
     addr
 }
 
-/// The entry for `model` in the relay's model list, as `key` is shown it.
-async fn listed_as(relay: &Relay, key: &str, model: &str) -> Value {
+/// The entry for `model` in the relay's model list, as `key` is shown it:
+/// what the list says the model is, and apart from that what it says the
+/// relay is doing for it (`virtual_model`).
+async fn listed(relay: &Relay, key: &str, model: &str) -> (Value, Value) {
     let (status, models) = relay
         .call(reqwest::Method::GET, "/v1/models", Some(key), None)
         .await;
     assert_eq!(status, 200, "{models}");
-    models["data"]
+    let mut entry = models["data"]
         .as_array()
         .expect("data")
         .iter()
         .find(|entry| entry["id"] == model)
         .cloned()
-        .unwrap_or_else(|| panic!("{model} is not in the list: {models}"))
+        .unwrap_or_else(|| panic!("{model} is not in the list: {models}"));
+    let doing = entry
+        .as_object_mut()
+        .and_then(|fields| fields.remove("virtual_model"))
+        .unwrap_or(Value::Null);
+    (entry, doing)
+}
+
+/// What the list says a model is.
+async fn listed_as(relay: &Relay, key: &str, model: &str) -> Value {
+    listed(relay, key, model).await.0
+}
+
+/// What the list says the relay is doing for a model.
+async fn state_of(relay: &Relay, key: &str, model: &str) -> Value {
+    listed(relay, key, model).await.1
 }
 
 /// A machine of someone's own, as it joins the relay with an API key of its
@@ -1192,6 +1209,14 @@ async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without(
         listed_as(&relay, &relay.key, "auto").await,
         json!({"id": "auto", "object": "model", "owned_by": "worker-proxy"})
     );
+    // Nothing runs for either, and the list says so: a request would start
+    // a machine and wait for it.
+    for model in ["sized", "auto"] {
+        assert_eq!(
+            state_of(&relay, &relay.key, model).await,
+            json!({"state": "cold"})
+        );
+    }
     assert_eq!(runpod.launches().len(), 0, "reading the list rents nothing");
 
     let answer = {
@@ -1212,7 +1237,26 @@ async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without(
                 .as_u16()
         })
     };
-    let (_, token) = first_launch(&runpod).await;
+    let (instance_id, token) = first_launch(&runpod).await;
+    // The machine calls home for its script, as every rented machine does.
+    let (status, _) = relay
+        .call(
+            reqwest::Method::GET,
+            &format!("/v1/fleet/bootstrap?instance={instance_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    // A machine is on its way for the one that was asked for.
+    eventually("the list says a machine is starting", || async {
+        (state_of(&relay, &relay.key, "auto").await == json!({"state": "starting"})).then_some(())
+    })
+    .await;
+    assert_eq!(
+        state_of(&relay, &relay.key, "sized").await,
+        json!({"state": "cold"})
+    );
     let backend = spawn_listing_backend(json!({
         "id": "auto",
         "object": "model",
@@ -1244,9 +1288,26 @@ async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without(
     .await;
     assert_eq!(warm["owned_by"], "vllm", "{warm}");
     assert_eq!(warm["created"], 1_765_000_000, "{warm}");
+    assert_eq!(
+        state_of(&relay, &relay.key, "auto").await,
+        json!({"state": "ready"}),
+        "a request would be answered at once"
+    );
 
     // And it goes on saying so when the machine has gone, less what belonged
     // to that one run of the server.
+    eventually("the fleet counts the machine as serving", || async {
+        let (_, view) = relay
+            .admin_for(
+                ACCOUNT,
+                reqwest::Method::GET,
+                "/admin/virtual-models/auto",
+                None,
+            )
+            .await;
+        (view["status"]["state"] == "ready").then_some(())
+    })
+    .await;
     relay.fleet.tick().await;
     daemon.abort();
     let cold = eventually("the worker has gone", || async {
@@ -1263,6 +1324,11 @@ async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without(
             "root": "org/model",
             "max_model_len": 98304,
         })
+    );
+    assert_eq!(
+        state_of(&relay, &relay.key, "auto").await,
+        json!({"state": "cold"}),
+        "described as it was, and said to have nothing serving it"
     );
 
     // What a server said speaks only for the configuration it ran under.
@@ -1287,6 +1353,105 @@ async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without(
     );
 }
 
+/// A client that offers a virtual model wants to say whether asking for it
+/// will be answered at once, will wait for a machine, or will be refused.
+#[tokio::test]
+async fn the_model_list_says_what_asking_for_a_virtual_model_would_meet() {
+    use modelrelay_protocol::RegisterMessage;
+    use modelrelay_server::{OnDemandListing, OnDemandModel};
+
+    let model = |blocked: Option<&str>, starting: bool, set: Value| OnDemandModel {
+        queue_timeout: Duration::from_secs(60),
+        blocked: blocked.map(str::to_string),
+        listed: true,
+        starting,
+        listing: OnDemandListing {
+            set: set.as_object().cloned().expect("fields"),
+            ..OnDemandListing::default()
+        },
+    };
+    let key = |id: &str| ("acme".to_string(), id.to_string());
+    let mut core = ProxyServerCore::new();
+    let _ = core.set_on_demand_models(
+        [
+            (key("cold"), model(None, false, json!({}))),
+            (key("starting"), model(None, true, json!({}))),
+            (
+                key("stuck"),
+                model(Some("no cloud key is stored"), false, json!({})),
+            ),
+            // Held back with a machine still on its way: it will not be let
+            // serve, and the list says what a request meets.
+            (
+                key("held"),
+                model(Some("the daily limit is reached"), true, json!({})),
+            ),
+            // What the relay is doing is the relay's to say.
+            (
+                key("claims"),
+                model(None, false, json!({"virtual_model": {"state": "ready"}})),
+            ),
+            (
+                key("served"),
+                model(Some("the fleet is switched off"), false, json!({})),
+            ),
+        ]
+        .into(),
+    );
+    let _ = core.register_managed_worker(
+        "local",
+        RegisterMessage {
+            worker_name: "i-1".to_string(),
+            models: vec!["served".to_string()],
+            max_concurrent: 4,
+            protocol_version: None,
+            current_load: None,
+            endpoint_prefixes: vec![],
+            model_metadata: std::collections::BTreeMap::new(),
+            max_ws_message_bytes: None,
+        },
+        "acme".to_string(),
+        "i-1",
+        "served",
+    );
+    let states = core
+        .provider_model_entries_for_owner("local", "acme")
+        .into_iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().expect("id").to_string(),
+                entry["virtual_model"].clone(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        serde_json::to_value(&states).expect("json"),
+        json!({
+            "cold": {"state": "cold"},
+            "starting": {"state": "starting"},
+            "stuck": {"state": "blocked", "reason": "no cloud key is stored"},
+            "held": {"state": "blocked", "reason": "the daily limit is reached"},
+            "claims": {"state": "cold"},
+            // What cannot be started is still served by what already runs.
+            "served": {"state": "ready"},
+        })
+    );
+
+    // A worker told to finish takes no new request: the model it served is
+    // not ready for one.
+    let worker = core.managed_worker_id("i-1").expect("the worker");
+    assert!(core.begin_worker_drain(&worker, None, Duration::from_secs(5)));
+    let entries = core.provider_model_entries_for_owner("local", "acme");
+    let served = entries
+        .iter()
+        .find(|entry| entry["id"] == "served")
+        .expect("still listed");
+    assert_eq!(
+        served["virtual_model"],
+        json!({"state": "blocked", "reason": "the fleet is switched off"})
+    );
+}
+
 /// What each source says of a model, and which is believed.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -1299,6 +1464,7 @@ async fn a_worker_serving_a_virtual_model_is_believed_over_what_was_last_said_of
         queue_timeout: Duration::from_secs(60),
         blocked: None,
         listed: true,
+        starting: false,
         listing,
     };
     let mut core = ProxyServerCore::new();
@@ -1334,12 +1500,23 @@ async fn a_worker_serving_a_virtual_model_is_believed_over_what_was_last_said_of
         ]
         .into(),
     );
-    let entry = |core: &ProxyServerCore, model: &str| {
+    let whole = |core: &ProxyServerCore, model: &str| {
         core.provider_model_entries_for_owner("local", "acme")
             .into_iter()
             .find(|entry| entry["id"] == model)
-            .map_or_else(|| panic!("{model} is not listed"), Value::Object)
+            .unwrap_or_else(|| panic!("{model} is not listed"))
     };
+    // What the list says the model is, apart from what the relay is doing
+    // for it.
+    let entry = |core: &ProxyServerCore, model: &str| {
+        let mut fields = whole(core, model);
+        fields.remove("virtual_model");
+        Value::Object(fields)
+    };
+    let state = |core: &ProxyServerCore, model: &str| whole(core, model)["virtual_model"].clone();
+    for model in ["changed", "quiet", "told"] {
+        assert_eq!(state(&core, model), json!({"state": "cold"}), "{model}");
+    }
     assert_eq!(entry(&core, "changed")["context_length"], 393_216);
     assert_eq!(
         entry(&core, "quiet"),
@@ -1424,6 +1601,10 @@ async fn a_worker_serving_a_virtual_model_is_believed_over_what_was_last_said_of
         })
     );
 
+    for model in ["changed", "quiet", "told"] {
+        assert_eq!(state(&core, model), json!({"state": "ready"}), "{model}");
+    }
+
     // The fleet is shown what each worker says, to keep for later.
     let said = core
         .managed_workers()
@@ -1444,6 +1625,7 @@ async fn a_request_reaches_its_own_accounts_virtual_models_and_no_others() {
         queue_timeout: Duration::from_secs(60),
         blocked: blocked.map(str::to_string),
         listed: true,
+        starting: false,
         listing: modelrelay_server::OnDemandListing::default(),
     };
     let mut core = ProxyServerCore::new();

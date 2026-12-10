@@ -515,15 +515,20 @@ impl ProxyServerCore {
     ) -> Option<OnDemandAdmission> {
         let key = self.on_demand_key(owner_key_id, model)?;
         let entry = self.on_demand_models.get(&key)?;
-        let served = self.workers.values().any(|worker| {
-            !worker.is_draining
-                && worker.visible_to_owner(owner_key_id)
-                && resolve_worker_native_model(worker, model, None).is_some()
-        });
         Some(OnDemandAdmission {
             queue_timeout: entry.queue_timeout,
             blocked: entry.blocked.clone(),
-            served,
+            served: self.serves(owner_key_id, model),
+        })
+    }
+
+    /// Whether a connected worker would take a request from `owner_key_id`
+    /// for `model` now.
+    fn serves(&self, owner_key_id: &str, model: &str) -> bool {
+        self.workers.values().any(|worker| {
+            !worker.is_draining
+                && worker.visible_to_owner(owner_key_id)
+                && resolve_worker_native_model(worker, model, None).is_some()
         })
     }
 
@@ -2764,9 +2769,18 @@ impl ProxyServerCore {
             if !model_metadata.contains_key(&id) {
                 model_order.push(id.clone());
             }
+            let state = if self.serves(owner_key_id, &id) {
+                OnDemandState::Ready
+            } else if let Some(reason) = &model.blocked {
+                OnDemandState::Blocked(reason)
+            } else if model.starting {
+                OnDemandState::Starting
+            } else {
+                OnDemandState::Cold
+            };
             // The list says the same of the model with a worker and without.
             let live = model_metadata.remove(&id).flatten();
-            model_metadata.insert(id, Some(model.listing.entry(live)));
+            model_metadata.insert(id, Some(model.listing.entry(live, state)));
         }
 
         model_order
@@ -3727,8 +3741,38 @@ pub struct OnDemandModel {
     pub blocked: Option<String>,
     /// Whether the model appears in `/v1/models`.
     pub listed: bool,
+    /// Whether a worker is on its way for it: something is being started
+    /// that does not serve yet.
+    pub starting: bool,
     /// What `/v1/models` says of it.
     pub listing: OnDemandListing,
+}
+
+/// Whether a request for an on-demand model would be answered now, and if
+/// not, what it would wait for. `/v1/models` says so in each such model's
+/// entry, under `virtual_model`, in the words the fleet's own API uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDemandState<'a> {
+    /// A connected worker serves it: a request is answered at once.
+    Ready,
+    /// It cannot be started, for this reason: a request is refused.
+    Blocked(&'a str),
+    /// A worker is on its way: a request waits for the rest of its start.
+    Starting,
+    /// Nothing runs: a request starts a worker and waits for all of it.
+    Cold,
+}
+
+impl OnDemandState<'_> {
+    /// The model's `virtual_model` field in the list.
+    fn field(self) -> serde_json::Value {
+        match self {
+            Self::Ready => serde_json::json!({"state": "ready"}),
+            Self::Blocked(reason) => serde_json::json!({"state": "blocked", "reason": reason}),
+            Self::Starting => serde_json::json!({"state": "starting"}),
+            Self::Cold => serde_json::json!({"state": "cold"}),
+        }
+    }
 }
 
 /// What `/v1/models` says of an on-demand model, with or without a worker
@@ -3748,10 +3792,12 @@ pub struct OnDemandListing {
 }
 
 impl OnDemandListing {
-    /// The model's entry, given what a connected worker says of it.
+    /// The model's entry, given what a connected worker says of it and
+    /// what the relay is doing for it.
     fn entry(
         &self,
         live: Option<serde_json::Map<String, serde_json::Value>>,
+        state: OnDemandState<'_>,
     ) -> serde_json::Map<String, serde_json::Value> {
         let mut entry = live
             .filter(|said| !said.is_empty())
@@ -3765,6 +3811,8 @@ impl OnDemandListing {
         for (name, value) in &self.set {
             entry.insert(name.clone(), value.clone());
         }
+        // The relay's own to say, over anyone's.
+        entry.insert("virtual_model".to_string(), state.field());
         entry
     }
 }
