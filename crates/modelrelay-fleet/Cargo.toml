@@ -1,6 +1,6 @@
 [package]
 name = "modelrelay-fleet"
-version = "0.1.16"
+version = "0.1.17"
 description = "Virtual model orchestration for Model Relay: rents GPUs across clouds on demand and attaches managed workers"
 keywords = ["llm", "gpu", "orchestration", "inference", "autoscaling"]
 categories = ["network-programming"]
