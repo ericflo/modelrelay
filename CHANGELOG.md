@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A virtual model is no longer given an ARM machine. Vast.ai lists some, the GB10 among them, often as the cheapest machine with a lot of memory. An image built for both CPUs started there, found no worker binary it could run, and the machine ended as failed with `could not get a modelrelay-worker binary that runs in this image`; the next attempt could rent the same kind again. The relay now asks Vast.ai for x86-64 machines only and drops any other listing, and a machine with another CPU says so: `this machine's CPU is aarch64, and the fleet's worker runs on x86-64 only`
+
 ## [0.1.16] — 2026-12-09
 
 ### Changed

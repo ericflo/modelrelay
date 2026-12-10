@@ -100,6 +100,13 @@ fn envelope_error(json: &Value) -> Option<String> {
     }
 }
 
+/// The CPU the fleet's machines have, in Vast.ai's word for x86-64.
+/// Everything the fleet sends to a machine is built for it: the worker
+/// binary, and the servers its runtimes start. Vast.ai also lists ARM
+/// machines (the GB10), and an image built for both starts there, only to
+/// find no worker it can run.
+const CPU_ARCH: &str = "amd64";
+
 fn query(need: &Need) -> Value {
     let mut query = json!({
         "type": "ondemand",
@@ -111,6 +118,7 @@ fn query(need: &Need) -> Value {
         "external": {"eq": false},
         "num_gpus": {"eq": need.gpu_count},
         "gpu_arch": {"eq": "nvidia"},
+        "cpu_arch": {"eq": CPU_ARCH},
         "reliability": {"gte": 0.97},
         "inet_down": {"gte": 100},
         "duration": {"gte": 3 * 3600},
@@ -130,6 +138,11 @@ fn query(need: &Need) -> Value {
 
 fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
     let id = text(ask, "id")?;
+    // The search asks for this CPU already. A listing that names another is
+    // not one to rent, whatever the search let through.
+    if text(ask, "cpu_arch").is_some_and(|arch| !arch.eq_ignore_ascii_case(CPU_ARCH)) {
+        return None;
+    }
     let hourly = num(ask, "dph_total").filter(|price| valid_price(*price))?;
     // `storage_cost` is dollars a GB a month. `dph_total` already counts the
     // disk asked for; the floor guards against listings that leave it out.
@@ -391,6 +404,25 @@ mod tests {
         // 0.39 + 80 * 0.18 / 720 = 0.41, above the listed 0.40.
         assert!((offer.hourly_usd - 0.41).abs() < 1e-9);
         assert!((offer.fixed_usd - 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_x86_machines_are_asked_for_and_offered() {
+        assert_eq!(query(&need())["cpu_arch"], json!({"eq": "amd64"}));
+        // A GB10 as Vast.ai lists one: an ARM machine with an NVIDIA GPU.
+        let listing = |cpu_arch: Value| {
+            let mut ask = json!({
+                "id": 65_049_184, "gpu_name": "GB10", "num_gpus": 1, "gpu_ram": 121_856,
+                "cpu_cores_effective": 20.0, "cpu_ram": 121_000, "dph_total": 0.36,
+                "gpu_arch": "nvidia", "cpu_name": "Cortex-A725"
+            });
+            ask["cpu_arch"] = cpu_arch;
+            offer_from(&ask, &need())
+        };
+        assert_eq!(listing(json!("arm64")), None);
+        assert!(listing(json!("amd64")).is_some());
+        // A listing that leaves the CPU out is one the search matched.
+        assert!(listing(Value::Null).is_some());
     }
 
     #[test]

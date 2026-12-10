@@ -663,7 +663,15 @@ if [ -z "$MR_WORKER" ] || ! mr_worker_ok "$MR_WORKER"; then
     fi
     mr_log "no usable worker binary at $mr_url"
   done
-  [ -n "$MR_WORKER" ] || mr_die "could not get a modelrelay-worker binary that runs in this image"
+  if [ -z "$MR_WORKER" ]; then
+    # Every binary tried was built for x86-64. On another CPU none could
+    # run, and that is the thing to say.
+    mr_cpu=$(uname -m 2>/dev/null || true)
+    case "$mr_cpu" in
+      x86_64 | amd64 | "") mr_die "could not get a modelrelay-worker binary that runs in this image" ;;
+      *) mr_die "this machine's CPU is $mr_cpu, and the fleet's worker runs on x86-64 only" ;;
+    esac
+  fi
 fi
 
 # The model server runs in a subshell, so its environment, its working
@@ -870,6 +878,59 @@ mod tests {
         for problem in crate::diagnose::SOURCE_PROBLEMS {
             assert!(STAGE2.contains(problem), "the script never says: {problem}");
         }
+    }
+
+    /// What the step that gets the worker reports, run by bash as a machine
+    /// runs it, on a machine with this CPU where no download gives a binary
+    /// that runs.
+    fn the_worker_step_reports(cpu: &str) -> String {
+        let start = STAGE2
+            .find("# The worker: one already in the image")
+            .expect("the step that gets the worker");
+        let end = STAGE2
+            .find("# The model server runs in a subshell")
+            .expect("the step after it");
+        let script = format!(
+            "set -u\n\
+             mr_die() {{ printf '%s' \"$1\"; exit 3; }}\n\
+             mr_log() {{ :; }}\n\
+             uname() {{ echo {cpu}; }}\n\
+             curl() {{ return 22; }}\n\
+             MR_WORKER_URLS=(https://example.com/modelrelay-worker-linux-amd64)\n\
+             MR_RELAY=https://relay.example.com\n\
+             MR_TOKEN=mrj_secret\n\
+             MR_DATA=/nonexistent\n\
+             PATH=/nonexistent\n\
+             {}\n\
+             printf 'went on'\n",
+            &STAGE2[start..end]
+        );
+        let mut child = Command::new("bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash is needed for this test");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write");
+        let output = child.wait_with_output().expect("bash");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_machine_that_is_not_x86_is_told_so_when_no_worker_runs_there() {
+        assert_eq!(
+            the_worker_step_reports("aarch64"),
+            "this machine's CPU is aarch64, and the fleet's worker runs on x86-64 only"
+        );
+        assert_eq!(
+            the_worker_step_reports("x86_64"),
+            "could not get a modelrelay-worker binary that runs in this image"
+        );
     }
 
     #[test]

@@ -506,7 +506,7 @@ What follows from that:
 | Cloud | Worth knowing |
 |---|---|
 | RunPod | Per-second billing. |
-| Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. |
+| Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
@@ -518,7 +518,10 @@ What follows from that:
 - **The model must be named exactly.** A request starts a virtual model only
   when its `model` field is that model's ID. Aliases and pooled names route
   among workers that are already connected.
-- **Linux x86-64 machines only**, which is what the supported clouds rent.
+- **Linux x86-64 machines only.** The worker binary and the servers the
+  runtimes start are built for x86-64. Vast.ai also lists ARM machines, the
+  GB10 among them; they are never offered or rented. A machine that turns
+  out to have another CPU all the same ends as failed and says which.
 - **The worker binary is downloaded at boot** unless the image has one. The
   machine tries, in order, `--fleet-worker-url` (`MODELRELAY_FLEET_WORKER_URL`),
   a binary this relay serves itself when `--fleet-worker-binary`
