@@ -72,8 +72,12 @@ fn is_unfit_gpu(normalized: &str) -> bool {
     if UNFIT_GPU_WORDS.iter().any(|word| normalized.contains(word)) {
         return true;
     }
-    // The 20-series, and the small Tesla cards, by exact model.
-    normalized.contains("RTX20") || matches!(normalized, "T4" | "TESLAT4" | "P4" | "TESLAP4")
+    // The 20-series and the workstation cards of its generation, which
+    // Vast.ai lists as "Q RTX 8000" and the like; and the small Tesla cards,
+    // by exact model.
+    normalized.contains("RTX20")
+        || normalized.starts_with("QRTX")
+        || matches!(normalized, "T4" | "TESLAT4" | "P4" | "TESLAP4")
 }
 
 /// The price to compare offers by: the hourly rate, the one-time fee spread
@@ -196,6 +200,35 @@ mod tests {
             unfit_reason(&offer(CloudKind::Vast, "T4", 16, 0.1), &low, &[]),
             Some("unfit GPU")
         );
+        // A Quadro RTX 8000 has 48 GB and is of the 20-series' generation:
+        // too old for what newer models are quantized with. Vast.ai lists
+        // it without the word Quadro.
+        let mut large = need();
+        large.min_vram_gb = 48;
+        for name in ["Q RTX 8000", "Quadro RTX 8000", "Q RTX 6000"] {
+            assert_eq!(
+                unfit_reason(&offer(CloudKind::Vast, name, 48, 0.28), &large, &[]),
+                Some("unfit GPU"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            unfit_reason(
+                &offer(CloudKind::Vast, "Q RTX 8000", 48, 0.28),
+                &large,
+                &["Q RTX 8000".to_string()]
+            ),
+            None,
+            "unless the owner names it"
+        );
+        // Its successors are not caught with it.
+        for name in ["RTX A6000", "RTX 6000Ada", "RTX PRO 6000"] {
+            assert_eq!(
+                unfit_reason(&offer(CloudKind::Vast, name, 48, 0.5), &large, &[]),
+                None,
+                "{name}"
+            );
+        }
         // What Vast.ai lists as a "CMP 170HX" with 64 GB is a card with 64 GB
         // that serves a large model well: a name alone does not rule a card
         // out. What it has is checked on the machine itself.
