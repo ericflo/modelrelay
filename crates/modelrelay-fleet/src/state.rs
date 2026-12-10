@@ -1,5 +1,6 @@
 //! The fleet's records: what it stores, and how each is shown.
 
+use modelrelay_protocol::admin_api::stored_account;
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetEventView, FleetSettings, InstanceState,
     InstanceView, RuntimeKind, VirtualModelSpec,
@@ -8,11 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud::RentalState;
 
-/// Who owns a record: an account, by its ID. `None` is a relay that runs
-/// without API keys, which has no accounts and is its operator's alone. On a
-/// relay that requires API keys nothing is rented for `None`, and what an
-/// earlier release left there waits to be moved to an account.
-pub type Scope = Option<String>;
+/// Who owns a record: an account, by its ID. Every record belongs to exactly
+/// one account, and nothing is kept for no account.
+pub type Scope = String;
 
 /// A virtual model's identity: its account and its model ID.
 pub type ModelKey = (Scope, String);
@@ -27,6 +26,10 @@ pub fn scoped_key(owner: &Scope, id: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRecord {
     /// The account it belongs to.
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
     pub owner: Scope,
     /// What was registered.
     pub spec: VirtualModelSpec,
@@ -48,6 +51,10 @@ impl ModelRecord {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialRecord {
     /// The account it belongs to.
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
     pub owner: Scope,
     /// Which provider it is for.
     pub provider: CredentialProvider,
@@ -85,6 +92,10 @@ impl std::fmt::Debug for CredentialRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsRecord {
     /// The account they apply to.
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
     pub owner: Scope,
     /// The limits.
     pub settings: FleetSettings,
@@ -119,6 +130,10 @@ pub struct InstanceRecord {
     /// The fleet's ID for it.
     pub id: String,
     /// The account that pays for it.
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
     pub owner: Scope,
     /// The virtual model it serves.
     pub model_id: String,
@@ -303,7 +318,10 @@ pub struct EventRecord {
     /// Unix seconds.
     pub at: u64,
     /// The account it concerns.
-    #[serde(default)]
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
     pub owner: Scope,
     /// A short machine-readable name, such as `"rented"`.
     pub kind: String,
@@ -416,9 +434,26 @@ mod tests {
     #[test]
     fn scoped_keys_do_not_collide() {
         assert_ne!(
-            scoped_key(&None, "a"),
-            scoped_key(&Some("a".to_string()), "")
+            scoped_key(&"a".to_string(), "b"),
+            scoped_key(&"a\",\"b".to_string(), "")
         );
-        assert_eq!(scoped_key(&Some("k".to_string()), "m"), "[\"k\",\"m\"]");
+        assert_eq!(scoped_key(&"k".to_string(), "m"), "[\"k\",\"m\"]");
+    }
+
+    #[test]
+    fn a_record_from_before_accounts_is_read_into_the_account_that_holds_them() {
+        let model: ModelRecord = serde_json::from_value(serde_json::json!({
+            "owner": null,
+            "spec": { "model_id": "m", "runtime": "vllm", "source": "org/model" },
+            "created_at": 1,
+            "updated_at": 1,
+        }))
+        .expect("a record with no account");
+        assert_eq!(model.owner, "relay");
+        let settings: SettingsRecord = serde_json::from_value(serde_json::json!({
+            "settings": FleetSettings::default(),
+        }))
+        .expect("a record that leaves the account out");
+        assert_eq!(settings.owner, "relay");
     }
 }

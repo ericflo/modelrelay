@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking.** A relay you run yourself works the way the hosted one does. It is two programs and Postgres: the relay and the dashboard site, started together with `docker compose up -d`. People make an account on the dashboard, sign in, and get API keys there. Any number of accounts work side by side, each with its own keys, workers, models, routing settings and virtual models, and none sees another's
+- **Breaking.** The first account made on a new dashboard is its administrator. After that registration is closed until an administrator opens it or makes accounts for people on the dashboard's Accounts tab. Accounts differ only in being an administrator or not: an administrator decides who else has an account, and everything else on the dashboard is the same for every account
+- **Breaking.** A worker joins with an API key of the account it serves: `--api-key`, `MODELRELAY_API_KEY`, or `api_key` in `worker.toml`. There is no worker secret. A relay no longer reads `--worker-secret` or `WORKER_SECRET`, and refuses a worker that presents anything but a key it knows
+- **Breaking.** Every request needs an API key, and is answered `401` without one. `--require-api-keys` and `MODELRELAY_REQUIRE_API_KEYS` are gone, since there is no other way to run. A client's `Authorization` and `x-api-key` headers are never passed on to a worker or its backend
+- **Breaking.** There is no account named `relay` that acts for the relay itself, and no admin token for a person to use. `/admin/*` answers only to the secret the relay shares with the dashboard (`--internal-secret`, `MODELRELAY_INTERNAL_SECRET`), acts for no account, and refuses a per-account call that does not name the account with `?account_id=` (`400`, `account_required`). `/v1/routing`, `/v1/virtual-models` and `/v1/fleet/*` answer only to API keys
+- **Breaking.** An account that has saved no routing settings gets the built-in defaults. Nothing is inherited from another account
+- Every account makes as many API keys as it wants on the dashboard and revokes any of them, where before only an administrator could. Where subscriptions are sold an account may while its subscription is active, and ending the subscription revokes all of its keys
+- Every account sees the same dashboard: its connected machines with live load, queue depth by model, routing, virtual models and quick connect. An Account tab changes the account's own password
+- The dashboard's settings for reaching the relay are `MODELRELAY_RELAY_URL` and `MODELRELAY_INTERNAL_SECRET`. The names they had, `MODELRELAY_ADMIN_URL` and `MODELRELAY_ADMIN_TOKEN`, are still read by the dashboard and the relay
+- Without `STRIPE_SECRET_KEY` the dashboard charges nothing and every account may use the relay. Where such a site also has an address of its own (`PUBLIC_SITE_URL`), `/` and `/pricing` lead to the dashboard; the hosted site keeps both pages
+- The dashboard marks its sign-in cookie `Secure` only when `PUBLIC_SITE_URL` is an `https://` address, so signing in works over plain HTTP on a private network
+- The relay's `/health` no longer lists workers
+- **Breaking.** Routing statistics are an account's own. `/v1/routing/stats`, and the `telemetry` in `/v1/routing` that the dashboard draws its routing figures from, count what the asking account's requests did, where they counted every account's together. `/admin/routing/stats` names the account with `?account_id=` like the other per-account calls
+- Revoking an API key disconnects the workers that joined with it. They were left connected until they next reconnected
+- A dashboard at its own address names its own relay and its own address on every page. The documentation pages and the footer named the hosted ones, so that someone following them sent their requests, and their API key, to `api.modelrelay.io`
+- The desktop app asks for an API key where it asked for a worker secret
+
+### Added
+
+- `/signup` on the dashboard, open while nobody has an account and whenever an administrator has opened registration
+- The dashboard's Accounts tab, for administrators: open or close registration, make an account with a first password, make an account an administrator or stop it being one (one always remains), give an account a new password, and remove an account. Removing one revokes every API key it has on the relay, so its workers are disconnected and nothing is rented for it, and nobody can sign in to it again. Where subscriptions are sold, an account with an active one is not removed until the subscription is cancelled
+- `POST /admin/accounts/transfer` hands everything one account holds to another: API keys and the workers that joined with them, routing settings, virtual models, cloud keys, limits and rented instances. `GET /admin/keys?account_id=` lists one account's keys
+- `docker-compose.yml` runs Postgres, the relay (port 8080) and the dashboard (port 8081), with a worker under the `worker` profile. The dashboard is published as the image `ghcr.io/ericflo/modelrelay/modelrelay-dashboard`
+- `GET /v1/routing/stats` is listed in the API reference, now that what it counts is the asking account's own
+
+### Removed
+
+- The self-hosted admin page and its `modelrelay-web` program, where an operator pasted the relay's admin token into the browser. The dashboard is the one interface
+- `--bootstrap-api-key`, `MODELRELAY_BOOTSTRAP_API_KEY` and `MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT`. Keys are made on the dashboard
+- Cross-origin access to `/admin/*`
+
+### Upgrading a relay you run yourself
+
+- Start the new stack with the relay on its existing data, then make the first account on the dashboard. A relay that kept its data in a Postgres of its own goes on using it: set `RELAY_DATABASE_URL` in `.env`. A relay that was started from the old `docker-compose.yml` kept everything in memory and has nothing to bring
+- The first account takes over what the relay kept before it had accounts: the API keys made on the old admin page, routing settings, virtual models, cloud keys and limits. Those keys keep working. They are listed on the API Keys tab without their secret, and can be revoked there
+- That includes keys from 0.1.14 and earlier, which 0.1.15 kept each in an account of its own, apart from every other key. They are all in the first account now, and reach one another's workers. Revoke the ones that should not
+- An account given a name of your own on 0.1.15 (`POST /admin/keys` with an `account_id`) is not taken over. Its keys keep working and show on no dashboard. To hand it to a dashboard account, make that account, copy its ID from the Accounts tab, and ask the relay: `POST /admin/accounts/transfer` with `{"from_account_id": "the-name", "to_account_id": "the-id"}` and the internal secret as the bearer token
+- Give each worker an API key in place of the worker secret. A worker from 0.1.15 or earlier can stay as it is installed if the key is put where the worker secret was: the relay still reads a key from the old header, and the worker still reads `--worker-secret`, `WORKER_SECRET` and `worker_secret` as the key
+- Give a key to every client that sent none
+- At start the relay says which of the settings it no longer reads are still set
+
 ## [0.1.15] — 2026-12-09
 
 ### Changed

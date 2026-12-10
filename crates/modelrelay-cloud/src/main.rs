@@ -12,6 +12,16 @@ use modelrelay_cloud::state::{
     self, CloudState, DEFAULT_PUBLIC_RELAY_URL, DEFAULT_PUBLIC_SITE_URL,
 };
 
+/// The first of `names` that is set to something.
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 fn env_url_or_default(var: &str, default: &str) -> String {
     std::env::var(var)
         .ok()
@@ -34,24 +44,29 @@ async fn main() {
         tracing::warn!("DATABASE_URL not set — running without database");
     }
 
-    // Stripe key (optional — checkout returns friendly error without it)
-    let stripe_key = std::env::var("STRIPE_SECRET_KEY").ok();
+    // Stripe, for a site that sells subscriptions. Without it nothing is
+    // charged and every account uses the relay.
+    let stripe_key = env_first(&["STRIPE_SECRET_KEY"]);
     if stripe_key.is_none() {
-        tracing::warn!("STRIPE_SECRET_KEY not set — checkout disabled");
+        tracing::info!(
+            "STRIPE_SECRET_KEY not set — nothing is charged here: every account uses the relay"
+        );
     }
 
-    // Stripe webhook secret (optional — webhooks return 500 without it)
-    let webhook_secret = std::env::var("STRIPE_WEBHOOK_SECRET").ok();
-    if webhook_secret.is_none() {
+    // Stripe webhook secret (webhooks return 500 without it)
+    let webhook_secret = env_first(&["STRIPE_WEBHOOK_SECRET"]);
+    if stripe_key.is_some() && webhook_secret.is_none() {
         tracing::warn!("STRIPE_WEBHOOK_SECRET not set — webhook verification disabled");
     }
 
-    // Admin API for key provisioning (optional — keys won't be provisioned without it)
-    let admin_url = std::env::var("MODELRELAY_ADMIN_URL").ok();
-    let admin_token = std::env::var("MODELRELAY_ADMIN_TOKEN").ok();
-    if admin_url.is_none() || admin_token.is_none() {
+    // The relay, and the secret this service shares with it. The names with
+    // ADMIN in them are the ones these had up to 0.1.15, still read.
+    let internal_url = env_first(&["MODELRELAY_RELAY_URL", "MODELRELAY_ADMIN_URL"]);
+    let internal_secret = env_first(&["MODELRELAY_INTERNAL_SECRET", "MODELRELAY_ADMIN_TOKEN"]);
+    if internal_url.is_none() || internal_secret.is_none() {
         tracing::warn!(
-            "MODELRELAY_ADMIN_URL or MODELRELAY_ADMIN_TOKEN not set — API key provisioning disabled"
+            "MODELRELAY_RELAY_URL or MODELRELAY_INTERNAL_SECRET not set — accounts can sign in \
+             but cannot be given API keys"
         );
     }
 
@@ -95,7 +110,7 @@ async fn main() {
 
         Some(
             tower_sessions::SessionManagerLayer::new(session_store)
-                .with_secure(true)
+                .with_secure(public_site_url.starts_with("https://"))
                 .with_http_only(true),
         )
     } else {
@@ -106,8 +121,8 @@ async fn main() {
         db: pool,
         stripe_key,
         webhook_secret,
-        admin_url,
-        admin_token,
+        internal_url,
+        internal_secret,
         public_relay_url,
         public_site_url,
         http_client: state::default_http_client(),
@@ -119,12 +134,12 @@ async fn main() {
     });
 
     keep_keys_in_their_accounts(Arc::clone(&state));
+    // A first account made while the relay could not be reached is still
+    // owed what the relay kept before it had accounts.
+    routes::hand_the_first_account_what_the_relay_held(Arc::clone(&state));
 
     let mut app = Router::new()
         .merge(routes::router(state))
-        // Mount the OSS admin dashboard under /admin so self-hoster monitoring
-        // routes are available alongside the commercial routes.
-        .nest("/admin", modelrelay_web::router())
         .layer(TraceLayer::new_for_http());
 
     if let Some(layer) = session_layer {

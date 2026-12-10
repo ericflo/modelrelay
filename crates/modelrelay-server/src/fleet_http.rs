@@ -10,13 +10,11 @@
 //! limits, instances and spend. Every API key of an account reaches the
 //! same ones, and no account reaches another's. Nothing is shared.
 //!
-//! The relay is an account itself. Its admin token acts for it, as its
-//! worker secret and every API key that was put in no other account do.
-//!
-//! Managing the fleet spends money on someone's cloud account, so unlike
-//! `/v1/routing` these endpoints are never open: a caller presents an API
-//! key and acts on that key's account, or the admin token and acts on the
-//! relay's own account, or on the one it names with `?account_id=`.
+//! Managing the fleet spends money on someone's cloud account. Under `/v1`
+//! a caller presents an API key and acts on that key's account. Under
+//! `/admin` the dashboard presents the secret it shares with the relay and
+//! names the account it acts for with `?account_id=`: the secret acts for
+//! no account of its own.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -137,7 +135,8 @@ struct FleetState {
     http: HttpState,
     fleet: Arc<Fleet>,
     options: FleetHttpOptions,
-    /// True for the `/admin` mount, which takes the admin token only.
+    /// True for the `/admin` mount, which answers only to the dashboard
+    /// service. False for `/v1`, which answers only to API keys.
     admin_only: bool,
 }
 
@@ -198,23 +197,24 @@ fn management(prefix: &str) -> Router<FleetState> {
         .route(&at("/fleet/offers"), post(offers_handler))
 }
 
-/// Which account a call acts on. An API key always acts on its own; the
-/// admin names one.
+/// Which account a call acts on. Under `/v1` it is the account of the API
+/// key the call carries, and nothing here is read. Under `/admin` the
+/// dashboard service names the account it acts for.
 #[derive(Debug, Default, Deserialize)]
 struct ScopeQuery {
-    /// The account, for the admin. `owner_key_id` is the name this had
+    /// The account, under `/admin`. `owner_key_id` is the name this had
     /// before accounts.
     #[serde(default, alias = "owner_key_id")]
     account_id: Option<String>,
-    /// `all`, for the admin, to list across every account.
+    /// `all`, under `/admin`, to list across every account.
     #[serde(default)]
     scope: Option<String>,
 }
 
 struct Access {
-    /// The account writes go to. `None` is the relay's own.
+    /// The account the call acts on.
     owner: Scope,
-    /// The accounts reads cover.
+    /// The accounts a listing covers: that account.
     scopes: Scopes,
 }
 
@@ -237,42 +237,46 @@ fn api_error(error: ApiError) -> Response {
 }
 
 impl FleetState {
-    /// Who is calling and what they may touch, or the refusal to send back
-    /// (boxed: a response is far larger than an [`Access`]).
+    /// The one account a call acts on, or the refusal to send back (boxed:
+    /// a response is far larger than an [`Access`]).
+    ///
+    /// Under `/v1` that is the account of the API key the call carries.
+    /// Under `/admin` the caller is the dashboard service, which presents
+    /// the secret it shares with the relay and names the account. Neither
+    /// has a default: there is no account that belongs to nobody.
     async fn access(
         &self,
         headers: &HeaderMap,
         query: &ScopeQuery,
     ) -> Result<Access, Box<Response>> {
-        if check_admin_auth(&self.http, headers).is_ok() {
-            let owner = match query.account_id.as_deref().map(str::trim) {
-                None | Some("") => None,
-                Some(named) => match named_account(named) {
-                    Ok(account_id) => account_id,
-                    Err(_) => {
-                        return Err(Box::new(error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request",
-                            BAD_ACCOUNT_ID,
-                        )));
-                    }
-                },
-            };
-            let scopes = if owner.is_none() && query.scope.as_deref() == Some("all") {
-                Scopes::All
-            } else {
-                Scopes::One(owner.clone())
-            };
-            return Ok(Access { owner, scopes });
-        }
         if self.admin_only {
-            return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+            if check_admin_auth(&self.http, headers).is_err() {
+                return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+            }
+            let Some(named) = named_in(query) else {
+                return Err(Box::new(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "account_required",
+                    "name the account this is for with ?account_id=",
+                )));
+            };
+            let Ok(owner) = named_account(named) else {
+                return Err(Box::new(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    BAD_ACCOUNT_ID,
+                )));
+            };
+            return Ok(Access {
+                scopes: Scopes::One(owner.clone()),
+                owner,
+            });
         }
         let Ok(Some(token)) = extract_client_api_key(headers) else {
             return Err(Box::new(error_response(
                 StatusCode::UNAUTHORIZED,
                 "auth_error",
-                "Managing virtual models needs the admin token or an API key",
+                "Managing virtual models needs an API key",
             )));
         };
         match self.http.api_key_store.validate_key(token).await {
@@ -291,6 +295,32 @@ impl FleetState {
             }
         }
     }
+
+    /// The accounts a listing covers: the caller's one account, or under
+    /// `/admin` with `?scope=all` and no account named, every account.
+    async fn listing(
+        &self,
+        headers: &HeaderMap,
+        query: &ScopeQuery,
+    ) -> Result<Scopes, Box<Response>> {
+        if self.admin_only
+            && named_in(query).is_none()
+            && query.scope.as_deref() == Some("all")
+            && check_admin_auth(&self.http, headers).is_ok()
+        {
+            return Ok(Scopes::All);
+        }
+        Ok(self.access(headers, query).await?.scopes)
+    }
+}
+
+/// The account a query names, if it names one.
+fn named_in(query: &ScopeQuery) -> Option<&str> {
+    query
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
 }
 
 async fn list_models_handler(
@@ -298,8 +328,8 @@ async fn list_models_handler(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Response {
-    match state.access(&headers, &query).await {
-        Ok(access) => Json(state.fleet.list_models(&access.scopes).await).into_response(),
+    match state.listing(&headers, &query).await {
+        Ok(scopes) => Json(state.fleet.list_models(&scopes).await).into_response(),
         Err(response) => *response,
     }
 }
@@ -509,10 +539,11 @@ async fn put_settings_handler(
     }
 }
 
-/// `POST /admin/fleet/transfer` moves everything the fleet holds for one
-/// account to another. Either may be the relay's own, named `relay` or
-/// left out. The instances that move keep running, and their workers serve
-/// the account they moved to.
+/// `POST /admin/fleet/transfer` moves everything the relay holds for one
+/// account to another: its virtual models, cloud keys, limits and running
+/// instances, and its routing settings unless the account it moves to has
+/// saved its own. The instances that move keep running, and their workers
+/// serve the account they moved to.
 async fn transfer_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -521,10 +552,9 @@ async fn transfer_handler(
     if check_admin_auth(&state.http, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let named = |account_id: Option<&str>| account_id.map_or(Ok(None), named_account);
     let (Ok(from), Ok(to)) = (
-        named(request.from_account_id.as_deref()),
-        named(request.to_account_id.as_deref()),
+        named_account(&request.from_account_id),
+        named_account(&request.to_account_id),
     ) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request", BAD_ACCOUNT_ID);
     };
@@ -537,12 +567,17 @@ async fn transfer_handler(
     }
     match state.fleet.transfer(&from, &to).await {
         Ok(report) => {
-            state
-                .http
-                .core
-                .lock()
-                .await
-                .adopt_managed_workers(&report.instances_moved, to.as_deref());
+            let routing = {
+                let mut core = state.http.core.lock().await;
+                core.adopt_managed_workers(&report.instances_moved, &to);
+                core.move_routing_config(&from, &to)
+            };
+            if let Some(config) = routing {
+                state
+                    .http
+                    .hand_over_routing_config(&from, &to, &config)
+                    .await;
+            }
             Json(report).into_response()
         }
         Err(error) => api_error(error),
@@ -580,12 +615,12 @@ async fn list_instances_handler(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    match state.access(&headers, &query.scope()).await {
-        Ok(access) => Json(
+    match state.listing(&headers, &query.scope()).await {
+        Ok(scopes) => Json(
             state
                 .fleet
                 .list_instances(
-                    &access.scopes,
+                    &scopes,
                     query.include_ended.unwrap_or(true),
                     query.limit(200),
                 )
@@ -602,11 +637,11 @@ async fn end_instance_handler(
     Query(query): Query<ScopeQuery>,
     Path(instance_id): Path<String>,
 ) -> Response {
-    let access = match state.access(&headers, &query).await {
-        Ok(access) => access,
+    let scopes = match state.listing(&headers, &query).await {
+        Ok(scopes) => scopes,
         Err(response) => return *response,
     };
-    match state.fleet.end_instance(&access.scopes, &instance_id).await {
+    match state.fleet.end_instance(&scopes, &instance_id).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(error) => api_error(error),
     }
@@ -617,10 +652,8 @@ async fn events_handler(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    match state.access(&headers, &query.scope()).await {
-        Ok(access) => {
-            Json(state.fleet.events(&access.scopes, query.limit(200)).await).into_response()
-        }
+    match state.listing(&headers, &query.scope()).await {
+        Ok(scopes) => Json(state.fleet.events(&scopes, query.limit(200)).await).into_response(),
         Err(response) => *response,
     }
 }
@@ -630,8 +663,8 @@ async fn spend_handler(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Response {
-    match state.access(&headers, &query).await {
-        Ok(access) => Json(state.fleet.spend(&access.scopes).await).into_response(),
+    match state.listing(&headers, &query).await {
+        Ok(scopes) => Json(state.fleet.spend(&scopes).await).into_response(),
         Err(response) => *response,
     }
 }

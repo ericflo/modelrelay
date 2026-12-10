@@ -5,7 +5,10 @@ This document captures the externally observable behavior contract for ModelRela
 ## Core Contract
 
 - Worker auth and registration:
-  Workers connect to `/v1/worker/connect?provider=<name>` over WebSocket and authenticate with a provider-specific worker secret. The preferred transport is `X-Worker-Secret`; query-string secret fallback exists only for backward compatibility. Secret comparison is constant-time. Unknown providers are rejected, disabled providers are rejected, and repeated failed auth attempts are rate-limited by client IP.
+  Workers connect to `/v1/worker/connect?provider=<name>` over WebSocket and present an API key of the account they serve, as `Authorization: Bearer <key>` on the upgrade request. The worker then serves that account and no other. An unknown, revoked or missing key is refused with close code 1008 and the reason `worker authentication failed`. Repeated failed attempts are rate-limited by client IP.
+
+- Client auth and account scope:
+  Every client request carries an API key, as `Authorization: Bearer <key>` or `x-api-key: <key>`. A request with no key, or with one that is unknown or revoked, is answered `401`. A request reaches only the workers and models of the key's account.
 
 - Capability advertisement:
   After connect, the worker sends a `register` message containing `worker_name`, `models`, `max_concurrent`, and `protocol_version`. The server may sanitize or truncate these values and must send `register_ack` with the accepted worker ID, accepted model list, and warnings. Legacy workers omitting `protocol_version` are tolerated in Katamari unless explicitly rejected by config; mismatched protocol versions are closed with a protocol error.
@@ -18,7 +21,7 @@ This document captures the externally observable behavior contract for ModelRela
   If no eligible worker can accept the request, the request is queued per virtual provider. The queue is bounded and FIFO among requests compatible with a worker's model list. Requests remain keyed by original queue time so requeue does not grant infinite timeout extensions.
 
 - Request dispatch over WebSocket:
-  Requests are forwarded to workers as `request` messages with `request_id`, `model`, raw JSON body string, selected compatibility headers, target endpoint path, and `is_streaming`. The central proxy accepts ordinary provider-style HTTP requests and delegates only the worker-backed providers through this path. Compatibility-critical request headers include OpenAI-style `authorization`, `content-type`, and `openai-organization`, plus Anthropic-style `x-api-key`, `anthropic-version`, `anthropic-beta`, and `content-type`; incidental transport headers like `user-agent` are not part of the worker envelope contract.
+  Requests are forwarded to workers as `request` messages with `request_id`, `model`, raw JSON body string, selected compatibility headers, target endpoint path, and `is_streaming`. The central proxy accepts ordinary provider-style HTTP requests and delegates only the worker-backed providers through this path. Compatibility-critical request headers include OpenAI-style `content-type` and `openai-organization`, plus Anthropic-style `anthropic-version`, `anthropic-beta`, and `content-type`; incidental transport headers like `user-agent` are not part of the worker envelope contract. The client's `authorization` and `x-api-key` headers carry the relay's API key and are never forwarded to a worker or its backend.
 
 - Non-streaming response pass-through:
   Workers reply with `response_complete` containing the final HTTP status, response headers, full body, and token counts. The proxy must forward status, headers, and body faithfully, including upstream 4xx and 5xx responses, rather than collapsing them into generic proxy errors.
@@ -33,7 +36,7 @@ This document captures the externally observable behavior contract for ModelRela
   On worker disconnect, active requests are examined one by one. If the request context is still alive, Katamari requeues it onto the provider queue without resetting its lifetime. If the request context is already canceled or timed out, the request fails immediately to the waiting client path instead. Requeue is capped at `MaxRequeueCount = 3`; after that the request fails with a service-unavailable style error instead of looping forever.
 
 - Timeout behavior:
-  Every provider has a request timeout used both for queue wait and overall request lifetime. Queue timeout produces a worker-unavailable style response. Streaming and non-streaming requests share the parent HTTP context, so client disconnect and timeout terminate the same request object. WebSocket heartbeats use ping every 15 seconds and a 45-second pong window.
+  Every provider has a request timeout used both for queue wait and overall request lifetime. Queue timeout produces a worker-unavailable style response. Streaming and non-streaming requests share the parent HTTP context, so client disconnect and timeout terminate the same request object. The relay sends each worker a JSON `ping` every 30 seconds and disconnects one that has not answered within 10; a worker also sends a WebSocket ping every 15 seconds, so a dead connection is noticed from its side too.
 
 - Queue-full, no-workers, and provider-disabled error surfaces:
   Katamari distinguishes bounded queue exhaustion, no worker capacity, disabled providers, deleted providers, timeout, and requeue exhaustion through dedicated error values. The public-facing HTTP layer currently sanitizes some internal errors into stable client messages such as "Service temporarily at capacity" and "Provider is currently disabled".
@@ -58,6 +61,7 @@ This document captures the externally observable behavior contract for ModelRela
 ## Invariants Worth Preserving
 
 - A worker never silently gains capability beyond the sanitized models acknowledged by the server.
+- A request is never dispatched to a worker of another account.
 - Queueing is bounded per provider and does not grow without limit.
 - Requeue is intentional and finite.
 - HTTP error bodies from the worker backend are preserved where safe instead of flattened away.

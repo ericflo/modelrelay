@@ -151,49 +151,49 @@ pub fn account_id(user_id: uuid::Uuid) -> String {
     user_id.to_string()
 }
 
-/// Call `POST {admin_url}/admin/keys` to provision a new API key in the
+/// Call `POST {internal_url}/admin/keys` to provision a new API key in the
 /// account `account_id`.
 pub async fn provision_api_key(
     client: &reqwest::Client,
-    admin_url: &str,
-    admin_token: &str,
+    internal_url: &str,
+    internal_secret: &str,
     name: &str,
     account_id: &str,
 ) -> Result<(String, String), String> {
     use modelrelay_protocol::admin_api::{CreateKeyRequest, CreateKeyResponse};
 
-    let url = format!("{}/admin/keys", admin_url.trim_end_matches('/'));
+    let url = format!("{}/admin/keys", internal_url.trim_end_matches('/'));
     let resp = client
         .post(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .json(&CreateKeyRequest {
             name: name.to_string(),
             account_id: account_id.to_string(),
         })
         .send()
         .await
-        .map_err(|e| format!("admin API request error: {e}"))?;
+        .map_err(|e| format!("relay request error: {e}"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("admin API returned {status}: {body}"));
+        return Err(format!("relay returned {status}: {body}"));
     }
 
     let response: CreateKeyResponse = resp
         .json()
         .await
-        .map_err(|e| format!("admin API response parse error: {e}"))?;
+        .map_err(|e| format!("relay response parse error: {e}"))?;
 
     Ok((response.metadata.id, response.secret))
 }
 
-/// Call `PUT {admin_url}/admin/keys/{key_id}/account` to put an API key in
+/// Call `PUT {internal_url}/admin/keys/{key_id}/account` to put an API key in
 /// an account. A key the relay no longer has is `Ok(false)`.
 pub async fn set_key_account(
     client: &reqwest::Client,
-    admin_url: &str,
-    admin_token: &str,
+    internal_url: &str,
+    internal_secret: &str,
     key_id: &str,
     account_id: &str,
 ) -> Result<bool, String> {
@@ -201,30 +201,30 @@ pub async fn set_key_account(
 
     let url = format!(
         "{}/admin/keys/{}/account",
-        admin_url.trim_end_matches('/'),
+        internal_url.trim_end_matches('/'),
         key_id
     );
     let resp = client
         .put(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .json(&SetKeyAccountRequest {
             account_id: account_id.to_string(),
         })
         .send()
         .await
-        .map_err(|e| format!("admin API request error: {e}"))?;
+        .map_err(|e| format!("relay request error: {e}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("admin API returned {status}: {body}"));
+        return Err(format!("relay returned {status}: {body}"));
     }
     Ok(true)
 }
 
-/// Whether the relay at `admin_url` keeps accounts. One from a release
+/// Whether the relay at `internal_url` keeps accounts. One from a release
 /// before accounts answers `404` to every question about a key's account,
 /// which reads the same as "no such key", so it is asked something only a
 /// relay with accounts answers.
@@ -234,16 +234,16 @@ pub async fn set_key_account(
 /// Returns why not: the relay could not be reached, or is too old.
 pub async fn relay_keeps_accounts(
     client: &reqwest::Client,
-    admin_url: &str,
-    admin_token: &str,
+    internal_url: &str,
+    internal_secret: &str,
 ) -> Result<(), String> {
-    let url = format!("{}/admin/accounts", admin_url.trim_end_matches('/'));
+    let url = format!("{}/admin/accounts", internal_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .send()
         .await
-        .map_err(|e| format!("admin API request error: {e}"))?;
+        .map_err(|e| format!("relay request error: {e}"))?;
     if resp.status().is_success() {
         Ok(())
     } else {
@@ -265,13 +265,13 @@ pub async fn relay_keeps_accounts(
 /// Returns a description of the first failure. Keys already put in their
 /// account stay there, and the next run takes up the rest.
 pub async fn reconcile_key_accounts(state: &CloudState) -> Result<usize, String> {
-    let (Some(pool), Some(admin_url), Some(admin_token)) =
-        (&state.db, &state.admin_url, &state.admin_token)
+    let (Some(pool), Some(internal_url), Some(internal_secret)) =
+        (&state.db, &state.internal_url, &state.internal_secret)
     else {
         return Ok(0);
     };
     // The relay this starts beside may still be the one being replaced.
-    relay_keeps_accounts(&state.http_client, admin_url, admin_token).await?;
+    relay_keeps_accounts(&state.http_client, internal_url, internal_secret).await?;
     let keys: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT user_id, key_id FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at",
     )
@@ -282,8 +282,8 @@ pub async fn reconcile_key_accounts(state: &CloudState) -> Result<usize, String>
     for (user_id, key_id) in keys {
         if set_key_account(
             &state.http_client,
-            admin_url,
-            admin_token,
+            internal_url,
+            internal_secret,
             &key_id,
             &account_id(user_id),
         )
@@ -297,22 +297,26 @@ pub async fn reconcile_key_accounts(state: &CloudState) -> Result<usize, String>
     Ok(placed)
 }
 
-/// Call `DELETE {admin_url}/admin/keys/{key_id}` to revoke an API key.
+/// Call `DELETE {internal_url}/admin/keys/{key_id}` to revoke an API key.
 /// Treats HTTP 404 as idempotently revoked (`Ok(())`), while returning `Err`
 /// on network failures or non-404 HTTP errors so callers can retry safely.
 pub async fn revoke_api_key(
     client: &reqwest::Client,
-    admin_url: &str,
-    admin_token: &str,
+    internal_url: &str,
+    internal_secret: &str,
     key_id: &str,
 ) -> Result<(), String> {
-    let url = format!("{}/admin/keys/{}", admin_url.trim_end_matches('/'), key_id);
+    let url = format!(
+        "{}/admin/keys/{}",
+        internal_url.trim_end_matches('/'),
+        key_id
+    );
     let resp = client
         .delete(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .send()
         .await
-        .map_err(|e| format!("admin API revoke request error: {e}"))?;
+        .map_err(|e| format!("relay revoke request error: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
@@ -321,14 +325,14 @@ pub async fn revoke_api_key(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("admin API revoke returned {status}: {body}"));
+        return Err(format!("relay revoke returned {status}: {body}"));
     }
 
     Ok(())
 }
 
 /// `checkout.session.completed` — create or find user by email, upsert subscription,
-/// and idempotently provision an API key via the admin API.
+/// and idempotently provision an API key on the relay.
 async fn handle_checkout_completed(
     state: &CloudState,
     pool: &PgPool,
@@ -379,13 +383,15 @@ async fn handle_checkout_completed(
         return Ok(());
     }
 
-    if let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) {
+    if let (Some(internal_url), Some(internal_secret)) =
+        (&state.internal_url, &state.internal_secret)
+    {
         let key_name = format!("user-{email}");
         // Propagate errors so Stripe receives HTTP 500 and retries provisioning.
         let (key_id, raw_key) = provision_api_key(
             &state.http_client,
-            admin_url,
-            admin_token,
+            internal_url,
+            internal_secret,
             &key_name,
             &account_id(user_id),
         )
@@ -419,7 +425,7 @@ async fn handle_checkout_completed(
         if let Err(err) = db_write {
             // Compensating revoke so retries don't leave orphaned active keys on the relay.
             if let Err(revoke_err) =
-                revoke_api_key(&state.http_client, admin_url, admin_token, &key_id).await
+                revoke_api_key(&state.http_client, internal_url, internal_secret, &key_id).await
             {
                 tracing::error!(
                     key_id = %key_id,
@@ -434,7 +440,9 @@ async fn handle_checkout_completed(
             "provisioned API key {key_id} for user={email} subscription={stripe_subscription_id}"
         );
     } else {
-        tracing::warn!("admin API not configured — skipping API key provisioning for user={email}");
+        tracing::warn!(
+            "relay connection not configured — skipping API key provisioning for user={email}"
+        );
     }
 
     tracing::info!(
@@ -493,13 +501,15 @@ async fn handle_subscription_deleted(
     .flatten();
 
     if let Some(key_id) = &api_key_id {
-        if let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) {
+        if let (Some(internal_url), Some(internal_secret)) =
+            (&state.internal_url, &state.internal_secret)
+        {
             // Propagate non-404 errors so Stripe retries revocation instead of leaving a
             // canceled customer's key live on modelrelay-server.
-            revoke_api_key(&state.http_client, admin_url, admin_token, key_id).await?;
+            revoke_api_key(&state.http_client, internal_url, internal_secret, key_id).await?;
             tracing::info!("revoked API key {key_id} for subscription {sub_id}");
         } else {
-            tracing::warn!("admin API not configured — cannot revoke API key {key_id}");
+            tracing::warn!("relay connection not configured — cannot revoke API key {key_id}");
         }
 
         sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE key_id = $1")
@@ -523,6 +533,25 @@ async fn handle_subscription_deleted(
         tracing::warn!("subscription.deleted: no matching subscription for {sub_id}");
     } else {
         tracing::info!("subscription deleted: {sub_id} -> canceled");
+    }
+
+    // An account holds as many keys as it made. With its subscription gone
+    // none of them may be used, unless it has another or is an
+    // administrator. A failure goes back to Stripe, which sends the event
+    // again.
+    let user_id: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1")
+            .bind(sub_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("subscription owner lookup error: {e}"))?;
+    if let Some(user_id) = user_id {
+        let revoked = super::accounts::revoke_keys_unless_entitled(state, pool, user_id).await?;
+        if revoked > 0 {
+            tracing::info!(
+                "revoked {revoked} more API key(s) of the account of subscription {sub_id}"
+            );
+        }
     }
     Ok(())
 }

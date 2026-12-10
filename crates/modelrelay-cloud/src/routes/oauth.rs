@@ -33,7 +33,7 @@ use tower_sessions::Session;
 
 use crate::state::CloudState;
 
-use super::{csrf, webhook};
+use super::{accounts, csrf, webhook};
 
 /// Authorization codes expire after 5 minutes (RFC 6749 §4.1.2 recommends <= 10 min).
 const AUTH_CODE_TTL_SECS: i64 = 300;
@@ -100,7 +100,6 @@ struct ValidatedAuthorizeRequest {
 #[derive(sqlx::FromRow)]
 struct UserAccount {
     email: String,
-    is_admin: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -470,24 +469,23 @@ pub async fn authorize_get(
         );
     };
 
-    let user =
-        match sqlx::query_as::<_, UserAccount>("SELECT email, is_admin FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-        {
-            Ok(Some(u)) => u,
-            Ok(None) => return Redirect::to(&build_login_redirect(&validated)).into_response(),
-            Err(e) => {
-                tracing::error!("oauth authorize user lookup error: {e}");
-                return oauth_error_page(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Account Lookup Failed",
-                    "Could not load your account. Please try again in a moment.",
-                    true,
-                );
-            }
-        };
+    let user = match sqlx::query_as::<_, UserAccount>("SELECT email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(Some(u)) => u,
+        Ok(None) => return Redirect::to(&build_login_redirect(&validated)).into_response(),
+        Err(e) => {
+            tracing::error!("oauth authorize user lookup error: {e}");
+            return oauth_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Account Lookup Failed",
+                "Could not load your account. Please try again in a moment.",
+                true,
+            );
+        }
+    };
 
     let active_keys = sqlx::query_as::<_, ActiveKeyRow>(
         "SELECT id, name, raw_key FROM api_keys \
@@ -498,17 +496,9 @@ pub async fn authorize_get(
     .await
     .unwrap_or_default();
 
-    let has_active_sub: bool = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE user_id = $1 AND status = 'active')",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-
-    let can_provision = (user.is_admin || has_active_sub)
-        && state.admin_url.is_some()
-        && state.admin_token.is_some();
+    let can_provision = accounts::may_use_relay(&state, pool, user_id).await
+        && state.internal_url.is_some()
+        && state.internal_secret.is_some();
     let eligible = !active_keys.is_empty() || can_provision;
     let csrf_field = csrf::hidden_field(&session).await;
 
@@ -581,24 +571,23 @@ pub async fn authorize_post(
         );
     };
 
-    let user =
-        match sqlx::query_as::<_, UserAccount>("SELECT email, is_admin FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-        {
-            Ok(Some(u)) => u,
-            Ok(None) => return Redirect::to(&build_login_redirect(&validated)).into_response(),
-            Err(e) => {
-                tracing::error!("oauth approve user lookup error: {e}");
-                return oauth_error_page(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Authorization Failed",
-                    "Could not load your account. Please try again.",
-                    true,
-                );
-            }
-        };
+    let user = match sqlx::query_as::<_, UserAccount>("SELECT email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(Some(u)) => u,
+        Ok(None) => return Redirect::to(&build_login_redirect(&validated)).into_response(),
+        Err(e) => {
+            tracing::error!("oauth approve user lookup error: {e}");
+            return oauth_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Authorization Failed",
+                "Could not load your account. Please try again.",
+                true,
+            );
+        }
+    };
 
     let selected = form.selected_key_id.trim();
     let api_key_row_id: uuid::Uuid = if !selected.is_empty() && selected != "new" {
@@ -629,15 +618,7 @@ pub async fn authorize_post(
         };
         row_id
     } else {
-        let has_active_sub: bool = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE user_id = $1 AND status = 'active')",
-        )
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(false);
-
-        if !user.is_admin && !has_active_sub {
+        if !accounts::may_use_relay(&state, pool, user_id).await {
             return oauth_error_page(
                 StatusCode::FORBIDDEN,
                 "Subscription Required",
@@ -646,7 +627,9 @@ pub async fn authorize_post(
             );
         }
 
-        let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
+        let (Some(internal_url), Some(internal_secret)) =
+            (&state.internal_url, &state.internal_secret)
+        else {
             return oauth_error_page(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Key Provisioning Unavailable",
@@ -660,8 +643,8 @@ pub async fn authorize_post(
         let key_name = format!("oauth-{slug}-{ts}");
         let (key_id, raw_key) = match webhook::provision_api_key(
             &state.http_client,
-            admin_url,
-            admin_token,
+            internal_url,
+            internal_secret,
             &key_name,
             &webhook::account_id(user_id),
         )
@@ -693,7 +676,7 @@ pub async fn authorize_post(
             Err(e) => {
                 tracing::error!("oauth api_keys insert error: {e}; attempting compensating revoke");
                 let _ =
-                    webhook::revoke_api_key(&state.http_client, admin_url, admin_token, &key_id)
+                    webhook::revoke_api_key(&state.http_client, internal_url, internal_secret, &key_id)
                         .await;
                 return oauth_error_page(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1110,7 +1093,7 @@ fn render_consent_html(
                     k.id
                 );
             }
-            if user.is_admin && can_provision {
+            if can_provision {
                 key_picker.push_str(
                     r#"<label class="oauth-key-opt">
                       <input type="radio" name="selected_key_id" value="new">

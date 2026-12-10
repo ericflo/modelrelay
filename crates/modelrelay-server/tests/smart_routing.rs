@@ -5,6 +5,7 @@ use modelrelay_protocol::{
     HeaderMap, ModelMetadataMap, ProviderRouting, RegisterMessage, ResponseCompleteMessage,
     TokenCounts,
 };
+use modelrelay_server::testing::{self, OneAccount};
 use modelrelay_server::{
     ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore, RouteReason, RoutingPolicy,
     RoutingStrategy, SpilloverMode, SubmissionOutcome,
@@ -121,7 +122,7 @@ fn sequential_multi_turn_sticks_to_warm_worker_instead_of_ping_pong() {
         core.finish_request(&chosen, &req_id);
     }
 
-    let stats = core.routing_telemetry();
+    let stats = core.routing_telemetry(testing::ACCOUNT);
     assert_eq!(stats.prefix_hits, 4);
     assert_eq!(stats.cold_spreads, 1);
 }
@@ -475,7 +476,10 @@ fn context_window_guard_skips_undersized_worker() {
     );
     let (r_big, c_big) = submit_chat(&mut core, "qwen3", big_body);
     assert_eq!(c_big, w_large);
-    assert_eq!(core.routing_telemetry().context_guard_skips, 1);
+    assert_eq!(
+        core.routing_telemetry(testing::ACCOUNT).context_guard_skips,
+        1
+    );
     core.finish_request(&w_large, &r_big);
 
     // Small 200-byte prompt fits w_small fine (and w_small is LRU since w_large just ran!).
@@ -600,7 +604,7 @@ fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
         core.register_worker_for_owner(
             "local",
             register_worker_msg(name, &["qwen3"], 4, ModelMetadataMap::new()),
-            Some(account.to_string()),
+            account.to_string(),
         )
         .worker_id
     };
@@ -622,7 +626,7 @@ fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
         secret_prompt.clone(),
         HeaderMap::new(),
         None,
-        Some(account.to_string()),
+        account.to_string(),
     ) {
         SubmissionOutcome::Dispatched(d) => {
             let (reason, matched) = core
@@ -665,11 +669,11 @@ fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
             secret_prompt.clone(),
             HeaderMap::new(),
             None,
-            Some("tenant-c".to_string()),
+            "tenant-c".to_string(),
         ),
         SubmissionOutcome::Dispatched(_)
     ));
-    // Nor is the relay's own account served by theirs.
+    // Nor is an account named `relay`: no account name is special.
     assert!(!matches!(
         core.submit_transport_request_for_owner(
             "local",
@@ -680,10 +684,63 @@ fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
             secret_prompt,
             HeaderMap::new(),
             None,
-            None,
+            "relay".to_string(),
         ),
         SubmissionOutcome::Dispatched(_)
     ));
+}
+
+#[test]
+fn what_an_accounts_requests_did_is_counted_for_that_account_alone() {
+    let mut core = ProxyServerCore::new();
+    for account in ["acct-a", "acct-b"] {
+        core.register_worker_for_owner(
+            "local",
+            register_worker_msg("gpu", &["qwen3"], 4, ModelMetadataMap::new()),
+            account.to_string(),
+        );
+    }
+    let body = json!({
+        "model": "qwen3",
+        "messages": [{"role": "user", "content": "x".repeat(4096)}],
+    })
+    .to_string();
+    for _ in 0..3 {
+        assert!(matches!(
+            core.submit_transport_request_for_owner(
+                "local",
+                "qwen3",
+                "/v1/chat/completions",
+                "POST",
+                false,
+                body.clone(),
+                HeaderMap::new(),
+                None,
+                "acct-a".to_string(),
+            ),
+            SubmissionOutcome::Dispatched(_)
+        ));
+    }
+
+    let a = core.routing_telemetry("acct-a");
+    assert_eq!(a.total_routed, 3);
+    assert!(a.tracked_prefix_nodes > 0);
+
+    // Nothing of it shows for an account that sent nothing, in its counters
+    // or in the routing state its dashboard reads.
+    assert_eq!(
+        core.routing_telemetry("acct-b"),
+        modelrelay_server::RoutingTelemetrySnapshot::default()
+    );
+    let seen = core.routing_state_snapshot("local", "acct-b").telemetry;
+    assert_eq!(seen.total_routed, 0);
+    assert_eq!(seen.tracked_prefix_nodes, 0);
+    assert_eq!(
+        core.routing_state_snapshot("local", "acct-a")
+            .telemetry
+            .total_routed,
+        3
+    );
 }
 
 #[test]
@@ -1032,7 +1089,11 @@ fn error_penalty_deprioritizes_flapping_worker_and_sweep_cleans_disconnect() {
     // Disconnecting w2 + sweeping cleans up prefix trie nodes cleanly.
     core.disconnect_worker(&w2);
     core.sweep_routing_state(Instant::now() + Duration::from_secs(3600));
-    assert_eq!(core.routing_telemetry().tracked_prefix_nodes, 0);
+    assert_eq!(
+        core.routing_telemetry(testing::ACCOUNT)
+            .tracked_prefix_nodes,
+        0
+    );
 }
 
 #[tokio::test]
@@ -1056,8 +1117,11 @@ async fn http_end_to_end_prefix_stickiness_via_axum() {
         (w1, w2)
     };
 
+    // The workers above serve `testing::ACCOUNT`; requests carry its API key.
+    let (store, api_key) = testing::account_key().await;
     let app = ProxyHttpApp::new(Arc::clone(&core))
         .with_models_provider("local")
+        .with_api_key_store(store)
         .router();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1119,7 +1183,7 @@ async fn http_end_to_end_prefix_stickiness_via_axum() {
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let raw_req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -1137,7 +1201,7 @@ async fn http_end_to_end_prefix_stickiness_via_axum() {
         );
     }
 
-    let stats = core.lock().await.routing_telemetry();
+    let stats = core.lock().await.routing_telemetry(testing::ACCOUNT);
     assert_eq!(stats.prefix_hits, 1);
     assert!(
         core.lock()
@@ -1278,7 +1342,7 @@ fn verified_token_usage_updates_telemetry_and_worker_metrics() {
         },
     ));
 
-    let telemetry = core.routing_telemetry();
+    let telemetry = core.routing_telemetry(testing::ACCOUNT);
     assert_eq!(telemetry.verified_prompt_tokens, 4000);
     assert_eq!(telemetry.verified_cached_prompt_tokens, 3600);
 
@@ -1609,7 +1673,7 @@ fn shared_system_prompt_separate_conversations_spread_to_idle_worker_and_stick()
         core.finish_request(&chosen, &req_id);
     }
 
-    let stats = core.routing_telemetry();
+    let stats = core.routing_telemetry(testing::ACCOUNT);
     assert_eq!(stats.cold_spreads, 2, "only X1 and Y1 should cold-spread");
     assert_eq!(stats.prefix_hits, 12, "all 12 follow-up turns should hit");
 }

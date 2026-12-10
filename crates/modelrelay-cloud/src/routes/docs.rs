@@ -292,19 +292,19 @@ const DOC_OVERVIEW: &str = r#"
   </a>
   <a href="/docs/self-hosting" class="doc-card">
     <h3>Self-Hosting &rarr;</h3>
-    <p>Deploy <code>modelrelay-server</code> with Docker, binaries, TLS reverse proxies, and admin API keys.</p>
+    <p>Run the relay and this dashboard yourself with Docker Compose, with TLS in front.</p>
   </a>
 </div>
 
 <h2>3-Minute Quickstart</h2>
 
 <h3>1. Connect a GPU worker</h3>
-<p>Install <a href="/downloads">ModelRelay Desktop</a> (tray app) or run <code>modelrelay-worker</code> alongside your local backend (<code>llama-server</code>, Ollama, vLLM, or LM Studio):</p>
+<p>Copy an API key from the <strong>API Keys</strong> tab of your <a href="/dashboard">Dashboard</a> and export it as <code>MODELRELAY_API_KEY</code>. Then install <a href="/downloads">ModelRelay Desktop</a> (tray app) or run <code>modelrelay-worker</code> alongside your local backend (<code>llama-server</code>, Ollama, vLLM, or LM Studio):</p>
 <div class="code-shell">
   <div class="code-shell-header"><span>start a worker</span><button type="button" class="copy-btn" data-copy-target="doc-qs-1">Copy</button></div>
   <pre><code id="doc-qs-1">./modelrelay-worker \
   --proxy-url https://api.modelrelay.io \
-  --worker-secret "$MODELRELAY_API_KEY" \
+  --api-key "$MODELRELAY_API_KEY" \
   --backend-url http://127.0.0.1:8000 \
   --models "*"</code></pre>
 </div>
@@ -327,7 +327,7 @@ const DOC_API: &str = r#"
 <p class="docs-lead"><code>https://api.modelrelay.io</code> exposes standard OpenAI and Anthropic HTTP endpoints backed by your connected WebSocket workers.</p>
 
 <h2>Authentication</h2>
-<p>Every request to <code>/v1/*</code> requires your ModelRelay API key (found in your <a href="/dashboard">Dashboard</a>). ModelRelay accepts either header format:</p>
+<p>Every request to <code>/v1/*</code> requires a ModelRelay API key. Make one on the <strong>API Keys</strong> tab of your <a href="/dashboard">Dashboard</a>. A request reaches only the workers and models of the key&rsquo;s account, and the key is never passed on to a worker or its backend. ModelRelay accepts either header format:</p>
 <ul>
   <li><code>Authorization: Bearer mr_live_...</code> &mdash; standard for OpenAI Chat Completions, Responses, and <code>/v1/models</code>.</li>
   <li><code>x-api-key: mr_live_...</code> &mdash; standard for Anthropic Messages (<code>/v1/messages</code>).</li>
@@ -338,11 +338,11 @@ const DOC_API: &str = r#"
   <table class="doc-table">
     <thead><tr><th>Method &amp; Path</th><th>Protocol</th><th>Notes</th></tr></thead>
     <tbody>
-      <tr><td><code>GET /v1/models</code></td><td>OpenAI model list</td><td>Returns live models across your workers, preserving backend metadata (context length, max tokens, reasoning efforts, modalities).</td></tr>
+      <tr><td><code>GET /v1/models</code></td><td>OpenAI model list</td><td>Returns live models across your account&rsquo;s workers, preserving backend metadata (context length, max tokens, reasoning efforts, modalities).</td></tr>
       <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI Chat Completions</td><td>Unary JSON or SSE streaming (<code>"stream": true</code>).</td></tr>
       <tr><td><code>POST /v1/responses</code></td><td>OpenAI Responses API</td><td>Supports <code>input</code> string/items and SSE event streams.</td></tr>
       <tr><td><code>POST /v1/messages</code></td><td>Anthropic Messages API</td><td>Send <code>x-api-key</code> and <code>anthropic-version: 2023-06-01</code>.</td></tr>
-      <tr><td><code>GET /health</code></td><td>Relay health</td><td>Unauthenticated JSON status (<code>status</code>, <code>version</code>, <code>uptime_secs</code>).</td></tr>
+      <tr><td><code>GET /health</code></td><td>Relay health</td><td>Unauthenticated JSON status (<code>status</code>, <code>version</code>, <code>workers_connected</code>, <code>queue_depth</code>, <code>uptime_secs</code>, <code>models_provider</code>).</td></tr>
     </tbody>
   </table>
 </div>
@@ -417,8 +417,8 @@ const DOC_API: &str = r#"
       <tr><td><code>400 Bad Request</code></td><td>Missing <code>model</code> field (in JSON body or <code>X-Model</code> header).</td></tr>
       <tr><td><code>401 Unauthorized</code></td><td>Missing, invalid, or revoked API key.</td></tr>
       <tr><td><code>502 Bad Gateway</code></td><td>The worker reached an error or unreachable local backend.</td></tr>
-      <tr><td><code>503 Service Unavailable</code></td><td>No connected worker advertises the requested model, or the queue is full.</td></tr>
-      <tr><td><code>504 Gateway Timeout</code></td><td>Request timed out waiting in the queue or waiting for the backend.</td></tr>
+      <tr><td><code>503 Service Unavailable</code></td><td>No connected worker of your account advertises the requested model, the queue is full, or the request timed out waiting in the queue.</td></tr>
+      <tr><td><code>504 Gateway Timeout</code></td><td>The worker did not answer in time.</td></tr>
     </tbody>
   </table>
 </div>
@@ -539,14 +539,14 @@ pi --list-models modelrelay</code></pre>
 const DOC_WORKERS: &str = r#"
 <div class="docs-eyebrow">GPU Machines</div>
 <h1>Desktop App &amp; Worker Daemons</h1>
-<p class="docs-lead">A worker sits next to your local inference server (<code>llama-server</code>, Ollama, vLLM, or LM Studio) and bridges it to ModelRelay over an authenticated outbound WebSocket.</p>
+<p class="docs-lead">A worker sits next to your local inference server (<code>llama-server</code>, Ollama, vLLM, or LM Studio) and bridges it to ModelRelay over an authenticated outbound WebSocket. It joins with an API key and serves that key&rsquo;s account.</p>
 
 <h2>Option A: ModelRelay Desktop App (Recommended)</h2>
 <p>Download the native system-tray app from <a href="/downloads">Downloads</a>. Launch it, open <strong>Settings</strong> from the tray menu, and enter:</p>
 <ul>
   <li><strong>Backend URL:</strong> e.g. <code>http://127.0.0.1:8000</code> (llama.cpp / vLLM), <code>http://127.0.0.1:11434</code> (Ollama), or <code>http://127.0.0.1:1234</code> (LM Studio).</li>
   <li><strong>Relay Server URL:</strong> <code>https://api.modelrelay.io</code> (or your self-hosted relay URL).</li>
-  <li><strong>Worker Secret / API Key:</strong> your ModelRelay API key from the <a href="/dashboard">Dashboard</a>.</li>
+  <li><strong>API Key:</strong> a ModelRelay API key from the <a href="/dashboard">Dashboard</a>.</li>
   <li><strong>Models:</strong> leave as <code>*</code> to automatically advertise every model served by your local backend.</li>
 </ul>
 <p>The desktop app checks for signed updates automatically on startup and via <strong>Check for Updates&hellip;</strong>.</p>
@@ -556,7 +556,7 @@ const DOC_WORKERS: &str = r#"
 <div class="code-shell">
   <div class="code-shell-header"><span>config.toml</span><button type="button" class="copy-btn" data-copy-target="doc-w-toml">Copy</button></div>
   <pre><code id="doc-w-toml">proxy_url = "https://api.modelrelay.io"
-worker_secret = "mr_live_your_api_key"
+api_key = "mr_live_your_api_key"
 worker_name = "workstation-4090"
 backend_url = "http://127.0.0.1:8000"
 models = ["*"]
@@ -573,10 +573,14 @@ max_concurrency = 4</code></pre>
     <thead><tr><th>Env Var</th><th>Default</th><th>Description</th></tr></thead>
     <tbody>
       <tr><td><code>PROXY_URL</code></td><td><code>http://127.0.0.1:8080</code></td><td>Relay server URL (<code>https://api.modelrelay.io</code> for hosted).</td></tr>
-      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>API key (hosted) or the relay's worker secret (self-hosted). The machine serves the account the secret belongs to.</td></tr>
+      <tr><td><code>MODELRELAY_API_KEY</code></td><td><em>required</em></td><td>An API key of your account, from the Dashboard. The worker serves that account and no other.</td></tr>
       <tr><td><code>BACKEND_URL</code></td><td><code>http://127.0.0.1:8000</code></td><td>Local OpenAI/Anthropic-compatible inference backend.</td></tr>
       <tr><td><code>WORKER_NAME</code></td><td><code>worker</code></td><td>Friendly label displayed in dashboards and logs.</td></tr>
-      <tr><td><code>MODELS</code></td><td><code>*</code></td><td>Comma-separated model IDs, or <code>*</code> for automatic backend <code>/v1/models</code> discovery.</td></tr>
+      <tr><td><code>MODELS</code></td><td><code>default</code></td><td>Comma-separated model IDs, or <code>*</code> for automatic backend <code>/v1/models</code> discovery.</td></tr>
+      <tr><td><code>PROVIDER_NAME</code></td><td><code>local</code></td><td>Provider name to register with on the relay.</td></tr>
+      <tr><td><code>MAX_CONCURRENCY</code></td><td><code>1</code></td><td>Maximum concurrent requests this worker handles.</td></tr>
+      <tr><td><code>ENDPOINT_PREFIXES</code></td><td><em>any</em></td><td>Comma-separated endpoint path prefixes this worker supports (e.g. <code>/v1/chat,/v1/messages</code>).</td></tr>
+      <tr><td><code>MODELS_POLL_INTERVAL_SECS</code></td><td><code>30</code></td><td>Seconds between backend <code>/v1/models</code> polls when <code>MODELS</code> contains <code>*</code> (<code>0</code> disables).</td></tr>
       <tr><td><code>MAX_BODY_MB</code></td><td><code>64</code></td><td>Maximum HTTP request body size in MiB (automatically sizes the WebSocket limit to <code>2 * MAX_BODY_MB + 1</code> MiB for JSON encoding overhead).</td></tr>
       <tr><td><code>MAX_WS_MESSAGE_MB</code></td><td><code>129</code></td><td>Explicit maximum WebSocket frame/message size in MiB (overrides <code>MAX_BODY_MB</code> derivation).</td></tr>
       <tr><td><code>LOG_LEVEL</code></td><td><code>info</code></td><td><code>trace</code>, <code>debug</code>, <code>info</code>, <code>warn</code>, or <code>error</code>.</td></tr>
@@ -591,50 +595,87 @@ max_concurrency = 4</code></pre>
 const DOC_SELF_HOST: &str = r#"
 <div class="docs-eyebrow">Open Source</div>
 <h1>Self-Hosting ModelRelay</h1>
-<p class="docs-lead">ModelRelay is MIT-licensed. You can host the entire relay server on any small VPS or internal server with Docker or a single Rust binary.</p>
+<p class="docs-lead">ModelRelay is MIT-licensed. A relay you run yourself is the same two programs the hosted service runs: the relay (<code>modelrelay-server</code>) and this dashboard, plus Postgres. Docker Compose starts all three on any small VPS or internal server.</p>
 
-<h2>Quickstart with Docker</h2>
+<h2>Quickstart with Docker Compose</h2>
 <div class="code-shell">
-  <div class="code-shell-header"><span>run modelrelay-server</span><button type="button" class="copy-btn" data-copy-target="doc-sh-docker">Copy</button></div>
-  <pre><code id="doc-sh-docker">docker run -d --name modelrelay-server \
-  -p 8080:8080 \
-  -e LISTEN_ADDR=0.0.0.0:8080 \
-  -e WORKER_SECRET=change-me-worker-secret \
-  -e MODELRELAY_ADMIN_TOKEN=change-me-admin-token \
-  -e MODELRELAY_REQUIRE_API_KEYS=true \
-  ghcr.io/ericflo/modelrelay/modelrelay-server:latest</code></pre>
+  <div class="code-shell-header"><span>start the relay, the dashboard and Postgres</span><button type="button" class="copy-btn" data-copy-target="doc-sh-docker">Copy</button></div>
+  <pre><code id="doc-sh-docker">git clone https://github.com/ericflo/modelrelay.git
+cd modelrelay
+cp .env.example .env   # set POSTGRES_PASSWORD and MODELRELAY_INTERNAL_SECRET
+docker compose up -d   # relay on :8080, dashboard on :8081</code></pre>
 </div>
+<p>When other machines connect, set <code>PUBLIC_RELAY_URL</code> and <code>PUBLIC_SITE_URL</code> in <code>.env</code> to the addresses they use.</p>
 
-<h2>Create a Client API Key</h2>
-<p>When <code>MODELRELAY_REQUIRE_API_KEYS=true</code>, create keys via the Admin API (or the built-in web UI). Every key names the account it belongs to: <code>relay</code> is the relay&rsquo;s own account, the one that machines joined with <code>WORKER_SECRET</code> serve. A key in any other account reaches only the machines that joined with one of that account&rsquo;s keys.</p>
+<h2>Make the First Account</h2>
+<p>Open the dashboard at <code>http://localhost:8081</code> and sign up. The first account made is the administrator. After that registration is closed. On the <strong>Accounts</strong> tab an administrator opens registration, or makes accounts for people with an email and a first password. An administrator can also make another account an administrator and set an account&rsquo;s password.</p>
+<p>Accounts differ only in being an administrator or not. Everything on the relay belongs to exactly one account: API keys, connected workers and their models, routing settings, and virtual models. No account sees another&rsquo;s.</p>
+
+<h2>API Keys, Workers &amp; Requests</h2>
+<p>Each account makes its own keys on the dashboard&rsquo;s <strong>API Keys</strong> tab and can revoke any of them. One kind of key does everything for its account: a worker joins with it, and a client sends it.</p>
 <div class="code-shell">
-  <div class="code-shell-header"><span>POST /admin/keys</span><button type="button" class="copy-btn" data-copy-target="doc-sh-key">Copy</button></div>
-  <pre><code id="doc-sh-key">curl -s -X POST http://localhost:8080/admin/keys \
-  -H "Authorization: Bearer change-me-admin-token" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "pi-laptop", "account_id": "relay"}'</code></pre>
-</div>
+  <div class="code-shell-header"><span>start a worker, then send a request</span><button type="button" class="copy-btn" data-copy-target="doc-sh-key">Copy</button></div>
+  <pre><code id="doc-sh-key">export MODELRELAY_API_KEY=mr_live_...
 
-<h2>Server Configuration Reference</h2>
+./modelrelay-worker \
+  --proxy-url http://localhost:8080 \
+  --backend-url http://127.0.0.1:8000 \
+  --models "*"
+
+curl http://localhost:8080/v1/models \
+  -H "Authorization: Bearer $MODELRELAY_API_KEY"</code></pre>
+</div>
+<p>A request without a valid key is answered <code>401</code>, and a worker without one is refused.</p>
+
+<h2>Relay Configuration Reference</h2>
 <div class="doc-table-wrap">
   <table class="doc-table">
     <thead><tr><th>Env Var</th><th>Default</th><th>Description</th></tr></thead>
     <tbody>
       <tr><td><code>LISTEN_ADDR</code></td><td><code>127.0.0.1:8080</code></td><td>HTTP bind address.</td></tr>
-      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>Secret authenticating worker WebSocket handshakes. A machine that joins with it serves the relay&rsquo;s own account, <code>relay</code>.</td></tr>
-      <tr><td><code>MODELRELAY_ADMIN_TOKEN</code></td><td><em>none</em></td><td>Bearer token enabling <code>/admin/workers</code>, <code>/admin/stats</code>, and <code>/admin/keys</code>.</td></tr>
-      <tr><td><code>MODELRELAY_REQUIRE_API_KEYS</code></td><td><code>false</code></td><td>Require valid Bearer / <code>x-api-key</code> tokens on all <code>/v1/*</code> requests.</td></tr>
-      <tr><td><code>MAX_QUEUE_LEN</code></td><td><code>100</code></td><td>Maximum queued requests before returning <code>503</code>.</td></tr>
-      <tr><td><code>QUEUE_TIMEOUT_SECS</code></td><td><code>30</code></td><td>Max seconds a request waits in queue before returning <code>504</code>.</td></tr>
+      <tr><td><code>DATABASE_URL</code></td><td><em>none</em></td><td>PostgreSQL URL where API keys, routing settings and virtual model state are kept. Without it keys live in memory and are lost at restart.</td></tr>
+      <tr><td><code>MODELRELAY_INTERNAL_SECRET</code></td><td><em>none</em></td><td>The secret shared with the dashboard. A link between the two programs, not a login: nobody types it anywhere, and no worker or request is accepted with it.</td></tr>
+      <tr><td><code>PROVIDER_NAME</code></td><td><code>local</code></td><td>Provider name used for worker routing and request dispatch.</td></tr>
+      <tr><td><code>MAX_QUEUE_LEN</code></td><td><code>100</code></td><td>Maximum queued requests before returning <code>503</code> (<code>0</code> = unlimited).</td></tr>
+      <tr><td><code>QUEUE_TIMEOUT_SECS</code></td><td><code>30</code></td><td>Max seconds a request waits in queue before returning <code>503</code>.</td></tr>
       <tr><td><code>REQUEST_TIMEOUT_SECS</code></td><td><code>300</code></td><td>Unary timeout / streaming chunk idle timeout in seconds.</td></tr>
       <tr><td><code>MAX_BODY_MB</code></td><td><code>64</code></td><td>Maximum HTTP request body size in MiB (returns <code>413</code> when exceeded).</td></tr>
       <tr><td><code>MAX_WS_MESSAGE_MB</code></td><td><code>129</code></td><td>Maximum WebSocket frame/message size in MiB (defaults to <code>2 * MAX_BODY_MB + 1</code> MiB for JSON encoding overhead).</td></tr>
+      <tr><td><code>LOG_LEVEL</code></td><td><code>info</code></td><td>Log level filter. Overridden by <code>RUST_LOG</code> if set.</td></tr>
+      <tr><td><code>ROUTING_CONFIG_PATH</code></td><td><em>none</em></td><td>JSON file for routing settings when <code>DATABASE_URL</code> is not set.</td></tr>
+      <tr><td><code>CORS_ALLOWED_ORIGINS</code></td><td><em>any origin</em></td><td>Comma-separated origins that may call <code>/v1/*</code> and <code>/health</code> from a browser, or <code>none</code>.</td></tr>
+      <tr><td><code>TRUST_PROXY_HEADERS</code></td><td><code>false</code></td><td>Trust <code>X-Forwarded-For</code> / <code>Forwarded</code> when rate-limiting failed worker sign-ins. Only behind a reverse proxy you control.</td></tr>
+      <tr><td><code>MODELRELAY_PUBLIC_URL</code></td><td><em>none</em></td><td>URL rented GPU machines use to reach the relay. Virtual models rent nothing without it.</td></tr>
+      <tr><td><code>MODELRELAY_FLEET_STATE</code></td><td><em>none</em></td><td>JSON file for virtual model state when <code>DATABASE_URL</code> is not set.</td></tr>
+      <tr><td><code>MODELRELAY_SECRETS_KEY</code></td><td><em>none</em></td><td>Passphrase that encrypts stored GPU cloud keys.</td></tr>
+      <tr><td><code>MODELRELAY_FLEET_WORKER_URL</code></td><td><em>none</em></td><td>Where rented machines download <code>modelrelay-worker</code>, tried before the GitHub release.</td></tr>
+      <tr><td><code>MODELRELAY_FLEET_WORKER_BINARY</code></td><td><em>none</em></td><td>A Linux x86-64 <code>modelrelay-worker</code> this relay serves to its rented machines.</td></tr>
     </tbody>
   </table>
 </div>
 
+<h2>Dashboard Configuration Reference</h2>
+<div class="doc-table-wrap">
+  <table class="doc-table">
+    <thead><tr><th>Env Var</th><th>Default</th><th>Description</th></tr></thead>
+    <tbody>
+      <tr><td><code>DATABASE_URL</code></td><td><em>none</em></td><td>PostgreSQL URL of the dashboard&rsquo;s own database, separate from the relay&rsquo;s.</td></tr>
+      <tr><td><code>MODELRELAY_RELAY_URL</code></td><td><em>none</em></td><td>Where the dashboard reaches the relay, e.g. <code>http://relay:8080</code>.</td></tr>
+      <tr><td><code>MODELRELAY_INTERNAL_SECRET</code></td><td><em>none</em></td><td>The secret shared with the relay. The same value on both.</td></tr>
+      <tr><td><code>PUBLIC_RELAY_URL</code></td><td><code>https://api.modelrelay.io</code></td><td>The relay address people and their machines use.</td></tr>
+      <tr><td><code>PUBLIC_SITE_URL</code></td><td><code>https://modelrelay.io</code></td><td>The dashboard address people use. The sign-in cookie is marked <code>Secure</code> only when this is an <code>https://</code> address. Set it: a site left at the default takes itself for the hosted one, and shows the project&rsquo;s front page at <code>/</code> where yours leads to the dashboard.</td></tr>
+      <tr><td><code>PORT</code></td><td><code>8000</code></td><td>Port to listen on.</td></tr>
+      <tr><td><code>ADMIN_EMAILS</code></td><td><em>none</em></td><td>Comma-separated emails of accounts made administrators at start.</td></tr>
+    </tbody>
+  </table>
+</div>
+<p>Payments are off unless <code>STRIPE_SECRET_KEY</code> is set: nothing is charged and every account may use the relay.</p>
+
+<h2>Upgrading from 0.1.15 or Earlier</h2>
+<p>Start the Compose stack with the relay pointed at its existing data and make the first account on the dashboard. That account takes over the API keys, routing settings and virtual models the relay kept before it had accounts. Then give every worker, and every client that sent no key, an API key. The <a href="https://github.com/ericflo/modelrelay#upgrading-from-0115-or-earlier" target="_blank" rel="noopener">README</a> has the steps.</p>
+
 <h2>TLS &amp; Reverse Proxy (nginx / Caddy)</h2>
-<p>Terminate TLS in front of <code>modelrelay-server</code> with two critical settings: forward WebSocket <code>Upgrade</code> headers on <code>/v1/worker/connect</code> with long read timeouts, and set <code>proxy_buffering off</code> on <code>/v1/</code> so SSE streams arrive token-by-token:</p>
+<p>Terminate TLS in front of both the relay and the dashboard, and set <code>PUBLIC_RELAY_URL</code> and <code>PUBLIC_SITE_URL</code> to their <code>https://</code> addresses. For the relay, two settings are critical: forward WebSocket <code>Upgrade</code> headers on <code>/v1/worker/connect</code> with long read timeouts, and set <code>proxy_buffering off</code> on <code>/v1/</code> so SSE streams arrive token-by-token:</p>
 <div class="code-shell">
   <div class="code-shell-header"><span>nginx snippet</span><button type="button" class="copy-btn" data-copy-target="doc-sh-nginx">Copy</button></div>
   <pre><code id="doc-sh-nginx">location /v1/worker/connect {
@@ -665,7 +706,8 @@ const DOC_ARCHITECTURE: &str = r#"
 <h2>System Components</h2>
 <ul>
   <li><strong><code>modelrelay-server</code>:</strong> Central async HTTP router, per-provider FIFO queue manager with prefix-aware lookahead, smart multi-strategy dispatcher (<code>prefix_aware</code> by default, plus <code>priority_failover</code>, <code>least_loaded</code>, and <code>round_robin</code>), WebSocket hub, and RAII cancellation guard.</li>
-  <li><strong><code>modelrelay-worker</code>:</strong> Lightweight daemon that maintains an authenticated outbound WebSocket, refreshes models from the local backend, streams opaque response chunks back, reports live load in heartbeat pongs, and aborts backend HTTP tasks on cancel.</li>
+  <li><strong><code>modelrelay-cloud</code>:</strong> This dashboard. Accounts, sign-in, API keys, and each account&rsquo;s view of its own workers, routing and virtual models. It reaches the relay with a secret the two programs share.</li>
+  <li><strong><code>modelrelay-worker</code>:</strong> Lightweight daemon that joins with an API key, maintains an authenticated outbound WebSocket, refreshes models from the local backend, streams opaque response chunks back, reports live load in heartbeat pongs, and aborts backend HTTP tasks on cancel.</li>
   <li><strong><code>modelrelay-protocol</code>:</strong> Flat JSON tagged-enum WebSocket protocol (~12 message types: <code>Register</code>, <code>RegisterAck</code>, <code>Request</code>, <code>ResponseChunk</code>, <code>ResponseComplete</code>, <code>Cancel</code>, <code>Ping</code>, <code>Pong</code>, <code>ModelsUpdate</code>, <code>ModelsRefresh</code>, <code>GracefulShutdown</code>, <code>Error</code>).</li>
   <li><strong><code>modelrelay-desktop</code>:</strong> Tauri v2 tray wrapper around <code>modelrelay-worker</code> with signed auto-updates.</li>
 </ul>
@@ -674,7 +716,7 @@ const DOC_ARCHITECTURE: &str = r#"
 <ul>
   <li><strong>End-to-end RAII cancellation:</strong> Dropping an HTTP response future (client disconnect or timeout) immediately triggers a <code>Cancel</code> frame over WebSocket so the worker aborts its local backend HTTP call.</li>
   <li><strong>Pre-stream requeue &amp; failover:</strong> If a worker disconnects before streaming begins, in-flight requests are requeued up to 3 attempts onto remaining healthy workers, and a pre-stream <code>backend_error</code> transparently fails over once to a healthy peer (never requeuing or failing over mid-stream to preserve single-stream-origin output).</li>
-  <li><strong>Tenant isolation:</strong> In multi-tenant hosted mode, each API key routes strictly to workers registered under that key &mdash; verified by formal TLA+ negative control <code>UnsafeCrossTenantDispatch</code>.</li>
+  <li><strong>Account isolation:</strong> A request is dispatched only to workers that joined with a key of the same account as the request&rsquo;s key &mdash; verified by formal TLA+ negative control <code>UnsafeCrossTenantDispatch</code>.</li>
   <li><strong>Formal TLA+ model checking:</strong> Every production build checks <code>spec/ModelRelay.tla</code> and 14 negative-control mutations alongside Rust unit, integration, and adversarial contract tests.</li>
 </ul>
 

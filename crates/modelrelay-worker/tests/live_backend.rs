@@ -11,7 +11,7 @@ use axum::{
 use futures_util::stream;
 use modelrelay_server::{
     ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore, RequestState, WorkerSocketApp,
-    WorkerSocketProviderConfig,
+    testing::account_key,
 };
 use modelrelay_worker::{WorkerDaemon, WorkerDaemonConfig};
 use serde_json::{Value, json};
@@ -26,6 +26,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+/// What a worker's backend saw of a request. The API key a client sends is
+/// the relay's, in `Authorization` or `x-api-key`: a backend sees neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObservedBackendRequest {
     path: String,
@@ -56,20 +58,20 @@ struct NonSuccessResponsesBackendState {
     observed_request_tx: Arc<Mutex<Option<oneshot::Sender<ObservedBackendRequest>>>>,
 }
 
-async fn spawn_proxy_server(models_provider: &str) -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
+/// Starts a relay that knows one account's API key, and returns the key
+/// with it: what a worker joins with and what every client request carries.
+async fn spawn_proxy_server(
+    models_provider: &str,
+) -> (SocketAddr, Arc<Mutex<ProxyServerCore>>, String) {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider(
-            "anthropic",
-            WorkerSocketProviderConfig::enabled("top-secret"),
-        )
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"))
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        );
+    let (api_key_store, api_key) = account_key().await;
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
     let app = ProxyHttpApp::new(core.clone())
         .with_models_provider(models_provider)
+        .with_api_key_store(api_key_store)
         .with_worker_socket_app(worker_socket_app)
         .router();
 
@@ -82,7 +84,7 @@ async fn spawn_proxy_server(models_provider: &str) -> (SocketAddr, Arc<Mutex<Pro
         axum::serve(listener, app).await.expect("serve proxy app");
     });
 
-    (addr, core)
+    (addr, core, api_key)
 }
 
 async fn spawn_mock_backend() -> (
@@ -291,11 +293,13 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn get_models(addr: SocketAddr) -> (u16, Value) {
+async fn get_models(addr: SocketAddr, api_key: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect to proxy server");
-    let request = format!("GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {api_key}\r\nConnection: close\r\n\r\n"
+    );
 
     stream
         .write_all(request.as_bytes())
@@ -311,10 +315,10 @@ async fn get_models(addr: SocketAddr) -> (u16, Value) {
     parse_json_response(&response)
 }
 
-async fn wait_for_registered_model(addr: SocketAddr, expected_model: &str) {
+async fn wait_for_registered_model(addr: SocketAddr, api_key: &str, expected_model: &str) {
     timeout(Duration::from_secs(2), async {
         loop {
-            let (_, body) = get_models(addr).await;
+            let (_, body) = get_models(addr, api_key).await;
             let models = body["data"]
                 .as_array()
                 .expect("models array")
@@ -333,12 +337,13 @@ async fn wait_for_registered_model(addr: SocketAddr, expected_model: &str) {
 
 async fn assert_model_not_registered_for(
     addr: SocketAddr,
+    api_key: &str,
     unexpected_model: &str,
     duration: Duration,
 ) {
     timeout(duration, async {
         loop {
-            let (_, body) = get_models(addr).await;
+            let (_, body) = get_models(addr, api_key).await;
             let models = body["data"]
                 .as_array()
                 .expect("models array")
@@ -356,10 +361,10 @@ async fn assert_model_not_registered_for(
     .expect_err("model absence probe should run until timeout");
 }
 
-async fn wait_for_models_catalog(addr: SocketAddr, expected_models: &[&str]) {
+async fn wait_for_models_catalog(addr: SocketAddr, api_key: &str, expected_models: &[&str]) {
     timeout(Duration::from_secs(2), async {
         loop {
-            let (_, body) = get_models(addr).await;
+            let (_, body) = get_models(addr, api_key).await;
             let models = body["data"]
                 .as_array()
                 .expect("models array")
@@ -891,13 +896,15 @@ async fn wait_for_worker_disconnect(core: &Arc<Mutex<ProxyServerCore>>, worker_i
     .unwrap_or_else(|_| panic!("worker {worker_id} did not disconnect before timeout"));
 }
 
-fn worker_connect_request(addr: SocketAddr, secret: &str) -> http::Request<()> {
+/// A worker's connect request that presents `api_key` in the header released
+/// workers send it in, which the relay still reads.
+fn worker_connect_request(addr: SocketAddr, api_key: &str) -> http::Request<()> {
     let mut request = format!("ws://{addr}/v1/worker/connect?provider=openai")
         .into_client_request()
         .expect("build websocket request");
     request.headers_mut().insert(
         "x-worker-secret",
-        secret.parse().expect("parse worker secret header"),
+        api_key.parse().expect("parse API key header"),
     );
     request
 }
@@ -931,13 +938,14 @@ async fn next_close_frame(
 
 fn spawn_openai_daemon(
     proxy_addr: SocketAddr,
+    api_key: &str,
     worker_name: &str,
     backend_addr: SocketAddr,
 ) -> tokio::task::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>> {
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.to_string(),
         worker_name: worker_name.to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -950,13 +958,14 @@ fn spawn_openai_daemon(
 
 fn spawn_anthropic_daemon(
     proxy_addr: SocketAddr,
+    api_key: &str,
     worker_name: &str,
     backend_addr: SocketAddr,
 ) -> tokio::task::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>> {
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "anthropic".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.to_string(),
         worker_name: worker_name.to_string(),
         models: vec!["claude-3-7-sonnet-20250219".to_string()],
         max_concurrent: 1,
@@ -967,16 +976,12 @@ fn spawn_anthropic_daemon(
     tokio::spawn(async move { daemon.run().await })
 }
 
-fn assert_openai_responses_request(
-    observed_request: &ObservedBackendRequest,
-    authorization: &str,
-    body: &str,
-) {
+fn assert_openai_responses_request(observed_request: &ObservedBackendRequest, body: &str) {
     assert_eq!(
         observed_request,
         &ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some(authorization.to_string()),
+            authorization: None,
             openai_organization: None,
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -1013,13 +1018,13 @@ async fn begin_graceful_shutdown(core: &Arc<Mutex<ProxyServerCore>>, worker_id: 
 
 #[tokio::test]
 async fn worker_daemon_forwards_anthropic_messages_request_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("anthropic").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("anthropic").await;
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "anthropic".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["claude-3-7-sonnet-20250219".to_string()],
         max_concurrent: 1,
@@ -1029,7 +1034,7 @@ async fn worker_daemon_forwards_anthropic_messages_request_through_live_proxy() 
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "claude-3-7-sonnet-20250219").await;
+    wait_for_registered_model(proxy_addr, &api_key, "claude-3-7-sonnet-20250219").await;
 
     let request_body = json!({
         "model": "claude-3-7-sonnet-20250219",
@@ -1041,7 +1046,7 @@ async fn worker_daemon_forwards_anthropic_messages_request_through_live_proxy() 
         proxy_addr,
         &request_body,
         &[
-            ("x-api-key", "test-anthropic-key"),
+            ("x-api-key", api_key.as_str()),
             ("anthropic-version", "2023-06-01"),
             ("anthropic-beta", "tools-2024-04-04"),
         ],
@@ -1060,7 +1065,7 @@ async fn worker_daemon_forwards_anthropic_messages_request_through_live_proxy() 
             authorization: None,
             openai_organization: None,
             openai_beta: None,
-            x_api_key: Some("test-anthropic-key".to_string()),
+            x_api_key: None,
             anthropic_version: Some("2023-06-01".to_string()),
             anthropic_beta: Some("tools-2024-04-04".to_string()),
             content_type: Some("application/json".to_string()),
@@ -1081,13 +1086,13 @@ async fn worker_daemon_forwards_anthropic_messages_request_through_live_proxy() 
 
 #[tokio::test]
 async fn worker_daemon_forwards_streaming_anthropic_messages_request_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("anthropic").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("anthropic").await;
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "anthropic".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["claude-3-7-sonnet-20250219".to_string()],
         max_concurrent: 1,
@@ -1097,7 +1102,7 @@ async fn worker_daemon_forwards_streaming_anthropic_messages_request_through_liv
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "claude-3-7-sonnet-20250219").await;
+    wait_for_registered_model(proxy_addr, &api_key, "claude-3-7-sonnet-20250219").await;
 
     let request_body = json!({
         "model": "claude-3-7-sonnet-20250219",
@@ -1110,7 +1115,7 @@ async fn worker_daemon_forwards_streaming_anthropic_messages_request_through_liv
         proxy_addr,
         &request_body,
         &[
-            ("x-api-key", "test-anthropic-key"),
+            ("x-api-key", api_key.as_str()),
             ("anthropic-version", "2023-06-01"),
             ("anthropic-beta", "tools-2024-04-04"),
         ],
@@ -1135,7 +1140,7 @@ async fn worker_daemon_forwards_streaming_anthropic_messages_request_through_liv
             authorization: None,
             openai_organization: None,
             openai_beta: None,
-            x_api_key: Some("test-anthropic-key".to_string()),
+            x_api_key: None,
             anthropic_version: Some("2023-06-01".to_string()),
             anthropic_beta: Some("tools-2024-04-04".to_string()),
             content_type: Some("application/json".to_string()),
@@ -1177,13 +1182,14 @@ async fn worker_daemon_forwards_streaming_anthropic_messages_request_through_liv
 
 #[tokio::test]
 async fn worker_daemon_forwards_openai_responses_request_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -1193,7 +1199,7 @@ async fn worker_daemon_forwards_openai_responses_request_through_live_proxy() {
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "input": "hello from responses"}).to_string();
@@ -1201,7 +1207,7 @@ async fn worker_daemon_forwards_openai_responses_request_through_live_proxy() {
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
             ("OpenAI-Organization", "org-demo"),
             ("X-Trace-Id", "trace-456"),
@@ -1218,7 +1224,7 @@ async fn worker_daemon_forwards_openai_responses_request_through_live_proxy() {
         observed_request,
         ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some("Bearer test-openai-key".to_string()),
+            authorization: None,
             openai_organization: Some("org-demo".to_string()),
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -1241,13 +1247,14 @@ async fn worker_daemon_forwards_openai_responses_request_through_live_proxy() {
 
 #[tokio::test]
 async fn worker_daemon_preserves_non_2xx_openai_responses_backend_response_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx) = spawn_non_success_responses_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -1257,7 +1264,7 @@ async fn worker_daemon_preserves_non_2xx_openai_responses_backend_response_throu
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "input": "trigger backend overload"}).to_string();
@@ -1265,7 +1272,7 @@ async fn worker_daemon_preserves_non_2xx_openai_responses_backend_response_throu
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
             ("OpenAI-Organization", "org-demo"),
             ("X-Trace-Id", "trace-429"),
@@ -1282,7 +1289,7 @@ async fn worker_daemon_preserves_non_2xx_openai_responses_backend_response_throu
         observed_request,
         ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some("Bearer test-openai-key".to_string()),
+            authorization: None,
             openai_organization: Some("org-demo".to_string()),
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -1306,13 +1313,13 @@ async fn worker_daemon_preserves_non_2xx_openai_responses_backend_response_throu
 
 #[tokio::test]
 async fn worker_daemon_preserves_non_2xx_anthropic_messages_backend_response_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("anthropic").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("anthropic").await;
     let (backend_addr, observed_request_rx) = spawn_non_success_messages_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "anthropic".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["claude-3-7-sonnet-20250219".to_string()],
         max_concurrent: 1,
@@ -1322,7 +1329,7 @@ async fn worker_daemon_preserves_non_2xx_anthropic_messages_backend_response_thr
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "claude-3-7-sonnet-20250219").await;
+    wait_for_registered_model(proxy_addr, &api_key, "claude-3-7-sonnet-20250219").await;
 
     let request_body = json!({
         "model": "claude-3-7-sonnet-20250219",
@@ -1334,7 +1341,7 @@ async fn worker_daemon_preserves_non_2xx_anthropic_messages_backend_response_thr
         proxy_addr,
         &request_body,
         &[
-            ("x-api-key", "test-anthropic-key"),
+            ("x-api-key", api_key.as_str()),
             ("anthropic-version", "2023-06-01"),
             ("anthropic-beta", "tools-2024-04-04"),
             ("x-trace-id", "trace-429"),
@@ -1354,7 +1361,7 @@ async fn worker_daemon_preserves_non_2xx_anthropic_messages_backend_response_thr
             authorization: None,
             openai_organization: None,
             openai_beta: None,
-            x_api_key: Some("test-anthropic-key".to_string()),
+            x_api_key: None,
             anthropic_version: Some("2023-06-01".to_string()),
             anthropic_beta: Some("tools-2024-04-04".to_string()),
             content_type: Some("application/json".to_string()),
@@ -1376,13 +1383,14 @@ async fn worker_daemon_preserves_non_2xx_anthropic_messages_backend_response_thr
 
 #[tokio::test]
 async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_proxy() {
-    let (proxy_addr, _) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -1392,7 +1400,7 @@ async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "stream": true, "input": "hello from responses"})
@@ -1401,7 +1409,7 @@ async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
             ("OpenAI-Organization", "org-demo"),
             ("X-Trace-Id", "trace-456"),
@@ -1424,7 +1432,7 @@ async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_
         observed_request,
         ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some("Bearer test-openai-key".to_string()),
+            authorization: None,
             openai_organization: Some("org-demo".to_string()),
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -1467,7 +1475,8 @@ async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_
 
 #[tokio::test]
 async fn worker_daemon_returns_sanitized_queue_timeout_error_through_live_proxy() {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     {
         let mut core = core.lock().await;
         core.configure_provider_queue(
@@ -1480,21 +1489,22 @@ async fn worker_daemon_returns_sanitized_queue_timeout_error_through_live_proxy(
     }
     let (backend_addr, first_observed_request_rx, release_response_tx) =
         spawn_delayed_responses_backend().await;
-    let daemon_handle = spawn_openai_daemon(proxy_addr, "gpu-box-a", backend_addr);
+    let daemon_handle = spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let first_body = json!({"model": "gpt-4.1-mini", "input": "hold worker busy"}).to_string();
     let second_body = json!({"model": "gpt-4.1-mini", "input": "time out in queue"}).to_string();
 
     let first_request_task = tokio::spawn({
         let first_body = first_body.clone();
+        let authorization = authorization.clone();
         async move {
             post_responses(
                 proxy_addr,
                 &first_body,
                 &[
-                    ("Authorization", "Bearer in-flight-openai-key"),
+                    ("Authorization", authorization.as_str()),
                     ("OpenAI-Beta", "responses=v1"),
                 ],
             )
@@ -1506,20 +1516,17 @@ async fn worker_daemon_returns_sanitized_queue_timeout_error_through_live_proxy(
         .await
         .expect("first backend observed request before timeout")
         .expect("first backend observed request");
-    assert_openai_responses_request(
-        &first_observed_request,
-        "Bearer in-flight-openai-key",
-        &first_body,
-    );
+    assert_openai_responses_request(&first_observed_request, &first_body);
 
     let second_request_task = tokio::spawn({
         let second_body = second_body.clone();
+        let authorization = authorization.clone();
         async move {
             post_responses(
                 proxy_addr,
                 &second_body,
                 &[
-                    ("Authorization", "Bearer queued-openai-key"),
+                    ("Authorization", authorization.as_str()),
                     ("OpenAI-Beta", "responses=v1"),
                 ],
             )
@@ -1564,7 +1571,8 @@ async fn worker_daemon_returns_sanitized_queue_timeout_error_through_live_proxy(
 
 #[tokio::test]
 async fn worker_daemon_returns_sanitized_queue_full_error_through_live_proxy() {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     {
         let mut core = core.lock().await;
         core.configure_provider_queue(
@@ -1577,9 +1585,9 @@ async fn worker_daemon_returns_sanitized_queue_full_error_through_live_proxy() {
     }
     let (backend_addr, first_observed_request_rx, release_response_tx) =
         spawn_delayed_responses_backend().await;
-    let daemon_handle = spawn_openai_daemon(proxy_addr, "gpu-box-a", backend_addr);
+    let daemon_handle = spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let first_body = json!({"model": "gpt-4.1-mini", "input": "hold worker busy"}).to_string();
     let second_body =
@@ -1587,12 +1595,13 @@ async fn worker_daemon_returns_sanitized_queue_full_error_through_live_proxy() {
 
     let first_request_task = tokio::spawn({
         let first_body = first_body.clone();
+        let authorization = authorization.clone();
         async move {
             post_responses(
                 proxy_addr,
                 &first_body,
                 &[
-                    ("Authorization", "Bearer in-flight-openai-key"),
+                    ("Authorization", authorization.as_str()),
                     ("OpenAI-Beta", "responses=v1"),
                 ],
             )
@@ -1604,17 +1613,13 @@ async fn worker_daemon_returns_sanitized_queue_full_error_through_live_proxy() {
         .await
         .expect("first backend observed request before timeout")
         .expect("first backend observed request");
-    assert_openai_responses_request(
-        &first_observed_request,
-        "Bearer in-flight-openai-key",
-        &first_body,
-    );
+    assert_openai_responses_request(&first_observed_request, &first_body);
 
     let second_response = post_responses(
         proxy_addr,
         &second_body,
         &[
-            ("Authorization", "Bearer queued-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
         ],
     )
@@ -1657,13 +1662,14 @@ async fn worker_daemon_returns_sanitized_queue_full_error_through_live_proxy() {
 
 #[tokio::test]
 async fn worker_daemon_cancels_in_flight_backend_request_when_proxy_client_disconnects() {
-    let (proxy_addr, _) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx, cancelled_rx) = spawn_slow_cancellation_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -1673,7 +1679,7 @@ async fn worker_daemon_cancels_in_flight_backend_request_when_proxy_client_disco
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "stream": true, "input": "cancel me"}).to_string();
@@ -1681,7 +1687,7 @@ async fn worker_daemon_cancels_in_flight_backend_request_when_proxy_client_disco
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
             ("OpenAI-Organization", "org-demo"),
         ],
@@ -1697,7 +1703,7 @@ async fn worker_daemon_cancels_in_flight_backend_request_when_proxy_client_disco
         observed_request,
         ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some("Bearer test-openai-key".to_string()),
+            authorization: None,
             openai_organization: Some("org-demo".to_string()),
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -1725,13 +1731,13 @@ async fn worker_daemon_cancels_in_flight_backend_request_when_proxy_client_disco
 
 #[tokio::test]
 async fn worker_daemon_cancels_in_flight_anthropic_backend_request_when_proxy_client_disconnects() {
-    let (proxy_addr, _) = spawn_proxy_server("anthropic").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("anthropic").await;
     let (backend_addr, observed_request_rx, cancelled_rx) = spawn_slow_cancellation_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "anthropic".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["claude-3-7-sonnet-20250219".to_string()],
         max_concurrent: 1,
@@ -1741,7 +1747,7 @@ async fn worker_daemon_cancels_in_flight_anthropic_backend_request_when_proxy_cl
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_registered_model(proxy_addr, "claude-3-7-sonnet-20250219").await;
+    wait_for_registered_model(proxy_addr, &api_key, "claude-3-7-sonnet-20250219").await;
 
     let request_body = json!({
         "model": "claude-3-7-sonnet-20250219",
@@ -1754,7 +1760,7 @@ async fn worker_daemon_cancels_in_flight_anthropic_backend_request_when_proxy_cl
         proxy_addr,
         &request_body,
         &[
-            ("x-api-key", "test-anthropic-key"),
+            ("x-api-key", api_key.as_str()),
             ("anthropic-version", "2023-06-01"),
             ("anthropic-beta", "tools-2024-04-04"),
         ],
@@ -1773,7 +1779,7 @@ async fn worker_daemon_cancels_in_flight_anthropic_backend_request_when_proxy_cl
             authorization: None,
             openai_organization: None,
             openai_beta: None,
-            x_api_key: Some("test-anthropic-key".to_string()),
+            x_api_key: None,
             anthropic_version: Some("2023-06-01".to_string()),
             anthropic_beta: Some("tools-2024-04-04".to_string()),
             content_type: Some("application/json".to_string()),
@@ -1798,13 +1804,13 @@ async fn worker_daemon_cancels_in_flight_anthropic_backend_request_when_proxy_cl
 
 #[tokio::test]
 async fn worker_daemon_refreshes_models_catalog_without_reconnect() {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
     let (backend_addr, _observed_request_rx, advertised_models) = spawn_mock_backend().await;
 
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -1814,7 +1820,7 @@ async fn worker_daemon_refreshes_models_catalog_without_reconnect() {
 
     let daemon_handle = tokio::spawn(async move { daemon.run().await });
 
-    wait_for_models_catalog(proxy_addr, &["gpt-4.1-mini"]).await;
+    wait_for_models_catalog(proxy_addr, &api_key, &["gpt-4.1-mini"]).await;
 
     {
         let mut models = advertised_models.lock().await;
@@ -1845,20 +1851,21 @@ async fn worker_daemon_refreshes_models_catalog_without_reconnect() {
         );
     }
 
-    wait_for_models_catalog(proxy_addr, &["gpt-4.1-mini", "gpt-oss-120b"]).await;
+    wait_for_models_catalog(proxy_addr, &api_key, &["gpt-4.1-mini", "gpt-oss-120b"]).await;
 
     daemon_handle.abort();
 }
 
 #[tokio::test]
 async fn worker_daemon_drains_in_flight_request_before_replacement_receives_queued_work() {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (draining_backend_addr, first_observed_request_rx, release_response_tx) =
         spawn_delayed_responses_backend().await;
     let draining_daemon_handle =
-        spawn_openai_daemon(proxy_addr, "gpu-box-a", draining_backend_addr);
+        spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", draining_backend_addr);
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
     let draining_worker_id = wait_for_worker_id(&core, "openai").await;
 
     let first_body = json!({"model": "gpt-4.1-mini", "input": "finish before drain"}).to_string();
@@ -1866,12 +1873,13 @@ async fn worker_daemon_drains_in_flight_request_before_replacement_receives_queu
         json!({"model": "gpt-4.1-mini", "input": "stay queued during drain"}).to_string();
 
     let first_request_body = first_body.clone();
+    let first_request_authorization = authorization.clone();
     let first_request_task = tokio::spawn(async move {
         post_responses(
             proxy_addr,
             &first_request_body,
             &[
-                ("Authorization", "Bearer test-openai-key"),
+                ("Authorization", first_request_authorization.as_str()),
                 ("OpenAI-Beta", "responses=v1"),
             ],
         )
@@ -1882,17 +1890,13 @@ async fn worker_daemon_drains_in_flight_request_before_replacement_receives_queu
         .await
         .expect("first backend observed request before timeout")
         .expect("first backend observed request");
-    assert_openai_responses_request(
-        &first_observed_request,
-        "Bearer test-openai-key",
-        &first_body,
-    );
+    assert_openai_responses_request(&first_observed_request, &first_body);
 
     let mut queued_request_stream = open_responses_request(
         proxy_addr,
         &second_body,
         &[
-            ("Authorization", "Bearer queued-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
         ],
     )
@@ -1943,17 +1947,13 @@ async fn worker_daemon_drains_in_flight_request_before_replacement_receives_queu
 
     let (replacement_backend_addr, second_observed_request_rx, _) = spawn_mock_backend().await;
     let replacement_daemon_handle =
-        spawn_openai_daemon(proxy_addr, "gpu-box-b", replacement_backend_addr);
+        spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-b", replacement_backend_addr);
 
     let second_observed_request = timeout(Duration::from_secs(2), second_observed_request_rx)
         .await
         .expect("replacement backend observed request before timeout")
         .expect("replacement backend observed request");
-    assert_openai_responses_request(
-        &second_observed_request,
-        "Bearer queued-openai-key",
-        &second_body,
-    );
+    assert_openai_responses_request(&second_observed_request, &second_body);
 
     let second_response = read_until_contains(
         &mut queued_request_stream,
@@ -1971,12 +1971,12 @@ async fn worker_daemon_drains_in_flight_request_before_replacement_receives_queu
 
 #[tokio::test]
 async fn worker_daemon_disconnects_promptly_when_graceful_shutdown_arrives_while_idle() {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
     let (backend_addr, _observed_request_rx, _) = spawn_mock_backend().await;
 
-    let daemon_handle = spawn_openai_daemon(proxy_addr, "gpu-box-a", backend_addr);
+    let daemon_handle = spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
     let worker_id = wait_for_worker_id(&core, "openai").await;
 
     {
@@ -1996,30 +1996,32 @@ async fn worker_daemon_disconnects_promptly_when_graceful_shutdown_arrives_while
         .expect("join idle daemon task")
         .expect("idle daemon exited cleanly");
     wait_for_worker_disconnect(&core, &worker_id).await;
-    wait_for_models_catalog(proxy_addr, &[]).await;
+    wait_for_models_catalog(proxy_addr, &api_key, &[]).await;
 }
 
 #[tokio::test]
 async fn worker_daemon_disconnects_in_flight_backend_request_when_proxy_graceful_shutdown_times_out()
  {
-    let (proxy_addr, core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx, cancelled_rx) = spawn_slow_cancellation_backend().await;
 
-    let daemon_handle = spawn_openai_daemon(proxy_addr, "gpu-box-a", backend_addr);
+    let daemon_handle = spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
 
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
     let worker_id = wait_for_worker_id(&core, "openai").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "input": "hang until drain timeout"}).to_string();
     let response_task = tokio::spawn({
         let request_body = request_body.clone();
+        let authorization = authorization.clone();
         async move {
             post_responses(
                 proxy_addr,
                 &request_body,
                 &[
-                    ("Authorization", "Bearer test-openai-key"),
+                    ("Authorization", authorization.as_str()),
                     ("OpenAI-Beta", "responses=v1"),
                 ],
             )
@@ -2031,7 +2033,7 @@ async fn worker_daemon_disconnects_in_flight_backend_request_when_proxy_graceful
         .await
         .expect("backend observed request before timeout")
         .expect("backend observed request");
-    assert_openai_responses_request(&observed_request, "Bearer test-openai-key", &request_body);
+    assert_openai_responses_request(&observed_request, &request_body);
 
     {
         let mut core = core.lock().await;
@@ -2047,7 +2049,7 @@ async fn worker_daemon_disconnects_in_flight_backend_request_when_proxy_graceful
         .expect("join drain-timeout daemon task")
         .expect("drain-timeout daemon exited cleanly");
     wait_for_worker_disconnect(&core, &worker_id).await;
-    wait_for_models_catalog(proxy_addr, &[]).await;
+    wait_for_models_catalog(proxy_addr, &api_key, &[]).await;
 
     timeout(Duration::from_secs(2), cancelled_rx)
         .await
@@ -2074,12 +2076,12 @@ async fn worker_daemon_disconnects_in_flight_backend_request_when_proxy_graceful
 #[tokio::test]
 async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_proxy_graceful_shutdown_times_out()
  {
-    let (proxy_addr, core) = spawn_proxy_server("anthropic").await;
+    let (proxy_addr, core, api_key) = spawn_proxy_server("anthropic").await;
     let (backend_addr, observed_request_rx, cancelled_rx) = spawn_slow_cancellation_backend().await;
 
-    let daemon_handle = spawn_anthropic_daemon(proxy_addr, "gpu-box-a", backend_addr);
+    let daemon_handle = spawn_anthropic_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
 
-    wait_for_registered_model(proxy_addr, "claude-3-7-sonnet-20250219").await;
+    wait_for_registered_model(proxy_addr, &api_key, "claude-3-7-sonnet-20250219").await;
     let worker_id = wait_for_worker_id(&core, "anthropic").await;
 
     let request_body = json!({
@@ -2090,12 +2092,13 @@ async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_prox
     .to_string();
     let response_task = tokio::spawn({
         let request_body = request_body.clone();
+        let api_key = api_key.clone();
         async move {
             post_messages(
                 proxy_addr,
                 &request_body,
                 &[
-                    ("x-api-key", "test-anthropic-key"),
+                    ("x-api-key", api_key.as_str()),
                     ("anthropic-version", "2023-06-01"),
                     ("anthropic-beta", "tools-2024-04-04"),
                 ],
@@ -2115,7 +2118,7 @@ async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_prox
             authorization: None,
             openai_organization: None,
             openai_beta: None,
-            x_api_key: Some("test-anthropic-key".to_string()),
+            x_api_key: None,
             anthropic_version: Some("2023-06-01".to_string()),
             anthropic_beta: Some("tools-2024-04-04".to_string()),
             content_type: Some("application/json".to_string()),
@@ -2137,7 +2140,7 @@ async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_prox
         .expect("join drain-timeout daemon task")
         .expect("drain-timeout daemon exited cleanly");
     wait_for_worker_disconnect(&core, &worker_id).await;
-    wait_for_models_catalog(proxy_addr, &[]).await;
+    wait_for_models_catalog(proxy_addr, &api_key, &[]).await;
 
     timeout(Duration::from_secs(2), cancelled_rx)
         .await
@@ -2163,14 +2166,15 @@ async fn worker_daemon_disconnects_in_flight_anthropic_backend_request_when_prox
 
 #[tokio::test]
 async fn worker_daemon_recovers_after_worker_auth_rate_limit_window_expires() {
-    let (proxy_addr, _) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _, api_key) = spawn_proxy_server("openai").await;
+    let authorization = format!("Bearer {api_key}");
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     for _ in 0..3 {
-        let (mut socket, _) = connect_async(worker_connect_request(proxy_addr, "wrong-secret"))
+        let (mut socket, _) = connect_async(worker_connect_request(proxy_addr, "unknown-api-key"))
             .await
             .expect("connect websocket");
-        let close_frame = next_close_frame(&mut socket, "bad secret rejection").await;
+        let close_frame = next_close_frame(&mut socket, "unknown API key rejection").await;
         assert_eq!(u16::from(close_frame.code), 1008);
         assert_eq!(close_frame.reason, "worker authentication failed");
     }
@@ -2178,7 +2182,7 @@ async fn worker_daemon_recovers_after_worker_auth_rate_limit_window_expires() {
     let throttled_daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-a".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -2204,12 +2208,19 @@ async fn worker_daemon_recovers_after_worker_auth_rate_limit_window_expires() {
         throttled_result.is_ok(),
         "daemon should observe proxy close cleanly during auth cooldown"
     );
-    assert_model_not_registered_for(proxy_addr, "gpt-4.1-mini", Duration::from_millis(100)).await;
+    assert_model_not_registered_for(
+        proxy_addr,
+        &api_key,
+        "gpt-4.1-mini",
+        Duration::from_millis(100),
+    )
+    .await;
 
     sleep(Duration::from_millis(300)).await;
 
-    let recovered_daemon_handle = spawn_openai_daemon(proxy_addr, "gpu-box-a", backend_addr);
-    wait_for_registered_model(proxy_addr, "gpt-4.1-mini").await;
+    let recovered_daemon_handle =
+        spawn_openai_daemon(proxy_addr, &api_key, "gpu-box-a", backend_addr);
+    wait_for_registered_model(proxy_addr, &api_key, "gpt-4.1-mini").await;
 
     let request_body =
         json!({"model": "gpt-4.1-mini", "input": "auth cooldown expired"}).to_string();
@@ -2217,7 +2228,7 @@ async fn worker_daemon_recovers_after_worker_auth_rate_limit_window_expires() {
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
             ("OpenAI-Organization", "org-demo"),
         ],
@@ -2232,7 +2243,7 @@ async fn worker_daemon_recovers_after_worker_auth_rate_limit_window_expires() {
         observed_request,
         ObservedBackendRequest {
             path: "/v1/responses".to_string(),
-            authorization: Some("Bearer test-openai-key".to_string()),
+            authorization: None,
             openai_organization: Some("org-demo".to_string()),
             openai_beta: Some("responses=v1".to_string()),
             x_api_key: None,
@@ -2264,13 +2275,18 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
         .expect("bind flaky listener");
     let proxy_addr = flaky_listener.local_addr().expect("get proxy addr");
 
+    // The account's API key exists before the real proxy does: the daemon
+    // starts with it and the proxy is brought up knowing it.
+    let (api_key_store, api_key) = account_key().await;
+    let authorization = format!("Bearer {api_key}");
+
     let (backend_addr, observed_request_rx, _) = spawn_mock_backend().await;
 
     // Start the daemon before the flaky listener accepts anything.
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-box-reconnect".to_string(),
         models: vec!["gpt-4.1-mini".to_string()],
         max_concurrent: 1,
@@ -2293,14 +2309,13 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
 
     // Bring up the real proxy on the same address.
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"))
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        );
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
     let real_app = ProxyHttpApp::new(core.clone())
         .with_models_provider("openai")
+        .with_api_key_store(api_key_store)
         .with_worker_socket_app(worker_socket_app)
         .router();
 
@@ -2316,7 +2331,7 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
     // After the daemon's backoff (~1 s) it should reconnect and register.
     timeout(Duration::from_secs(5), async {
         loop {
-            if get_models(proxy_addr).await.1["data"]
+            if get_models(proxy_addr, &api_key).await.1["data"]
                 .as_array()
                 .is_some_and(|arr| arr.iter().any(|e| e["id"] == "gpt-4.1-mini"))
             {
@@ -2335,7 +2350,7 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
         proxy_addr,
         &request_body,
         &[
-            ("Authorization", "Bearer test-openai-key"),
+            ("Authorization", authorization.as_str()),
             ("OpenAI-Beta", "responses=v1"),
         ],
     )
@@ -2347,8 +2362,8 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
         .expect("backend observed request");
     assert_eq!(observed_request.path, "/v1/responses");
     assert_eq!(
-        observed_request.authorization,
-        Some("Bearer test-openai-key".to_string())
+        observed_request.authorization, None,
+        "the API key is the relay's and must not reach the backend"
     );
     assert_eq!(observed_request.body, request_body);
     assert!(response.starts_with("HTTP/1.1 201 Created\r\n"));
@@ -2360,7 +2375,7 @@ async fn worker_daemon_run_with_reconnect_reconnects_after_proxy_restart() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn worker_daemon_relays_backend_model_metadata_and_updates_live() {
-    let (proxy_addr, _core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _core, api_key) = spawn_proxy_server("openai").await;
 
     let backend_payload = Arc::new(Mutex::new(json!({
         "object": "list",
@@ -2408,7 +2423,7 @@ async fn worker_daemon_relays_backend_model_metadata_and_updates_live() {
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-meta".to_string(),
         models: vec!["*".to_string()],
         max_concurrent: 2,
@@ -2421,9 +2436,9 @@ async fn worker_daemon_relays_backend_model_metadata_and_updates_live() {
         let _ = daemon.run().await;
     });
 
-    wait_for_registered_model(proxy_addr, "qwen3.5-27b").await;
+    wait_for_registered_model(proxy_addr, &api_key, "qwen3.5-27b").await;
 
-    let (status, body) = get_models(proxy_addr).await;
+    let (status, body) = get_models(proxy_addr, &api_key).await;
     assert_eq!(status, 200);
     assert_eq!(body["data"][0]["id"], "qwen3.5-27b");
     assert_eq!(body["data"][0]["owned_by"], "loom");
@@ -2458,7 +2473,7 @@ async fn worker_daemon_relays_backend_model_metadata_and_updates_live() {
 
     timeout(Duration::from_secs(2), async {
         loop {
-            let (_, body) = get_models(proxy_addr).await;
+            let (_, body) = get_models(proxy_addr, &api_key).await;
             if body["data"][0]["context_length"] == 262_144 {
                 assert_eq!(
                     body["data"][0]["reasoning_efforts"],
@@ -2478,7 +2493,7 @@ async fn worker_daemon_relays_backend_model_metadata_and_updates_live() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetry() {
-    let (proxy_addr, _core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _core, api_key) = spawn_proxy_server("openai").await;
 
     let backend_app = Router::new()
         .route(
@@ -2547,7 +2562,7 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "gpu-cache-verify".to_string(),
         models: vec!["qwen3-coder".to_string()],
         max_concurrent: 2,
@@ -2558,7 +2573,7 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
         let _ = daemon.run().await;
     });
 
-    wait_for_registered_model(proxy_addr, "qwen3-coder").await;
+    wait_for_registered_model(proxy_addr, &api_key, "qwen3-coder").await;
 
     // 1. Unary OpenAI Chat Completions request with prompt_tokens_details.cached_tokens.
     let chat_req = json!({
@@ -2568,7 +2583,7 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
     .to_string();
     let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
     let raw1 = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         chat_req.len(),
         chat_req
     );
@@ -2587,7 +2602,7 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
     .to_string();
     let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
     let raw2 = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         msg_req.len(),
         msg_req
     );
@@ -2598,9 +2613,14 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
 
     // 3. Query GET /v1/routing and verify accumulated verified cache-hit metrics!
     let mut s3 = TcpStream::connect(proxy_addr).await.unwrap();
-    s3.write_all(b"GET /v1/routing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    s3.write_all(
+        format!(
+            "GET /v1/routing HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
     let mut resp3 = String::new();
     s3.read_to_string(&mut resp3).await.unwrap();
     assert!(resp3.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -2630,7 +2650,7 @@ async fn worker_daemon_reports_verified_cached_prompt_tokens_to_routing_telemetr
 async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_error_chain() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let (proxy_addr, _core) = spawn_proxy_server("openai").await;
+    let (proxy_addr, _core, api_key) = spawn_proxy_server("openai").await;
 
     // 1. Mock backend that drops the first TCP connection without writing a response
     // (simulating a stale keep-alive socket / transient reset) and succeeds on the retry!
@@ -2665,7 +2685,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     let daemon_flaky = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "flaky-local".to_string(),
         models: vec!["retry-model".to_string()],
         max_concurrent: 2,
@@ -2675,7 +2695,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     let h1 = tokio::spawn(async move {
         let _ = daemon_flaky.run().await;
     });
-    wait_for_registered_model(proxy_addr, "retry-model").await;
+    wait_for_registered_model(proxy_addr, &api_key, "retry-model").await;
 
     let req_body = json!({
         "model": "retry-model",
@@ -2684,7 +2704,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     .to_string();
     let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
     let raw1 = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         req_body.len(),
         req_body
     );
@@ -2707,7 +2727,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     let daemon_dead = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "openai".to_string(),
-        worker_secret: "top-secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "dead-local".to_string(),
         models: vec!["dead-model".to_string()],
         max_concurrent: 2,
@@ -2717,7 +2737,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     let h2 = tokio::spawn(async move {
         let _ = daemon_dead.run().await;
     });
-    wait_for_registered_model(proxy_addr, "dead-model").await;
+    wait_for_registered_model(proxy_addr, &api_key, "dead-model").await;
 
     let dead_body = json!({
         "model": "dead-model",
@@ -2726,7 +2746,7 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     .to_string();
     let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
     let raw2 = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         dead_body.len(),
         dead_body
     );

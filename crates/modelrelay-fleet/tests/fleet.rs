@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
 use modelrelay_fleet::cloud::{CloudError, RentalState};
 use modelrelay_fleet::{
-    ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, Relay, RelayView,
-    Report, Route, Scopes, SecretBox, WorkerLoad,
+    ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, Relay,
+    RelayView, Report, Route, Scopes, SecretBox, WorkerLoad,
 };
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialInput, CredentialProvider, FleetSettings, InstanceState, InstanceView,
@@ -32,7 +32,7 @@ impl TestRelay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .queued
-            .insert((None, model.to_string()), waiting);
+            .insert((home(), model.to_string()), waiting);
     }
 
     fn connect(&self, instance_id: &str, in_flight: u32) {
@@ -145,7 +145,7 @@ impl Harness {
     async fn key(&self, cloud: CloudKind) -> MockCloud {
         self.fleet
             .put_credential(
-                &None,
+                &home(),
                 cloud.into(),
                 CredentialInput {
                     api_key: Some(format!("{cloud}-key-0123456789")),
@@ -161,7 +161,7 @@ impl Harness {
 
     async fn model(&self, id: &str) {
         self.fleet
-            .put_model(&None, spec(id), true)
+            .put_model(&home(), spec(id), true)
             .await
             .expect("model");
     }
@@ -178,6 +178,11 @@ impl Harness {
         assert_eq!(all.len(), 1, "{all:?}");
         all.remove(0)
     }
+}
+
+/// The account most of these tests work in.
+fn home() -> String {
+    "home".to_string()
 }
 
 fn spec(id: &str) -> VirtualModelSpec {
@@ -209,6 +214,7 @@ fn report(phase: &str) -> Report {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_request_boots_an_instance_and_idleness_ends_it() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;
@@ -263,9 +269,17 @@ async fn a_request_boots_an_instance_and_idleness_ends_it() {
     h.advance(300);
     h.fleet.tick().await;
     assert_eq!(h.only_instance().await.state, InstanceState::Ready);
-    let model = h.fleet.get_model(&None, "acme/chat").await.expect("model");
+    let model = h
+        .fleet
+        .get_model(&home(), "acme/chat")
+        .await
+        .expect("model");
     h.fleet.tick().await;
-    let model_after = h.fleet.get_model(&None, "acme/chat").await.expect("model");
+    let model_after = h
+        .fleet
+        .get_model(&home(), "acme/chat")
+        .await
+        .expect("model");
     assert!(
         model.status.state == VirtualModelState::Starting
             || model.status.state == VirtualModelState::Ready
@@ -473,7 +487,7 @@ async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
     );
     assert_eq!(runpod.ended().len(), 1);
     assert_eq!(runpod.launches().len(), 1, "the retry waits out a pause");
-    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
     assert_eq!(
         model.status.last_error.as_deref(),
         Some("the GPU driver did not load")
@@ -511,7 +525,7 @@ async fn a_failure_of_the_models_own_making_rents_nothing_more_until_it_changes(
     h.fleet.tick().await;
 
     // The owner is told what to change, and so is anyone who asks for the model.
-    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
     let reason = model.status.last_error.clone().expect("reason");
     assert!(reason.contains("--trust-remote-code"), "{reason}");
     assert_eq!(model.status.state, VirtualModelState::Blocked);
@@ -530,7 +544,7 @@ async fn a_failure_of_the_models_own_making_rents_nothing_more_until_it_changes(
     let mut changed = spec("m");
     changed.args = vec!["--trust-remote-code".to_string()];
     h.fleet
-        .put_model(&None, changed, false)
+        .put_model(&home(), changed, false)
         .await
         .expect("update");
     h.fleet.tick().await;
@@ -590,7 +604,7 @@ async fn a_model_with_no_way_to_start_refuses_requests_at_once() {
         h.relay.route("m").block.as_deref(),
         Some("no GPU cloud key is configured")
     );
-    let model = h.fleet.get_model(&None, "m").await.expect("model");
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
     assert_eq!(model.status.state, VirtualModelState::Blocked);
     assert_ne!(model.warnings, Vec::<String>::new());
 
@@ -623,7 +637,7 @@ async fn limits_cap_what_is_rented() {
     runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.80)]);
     h.fleet
         .put_settings(
-            &None,
+            &home(),
             FleetSettings {
                 max_instance_hourly_usd: 0.50,
                 ..FleetSettings::default()
@@ -640,7 +654,7 @@ async fn limits_cap_what_is_rented() {
     );
 
     h.fleet
-        .put_settings(&None, FleetSettings::default())
+        .put_settings(&home(), FleetSettings::default())
         .await
         .expect("settings");
     h.advance(31);
@@ -650,7 +664,7 @@ async fn limits_cap_what_is_rented() {
     assert!(matches!(
         h.fleet
             .put_settings(
-                &None,
+                &home(),
                 FleetSettings {
                     max_hourly_usd: f64::NAN,
                     ..FleetSettings::default()
@@ -697,7 +711,7 @@ async fn what_the_cloud_reclaims_is_replaced() {
     ]);
     let mut warm = spec("m");
     warm.scaling.min_instances = 1;
-    h.fleet.put_model(&None, warm, true).await.expect("model");
+    h.fleet.put_model(&home(), warm, true).await.expect("model");
     h.fleet.tick().await;
     let first = h.only_instance().await;
     let token = token_of(&runpod, 0);
@@ -738,7 +752,7 @@ async fn a_cloud_that_will_not_end_a_rental_is_asked_until_it_does() {
         status: 500,
         detail: "try later".to_string(),
     }));
-    h.fleet.delete_model(&None, "m").await.expect("delete");
+    h.fleet.delete_model(&home(), "m").await.expect("delete");
     h.fleet.tick().await;
     assert_eq!(h.only_instance().await.state, InstanceState::Terminating);
     assert_eq!(runpod.ended(), Vec::<String>::new());
@@ -808,14 +822,14 @@ async fn state_survives_a_restart() {
 #[tokio::test]
 async fn credentials_are_stored_sealed_and_shown_redacted() {
     let h = Harness::new().await;
-    let listed = h.fleet.list_credentials(&None).await.data;
+    let listed = h.fleet.list_credentials(&home()).await.data;
     assert_eq!(listed.len(), CredentialProvider::ALL.len());
     assert!(listed.iter().all(|view| !view.configured));
 
     assert!(matches!(
         h.fleet
             .put_credential(
-                &None,
+                &home(),
                 CredentialProvider::Salad,
                 CredentialInput {
                     api_key: Some("salad-key-abcdef123456".to_string()),
@@ -830,7 +844,7 @@ async fn credentials_are_stored_sealed_and_shown_redacted() {
     let view = h
         .fleet
         .put_credential(
-            &None,
+            &home(),
             CredentialProvider::Runpod,
             CredentialInput {
                 api_key: Some("rpa_SECRETSECRET1234".to_string()),
@@ -846,7 +860,7 @@ async fn credentials_are_stored_sealed_and_shown_redacted() {
 
     let checked = h
         .fleet
-        .verify_credential(&None, CredentialProvider::Runpod)
+        .verify_credential(&home(), CredentialProvider::Runpod)
         .await
         .expect("checked");
     assert!(checked.last_check.expect("check").ok);
@@ -855,7 +869,7 @@ async fn credentials_are_stored_sealed_and_shown_redacted() {
     let disabled = h
         .fleet
         .put_credential(
-            &None,
+            &home(),
             CredentialProvider::Runpod,
             CredentialInput {
                 api_key: None,
@@ -868,7 +882,7 @@ async fn credentials_are_stored_sealed_and_shown_redacted() {
         .expect("saved");
     assert!(disabled.configured && !disabled.enabled);
     assert_eq!(disabled.key_hint.as_deref(), Some("…1234"));
-    let tenant = Some("tenant-1".to_string());
+    let tenant = "tenant-1".to_string();
     assert!(
         h.fleet
             .list_credentials(&tenant)
@@ -879,12 +893,12 @@ async fn credentials_are_stored_sealed_and_shown_redacted() {
     );
 
     h.fleet
-        .delete_credential(&None, CredentialProvider::Runpod)
+        .delete_credential(&home(), CredentialProvider::Runpod)
         .await
         .expect("deleted");
     assert!(matches!(
         h.fleet
-            .delete_credential(&None, CredentialProvider::Runpod)
+            .delete_credential(&home(), CredentialProvider::Runpod)
             .await,
         Err(ApiError::NotFound(_))
     ));
@@ -900,7 +914,7 @@ async fn a_key_cannot_be_deleted_while_its_instances_live() {
     h.fleet.tick().await;
     assert!(matches!(
         h.fleet
-            .delete_credential(&None, CredentialProvider::Runpod)
+            .delete_credential(&home(), CredentialProvider::Runpod)
             .await,
         Err(ApiError::Conflict(_))
     ));
@@ -909,7 +923,7 @@ async fn a_key_cannot_be_deleted_while_its_instances_live() {
 #[tokio::test]
 async fn accounts_are_kept_apart() {
     let h = Harness::new().await;
-    let tenant = Some("tenant-1".to_string());
+    let tenant = "tenant-1".to_string();
     let runpod = h.key(CloudKind::Runpod).await;
     runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
     h.fleet
@@ -920,8 +934,11 @@ async fn accounts_are_kept_apart() {
         h.fleet.put_model(&tenant, spec("mine"), true).await,
         Err(ApiError::Conflict(_))
     ));
-    assert!(h.fleet.get_model(&None, "mine").await.is_none());
-    assert_eq!(h.fleet.list_models(&Scopes::One(None)).await.data.len(), 0);
+    assert!(h.fleet.get_model(&home(), "mine").await.is_none());
+    assert_eq!(
+        h.fleet.list_models(&Scopes::One(home())).await.data.len(),
+        0
+    );
     assert_eq!(h.fleet.list_models(&Scopes::All).await.data.len(), 1);
 
     // The account has no cloud key of its own, and another's is not lent.
@@ -964,8 +981,8 @@ async fn what_an_account_takes_over_joins_what_it_had_and_is_still_there_after_a
     ));
     let _ = std::fs::remove_file(&path);
     let clock = Arc::new(AtomicU64::new(START));
-    let key = Some("key-1".to_string());
-    let account = Some("acct".to_string());
+    let key = "key-1".to_string();
+    let account = "acct".to_string();
     let sources = |models: &[modelrelay_protocol::fleet_api::VirtualModelView]| {
         let mut found = models
             .iter()
@@ -977,7 +994,7 @@ async fn what_an_account_takes_over_joins_what_it_had_and_is_still_there_after_a
     {
         let store = Arc::new(FileFleetStore::open(&path).expect("store"));
         let h = Harness::with_store(store, Arc::clone(&clock)).await;
-        let put = |owner: &Option<String>, id: &'static str, source: &'static str| {
+        let put = |owner: &String, id: &'static str, source: &'static str| {
             let (fleet, owner) = (Arc::clone(&h.fleet), owner.clone());
             async move {
                 fleet
@@ -1046,11 +1063,7 @@ async fn what_an_account_takes_over_joins_what_it_had_and_is_still_there_after_a
             ("theirs".to_string(), "org/account".to_string()),
         ]
     );
-    assert!(
-        theirs
-            .iter()
-            .all(|model| model.account_id.as_deref() == Some("acct"))
-    );
+    assert!(theirs.iter().all(|model| model.account_id == "acct"));
     assert_eq!(
         h.fleet.list_models(&Scopes::One(key.clone())).await.data,
         []
@@ -1095,8 +1108,8 @@ async fn what_an_account_takes_over_joins_what_it_had_and_is_still_there_after_a
 #[tokio::test]
 async fn an_instance_follows_its_model_to_the_account_unless_its_key_would_be_left_behind() {
     let h = Harness::new().await;
-    let key = Some("key-1".to_string());
-    let account = Some("acct".to_string());
+    let key = "key-1".to_string();
+    let account = "acct".to_string();
     h.fleet
         .put_credential(
             &key,
@@ -1175,7 +1188,7 @@ async fn an_instance_follows_its_model_to_the_account_unless_its_key_would_be_le
     assert!(h.relay.drained.lock().expect("lock").is_empty());
 
     // An account that was closed takes nothing over.
-    let gone = Some("gone".to_string());
+    let gone = "gone".to_string();
     h.fleet
         .put_model(&gone, spec("old"), true)
         .await
@@ -1188,59 +1201,79 @@ async fn an_instance_follows_its_model_to_the_account_unless_its_key_would_be_le
 }
 
 #[tokio::test]
-async fn the_relays_own_account_is_an_account_like_any_other() {
-    let h = Harness::new().await;
-    let own: Option<String> = None;
-    let account = Some("acct".to_string());
-    h.fleet
-        .put_credential(
-            &own,
-            CredentialProvider::Runpod,
-            cloud_key("runpod-key-0123456789"),
+async fn what_a_relay_held_before_accounts_is_handed_to_an_account() {
+    // As a release before accounts filed them: under no account at all.
+    let store = Arc::new(MemoryFleetStore::new());
+    store
+        .put(
+            RecordKind::Model,
+            "[null,\"m\"]",
+            &serde_json::json!({
+                "owner": null,
+                "spec": spec("m"),
+                "created_at": START,
+                "updated_at": START,
+            }),
         )
         .await
-        .expect("credential");
-    let runpod = h.clouds.cloud(CloudKind::Runpod);
-    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
-    h.fleet
-        .put_model(&own, spec("m"), true)
-        .await
         .expect("model");
+    store
+        .put(
+            RecordKind::Settings,
+            "[null,\"\"]",
+            &serde_json::json!({
+                "owner": null,
+                "settings": FleetSettings { max_instances: 3, ..FleetSettings::default() },
+            }),
+        )
+        .await
+        .expect("limits");
 
-    // Its models are its own: another account asking for one of the same
-    // name gets nothing rented, and it rents for its own requests.
-    h.relay
-        .view
-        .lock()
-        .expect("lock")
-        .queued
-        .insert((account.clone(), "m".to_string()), 1);
-    h.fleet.tick().await;
-    assert_eq!(runpod.launches().len(), 0);
-    h.relay.view.lock().expect("lock").queued.clear();
-    h.relay.queue("m", 1);
-    h.fleet.tick().await;
-    assert_eq!(runpod.launches().len(), 1);
-    let rented = h.only_instance().await;
-    assert_eq!(rented.account_id, None);
+    let h = Harness::with_store(
+        Arc::clone(&store) as Arc<dyn FleetStore>,
+        Arc::new(AtomicU64::new(START)),
+    )
+    .await;
+    let held = modelrelay_protocol::admin_api::BEFORE_ACCOUNTS.to_string();
+    let account = "acct".to_string();
 
-    // It hands what it holds to an account, and can take it back.
-    let moved = h.fleet.transfer(&own, &account).await.expect("transfer");
-    assert_eq!(moved.models_moved, ["m"]);
-    assert_eq!(moved.credentials_moved, [CredentialProvider::Runpod]);
-    assert_eq!(moved.instances_moved, std::slice::from_ref(&rented.id));
-    assert_eq!(h.fleet.list_models(&Scopes::One(None)).await.data, []);
-    assert_eq!(h.only_instance().await.account_id, account);
+    // It is read into one account, an account like any other, and filed
+    // again under it, so nothing is left under no account.
+    let listed = h.fleet.list_models(&Scopes::One(held.clone())).await.data;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].account_id, held);
+    assert_eq!(h.fleet.settings(&held).await.max_instances, 3);
+    let mut filed = store
+        .load()
+        .await
+        .expect("load")
+        .into_iter()
+        .filter(|record| matches!(record.kind, RecordKind::Model | RecordKind::Settings))
+        .map(|record| record.key)
+        .collect::<Vec<_>>();
+    filed.sort();
+    assert_eq!(filed, ["[\"relay\",\"\"]", "[\"relay\",\"m\"]"]);
 
-    let back = h.fleet.transfer(&account, &own).await.expect("transfer");
-    assert_eq!(back.models_moved, ["m"]);
-    assert_eq!(back.instances_moved, std::slice::from_ref(&rented.id));
-    assert_eq!(h.only_instance().await.account_id, None);
+    // No other account sees it until it is handed over, and then only the
+    // account it went to does.
     assert_eq!(
-        h.fleet.list_models(&Scopes::One(account)).await.data.len(),
-        0
+        h.fleet
+            .list_models(&Scopes::One(account.clone()))
+            .await
+            .data,
+        []
     );
-    assert_eq!(runpod.launches().len(), 1, "nothing more was rented");
+    let moved = h.fleet.transfer(&held, &account).await.expect("transfer");
+    assert_eq!(moved.models_moved, ["m"]);
+    assert_eq!(h.fleet.list_models(&Scopes::One(held)).await.data, []);
+    let theirs = h
+        .fleet
+        .list_models(&Scopes::One(account.clone()))
+        .await
+        .data;
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].account_id, account);
+    assert_eq!(h.fleet.settings(&account).await.max_instances, 3);
 }
 
 #[tokio::test]
@@ -1253,7 +1286,7 @@ async fn offers_can_be_previewed_without_renting() {
     ]);
     let constraints: ResourceConstraints =
         serde_json::from_value(serde_json::json!({"min_vram_gb": 48})).expect("constraints");
-    let preview = h.fleet.offers(&None, &constraints).await;
+    let preview = h.fleet.offers(&home(), &constraints).await;
     assert_eq!(preview.data.len(), 1);
     assert_eq!(preview.data[0].gpu, "A100");
     assert_eq!(preview.skipped.len(), 4);
@@ -1265,12 +1298,12 @@ async fn bad_specs_are_refused_with_a_reason() {
     let h = Harness::new().await;
     let mut bad = spec("m");
     bad.source = String::new();
-    match h.fleet.put_model(&None, bad, true).await {
+    match h.fleet.put_model(&home(), bad, true).await {
         Err(ApiError::BadRequest(reason)) => assert!(reason.contains("needs a source")),
         other => panic!("expected a refusal, got {other:?}"),
     }
     assert!(matches!(
-        h.fleet.delete_model(&None, "nope").await,
+        h.fleet.delete_model(&home(), "nope").await,
         Err(ApiError::NotFound(_))
     ));
 }
@@ -1297,7 +1330,7 @@ async fn an_instance_that_should_not_run_is_told_to_end_itself() {
 #[tokio::test]
 async fn closing_an_account_ends_its_instances_and_then_forgets_its_keys() {
     let h = Harness::new().await;
-    let tenant = Some("key-1".to_string());
+    let tenant = "key-1".to_string();
     h.fleet
         .put_credential(
             &tenant,
@@ -1320,8 +1353,7 @@ async fn closing_an_account_ends_its_instances_and_then_forgets_its_keys() {
     assert_eq!(runpod.launches().len(), 1);
 
     // The shared scope is never retired; an empty one has nothing to retire.
-    assert_eq!(h.fleet.retire_scope(&None).await, 0);
-    assert_eq!(h.fleet.retire_scope(&Some("nobody".to_string())).await, 0);
+    assert_eq!(h.fleet.retire_scope(&"nobody".to_string()).await, 0);
 
     assert_eq!(h.fleet.retire_scope(&tenant).await, 1);
     assert!(h.fleet.get_model(&tenant, "mine").await.is_none());

@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use modelrelay_protocol::{HeaderMap, ModelMetadataMap, ProviderRouting, RegisterMessage};
+use modelrelay_server::testing::OneAccount;
 use modelrelay_server::{
     CancelReason, ProviderQueuePolicy, ProxyServerCore, RequestFailureReason, SubmissionOutcome,
 };
@@ -46,27 +47,27 @@ fn live_core_drains_queued_work_when_worker_registers_and_on_disconnect() {
     assert_eq!(core.worker_in_flight_request_ids(&w2), vec!["request-1"]);
 }
 
-/// Live-implementation contract test (F-42): verifies tenant isolation and
+/// Live-implementation contract test (F-42): verifies account isolation and
 /// cancel-grace slot reclamation on the real `ProxyServerCore`.
 #[test]
-fn live_core_enforces_tenant_isolation_and_cancel_reap() {
+fn live_core_enforces_account_isolation_and_cancel_reap() {
     let mut core = ProxyServerCore::new();
     let w_a = core
         .register_worker_for_owner(
             "local",
             register_msg("gpu-a", &["model-x"], 1),
-            Some("key-a".to_string()),
+            "account-a".to_string(),
         )
         .worker_id;
     let _w_b = core
         .register_worker_for_owner(
             "local",
             register_msg("gpu-b", &["model-x"], 1),
-            Some("key-b".to_string()),
+            "account-b".to_string(),
         )
         .worker_id;
 
-    // Tenant A's catalog only lists Tenant A's models; requests only go to w_a.
+    // Account A's catalog only lists account A's models; requests only go to w_a.
     let pending = core
         .submit_http_response_request_for_owner(
             "local",
@@ -76,15 +77,15 @@ fn live_core_enforces_tenant_isolation_and_cancel_reap() {
             "{}".to_string(),
             HeaderMap::new(),
             None,
-            Some("key-a".to_string()),
+            "account-a".to_string(),
         )
-        .expect("tenant A submits request");
+        .expect("account A submits request");
     assert_eq!(
         core.worker_in_flight_request_ids(&w_a),
         vec![pending.request_id.clone()]
     );
 
-    // Tenant A's second request must queue (cannot spill over to Tenant B's idle worker).
+    // Account A's second request must queue (cannot spill over to account B's idle worker).
     let pending2 = core
         .submit_http_response_request_for_owner(
             "local",
@@ -97,9 +98,9 @@ fn live_core_enforces_tenant_isolation_and_cancel_reap() {
                 allow_fallbacks: Some(true),
                 ..Default::default()
             }),
-            Some("key-a".to_string()),
+            "account-a".to_string(),
         )
-        .expect("tenant A second request queues");
+        .expect("account A second request queues");
     assert_eq!(
         core.request_state(&pending2.request_id),
         Some(modelrelay_server::RequestState::Queued)

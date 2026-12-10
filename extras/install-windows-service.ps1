@@ -12,7 +12,12 @@
 #   .\install-windows-service.ps1
 #
 # The script installs a Windows Service named "ModelRelayServer" via NSSM that
-# starts automatically on boot.
+# starts automatically on boot. After installation, set DATABASE_URL and
+# MODELRELAY_INTERNAL_SECRET and start the service.
+#
+# The relay runs beside the ModelRelay dashboard and PostgreSQL. People make
+# accounts and API keys on the dashboard; workers and clients present those
+# keys to the relay.
 
 #Requires -RunAsAdministrator
 Set-StrictMode -Version Latest
@@ -72,14 +77,19 @@ Write-Host "Next steps:" -ForegroundColor Yellow
 Write-Host "  1. Set required environment variables for the service:"
 Write-Host ""
 Write-Host "     # System-wide env vars (persist across reboots):"
-Write-Host '     [Environment]::SetEnvironmentVariable("WORKER_SECRET", "your-secret-here", "Machine")'
 Write-Host '     [Environment]::SetEnvironmentVariable("LISTEN_ADDR", "0.0.0.0:8080", "Machine")'
+Write-Host '     [Environment]::SetEnvironmentVariable("DATABASE_URL", "postgres://modelrelay:<password>@localhost:5432/modelrelay_relay", "Machine")'
+Write-Host '     [Environment]::SetEnvironmentVariable("MODELRELAY_INTERNAL_SECRET", "<the secret the dashboard has>", "Machine")'
 Write-Host ""
 Write-Host "  2. Start the service:"
 Write-Host "     Start-Service $ServiceName"
 Write-Host ""
 Write-Host "  3. Verify it is running:"
 Write-Host "     Get-Service $ServiceName"
+Write-Host "     curl.exe http://localhost:8080/health"
+Write-Host ""
+Write-Host "  4. Make the first account on the dashboard, and an API key there"
+Write-Host "     for each worker and client."
 Write-Host ""
 
 # ---------------------------------------------------------------------------

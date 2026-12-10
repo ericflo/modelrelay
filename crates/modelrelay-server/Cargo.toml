@@ -28,7 +28,7 @@ serde_json.workspace = true
 sha2 = "0.11"
 sqlx = { workspace = true, optional = true }
 subtle.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["fs", "signal"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

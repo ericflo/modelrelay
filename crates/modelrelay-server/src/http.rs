@@ -23,8 +23,9 @@ use axum::{
 use futures_util::{future, stream};
 use modelrelay_fleet::Fleet;
 use modelrelay_protocol::admin_api::{
-    AccountKeyView, AccountView, AccountsResponse, AdminKeysResponse, CreateKeyResponse,
-    RoutingTelemetryDto, SetKeyAccountResponse, UpdateRoutingConfigRequest,
+    AccountKeyView, AccountTransferRequest, AccountTransferResponse, AccountView, AccountsResponse,
+    AdminKeysResponse, CreateKeyResponse, RoutingTelemetryDto, SetKeyAccountResponse,
+    UpdateRoutingConfigRequest,
 };
 use modelrelay_protocol::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, HeaderMap, ProviderRouting, ResponseCompleteMessage,
@@ -41,7 +42,7 @@ use crate::{
     OnDemandAdmission, PendingHttpResponse, PendingStreamingHttpResponse, ProxyServerCore,
     RequestFailureReason, RequestRoutingHints, RouteDebugInfo, RoutingConfigStore,
     RoutingStoreError, WorkerSocketApp,
-    api_keys::{API_KEY_PREFIX, ApiKeyStore, BAD_ACCOUNT_ID, RELAY_ACCOUNT, named_account},
+    api_keys::{ApiKeyStore, BAD_ACCOUNT_ID, named_account},
     prefix, validate_and_normalize_config,
 };
 
@@ -61,15 +62,13 @@ pub struct ProxyHttpApp {
     models_provider: String,
     provider_enabled: bool,
     worker_socket_app: Option<WorkerSocketApp>,
-    admin_token: Option<String>,
-    require_api_keys: bool,
+    internal_secret: Option<String>,
     api_key_store: Arc<dyn ApiKeyStore>,
     routing_config_store: Arc<dyn RoutingConfigStore>,
     request_timeout: Option<Duration>,
     max_body_bytes: usize,
     max_ws_message_bytes: Option<usize>,
     public_cors: Option<CorsLayer>,
-    admin_cors: Option<CorsLayer>,
     legacy_models_probe: bool,
     fleet: Option<(Arc<Fleet>, FleetHttpOptions)>,
 }
@@ -82,15 +81,13 @@ impl ProxyHttpApp {
             models_provider: OPENAI_MODELS_PROVIDER.to_string(),
             provider_enabled: true,
             worker_socket_app: None,
-            admin_token: None,
-            require_api_keys: false,
+            internal_secret: None,
             api_key_store: Arc::new(crate::api_keys::InMemoryApiKeyStore::new()),
             routing_config_store: Arc::new(InMemoryRoutingConfigStore::new()),
             request_timeout: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_ws_message_bytes: None,
             public_cors: None,
-            admin_cors: None,
             legacy_models_probe: false,
             fleet: None,
         }
@@ -111,9 +108,14 @@ impl ProxyHttpApp {
         self
     }
 
+    /// The secret the dashboard service presents to manage this relay for
+    /// its accounts: `/admin/*` answers only to it, and with none set
+    /// answers to nothing. It is a link between two programs and acts for
+    /// no account: every call that touches an account's things names the
+    /// account.
     #[must_use]
-    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
-        self.admin_token = token;
+    pub fn with_internal_secret(mut self, secret: Option<String>) -> Self {
+        self.internal_secret = secret;
         self
     }
 
@@ -135,12 +137,9 @@ impl ProxyHttpApp {
         self
     }
 
-    #[must_use]
-    pub fn with_require_api_keys(mut self, require: bool) -> Self {
-        self.require_api_keys = require;
-        self
-    }
-
+    /// The API keys of the relay's accounts. A request carries one and is
+    /// made for that key's account; a worker joins with one and serves that
+    /// key's account. Nothing is served without one.
     #[must_use]
     pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
         self.api_key_store = store;
@@ -184,14 +183,6 @@ impl ProxyHttpApp {
         self
     }
 
-    /// Configure CORS specifically for `/admin/*` routes. When `None`, `/admin/*`
-    /// does not emit permissive cross-origin headers.
-    #[must_use]
-    pub fn with_admin_cors(mut self, cors: Option<CorsLayer>) -> Self {
-        self.admin_cors = cors;
-        self
-    }
-
     /// Enable lightweight cached `GET /v1/models` probing against connected legacy
     /// workers that registered without native `model_metadata`, so their backend's
     /// context window and reasoning effort fields pass through `/v1/models` without
@@ -223,9 +214,8 @@ impl ProxyHttpApp {
             models_provider: self.models_provider,
             provider_enabled: self.provider_enabled,
             started_at: Instant::now(),
-            admin_token: self.admin_token,
-            require_api_keys: self.require_api_keys,
-            api_key_store: self.api_key_store,
+            internal_secret: self.internal_secret,
+            api_key_store: Arc::clone(&self.api_key_store),
             routing_config_store: self.routing_config_store,
             request_timeout: self.request_timeout,
             max_body_bytes: self.max_body_bytes,
@@ -251,6 +241,10 @@ impl ProxyHttpApp {
             .route("/admin/keys/{id}", delete(admin_keys_revoke_handler))
             .route("/admin/keys/{id}/account", put(admin_keys_account_handler))
             .route("/admin/accounts", get(admin_accounts_handler))
+            .route(
+                "/admin/accounts/transfer",
+                axum::routing::post(admin_accounts_transfer_handler),
+            )
             .with_state(state.clone());
 
         let fleet_routers = self
@@ -261,10 +255,6 @@ impl ProxyHttpApp {
             admin_router = std::mem::take(&mut admin_router).merge(admin);
             public
         });
-
-        if let Some(admin_cors) = self.admin_cors {
-            admin_router = admin_router.layer(admin_cors);
-        }
 
         let mut public_router = Router::new()
             .route("/health", get(health_handler))
@@ -297,6 +287,7 @@ impl ProxyHttpApp {
                 }
                 router.merge(
                     worker_socket_app
+                        .with_api_key_store_unless_set(&self.api_key_store)
                         .with_effective_max_ws_message_bytes(effective_max_ws_message_bytes)
                         .router(),
                 )
@@ -312,8 +303,7 @@ pub(crate) struct HttpState {
     models_provider: String,
     provider_enabled: bool,
     started_at: Instant,
-    admin_token: Option<String>,
-    pub(crate) require_api_keys: bool,
+    internal_secret: Option<String>,
     pub(crate) api_key_store: Arc<dyn ApiKeyStore>,
     routing_config_store: Arc<dyn RoutingConfigStore>,
     request_timeout: Option<Duration>,
@@ -323,6 +313,28 @@ pub(crate) struct HttpState {
     fleet: Option<Arc<Fleet>>,
 }
 
+impl HttpState {
+    /// Stores routing settings that moved from the account `from` under the
+    /// account `to`, and forgets them under `from`.
+    pub(crate) async fn hand_over_routing_config(
+        &self,
+        from: &str,
+        to: &str,
+        config: &modelrelay_protocol::admin_api::TenantRoutingConfig,
+    ) {
+        match self.routing_config_store.save_config(to, config).await {
+            Ok(()) => {
+                if let Err(error) = self.routing_config_store.delete_config(from).await {
+                    tracing::error!(%error, "could not forget the routing settings an account handed over");
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not store the routing settings an account took over");
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 struct HealthResponse {
     status: &'static str,
@@ -330,19 +342,7 @@ struct HealthResponse {
     workers_connected: usize,
     queue_depth: usize,
     uptime_secs: f64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    workers: Vec<WorkerHealthInfo>,
     models_provider: String,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-struct WorkerHealthInfo {
-    id: String,
-    provider: String,
-    models: Vec<String>,
-    in_flight: usize,
-    max_concurrent: usize,
-    is_draining: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -351,35 +351,12 @@ struct ModelsResponse {
     data: Vec<serde_json::Map<String, Value>>,
 }
 
+/// `GET /health` says the relay is up, to anyone. It names no worker and no
+/// model: those belong to accounts, and are shown only to their keys.
 async fn health_handler(State(state): State<HttpState>) -> Json<HealthResponse> {
-    let (workers_connected, queue_depth, workers) = {
+    let (workers_connected, queue_depth) = {
         let core = state.core.lock().await;
-        // In multi-tenant hosted mode (`require_api_keys = true`), avoid leaking
-        // per-worker provider/model topology on the unauthenticated /health endpoint.
-        let worker_infos: Vec<WorkerHealthInfo> = if state.require_api_keys {
-            Vec::new()
-        } else {
-            core.worker_debug_info()
-                .into_iter()
-                .map(
-                    |(id, provider, models, in_flight, max_concurrent, is_draining)| {
-                        WorkerHealthInfo {
-                            id,
-                            provider,
-                            models,
-                            in_flight,
-                            max_concurrent,
-                            is_draining,
-                        }
-                    },
-                )
-                .collect()
-        };
-        (
-            core.connected_worker_count(),
-            core.total_queue_depth(),
-            worker_infos,
-        )
+        (core.connected_worker_count(), core.total_queue_depth())
     };
 
     Json(HealthResponse {
@@ -388,7 +365,6 @@ async fn health_handler(State(state): State<HttpState>) -> Json<HealthResponse> 
         workers_connected,
         queue_depth,
         uptime_secs: state.started_at.elapsed().as_secs_f64(),
-        workers,
         models_provider: state.models_provider.clone(),
     })
 }
@@ -400,12 +376,12 @@ async fn models_handler(State(state): State<HttpState>, headers: AxumHeaderMap) 
     };
 
     if state.legacy_models_probe {
-        probe_legacy_workers_metadata(&state, owner_key_id.as_deref()).await;
+        probe_legacy_workers_metadata(&state, &owner_key_id).await;
     }
 
     let data = {
         let core = state.core.lock().await;
-        core.provider_model_entries_for_owner(&state.models_provider, owner_key_id.as_deref())
+        core.provider_model_entries_for_owner(&state.models_provider, &owner_key_id)
     };
 
     Json(ModelsResponse {
@@ -497,7 +473,7 @@ async fn run_single_legacy_models_probe(
     }
 }
 
-async fn probe_legacy_workers_metadata(state: &HttpState, owner_key_id: Option<&str>) {
+async fn probe_legacy_workers_metadata(state: &HttpState, owner_key_id: &str) {
     let targets = {
         let core = state.core.lock().await;
         core.legacy_metadata_probe_targets(
@@ -536,11 +512,14 @@ async fn probe_legacy_workers_metadata(state: &HttpState, owner_key_id: Option<&
     }
 }
 
+/// Whether a call to `/admin/*` came from the dashboard service: it
+/// presents the secret the two programs share. No API key passes, and
+/// with no secret configured nothing does.
 pub(crate) fn check_admin_auth(
     state: &HttpState,
     headers: &AxumHeaderMap,
 ) -> Result<(), StatusCode> {
-    let Some(expected) = &state.admin_token else {
+    let Some(expected) = &state.internal_secret else {
         return Err(StatusCode::FORBIDDEN);
     };
 
@@ -577,11 +556,7 @@ async fn admin_workers_handler(
     }
 
     let account = listed_account(&query);
-    let workers = state
-        .core
-        .lock()
-        .await
-        .admin_workers_of(account.as_ref().map(|one| one.0.as_deref()));
+    let workers = state.core.lock().await.admin_workers_of(account);
     Json(AdminWorkersResponse { workers }).into_response()
 }
 
@@ -604,9 +579,9 @@ async fn admin_stats_handler(
 
     let core = state.core.lock().await;
     let (queue_depth, active_workers) = match listed_account(&query) {
-        Some(OneAccount(account)) => (
-            core.admin_queue_depth_of(account.as_deref()),
-            core.admin_workers_of(Some(account.as_deref())).len(),
+        Some(account) => (
+            core.admin_queue_depth_of(account),
+            core.admin_workers_of(Some(account)).len(),
         ),
         None => (core.admin_queue_depth(), core.connected_worker_count()),
     };
@@ -617,13 +592,24 @@ async fn admin_stats_handler(
     .into_response()
 }
 
-async fn admin_keys_handler(State(state): State<HttpState>, headers: AxumHeaderMap) -> Response {
+/// `GET /admin/keys` lists the API keys: every account's, or with
+/// `?account_id=` that account's only.
+async fn admin_keys_handler(
+    State(state): State<HttpState>,
+    headers: AxumHeaderMap,
+    Query(query): Query<RoutingScopeQuery>,
+) -> Response {
     if let Err(status) = check_admin_auth(&state, &headers) {
         return status.into_response();
     }
 
     match state.api_key_store.list_keys().await {
-        Ok(keys) => Json(AdminKeysResponse { keys }).into_response(),
+        Ok(mut keys) => {
+            if let Some(account) = listed_account(&query) {
+                keys.retain(|key| key.account_id == account);
+            }
+            Json(AdminKeysResponse { keys }).into_response()
+        }
         Err(e) => {
             tracing::error!("list_keys failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -653,16 +639,18 @@ struct SetKeyAccountBody {
 
 /// The account a key request names. Every key is in an account that was
 /// named for it: one that names none is refused, never given a default.
-fn account_for_a_key(named: Option<&str>) -> Result<Option<String>, Box<Response>> {
+fn account_for_a_key(named: Option<&str>) -> Result<String, Box<Response>> {
     let Some(named) = named else {
-        return Err(Box::new(admin_error(
-            StatusCode::BAD_REQUEST,
-            "account_required",
-            "name the account the key belongs to with account_id: every API key is in an \
-             account, and `relay` is the relay's own",
+        return Err(Box::new(account_required(
+            "name the account the key belongs to with account_id: every API key is in an account",
         )));
     };
     named_account(named).map_err(|_| Box::new(bad_account_id()))
+}
+
+/// The refusal of a call that has to name an account and named none.
+fn account_required(message: &str) -> Response {
+    admin_error(StatusCode::BAD_REQUEST, "account_required", message)
 }
 
 /// `POST /admin/keys` makes an API key in the account it names.
@@ -744,16 +732,16 @@ async fn admin_keys_account_handler(
     // first: if that is refused, the key stays where it is.
     let mut moved = None;
     if own_account_is_the_keys_alone(&keys, &id)
-        && account_id.as_deref() != Some(id.as_str())
+        && account_id != id
         && let Some(fleet) = &state.fleet
     {
-        match fleet.transfer(&Some(id.clone()), &account_id).await {
+        match fleet.transfer(&id, &account_id).await {
             Ok(report) => {
                 state
                     .core
                     .lock()
                     .await
-                    .adopt_managed_workers(&report.instances_moved, account_id.as_deref());
+                    .adopt_managed_workers(&report.instances_moved, &account_id);
                 moved = Some(report).filter(|report| !report.is_empty());
             }
             Err(error) => {
@@ -764,11 +752,7 @@ async fn admin_keys_account_handler(
     let metadata = if key.account_id == account_id {
         key.clone()
     } else {
-        match state
-            .api_key_store
-            .set_account(&id, account_id.as_deref())
-            .await
-        {
+        match state.api_key_store.set_account(&id, &account_id).await {
             Ok(Some(metadata)) => metadata,
             Ok(None) => return StatusCode::NOT_FOUND.into_response(),
             Err(e) => {
@@ -777,25 +761,112 @@ async fn admin_keys_account_handler(
             }
         }
     };
-    let routing = state.core.lock().await.move_key(&id, account_id.as_deref());
+    let routing = state.core.lock().await.move_key(&id, &account_id);
     if let Some(config) = routing {
-        let stored = state
-            .routing_config_store
-            .save_config(account_id.as_deref(), &config)
+        state
+            .hand_over_routing_config(&id, &account_id, &config)
             .await;
-        match stored {
-            Ok(()) => {
-                if let Err(error) = state.routing_config_store.delete_config(&id).await {
-                    tracing::error!(%error, "could not forget the routing settings kept under a key");
-                }
+    }
+    tracing::info!(key_id = %id, account_id = %account_id, "API key put in an account");
+    Json(SetKeyAccountResponse { metadata, moved }).into_response()
+}
+
+/// `POST /admin/accounts/transfer` hands everything one account holds to
+/// another: its API keys and the workers that joined with them, its routing
+/// settings, and on a relay with virtual models its models, cloud keys,
+/// limits and rented instances.
+///
+/// A relay from before accounts kept all of that for itself, and the
+/// upgrade put it in the account
+/// [`BEFORE_ACCOUNTS`](modelrelay_protocol::admin_api::BEFORE_ACCOUNTS).
+/// This is how the first account made on such a relay takes it over.
+/// Handing over twice moves nothing the second time.
+async fn admin_accounts_transfer_handler(
+    State(state): State<HttpState>,
+    headers: AxumHeaderMap,
+    Json(body): Json<AccountTransferRequest>,
+) -> Response {
+    if let Err(status) = check_admin_auth(&state, &headers) {
+        return status.into_response();
+    }
+    let (Ok(from), Ok(to)) = (
+        named_account(&body.from_account_id),
+        named_account(&body.to_account_id),
+    ) else {
+        return bad_account_id();
+    };
+    if from == to {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "the two accounts are the same",
+        );
+    }
+
+    // The fleet's part goes first: if that is refused, nothing has moved.
+    let mut fleet_report = None;
+    if let Some(fleet) = &state.fleet {
+        match fleet.transfer(&from, &to).await {
+            Ok(report) => {
+                state
+                    .core
+                    .lock()
+                    .await
+                    .adopt_managed_workers(&report.instances_moved, &to);
+                fleet_report = Some(report);
             }
             Err(error) => {
-                tracing::error!(%error, "could not store the routing settings the account took over");
+                return admin_error(StatusCode::CONFLICT, "conflict", &error.to_string());
             }
         }
     }
-    tracing::info!(key_id = %id, account_id = ?account_id, "API key put in an account");
-    Json(SetKeyAccountResponse { metadata, moved }).into_response()
+
+    let keys = match state.api_key_store.list_keys().await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!("list_keys failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let mut keys_moved = Vec::new();
+    for key in keys
+        .iter()
+        .filter(|key| key.account_id == from && !key.revoked)
+    {
+        match state.api_key_store.set_account(&key.id, &to).await {
+            Ok(Some(_)) => {
+                let routing = state.core.lock().await.move_key(&key.id, &to);
+                if let Some(config) = routing {
+                    state.hand_over_routing_config(&key.id, &to, &config).await;
+                }
+                keys_moved.push(key.id.clone());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("set_account failed: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
+
+    let routing = state.core.lock().await.move_routing_config(&from, &to);
+    let routing_moved = routing.is_some();
+    if let Some(config) = routing {
+        state.hand_over_routing_config(&from, &to, &config).await;
+    }
+    tracing::info!(
+        from = %from,
+        to = %to,
+        keys = keys_moved.len(),
+        routing_moved,
+        "an account took over what another held"
+    );
+    Json(AccountTransferResponse {
+        keys_moved,
+        routing_moved,
+        fleet: fleet_report,
+    })
+    .into_response()
 }
 
 /// Whether the account named by the ID of the key `id` is that key's
@@ -808,11 +879,11 @@ fn own_account_is_the_keys_alone(
 ) -> bool {
     !keys
         .iter()
-        .any(|key| key.id != id && !key.revoked && key.account_id.as_deref() == Some(id))
+        .any(|key| key.id != id && !key.revoked && key.account_id == id)
 }
 
-/// `GET /admin/accounts` lists the accounts the relay knows: its own, and
-/// every other that has an API key or a virtual model.
+/// `GET /admin/accounts` lists the accounts the relay knows: every one that
+/// has an API key or a virtual model.
 async fn admin_accounts_handler(
     State(state): State<HttpState>,
     headers: AxumHeaderMap,
@@ -831,13 +902,12 @@ async fn admin_accounts_handler(
         Some(fleet) => fleet.model_counts().await,
         None => std::collections::BTreeMap::new(),
     };
-    let blank = |account_id: &Option<String>| AccountView {
+    let blank = |account_id: &String| AccountView {
         account_id: account_id.clone(),
         keys: Vec::new(),
         virtual_models: 0,
     };
-    // The relay's own account is always there, and sorts first.
-    let mut accounts = std::collections::BTreeMap::from([(None, blank(&None))]);
+    let mut accounts = std::collections::BTreeMap::new();
     for (account_id, virtual_models) in models {
         accounts
             .entry(account_id.clone())
@@ -862,10 +932,12 @@ async fn admin_accounts_handler(
 
 /// `DELETE /admin/keys/{id}` revokes an API key.
 ///
+/// The workers that joined with the key are disconnected: a key that no
+/// longer opens the relay keeps nothing connected to it.
+///
 /// An account outlives its keys, but with none left nothing can ask for its
-/// models, so renting is turned off for it and what it registered is kept:
-/// the admin token still reaches it by naming it. The relay's own account
-/// always has its admin token, so it is left alone.
+/// models, so renting is turned off for it and what it registered is kept
+/// for the key it is given next.
 async fn admin_keys_revoke_handler(
     State(state): State<HttpState>,
     headers: AxumHeaderMap,
@@ -885,21 +957,22 @@ async fn admin_keys_revoke_handler(
     let account_id = keys
         .iter()
         .find(|key| key.id == id)
-        .and_then(|key| key.account_id.clone());
+        .map(|key| key.account_id.clone());
     let last_key = !keys
         .iter()
-        .any(|key| key.id != id && !key.revoked && key.account_id == account_id);
+        .any(|key| key.id != id && !key.revoked && Some(&key.account_id) == account_id.as_ref());
 
     match state.api_key_store.revoke_key(&id).await {
         Ok(true) => {
+            let disconnected = state.core.lock().await.evict_workers_of_key(&id);
+            if disconnected > 0 {
+                tracing::info!(key_id = %id, workers = disconnected, "disconnected the workers that joined with a revoked API key");
+            }
             if let Some(fleet) = &state.fleet
                 && let Some(account_id) = account_id
                 && last_key
                 && fleet
-                    .switch_off(
-                        &Some(account_id.clone()),
-                        "the account's last API key was revoked",
-                    )
+                    .switch_off(&account_id, "the account's last API key was revoked")
                     .await
             {
                 tracing::info!(key_id = %id, account_id = %account_id, "renting turned off for an account with no API key");
@@ -914,10 +987,7 @@ async fn admin_keys_revoke_handler(
     }
 }
 
-/// Which account's routing settings an admin call acts on. With none
-/// named, or `relay`, the relay's own. Its default policy is what an
-/// account that has saved no settings starts from; its model groups are
-/// its alone.
+/// Which account a call to `/admin/*` acts on or keeps to.
 #[derive(Debug, Default, Deserialize)]
 struct RoutingScopeQuery {
     /// `owner_key_id` is the name this had before accounts.
@@ -925,56 +995,26 @@ struct RoutingScopeQuery {
     account_id: Option<String>,
 }
 
-fn normalized_query_owner(query: &RoutingScopeQuery) -> Option<String> {
+/// The account whose routing settings a call acts on. Routing settings are
+/// an account's own, so a call that names none is refused: there is no
+/// account it could mean.
+fn routing_account(query: &RoutingScopeQuery) -> Result<String, Box<Response>> {
+    let Some(named) = listed_account(query) else {
+        return Err(Box::new(account_required(
+            "name the account whose routing settings or counters these are with ?account_id=",
+        )));
+    };
+    named_account(named).map_err(|_| Box::new(bad_account_id()))
+}
+
+/// The one account a listing was asked to keep to. A listing that named
+/// none is of every account.
+fn listed_account(query: &RoutingScopeQuery) -> Option<&str> {
     query
         .account_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != RELAY_ACCOUNT)
-        .map(ToOwned::to_owned)
-}
-
-/// One account, as the relay keeps it: `None` inside is the relay's own.
-struct OneAccount(Option<String>);
-
-/// The one account a listing was asked to keep to. A listing that named
-/// none is of every account.
-fn listed_account(query: &RoutingScopeQuery) -> Option<OneAccount> {
-    let named = query
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(OneAccount(
-        (named != RELAY_ACCOUNT).then(|| named.to_string()),
-    ))
-}
-
-async fn resolve_public_routing_owner(
-    state: &HttpState,
-    headers: &AxumHeaderMap,
-    query: &RoutingScopeQuery,
-) -> Result<Option<String>, Box<Response>> {
-    if check_admin_auth(state, headers).is_ok() {
-        return Ok(normalized_query_owner(query));
-    }
-
-    if state.require_api_keys {
-        return check_client_api_key(state, headers).await;
-    }
-
-    // Self-hosted mode without API key enforcement: if an admin token is configured,
-    // require either the admin token (checked above) or a valid API key.
-    if state.admin_token.is_some() {
-        if let Ok(Some(token)) = extract_client_api_key(headers)
-            && let Ok(Some(key)) = state.api_key_store.validate_key(token).await
-        {
-            return Ok(key.account_id);
-        }
-        return Err(StatusCode::FORBIDDEN.into_response().into());
-    }
-
-    Ok(None)
+        .filter(|s| !s.is_empty())
 }
 
 async fn admin_routing_get_handler(
@@ -985,10 +1025,13 @@ async fn admin_routing_get_handler(
     if let Err(status) = check_admin_auth(&state, &headers) {
         return status.into_response();
     }
-    let owner_key_id = normalized_query_owner(&query);
+    let owner_key_id = match routing_account(&query) {
+        Ok(account) => account,
+        Err(refusal) => return *refusal,
+    };
     let snapshot = {
         let core = state.core.lock().await;
-        core.routing_state_snapshot(&state.models_provider, owner_key_id.as_deref())
+        core.routing_state_snapshot(&state.models_provider, &owner_key_id)
     };
     Json(snapshot).into_response()
 }
@@ -1002,65 +1045,80 @@ async fn admin_routing_update_handler(
     if let Err(status) = check_admin_auth(&state, &headers) {
         return status.into_response();
     }
-    let owner_key_id = normalized_query_owner(&query);
+    let owner_key_id = match routing_account(&query) {
+        Ok(account) => account,
+        Err(refusal) => return *refusal,
+    };
     apply_routing_config_update(&state, owner_key_id, body).await
 }
 
+/// `GET /admin/routing/stats?account_id=` gives the routing counters of the
+/// account it names. Counters are an account's own, so a call that names
+/// none is refused.
 async fn admin_routing_stats_handler(
-    State(state): State<HttpState>,
-    headers: AxumHeaderMap,
-) -> Response {
-    if let Err(status) = check_admin_auth(&state, &headers) {
-        return status.into_response();
-    }
-    let telemetry = RoutingTelemetryDto::from(state.core.lock().await.routing_telemetry());
-    Json(telemetry).into_response()
-}
-
-async fn public_routing_get_handler(
     State(state): State<HttpState>,
     headers: AxumHeaderMap,
     Query(query): Query<RoutingScopeQuery>,
 ) -> Response {
-    let owner_key_id = match resolve_public_routing_owner(&state, &headers, &query).await {
+    if let Err(status) = check_admin_auth(&state, &headers) {
+        return status.into_response();
+    }
+    let account = match routing_account(&query) {
+        Ok(account) => account,
+        Err(refusal) => return *refusal,
+    };
+    let telemetry = RoutingTelemetryDto::from(state.core.lock().await.routing_telemetry(&account));
+    Json(telemetry).into_response()
+}
+
+/// `GET /v1/routing` shows the routing settings of the account whose API
+/// key asks.
+async fn public_routing_get_handler(
+    State(state): State<HttpState>,
+    headers: AxumHeaderMap,
+) -> Response {
+    let owner_key_id = match check_client_api_key(&state, &headers).await {
         Ok(owner) => owner,
         Err(resp) => return *resp,
     };
     let snapshot = {
         let core = state.core.lock().await;
-        core.routing_state_snapshot(&state.models_provider, owner_key_id.as_deref())
+        core.routing_state_snapshot(&state.models_provider, &owner_key_id)
     };
     Json(snapshot).into_response()
 }
 
+/// `PUT /v1/routing` replaces the routing settings of the account whose
+/// API key asks.
 async fn public_routing_update_handler(
     State(state): State<HttpState>,
     headers: AxumHeaderMap,
-    Query(query): Query<RoutingScopeQuery>,
     Json(body): Json<UpdateRoutingConfigRequest>,
 ) -> Response {
-    let owner_key_id = match resolve_public_routing_owner(&state, &headers, &query).await {
+    let owner_key_id = match check_client_api_key(&state, &headers).await {
         Ok(owner) => owner,
         Err(resp) => return *resp,
     };
     apply_routing_config_update(&state, owner_key_id, body).await
 }
 
+/// `GET /v1/routing/stats` gives the routing counters of the account whose
+/// API key asks: what its own requests did, and nothing of any other's.
 async fn public_routing_stats_handler(
     State(state): State<HttpState>,
     headers: AxumHeaderMap,
-    Query(query): Query<RoutingScopeQuery>,
 ) -> Response {
-    if let Err(resp) = resolve_public_routing_owner(&state, &headers, &query).await {
-        return *resp;
-    }
-    let telemetry = RoutingTelemetryDto::from(state.core.lock().await.routing_telemetry());
+    let account = match check_client_api_key(&state, &headers).await {
+        Ok(account) => account,
+        Err(resp) => return *resp,
+    };
+    let telemetry = RoutingTelemetryDto::from(state.core.lock().await.routing_telemetry(&account));
     Json(telemetry).into_response()
 }
 
 async fn apply_routing_config_update(
     state: &HttpState,
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     body: UpdateRoutingConfigRequest,
 ) -> Response {
     let validated = match validate_and_normalize_config(body.config) {
@@ -1085,7 +1143,7 @@ async fn apply_routing_config_update(
 
     if let Err(err) = state
         .routing_config_store
-        .save_config(owner_key_id.as_deref(), &validated)
+        .save_config(&owner_key_id, &validated)
         .await
     {
         tracing::error!("failed to persist routing config: {err}");
@@ -1095,7 +1153,7 @@ async fn apply_routing_config_update(
     let snapshot = {
         let mut core = state.core.lock().await;
         core.set_routing_config_for_owner(owner_key_id.clone(), validated);
-        core.routing_state_snapshot(&state.models_provider, owner_key_id.as_deref())
+        core.routing_state_snapshot(&state.models_provider, &owner_key_id)
     };
     Json(snapshot).into_response()
 }
@@ -1132,23 +1190,14 @@ pub(crate) fn extract_client_api_key(
     Ok(None)
 }
 
+/// The account a request is made for: the account of the API key it
+/// carries. A request with no key, or with one that is unknown or revoked,
+/// is refused, whatever it asks for: there is nothing on a relay that
+/// belongs to no account.
 async fn check_client_api_key(
     state: &HttpState,
     headers: &AxumHeaderMap,
-) -> Result<Option<String>, Box<Response>> {
-    if !state.require_api_keys {
-        // Nobody has to say who they are here, and a request that does not
-        // is made for the relay's own account. One that presents a key of
-        // another account is made for that account.
-        if let Ok(Some(token)) = extract_client_api_key(headers)
-            && token.starts_with(API_KEY_PREFIX)
-            && let Ok(Some(key)) = state.api_key_store.validate_key(token).await
-        {
-            return Ok(key.account_id);
-        }
-        return Ok(None);
-    }
-
+) -> Result<String, Box<Response>> {
     let token = match extract_client_api_key(headers) {
         Ok(Some(token)) => token,
         Ok(None) => {
@@ -1382,7 +1431,7 @@ async fn wildcard_handler(
             })
     });
 
-    let forwarded_headers = forwarded_request_headers(&headers, state.require_api_keys);
+    let forwarded_headers = forwarded_request_headers(&headers);
     let base_encoded_ws_bytes = encoded_request_ws_bytes(
         "",
         &model,
@@ -1412,7 +1461,7 @@ async fn wildcard_handler(
     // boot, unless it cannot start, or this is only a probe for metadata.
     let on_demand = {
         let core = state.core.lock().await;
-        core.on_demand_admission(owner_key_id.as_deref(), &model)
+        core.on_demand_admission(&owner_key_id, &model)
     }
     .map(|admission| OnDemandRequest {
         owner_key_id: owner_key_id.clone(),
@@ -1455,8 +1504,7 @@ async fn wildcard_handler(
     let client_debug = client_requested_debug_headers(&headers);
     let (pending, expose_debug) = {
         let mut core = state.core.lock().await;
-        let expose_debug =
-            client_debug || core.should_expose_debug_headers(owner_key_id.as_deref());
+        let expose_debug = client_debug || core.should_expose_debug_headers(&owner_key_id);
         match core.submit_http_response_request_prepared(
             &state.models_provider,
             model,
@@ -1531,7 +1579,7 @@ async fn stream_worker_backed_http_response(
     state: HttpState,
     headers: AxumHeaderMap,
     forwarded_headers: HeaderMap,
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     model: String,
     body: String,
     endpoint_path: String,
@@ -1548,8 +1596,7 @@ async fn stream_worker_backed_http_response(
     let client_debug = client_requested_debug_headers(&headers);
     let (mut pending, expose_debug) = {
         let mut core = state.core.lock().await;
-        let expose_debug =
-            client_debug || core.should_expose_debug_headers(owner_key_id.as_deref());
+        let expose_debug = client_debug || core.should_expose_debug_headers(&owner_key_id);
         match core.submit_http_streaming_request_prepared(
             &state.models_provider,
             model,
@@ -1714,7 +1761,7 @@ fn is_client_hop_header(name: &HeaderName) -> bool {
         || lower.starts_with("cf-")
 }
 
-fn forwarded_request_headers(headers: &AxumHeaderMap, strip_client_auth: bool) -> HeaderMap {
+fn forwarded_request_headers(headers: &AxumHeaderMap) -> HeaderMap {
     let connection_tokens = parse_connection_header_tokens(headers);
 
     headers
@@ -1726,8 +1773,10 @@ fn forwarded_request_headers(headers: &AxumHeaderMap, strip_client_auth: bool) -
                 && *name != EXPECT
                 && !is_hop_by_hop_header(name, &connection_tokens)
                 && !is_client_hop_header(name)
-                && (!strip_client_auth
-                    || (*name != AUTHORIZATION && !name.as_str().eq_ignore_ascii_case("x-api-key")))
+                // The key is the relay's, for the account it names. It is
+                // never passed on to a worker's backend.
+                && *name != AUTHORIZATION
+                && !name.as_str().eq_ignore_ascii_case("x-api-key")
         })
         .filter_map(|(name, value)| {
             value
@@ -2103,7 +2152,7 @@ const fn failure_reason_message(reason: RequestFailureReason) -> &'static str {
 /// A request for a virtual model: who asked, for what, and how the relay
 /// treats it.
 struct OnDemandRequest {
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     model: String,
     admission: OnDemandAdmission,
 }
@@ -2158,7 +2207,7 @@ async fn on_demand_failure_response(
                 .core
                 .lock()
                 .await
-                .on_demand_admission(request.owner_key_id.as_deref(), &request.model)
+                .on_demand_admission(&request.owner_key_id, &request.model)
                 .and_then(|admission| admission.blocked);
             model_unavailable_response(
                 &request.model,
@@ -2310,7 +2359,7 @@ mod tests {
         raw.insert("accept", HeaderValue::from_static("text/event-stream"));
         raw.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
-        let forwarded = forwarded_request_headers(&raw, true);
+        let forwarded = forwarded_request_headers(&raw);
 
         for stripped in [
             "origin",

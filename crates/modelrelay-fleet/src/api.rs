@@ -474,9 +474,7 @@ impl Fleet {
     /// instances; its cloud keys and limits are deleted once nothing rented
     /// with them is alive. Returns how many models were removed.
     pub async fn retire_scope(&self, owner: &Scope) -> usize {
-        let Some(name) = owner.clone() else {
-            return 0;
-        };
+        let name = owner.clone();
         let now = self.now();
         let removed = self
             .with(|inner| {
@@ -574,7 +572,7 @@ impl Fleet {
 
     /// Moves everything the fleet holds for the account `from` to the
     /// account `to`: virtual models, cloud keys, limits, instances and
-    /// history. Either may be the relay's own account, `None`.
+    /// history.
     ///
     /// Where both hold the same thing, a virtual model is kept as it was
     /// saved most recently, and the account keeps its own cloud keys and
@@ -598,17 +596,12 @@ impl Fleet {
         let now = self.now();
         let report = self
             .with(|inner| {
-                if let Some(to) = to
-                    && inner.retired.contains(to)
-                {
+                if inner.retired.contains(to) {
                     return Err(ApiError::Conflict(format!(
                         "the account {to} was closed and cannot take anything over"
                     )));
                 }
-                if from
-                    .as_ref()
-                    .is_some_and(|from| inner.retired.contains(from))
-                {
+                if inner.retired.contains(from) {
                     return Err(ApiError::Conflict(
                         "that account was closed, and what it held is being removed".to_string(),
                     ));
@@ -642,12 +635,8 @@ impl Fleet {
                         None,
                         None,
                         format!(
-                            "took over what {} held: {count} virtual model(s), {} cloud key(s), \
-                             {} running instance(s)",
-                            from.as_ref().map_or_else(
-                                || "the relay's own account".to_string(),
-                                |from| format!("the account {from}")
-                            ),
+                            "took over what the account {from} held: {count} virtual \
+                             model(s), {} cloud key(s), {} running instance(s)",
                             report.credentials_moved.len(),
                             report.instances_moved.len()
                         ),

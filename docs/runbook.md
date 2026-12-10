@@ -1,8 +1,14 @@
 # Operational Runbook
 
 This guide covers day-to-day operations for running ModelRelay in
-production.  It assumes you have one `modelrelay-server` instance and one or
-more `modelrelay-worker` processes.
+production.  It assumes you have the relay (`modelrelay-server`), the
+dashboard (`modelrelay-cloud`), Postgres, and one or more
+`modelrelay-worker` processes.  The examples call the relay `proxy:8080`
+and the dashboard `dashboard:8081`.
+
+Everything on a relay belongs to an account.  Commands below that send an
+API key use `$MODELRELAY_API_KEY`: a key from the dashboard's **API Keys**
+tab.  They show what that key's account has, and nothing of any other.
 
 ---
 
@@ -25,18 +31,31 @@ Example response:
   "version": "0.1.6",
   "workers_connected": 2,
   "queue_depth": 0,
-  "uptime_secs": 3621.5
+  "uptime_secs": 3621.5,
+  "models_provider": "local"
 }
 ```
 
 Use `/health` for liveness probes, Kubernetes readiness checks, and
-monitoring.  A `workers_connected` of 0 means the proxy is running but
-no workers are registered.
+monitoring.  It needs no API key.  `workers_connected` and `queue_depth`
+count the whole relay, across accounts; `/health` names no worker and no
+model.  A `workers_connected` of 0 means the proxy is running but no
+workers are registered.
 
-You can also list routable models directly:
+To list the models an account can route to, ask with one of its keys:
 
 ```bash
-curl -s http://proxy:8080/v1/models | jq '.data[].id'
+curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" \
+  http://proxy:8080/v1/models | jq '.data[].id'
+```
+
+### Dashboard
+
+The dashboard has its own `/health`.  It answers `200` when it can reach
+its database and `503` when it cannot:
+
+```bash
+curl -sf http://dashboard:8081/health | jq .
 ```
 
 ### Worker Daemon
@@ -45,115 +64,108 @@ The worker daemon does not expose its own HTTP port — it connects
 *outward* to the proxy.  Health is observable from the proxy side:
 
 ```bash
-# Check if workers are registered by listing models.
-curl -s http://proxy:8080/v1/models | jq '.data[].id'
+# Check if workers are registered by listing models, with a key of the
+# account the worker joined.
+curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" \
+  http://proxy:8080/v1/models | jq '.data[].id'
 ```
 
-If expected models are missing, the worker is either down or failed to
-register.  Check worker logs for connection errors or authentication
-failures.
+If expected models are missing, the worker is either down, failed to
+register, or joined a different account.  Check worker logs for
+connection errors or authentication failures.  The dashboard's
+**Overview** tab lists the account's connected workers with their load.
 
 ---
 
-## Admin API & Monitoring
+## Accounts, API Keys & Monitoring
 
-ModelRelay includes admin endpoints for inspecting workers, request metrics,
-and managing client API keys. All `/admin/*` endpoints require a Bearer
-token.
+Accounts, API keys, and each account's view of its workers are on the
+dashboard.  There is no operator's API on the relay.
 
-### Enabling Admin Endpoints
+### Accounts
 
-Set `MODELRELAY_ADMIN_TOKEN` when starting the server:
+On a new install nobody has an account.  The first account made on the
+dashboard's `/signup` is the administrator.  After that registration is
+closed.  On the **Accounts** tab an administrator can:
 
-```bash
-modelrelay-server --worker-secret mysecret --admin-token my-admin-secret
-```
+- open registration, so that anyone who reaches the site can sign up, or
+  close it again
+- make an account for someone, with an email and a first password
+- make another account an administrator
+- set an account's password
 
-Without this token, all `/admin/*` endpoints return `403 Forbidden`.
+Accounts differ only in being an administrator or not.  Every account can
+change its own password on the **Account** tab.  `ADMIN_EMAILS` on the
+dashboard makes the accounts with those emails administrators at start.
 
-### Querying Admin Endpoints
+### API Keys
 
-```bash
-TOKEN="my-admin-secret"
-
-# List connected workers (models, load, capabilities)
-curl -s -H "Authorization: Bearer $TOKEN" http://proxy:8080/admin/workers | jq .
-
-# Request stats and queue depth
-curl -s -H "Authorization: Bearer $TOKEN" http://proxy:8080/admin/stats | jq .
-
-# List client API keys (metadata only, no secrets)
-curl -s -H "Authorization: Bearer $TOKEN" http://proxy:8080/admin/keys | jq .
-```
-
-### Managing Client API Keys
-
-When `MODELRELAY_REQUIRE_API_KEYS=true`, clients must send a valid API key
-as a Bearer token on inference requests.
+Each account makes its own keys on the **API Keys** tab and can revoke any
+of them.  One kind of key does everything for its account: clients send
+it, and workers join with it.
 
 ```bash
-TOKEN="my-admin-secret"
-
-# Create a new API key (the secret is returned only at creation time).
-# Every key names its account: "relay" is the relay's own, the one that
-# workers joined with WORKER_SECRET serve. See "Accounts" in the README.
-curl -s -X POST \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "production-app", "account_id": "relay"}' \
-  http://proxy:8080/admin/keys | jq .
-
-# Revoke a key by ID
-curl -s -X DELETE \
-  -H "Authorization: Bearer $TOKEN" \
-  http://proxy:8080/admin/keys/{key-id}
-```
-
-Clients use the returned secret as a Bearer token:
-
-```bash
-curl -H "Authorization: Bearer mr-..." \
+curl -H "Authorization: Bearer $MODELRELAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "llama3.2:3b", "messages": [{"role": "user", "content": "Hi"}]}' \
   http://proxy:8080/v1/chat/completions
 ```
 
-### Web Dashboard & Setup Wizard
+Revoking a key cuts off every client that sends it.  A worker already
+connected with it stays connected, and is refused the next time it
+connects.
 
-The proxy serves a built-in web UI:
+### Watching Workers and Queues
 
-- **Dashboard** — visit `http://proxy:8080/dashboard` for real-time
-  worker status, request metrics, and queue depth.
-- **Setup Wizard** — visit `http://proxy:8080/setup` for a step-by-step
-  guide to connecting a new worker (platform detection, backend setup,
-  binary download, and live connection verification).
+The dashboard's **Overview** tab shows the signed-in account's connected
+workers with live load, queue depth, and routing settings.  For scripts,
+use the account's API key on the relay:
 
-The wizard is always accessible, not just on first run — use it whenever
-you add another GPU box.
+```bash
+# The models the account's workers serve
+curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" http://proxy:8080/v1/models | jq .
 
-### Troubleshooting Admin Features
+# The account's routing settings, live models and connected workers
+curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" http://proxy:8080/v1/routing | jq .
+```
 
-**Admin endpoints return 403:**
-`MODELRELAY_ADMIN_TOKEN` is not set on the server, or the `Authorization`
-header doesn't match. Verify the token value and ensure the header format
-is `Authorization: Bearer <token>`.
+### The Internal Secret
 
-**Client requests return 401 when API key auth is enabled:**
-The client is not sending a Bearer token, or the key has been revoked.
-Create a new key via `POST /admin/keys` and ensure the client sends
-`Authorization: Bearer <key>`.
+The relay and the dashboard share `MODELRELAY_INTERNAL_SECRET`.  With it
+the dashboard calls the relay's `/admin/*` routes for its accounts.  It is
+a link between the two programs, not a login: nobody types it anywhere, it
+acts for no account, and no worker or request is accepted with it.  Keep
+`/admin/*` off the public internet where you can; only the dashboard needs
+to reach it.
 
-**A valid API key gets "no workers available" while workers are connected:**
-The key and the workers are in different accounts. A key reaches only the
-workers of its own account: `GET /admin/keys` shows each key's `account_id`
-and `GET /admin/workers` each worker's. Workers that joined with
-`WORKER_SECRET` serve the account `relay`; put the key there with
-`PUT /admin/keys/{id}/account` and `{"account_id": "relay"}`, or have the
-worker join with one of the key's account's API keys.
+### Setup Wizard
 
-**API key auth not taking effect:**
-`MODELRELAY_REQUIRE_API_KEYS` must be set to `true`. When `false`
-(the default), inference endpoints accept unauthenticated requests.
+The dashboard's `/setup` page walks through connecting a new worker:
+installing `modelrelay-worker`, writing its config file with your key
+filled in, starting it on boot, and verifying the connection.  Use it
+whenever you add another GPU box.
+
+### Troubleshooting Accounts and Keys
+
+**Requests return 401:**
+The client sent no API key, or the key is unknown or revoked.  Every
+request needs one.  Make a key on the dashboard's **API Keys** tab and
+send it as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+
+**A valid API key gets `503` while workers are connected:**
+The key and the workers are in different accounts.  A key reaches only
+the workers of its own account.  Start the worker with a key of the same
+account the client's key belongs to.
+
+**The dashboard cannot make API keys, or shows no workers:**
+It cannot reach the relay.  Check that `MODELRELAY_RELAY_URL` on the
+dashboard is the relay's address and that `MODELRELAY_INTERNAL_SECRET` is
+the same on both.  The relay logs a warning at start when it has no
+internal secret.
+
+**API keys stop working after the relay restarts:**
+The relay has no `DATABASE_URL`, so it kept its keys in memory and lost
+them, while the dashboard still lists them.  Give the relay a database.
 
 ---
 
@@ -163,13 +175,15 @@ After starting a new worker, confirm it registered:
 
 ```bash
 # Should include the worker's advertised models.
-curl -s http://proxy:8080/v1/models | jq .
+curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" http://proxy:8080/v1/models | jq .
 ```
 
 If a worker's models don't appear within ~10 seconds:
 
-1. **Check the worker secret** — does `WORKER_SECRET` on the worker
-   match the proxy?
+1. **Check the worker's API key** — is `MODELRELAY_API_KEY` on the worker
+   a key that has not been revoked, of the same account as the key you
+   are listing models with?  A refused key shows in the worker log as
+   close code 1008.
 2. **Check connectivity** — can the worker reach `PROXY_URL`?
    ```bash
    curl -v http://proxy:8080/v1/worker/connect
@@ -202,10 +216,9 @@ systemctl stop modelrelay-worker@gpu-box-1
 docker stop --time 60 worker-gpu-box-1
 ```
 
-**Monitoring drain progress:** Watch the proxy logs for
-`"worker drained"` or similar messages.  If the worker still has
-in-flight requests, you'll see ongoing `ResponseChunk` / `ResponseComplete`
-messages until they finish.
+**Monitoring drain progress:** The worker logs
+`local shutdown signal received; draining in-flight requests` when the
+drain starts.  It exits once its in-flight requests have finished.
 
 ---
 
@@ -217,14 +230,15 @@ Start a new `modelrelay-worker` instance pointing at the same proxy:
 
 ```bash
 PROXY_URL=http://proxy:8080 \
-WORKER_SECRET=your-secret \
+MODELRELAY_API_KEY=mr_live_... \
 WORKER_NAME=gpu-box-4 \
 BACKEND_URL=http://localhost:8000 \
   modelrelay-worker --models llama3-8b
 ```
 
 The proxy discovers it within seconds via the WebSocket registration
-handshake.  No proxy restart or config change needed.
+handshake.  No proxy restart or config change needed.  The worker serves
+the account its key belongs to.
 
 ### Removing a worker
 
@@ -248,26 +262,28 @@ The proxy is a single-process server.  To scale:
 
 | Log pattern | Meaning |
 |-------------|---------|
-| `worker registered` / `register_ack` | Worker connected and authenticated |
-| `request dispatched` | Request sent to a worker |
-| `response complete` | Worker returned a result |
-| `worker heartbeat timed out` | Worker missed pings — WebSocket closed |
-| `request requeued` | Worker died mid-request, retrying on another worker |
-| `requeue exhausted` | Request failed after `MAX_REQUEUE_COUNT` (3) retries |
-| `queue full` | Rejected request — queue at `MAX_QUEUE_LEN` capacity |
-| `queue timeout` | Request sat in queue longer than `QUEUE_TIMEOUT_SECS` |
-| `graceful shutdown` | Worker drain initiated |
+| `worker registered` | Worker connected and authenticated |
+| `rejecting worker websocket authentication` | A worker presented no API key, or one that is unknown or revoked |
+| `request queued` (debug) | No worker is free yet; the request waits |
+| `request dispatched` (debug) | Request sent to a worker |
+| `worker heartbeat pong timed out; disconnecting` | Worker missed a ping — WebSocket closed |
+| `requeueing in-flight request after worker disconnect` | Worker died mid-request, retrying on another worker |
+| `request exhausted max requeue attempts` | Request failed after `MAX_REQUEUE_COUNT` (3) retries |
+| `request rejected` | Rejected request, with the reason — such as a queue at `MAX_QUEUE_LEN` capacity |
+| `initiated graceful worker shutdown` | Worker drain initiated |
+| `closing worker websocket after graceful shutdown` | A drained worker's connection is closed |
 
 ### Worker Daemon
 
 | Log pattern | Meaning |
 |-------------|---------|
-| `connected to proxy` | WebSocket connection established |
-| `registered` | Registration acknowledged by proxy |
-| `forwarding request` | Proxying a request to the local backend |
-| `backend error` | Local backend returned an error or is unreachable |
-| `cancelled` | Proxy sent a cancel for an in-flight request |
-| `graceful shutdown` | Drain in progress, finishing active requests |
+| `connected to proxy and received RegisterAck` | Connected and registration acknowledged by proxy |
+| `the relay refused this worker (close 1008)` | The API key is missing, unknown or revoked |
+| `received request from proxy` (debug) | Proxying a request to the local backend |
+| `backend request failed; reporting request error to proxy` | Local backend returned an error or is unreachable |
+| `cancelling in-flight request` (debug) | Proxy sent a cancel for an in-flight request |
+| `received GracefulShutdown from proxy` | The proxy asked the worker to drain |
+| `local shutdown signal received; draining in-flight requests` | Drain in progress, finishing active requests |
 
 ### Adjusting log verbosity
 
@@ -287,7 +303,7 @@ LOG_LEVEL=debug modelrelay-worker
 **Symptoms:** Worker logs show connection refused or timeouts.
 
 **Checklist:**
-1. Is the proxy running?  `curl http://proxy:8080/v1/models`
+1. Is the proxy running?  `curl http://proxy:8080/health`
 2. Is `PROXY_URL` correct?  The worker connects to
    `{PROXY_URL}/v1/worker/connect` via WebSocket.
 3. Firewall / network: the worker makes an *outbound* connection to the
@@ -314,7 +330,7 @@ timeout.
 `QUEUE_TIMEOUT_SECS`.
 
 **Causes:**
-- No workers are connected (check `/v1/models`)
+- No workers of the key's account are connected (check `/v1/models`)
 - Workers are at capacity (`max_concurrent` reached on all workers)
 - Workers are connected but not advertising the requested model
 
@@ -350,13 +366,13 @@ value, or add workers to drain the queue faster.
 **Symptoms:** Worker logs show repeated connect/disconnect cycles.
 
 **Causes:**
-- Heartbeat timeout — the worker or network is too slow to respond to
-  pings within `HEARTBEAT_INTERVAL`
-- `WORKER_SECRET` mismatch — worker connects, fails auth, gets
-  disconnected, retries
+- Heartbeat timeout — the worker or network is too slow to answer the
+  proxy's ping (sent every 30 seconds) within 10 seconds
+- A missing, unknown or revoked API key — the worker connects, is
+  refused with close code 1008, and retries
 
-**Fix:** Check secrets match, check network latency between worker and
-proxy.
+**Fix:** Give the worker a current API key from the dashboard, check
+network latency between worker and proxy.
 
 ---
 
@@ -368,15 +384,17 @@ proxy.
 |---------|---------|-------------|
 | `LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
 | `PROVIDER_NAME` | `local` | Provider name for routing |
-| `WORKER_SECRET` | *(required)* | Shared secret for worker auth |
-| `MAX_QUEUE_LEN` | `100` | Max queued requests before rejecting |
-| `QUEUE_TIMEOUT_SECS` | `30` | How long a request can wait in queue |
-| `REQUEST_TIMEOUT_SECS` | `300` | Total request timeout (5 min) |
+| `MAX_QUEUE_LEN` | `100` | Max queued requests before rejecting (0 = unlimited) |
+| `QUEUE_TIMEOUT_SECS` | `30` | How long a request can wait in queue (0 = no timeout) |
+| `REQUEST_TIMEOUT_SECS` | `300` | How long an in-flight request, or a gap between streaming chunks, may last (0 = no timeout) |
 | `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB (returns `413` above limit) |
 | `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` (`129`) | Maximum WebSocket frame/message size in MiB (accounts for JSON envelope/escaping overhead) |
-| `LOG_LEVEL` | `info` | Log verbosity |
-| `MODELRELAY_ADMIN_TOKEN` | *(none)* | Bearer token for `/admin/*` endpoints (if unset, admin returns 403) |
-| `MODELRELAY_REQUIRE_API_KEYS` | `false` | When `true`, client requests require a valid API key |
+| `LOG_LEVEL` | `info` | Log verbosity. Overridden by `RUST_LOG` if set. |
+| `MODELRELAY_INTERNAL_SECRET` | *(none)* | The secret shared with the dashboard. Without it `/admin/*` answers nothing and no API key can be made. |
+| `DATABASE_URL` | *(none)* | PostgreSQL URL for API keys, routing settings and virtual model state. Without it keys live in memory and are lost at restart. |
+| `ROUTING_CONFIG_PATH` | *(none)* | JSON file for routing settings when `DATABASE_URL` is not set |
+| `CORS_ALLOWED_ORIGINS` | *(any origin)* | Comma-separated origins that may call `/v1/*` and `/health` from a browser, `*` for any, `none` for no other origin |
+| `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` / `Forwarded` when rate-limiting failed worker sign-ins; only behind a trusted reverse proxy |
 | `MODELRELAY_PUBLIC_URL` | *(none)* | URL rented GPU machines use to reach the relay; [virtual models](virtual-models.md) rent nothing without it |
 | `MODELRELAY_FLEET_STATE` | *(none)* | JSON file for virtual model state when `DATABASE_URL` is not set |
 | `MODELRELAY_SECRETS_KEY` | *(none)* | Passphrase that encrypts stored GPU cloud keys |
@@ -388,12 +406,29 @@ proxy.
 | Env Var | Default | Description |
 |---------|---------|-------------|
 | `PROXY_URL` | `http://127.0.0.1:8080` | Proxy server URL |
-| `WORKER_SECRET` | *(required)* | Must match proxy's secret |
+| `MODELRELAY_API_KEY` | *(required)* | An API key of the account the worker serves |
 | `WORKER_NAME` | `worker` | Human-readable worker name |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Local model server URL |
+| `MODELS` | `default` | Comma-separated model names; `*` advertises what the backend's `/v1/models` lists |
+| `PROVIDER_NAME` | `local` | Provider name to register with |
+| `MAX_CONCURRENCY` | `1` | Concurrent requests this worker handles |
+| `ENDPOINT_PREFIXES` | *(any)* | Comma-separated endpoint path prefixes this worker supports |
+| `MODELS_POLL_INTERVAL_SECS` | `30` | Seconds between `/v1/models` polls of the backend when `MODELS` contains `*` (0 = disabled) |
 | `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB (derives `2 * MAX_BODY_MB + 1` MiB WS limit) |
 | `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` (`129`) | Explicit maximum WebSocket frame/message size in MiB |
-| `LOG_LEVEL` | `info` | Log verbosity |
+| `LOG_LEVEL` | `info` | Log verbosity. Overridden by `RUST_LOG` if set. |
+
+### Dashboard
+
+| Env Var | Default | Description |
+|---------|---------|-------------|
+| `DATABASE_URL` | *(none)* | PostgreSQL URL of the dashboard's own database, separate from the relay's |
+| `MODELRELAY_RELAY_URL` | *(none)* | Where the dashboard reaches the relay, e.g. `http://relay:8080` |
+| `MODELRELAY_INTERNAL_SECRET` | *(none)* | The secret shared with the relay |
+| `PUBLIC_RELAY_URL` | `https://api.modelrelay.io` | The relay address people and their machines use |
+| `PUBLIC_SITE_URL` | `https://modelrelay.io` | The dashboard address people use. The sign-in cookie is marked `Secure` only when this is `https://`. A site left at the default takes itself for the hosted one, and shows the project's front page at `/` where yours leads to the dashboard. |
+| `PORT` | `8000` | Port to listen on |
+| `ADMIN_EMAILS` | *(none)* | Comma-separated emails of accounts made administrators at start |
 
 ---
 
@@ -430,21 +465,22 @@ Start-Sleep -Seconds 60
 
 ### Logs
 
-Windows Services don't write to stdout by default.  Two options:
+Both programs log to standard output, which a Windows Service does not
+show anywhere by default.  The install scripts in `extras/` run the
+programs under NSSM, which can write that output to a file:
 
-1. **Windows Event Log** — ModelRelay writes to the Application log.
-   View with:
-   ```powershell
-   Get-EventLog -LogName Application -Source ModelRelayServer -Newest 50
-   ```
+```powershell
+nssm set ModelRelayServer AppStdout C:\ModelRelay\server.log
+nssm set ModelRelayServer AppStderr C:\ModelRelay\server.log
+Restart-Service ModelRelayServer
+```
 
-2. **File logging via `RUST_LOG`** — set `RUST_LOG` as a system
-   environment variable and redirect output to a file by wrapping the
-   binary in a small script, or use the `RUST_LOG_FILE` convention if
-   supported.  The simplest approach:
-   ```powershell
-   [Environment]::SetEnvironmentVariable("RUST_LOG", "info", "Machine")
-   ```
+Set the verbosity with `LOG_LEVEL` (or `RUST_LOG`) as a system
+environment variable:
+
+```powershell
+[Environment]::SetEnvironmentVariable("LOG_LEVEL", "info", "Machine")
+```
 
 ### Draining a Worker
 
@@ -468,6 +504,7 @@ The worker completes in-flight requests before exiting, identical to the
 For production deployments, monitor these signals:
 
 - [ ] **Proxy process is up** — HTTP health check on `/health`
+- [ ] **Dashboard is up** — HTTP health check on the dashboard's `/health`
 - [ ] **At least one worker registered** — `/health` returns `workers_connected > 0`
 - [ ] **Queue depth** — `/health` returns `queue_depth`; watch for sustained growth
 - [ ] **Request latency** — track time from client request to first byte

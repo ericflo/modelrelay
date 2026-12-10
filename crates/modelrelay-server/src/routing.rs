@@ -386,7 +386,9 @@ pub fn extract_model_loaded_state(meta: &serde_json::Map<String, Value>) -> Mode
     ModelLoadedState::Unknown
 }
 
-/// Snapshot of routing telemetry counters for admin/dashboard observability.
+/// Snapshot of one account's routing telemetry counters, for its dashboard.
+/// Counters are kept per account: what one account's requests did is never
+/// counted in another's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RoutingTelemetrySnapshot {
     pub total_routed: u64,
@@ -516,7 +518,7 @@ impl WorkerModelMetrics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TenantModelKey {
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     model: String,
 }
 
@@ -528,14 +530,14 @@ struct WorkerModelKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionAffinityKey {
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     model: String,
     session_key: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ResponseAffinityKey {
-    owner_key_id: Option<String>,
+    owner_key_id: String,
     response_id: String,
 }
 
@@ -701,7 +703,8 @@ pub struct RoutingState {
     session_affinity: HashMap<SessionAffinityKey, AffinityTarget>,
     response_affinity: HashMap<ResponseAffinityKey, AffinityTarget>,
     worker_metrics: HashMap<WorkerModelKey, WorkerModelMetrics>,
-    telemetry: RoutingTelemetrySnapshot,
+    /// Counters of each account, by the account's name.
+    telemetry: HashMap<String, RoutingTelemetrySnapshot>,
     last_decision: Option<RouteDecision>,
 }
 
@@ -711,7 +714,7 @@ impl RoutingState {
     #[must_use]
     pub fn match_prefix_for_candidates(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         checkpoints: &[PrefixCheckpoint],
         candidates: &[CandidateWorker],
@@ -724,7 +727,7 @@ impl RoutingState {
         }
 
         let key = TenantModelKey {
-            owner_key_id: owner_key_id.map(ToOwned::to_owned),
+            owner_key_id: owner_key_id.to_owned(),
             model: model.to_string(),
         };
         let Some(trie) = self.tries.get(&key) else {
@@ -792,7 +795,7 @@ impl RoutingState {
     #[allow(clippy::too_many_arguments)]
     pub fn match_prefix_for_single_worker(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         hints: &RequestRoutingHints,
         worker_id: &str,
@@ -807,7 +810,7 @@ impl RoutingState {
         let mut deepest_match: Option<(usize, bool)> = None;
 
         let key = TenantModelKey {
-            owner_key_id: owner_key_id.map(ToOwned::to_owned),
+            owner_key_id: owner_key_id.to_owned(),
             model: model.to_string(),
         };
         if let Some(trie) = self.tries.get(&key) {
@@ -865,7 +868,7 @@ impl RoutingState {
     #[must_use]
     pub fn lookup_explicit_affinity(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         hints: &RequestRoutingHints,
         now: Instant,
@@ -873,7 +876,7 @@ impl RoutingState {
     ) -> Option<&str> {
         if let Some(ref prev_resp_id) = hints.previous_response_id {
             let key = ResponseAffinityKey {
-                owner_key_id: owner_key_id.map(ToOwned::to_owned),
+                owner_key_id: owner_key_id.to_owned(),
                 response_id: prev_resp_id.clone(),
             };
             if let Some(target) = self.response_affinity.get(&key)
@@ -886,7 +889,7 @@ impl RoutingState {
 
         if let Some(session_key) = hints.session_key {
             let key = SessionAffinityKey {
-                owner_key_id: owner_key_id.map(ToOwned::to_owned),
+                owner_key_id: owner_key_id.to_owned(),
                 model: model.to_string(),
                 session_key,
             };
@@ -909,7 +912,7 @@ impl RoutingState {
     #[allow(clippy::too_many_arguments)]
     pub fn select_worker<F>(
         &mut self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         candidates: &[CandidateWorker],
         hints: &RequestRoutingHints,
@@ -938,8 +941,8 @@ impl RoutingState {
                     })
                     .collect();
                 if !fitting.is_empty() && fitting.len() < candidates.len() {
-                    self.telemetry.context_guard_skips =
-                        self.telemetry.context_guard_skips.saturating_add(1);
+                    let telemetry = self.telemetry.entry(owner_key_id.to_owned()).or_default();
+                    telemetry.context_guard_skips = telemetry.context_guard_skips.saturating_add(1);
                     fitting
                 } else {
                     candidates.iter().collect()
@@ -1089,7 +1092,7 @@ impl RoutingState {
 
     fn select_priority_failover(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         candidates: &[CandidateWorker],
         hints: &RequestRoutingHints,
@@ -1203,7 +1206,7 @@ impl RoutingState {
 
     fn select_prefix_aware(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         candidates: &[CandidateWorker],
         hints: &RequestRoutingHints,
@@ -1578,7 +1581,7 @@ impl RoutingState {
     #[allow(clippy::too_many_arguments)]
     pub fn record_dispatch(
         &mut self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         worker_id: &str,
         hints: &RequestRoutingHints,
@@ -1640,7 +1643,7 @@ impl RoutingState {
             }
             self.session_affinity.insert(
                 SessionAffinityKey {
-                    owner_key_id: owner_key_id.map(ToOwned::to_owned),
+                    owner_key_id: owner_key_id.to_owned(),
                     model: model.to_string(),
                     session_key,
                 },
@@ -1652,66 +1655,58 @@ impl RoutingState {
             );
         }
 
-        self.record_route_telemetry(&decision);
+        self.record_route_telemetry(owner_key_id, &decision);
         self.last_decision = Some(decision);
     }
 
-    fn record_route_telemetry(&mut self, decision: &RouteDecision) {
-        self.telemetry.total_routed = self.telemetry.total_routed.saturating_add(1);
-        self.telemetry.total_matched_prefix_bytes = self
-            .telemetry
+    fn record_route_telemetry(&mut self, owner_key_id: &str, decision: &RouteDecision) {
+        let telemetry = self.telemetry.entry(owner_key_id.to_owned()).or_default();
+        telemetry.total_routed = telemetry.total_routed.saturating_add(1);
+        telemetry.total_matched_prefix_bytes = telemetry
             .total_matched_prefix_bytes
             .saturating_add(decision.matched_prefix_bytes as u64);
         match decision.reason {
             RouteReason::PrefixHit => {
-                self.telemetry.prefix_hits = self.telemetry.prefix_hits.saturating_add(1);
+                telemetry.prefix_hits = telemetry.prefix_hits.saturating_add(1);
             }
             RouteReason::SessionHit => {
-                self.telemetry.session_hits = self.telemetry.session_hits.saturating_add(1);
+                telemetry.session_hits = telemetry.session_hits.saturating_add(1);
             }
             RouteReason::ConcurrentSpillover => {
-                self.telemetry.concurrent_spillovers =
-                    self.telemetry.concurrent_spillovers.saturating_add(1);
+                telemetry.concurrent_spillovers = telemetry.concurrent_spillovers.saturating_add(1);
             }
             RouteReason::WarmBusySticky => {
-                self.telemetry.warm_busy_stickies =
-                    self.telemetry.warm_busy_stickies.saturating_add(1);
+                telemetry.warm_busy_stickies = telemetry.warm_busy_stickies.saturating_add(1);
             }
             RouteReason::ColdSpread => {
-                self.telemetry.cold_spreads = self.telemetry.cold_spreads.saturating_add(1);
+                telemetry.cold_spreads = telemetry.cold_spreads.saturating_add(1);
             }
             RouteReason::PriorityPrimary => {
-                self.telemetry.priority_primaries =
-                    self.telemetry.priority_primaries.saturating_add(1);
+                telemetry.priority_primaries = telemetry.priority_primaries.saturating_add(1);
             }
             RouteReason::PriorityOverflow => {
-                self.telemetry.priority_overflows =
-                    self.telemetry.priority_overflows.saturating_add(1);
+                telemetry.priority_overflows = telemetry.priority_overflows.saturating_add(1);
             }
             RouteReason::LeastLoaded => {
-                self.telemetry.least_loaded_routes =
-                    self.telemetry.least_loaded_routes.saturating_add(1);
+                telemetry.least_loaded_routes = telemetry.least_loaded_routes.saturating_add(1);
             }
             RouteReason::RoundRobin => {
-                self.telemetry.round_robin_routes =
-                    self.telemetry.round_robin_routes.saturating_add(1);
+                telemetry.round_robin_routes = telemetry.round_robin_routes.saturating_add(1);
             }
             RouteReason::QueuedPrefixMatch => {
-                self.telemetry.queued_prefix_matches =
-                    self.telemetry.queued_prefix_matches.saturating_add(1);
+                telemetry.queued_prefix_matches = telemetry.queued_prefix_matches.saturating_add(1);
             }
             RouteReason::QueuedFifo => {
-                self.telemetry.queued_fifo_dispatches =
-                    self.telemetry.queued_fifo_dispatches.saturating_add(1);
+                telemetry.queued_fifo_dispatches =
+                    telemetry.queued_fifo_dispatches.saturating_add(1);
             }
             RouteReason::SingleCandidate => {}
         }
-        self.telemetry.tracked_prefix_nodes = self.total_prefix_nodes;
     }
 
     fn prefix_causes_eviction_on_worker(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         worker_id: &str,
         checkpoints: &[PrefixCheckpoint],
@@ -1721,7 +1716,7 @@ impl RoutingState {
             return false;
         }
         let key = TenantModelKey {
-            owner_key_id: owner_key_id.map(ToOwned::to_owned),
+            owner_key_id: owner_key_id.to_owned(),
             model: model.to_string(),
         };
         let Some(trie) = self.tries.get(&key) else {
@@ -1754,7 +1749,7 @@ impl RoutingState {
     #[allow(clippy::too_many_arguments)]
     fn insert_prefix_checkpoints(
         &mut self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         model: &str,
         worker_id: &str,
         checkpoints: &[PrefixCheckpoint],
@@ -1763,7 +1758,7 @@ impl RoutingState {
         eviction_epoch: u64,
     ) {
         let key = TenantModelKey {
-            owner_key_id: owner_key_id.map(ToOwned::to_owned),
+            owner_key_id: owner_key_id.to_owned(),
             model: model.to_string(),
         };
 
@@ -1891,7 +1886,7 @@ impl RoutingState {
     /// subsequent `previous_response_id` call sticks to the same machine.
     pub fn record_response_affinity(
         &mut self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         response_id: String,
         worker_id: &str,
         now: Instant,
@@ -1905,7 +1900,7 @@ impl RoutingState {
         self.dispatch_seq = self.dispatch_seq.saturating_add(1);
         self.response_affinity.insert(
             ResponseAffinityKey {
-                owner_key_id: owner_key_id.map(ToOwned::to_owned),
+                owner_key_id: owner_key_id.to_owned(),
                 response_id,
             },
             AffinityTarget {
@@ -1976,13 +1971,23 @@ impl RoutingState {
             .retain(|_, v| now.saturating_duration_since(v.last_used_at) <= ttl);
         self.response_affinity
             .retain(|_, v| now.saturating_duration_since(v.last_used_at) <= ttl);
-        self.telemetry.tracked_prefix_nodes = self.total_prefix_nodes;
     }
 
+    /// The counters of one account, and how many prefix nodes are tracked
+    /// for it.
     #[must_use]
-    pub fn telemetry_snapshot(&self) -> RoutingTelemetrySnapshot {
-        let mut snap = self.telemetry.clone();
-        snap.tracked_prefix_nodes = self.total_prefix_nodes;
+    pub fn telemetry_snapshot(&self, owner_key_id: &str) -> RoutingTelemetrySnapshot {
+        let mut snap = self
+            .telemetry
+            .get(owner_key_id)
+            .cloned()
+            .unwrap_or_default();
+        snap.tracked_prefix_nodes = self
+            .tries
+            .iter()
+            .filter(|(key, _)| key.owner_key_id == owner_key_id)
+            .map(|(_, trie)| trie.non_root_len())
+            .sum();
         snap
     }
 
@@ -2022,15 +2027,15 @@ impl RoutingState {
         (count > 0).then(|| sum / (count as f64))
     }
 
-    /// Count active prefix trie nodes referencing `worker_id` (scoped optionally to `owner_key_id`).
+    /// Count active prefix trie nodes referencing `worker_id` (of the account `owner_key_id`).
     #[must_use]
-    pub fn worker_warm_prefix_count(&self, worker_id: &str, owner_key_id: Option<&str>) -> usize {
+    pub fn worker_warm_prefix_count(&self, worker_id: &str, owner_key_id: &str) -> usize {
         if self.disconnected_workers.contains(worker_id) {
             return 0;
         }
         let mut count = 0_usize;
         for (key, trie) in &self.tries {
-            if owner_key_id.is_some() && key.owner_key_id.as_deref() != owner_key_id {
+            if key.owner_key_id != owner_key_id {
                 continue;
             }
             for node in trie.nodes.values() {
@@ -2045,6 +2050,7 @@ impl RoutingState {
     /// Record backend-reported verified prompt & cached prompt token counts (Phase 4).
     pub fn record_token_usage(
         &mut self,
+        owner_key_id: &str,
         worker_id: &str,
         model: &str,
         prompt_tokens: Option<u32>,
@@ -2055,20 +2061,18 @@ impl RoutingState {
             model: model.to_string(),
         };
         let metrics = self.worker_metrics.entry(key).or_default();
+        let telemetry = self.telemetry.entry(owner_key_id.to_owned()).or_default();
         if let Some(prompt) = prompt_tokens {
             let p = u64::from(prompt);
             metrics.prompt_tokens_total = metrics.prompt_tokens_total.saturating_add(p);
-            self.telemetry.verified_prompt_tokens =
-                self.telemetry.verified_prompt_tokens.saturating_add(p);
+            telemetry.verified_prompt_tokens = telemetry.verified_prompt_tokens.saturating_add(p);
         }
         if let Some(cached) = cached_prompt_tokens {
             let c = u64::from(cached);
             metrics.cached_prompt_tokens_total =
                 metrics.cached_prompt_tokens_total.saturating_add(c);
-            self.telemetry.verified_cached_prompt_tokens = self
-                .telemetry
-                .verified_cached_prompt_tokens
-                .saturating_add(c);
+            telemetry.verified_cached_prompt_tokens =
+                telemetry.verified_cached_prompt_tokens.saturating_add(c);
         }
     }
 

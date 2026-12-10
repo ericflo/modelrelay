@@ -10,6 +10,7 @@ use modelrelay_protocol::admin_api::{
     RoutingStateResponse, RoutingStrategyDto, TenantRoutingConfig, UpdateRoutingConfigRequest,
 };
 use modelrelay_protocol::{HeaderMap, ModelMetadataMap, RegisterMessage, ResponseCompleteMessage};
+use modelrelay_server::testing::{self, ACCOUNT, OneAccount};
 use modelrelay_server::{
     ApiKeyStore, FileRoutingConfigStore, InMemoryApiKeyStore, ProxyHttpApp, ProxyServerCore,
     RouteReason, RoutingConfigStore, SubmissionOutcome,
@@ -130,7 +131,7 @@ fn exact_model_override_and_shared_policy_group_apply_independently() {
         }],
         expose_debug_headers: false,
     };
-    core.set_routing_config_for_owner(None, cfg);
+    core.set_routing_config_for_owner(ACCOUNT.to_string(), cfg);
 
     // 1. qwen3-coder & glm-4.7 share the Coding Priority group -> prefer rtx-5090 even though mac-studio registered first.
     let d1 = match core.submit_transport_request(
@@ -222,7 +223,7 @@ fn unified_pool_routes_across_different_model_ids_and_rewrites_request_body() {
         .worker_id;
 
     core.set_routing_config_for_owner(
-        None,
+        ACCOUNT.to_string(),
         TenantRoutingConfig {
             groups: vec![ModelRoutingGroupConfig {
                 id: "pool-qwen3-32b".to_string(),
@@ -246,7 +247,7 @@ fn unified_pool_routes_across_different_model_ids_and_rewrites_request_body() {
     );
 
     // 1. /v1/models exposes the unified pool ID with inherited metadata from ollama-mac.
-    let catalog = core.provider_model_entries_for_owner("local", None);
+    let catalog = core.provider_model_entries_for_owner("local", ACCOUNT);
     let pool_entry = catalog
         .iter()
         .find(|m| m.get("id").and_then(Value::as_str) == Some("qwen3-32b"))
@@ -317,17 +318,11 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
         uuid::Uuid::new_v4()
     ));
     let routing_store = Arc::new(FileRoutingConfigStore::new(&tmp_path));
-    let key_store = Arc::new(InMemoryApiKeyStore::new());
+    let key_store: Arc<dyn ApiKeyStore> = Arc::new(InMemoryApiKeyStore::new());
     // Two accounts, each with a key and its own workers.
     let (acct_a, acct_b) = ("acct-a".to_string(), "acct-b".to_string());
-    let (_, secret_a) = key_store
-        .create_key_in("tenant-a".to_string(), Some(acct_a.clone()))
-        .await
-        .unwrap();
-    let (_, secret_b) = key_store
-        .create_key_in("tenant-b".to_string(), Some(acct_b.clone()))
-        .await
-        .unwrap();
+    let secret_a = testing::key_in(&key_store, &acct_a).await;
+    let secret_b = testing::key_in(&key_store, &acct_b).await;
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     let w_a1 = {
@@ -336,21 +331,21 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-a1", &["qwen3"], 4, ModelMetadataMap::new()),
-                Some(acct_a.clone()),
+                acct_a.clone(),
             )
             .worker_id;
         let _w2 = g
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-a2", &["qwen3"], 4, ModelMetadataMap::new()),
-                Some(acct_a.clone()),
+                acct_a.clone(),
             )
             .worker_id;
         let _wb = g
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-b1", &["secret-model-b"], 4, ModelMetadataMap::new()),
-                Some(acct_b.clone()),
+                acct_b.clone(),
             )
             .worker_id;
         w1
@@ -358,8 +353,7 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
 
     let app = ProxyHttpApp::new(Arc::clone(&core))
         .with_models_provider("local")
-        .with_admin_token(Some("adm-secret".to_string()))
-        .with_require_api_keys(true)
+        .with_internal_secret(Some("internal-secret".to_string()))
         .with_api_key_store(key_store)
         .with_routing_config_store(routing_store.clone())
         .router();
@@ -468,7 +462,7 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
     // Verify FileRoutingConfigStore persisted Tenant A's config to disk!
     let reloaded = routing_store.load_all().await.unwrap();
     let persisted = reloaded
-        .get(&Some(acct_a.clone()))
+        .get(&acct_a)
         .expect("tenant A config persisted on disk");
     assert!(persisted.expose_debug_headers);
     assert!(persisted.model_overrides.contains_key("qwen3"));

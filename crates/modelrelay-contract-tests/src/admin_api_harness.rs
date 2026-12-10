@@ -17,7 +17,7 @@ fn sample_metadata() -> ApiKeyMetadata {
         created_at: 1_700_000_000,
         last_used_at: Some(1_700_001_000),
         revoked: false,
-        account_id: Some("acct-1".to_string()),
+        account_id: "acct-1".to_string(),
     }
 }
 
@@ -70,7 +70,7 @@ pub fn test_create_key_response_deserialization() -> bool {
     assert_eq!(resp.metadata.created_at, 1_700_000_000);
     assert_eq!(resp.metadata.last_used_at, Some(1_700_001_000));
     assert!(!resp.metadata.revoked);
-    assert_eq!(resp.metadata.account_id.as_deref(), Some("acct-1"));
+    assert_eq!(resp.metadata.account_id, "acct-1");
     assert_eq!(resp.secret, "mr_live_abcdefghijklmnopqrstuvwxyz123456");
     true
 }
@@ -92,13 +92,16 @@ pub fn test_admin_keys_response_roundtrip() -> bool {
                 created_at: 1_699_000_000,
                 last_used_at: None,
                 revoked: true,
-                // The relay's own account, written `relay`.
-                account_id: None,
+                // No account name is special: `relay` is one like any other.
+                account_id: "relay".to_string(),
             },
         ],
     };
 
     let json = serde_json::to_string(&original).expect("serialize AdminKeysResponse");
+    // Every key names its account, always as a string.
+    assert!(json.contains(r#""account_id":"acct-1""#), "{json}");
+    assert!(json.contains(r#""account_id":"relay""#), "{json}");
     let decoded: AdminKeysResponse =
         serde_json::from_str(&json).expect("deserialize AdminKeysResponse");
 

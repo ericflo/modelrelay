@@ -1,9 +1,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use modelrelay_protocol::RegisterMessage;
-use modelrelay_server::{
-    ProxyHttpApp, ProxyServerCore, WorkerSocketApp, WorkerSocketProviderConfig,
-};
+use modelrelay_server::{ProxyHttpApp, ProxyServerCore, WorkerSocketApp, testing::OneAccount};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,12 +11,10 @@ use tokio::{
 
 async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"))
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        );
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
     let app = ProxyHttpApp::new(core.clone())
         .with_worker_socket_app(worker_socket_app)
         .router();
@@ -37,6 +33,7 @@ async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
     (addr, core)
 }
 
+/// A `GET` that carries no API key: `/health` is open to anyone.
 async fn get_json(addr: SocketAddr, path: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr)
         .await
@@ -115,6 +112,33 @@ async fn health_endpoint_reflects_connected_workers() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["workers_connected"], 2);
     assert_eq!(body["queue_depth"], 0);
+
+    // Workers and the models they serve belong to accounts, and `/health`
+    // answers anyone: it counts the workers and names none of them.
+    assert!(body.get("workers").is_none(), "{body}");
+    let mut fields = body
+        .as_object()
+        .expect("health answer is an object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "models_provider",
+            "queue_depth",
+            "status",
+            "uptime_secs",
+            "version",
+            "workers_connected",
+        ],
+        "{body}"
+    );
+    let answer = body.to_string();
+    for private in ["llama-3.1-70b", "mistral-large", "gpu-box", "worker-1"] {
+        assert!(!answer.contains(private), "{private} in {answer}");
+    }
 }
 
 #[tokio::test]

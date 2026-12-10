@@ -186,19 +186,27 @@ fn validate_policy(
     Ok(())
 }
 
+/// The account a stored configuration belongs to. A release before accounts
+/// stored what belonged to no account under an empty name, which is read as
+/// the account that holds what such a relay had.
+fn account_of_stored(account: String) -> String {
+    if account.is_empty() {
+        modelrelay_protocol::admin_api::BEFORE_ACCOUNTS.to_string()
+    } else {
+        account
+    }
+}
+
 /// Backend-agnostic persistence for routing configurations.
 #[async_trait::async_trait]
 pub trait RoutingConfigStore: Send + Sync + 'static {
     /// Load every persisted scope's routing config on server startup.
-    async fn load_all(
-        &self,
-    ) -> Result<HashMap<Option<String>, TenantRoutingConfig>, RoutingStoreError>;
+    async fn load_all(&self) -> Result<HashMap<String, TenantRoutingConfig>, RoutingStoreError>;
 
-    /// Persist the updated routing configuration for one account (`None` =
-    /// the relay's own).
+    /// Persist the updated routing configuration for one account.
     async fn save_config(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         config: &TenantRoutingConfig,
     ) -> Result<(), RoutingStoreError>;
 
@@ -215,7 +223,7 @@ pub trait RoutingConfigStore: Send + Sync + 'static {
 /// Ephemeral in-memory routing config store (used in tests and zero-DB setups).
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryRoutingConfigStore {
-    inner: Arc<RwLock<HashMap<Option<String>, TenantRoutingConfig>>>,
+    inner: Arc<RwLock<HashMap<String, TenantRoutingConfig>>>,
 }
 
 impl InMemoryRoutingConfigStore {
@@ -227,29 +235,24 @@ impl InMemoryRoutingConfigStore {
 
 #[async_trait::async_trait]
 impl RoutingConfigStore for InMemoryRoutingConfigStore {
-    async fn load_all(
-        &self,
-    ) -> Result<HashMap<Option<String>, TenantRoutingConfig>, RoutingStoreError> {
+    async fn load_all(&self) -> Result<HashMap<String, TenantRoutingConfig>, RoutingStoreError> {
         Ok(self.inner.read().await.clone())
     }
 
     async fn save_config(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         config: &TenantRoutingConfig,
     ) -> Result<(), RoutingStoreError> {
         self.inner
             .write()
             .await
-            .insert(owner_key_id.map(ToOwned::to_owned), config.clone());
+            .insert(owner_key_id.to_owned(), config.clone());
         Ok(())
     }
 
     async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError> {
-        self.inner
-            .write()
-            .await
-            .remove(&Some(owner_key_id.to_string()));
+        self.inner.write().await.remove(owner_key_id);
         Ok(())
     }
 }
@@ -277,9 +280,7 @@ impl FileRoutingConfigStore {
 
 #[async_trait::async_trait]
 impl RoutingConfigStore for FileRoutingConfigStore {
-    async fn load_all(
-        &self,
-    ) -> Result<HashMap<Option<String>, TenantRoutingConfig>, RoutingStoreError> {
+    async fn load_all(&self) -> Result<HashMap<String, TenantRoutingConfig>, RoutingStoreError> {
         match tokio::fs::read_to_string(&self.path).await {
             Ok(raw) => {
                 if raw.trim().is_empty() {
@@ -287,12 +288,12 @@ impl RoutingConfigStore for FileRoutingConfigStore {
                 }
                 let raw_map: HashMap<String, TenantRoutingConfig> = serde_json::from_str(&raw)
                     .map_err(|e| RoutingStoreError::Internal(format!("parse routing file: {e}")))?;
-                let mut out = HashMap::with_capacity(raw_map.len());
-                for (scope, cfg) in raw_map {
-                    let key = if scope.is_empty() { None } else { Some(scope) };
-                    out.insert(key, cfg);
-                }
-                Ok(out)
+                // A release before accounts stored what belonged to no
+                // account under an empty name.
+                Ok(raw_map
+                    .into_iter()
+                    .map(|(account, cfg)| (account_of_stored(account), cfg))
+                    .collect())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
             Err(e) => Err(RoutingStoreError::Internal(format!(
@@ -303,19 +304,19 @@ impl RoutingConfigStore for FileRoutingConfigStore {
 
     async fn save_config(
         &self,
-        owner_key_id: Option<&str>,
+        owner_key_id: &str,
         config: &TenantRoutingConfig,
     ) -> Result<(), RoutingStoreError> {
         let _guard = self.write_lock.lock().await;
         let mut all = self.load_all().await?;
-        all.insert(owner_key_id.map(ToOwned::to_owned), config.clone());
+        all.insert(owner_key_id.to_owned(), config.clone());
         self.write_all(all).await
     }
 
     async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError> {
         let _guard = self.write_lock.lock().await;
         let mut all = self.load_all().await?;
-        if all.remove(&Some(owner_key_id.to_string())).is_none() {
+        if all.remove(owner_key_id).is_none() {
             return Ok(());
         }
         self.write_all(all).await
@@ -327,12 +328,10 @@ impl FileRoutingConfigStore {
     /// never sees half of it.
     async fn write_all(
         &self,
-        all: HashMap<Option<String>, TenantRoutingConfig>,
+        all: HashMap<String, TenantRoutingConfig>,
     ) -> Result<(), RoutingStoreError> {
-        let disk_map: std::collections::BTreeMap<String, TenantRoutingConfig> = all
-            .into_iter()
-            .map(|(k, v)| (k.unwrap_or_default(), v))
-            .collect();
+        let disk_map: std::collections::BTreeMap<String, TenantRoutingConfig> =
+            all.into_iter().collect();
         let serialized = serde_json::to_string_pretty(&disk_map)
             .map_err(|e| RoutingStoreError::Internal(format!("serialize routing file: {e}")))?;
 
@@ -383,7 +382,7 @@ mod postgres_routing_store {
     impl RoutingConfigStore for PostgresRoutingConfigStore {
         async fn load_all(
             &self,
-        ) -> Result<HashMap<Option<String>, TenantRoutingConfig>, RoutingStoreError> {
+        ) -> Result<HashMap<String, TenantRoutingConfig>, RoutingStoreError> {
             let rows: Vec<(String, serde_json::Value)> =
                 sqlx::query_as("SELECT owner_scope, config_json FROM server_routing_configs")
                     .fetch_all(&self.pool)
@@ -394,8 +393,7 @@ mod postgres_routing_store {
             for (scope, json_val) in rows {
                 match serde_json::from_value::<TenantRoutingConfig>(json_val) {
                     Ok(cfg) => {
-                        let key = if scope.is_empty() { None } else { Some(scope) };
-                        out.insert(key, cfg);
+                        out.insert(super::account_of_stored(scope), cfg);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -411,10 +409,10 @@ mod postgres_routing_store {
 
         async fn save_config(
             &self,
-            owner_key_id: Option<&str>,
+            owner_key_id: &str,
             config: &TenantRoutingConfig,
         ) -> Result<(), RoutingStoreError> {
-            let scope = owner_key_id.unwrap_or("");
+            let scope = owner_key_id;
             let json_val = serde_json::to_value(config)
                 .map_err(|e| RoutingStoreError::Internal(e.to_string()))?;
             sqlx::query(

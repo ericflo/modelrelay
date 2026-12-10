@@ -1,10 +1,10 @@
 //! Shared Smart Multi-Worker Routing dashboard panel.
 //!
-//! Rendered identically in both the self-hosted `modelrelay-web` dashboard and
-//! the hosted `modelrelay-cloud` dashboard (for both admins and subscribers).
+//! Rendered in the `modelrelay-cloud` dashboard, the same for every account.
 //! Uses zero external JS/CSS dependencies, respects the shared light/dark theme
 //! tokens from `BASE_CSS`, and communicates with the single unified server
-//! routing contract (`RoutingStateResponse` / `UpdateRoutingConfigRequest`).
+//! routing contract (`RoutingStateResponse` / `UpdateRoutingConfigRequest`)
+//! through the URLs it is configured with, as the signed-in account.
 
 use serde::Serialize;
 
@@ -12,17 +12,17 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingPanelConfig {
-    /// Endpoint for `GET` routing state (used when `use_oss_admin_auth` is `false`).
+    /// Endpoint for `GET` routing state, such as `/dashboard/routing`. Requested
+    /// with the session cookie.
     pub get_url: String,
-    /// Endpoint for saving routing config (used when `use_oss_admin_auth` is `false`).
+    /// Endpoint for saving routing config, such as `/dashboard/routing`.
+    /// Requested with the session cookie.
     pub save_url: String,
-    /// HTTP method for saving config (`"PUT"` for `/admin/routing`, `"POST"` for Cloud `/dashboard/routing`).
+    /// HTTP method for saving config (`"POST"` for the dashboard's
+    /// `/dashboard/routing`; `"PUT"` when left empty).
     pub save_method: String,
     /// Optional CSRF token sent via `X-CSRF-Token` header on save requests.
     pub csrf_token: Option<String>,
-    /// When `true`, read `mr_admin_token` and `mr_server_url` from `localStorage`
-    /// and target `<serverUrl || origin>/admin/routing`.
-    pub use_oss_admin_auth: bool,
     /// When `true`, render the Connected Machines (Speed & Prefix Cache) card inside the panel.
     pub show_workers_table: bool,
     /// Optional DOM element ID of a KPI counter (e.g. `"sub-kpi-workers"`) to sync with live worker count.
@@ -421,7 +421,7 @@ const ROUTING_CSS: &str = r#"
       border: 1px dashed var(--border-strong); border-radius: 12px;
     }
 
-    /* ── Connected Machine Hardware Node Cards (Shared across Admin, Subscriber, OSS) ── */
+    /* ── Connected Machine Hardware Node Cards (shared by every dashboard view) ── */
     .mr-node-grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;
     }
@@ -1065,43 +1065,23 @@ const ROUTING_JS: &str = r#"
     toastTimer = setTimeout(function() { node.hidden = true; }, 4500);
   }
 
-  function ossBaseUrl() {
-    var stored = '';
-    try { stored = (localStorage.getItem('mr_server_url') || '').trim().replace(/\/+$/, ''); } catch (_) {}
-    return stored || window.location.origin;
-  }
-
-  function ossAdminToken() {
-    try { return (localStorage.getItem('mr_admin_token') || '').trim(); } catch (_) { return ''; }
-  }
-
   function requestEndpoint(isSave) {
-    if (cfg.useOssAdminAuth) {
-      return ossBaseUrl() + '/admin/routing';
-    }
     return isSave ? cfg.saveUrl : cfg.getUrl;
   }
 
   function requestHeaders(isSave) {
     var headers = {};
     if (isSave) headers['Content-Type'] = 'application/json';
-    if (cfg.useOssAdminAuth) {
-      var tok = ossAdminToken();
-      if (tok) headers['Authorization'] = 'Bearer ' + tok;
-    } else if (isSave && cfg.csrfToken) {
-      headers['X-CSRF-Token'] = cfg.csrfToken;
-    }
+    if (isSave && cfg.csrfToken) headers['X-CSRF-Token'] = cfg.csrfToken;
     return headers;
   }
 
   function fetchOptions(isSave, bodyObj) {
     var opts = {
       method: isSave ? (cfg.saveMethod || 'PUT') : 'GET',
-      headers: requestHeaders(isSave)
+      headers: requestHeaders(isSave),
+      credentials: 'same-origin'
     };
-    if (!cfg.useOssAdminAuth) {
-      opts.credentials = 'same-origin';
-    }
     if (isSave) {
       opts.body = JSON.stringify(bodyObj);
     }
@@ -2068,19 +2048,12 @@ const ROUTING_JS: &str = r#"
 
   async function pollRouting() {
     var modelsEl = document.getElementById('mr-rt-models-body');
-    if (cfg.useOssAdminAuth && !ossAdminToken()) {
-      if (modelsEl) {
-        modelsEl.textContent = '';
-        modelsEl.appendChild(el('div', 'mr-rt-empty', 'Enter your admin token above to inspect and configure smart multi-worker routing.'));
-      }
-      return;
-    }
     try {
       var resp = await fetch(requestEndpoint(false), fetchOptions(false));
       if (resp.status === 401 || resp.status === 403) {
         if (modelsEl) {
           modelsEl.textContent = '';
-          var msg = el('div', 'mr-rt-empty', cfg.useOssAdminAuth ? 'Invalid admin token.' : 'Sign in with an active API key to manage smart routing.');
+          var msg = el('div', 'mr-rt-empty', 'Sign in with an active API key to manage smart routing.');
           msg.style.color = 'var(--danger)';
           modelsEl.appendChild(msg);
         }
@@ -2148,13 +2121,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_oss_routing_panel_with_expected_controls_and_no_globs() {
+    fn renders_routing_panel_with_expected_controls_and_no_workers_table() {
         let assets = render_routing_panel(&RoutingPanelConfig {
-            get_url: String::new(),
-            save_url: String::new(),
-            save_method: "PUT".to_string(),
+            get_url: "/dashboard/routing".to_string(),
+            save_url: "/dashboard/routing".to_string(),
+            save_method: "POST".to_string(),
             csrf_token: None,
-            use_oss_admin_auth: true,
             show_workers_table: false,
             sync_worker_kpi_id: None,
         });
@@ -2164,19 +2136,30 @@ mod tests {
         assert!(assets.html.contains("Exact Models &amp; Unified Pools"));
         assert!(assets.html.contains("mr-rt-kpi-verified"));
         assert!(!assets.html.contains("mr-rt-workers-body"));
-        assert!(assets.js.contains(r#""useOssAdminAuth":true"#));
+        assert!(assets.js.contains(r#""getUrl":"/dashboard/routing""#));
         assert!(assets.js.contains("spill_on_busy"));
         assert!(assets.js.contains("unified_pool"));
     }
 
     #[test]
-    fn renders_cloud_routing_panel_with_csrf_and_workers_table() {
+    fn the_panel_asks_only_its_configured_urls_with_the_session_cookie() {
+        assert!(ROUTING_JS.contains("return isSave ? cfg.saveUrl : cfg.getUrl;"));
+        assert!(ROUTING_JS.contains("credentials: 'same-origin'"));
+        assert!(ROUTING_JS.contains("headers['X-CSRF-Token'] = cfg.csrfToken"));
+        // Nothing a person types into the page is a credential, and the
+        // relay is never called directly.
+        for gone in ["localStorage", "Authorization", "Bearer", "/admin"] {
+            assert!(!ROUTING_JS.contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn renders_routing_panel_with_csrf_and_workers_table() {
         let assets = render_routing_panel(&RoutingPanelConfig {
             get_url: "/dashboard/routing".to_string(),
             save_url: "/dashboard/routing".to_string(),
             save_method: "POST".to_string(),
             csrf_token: Some("csrf-abc-123".to_string()),
-            use_oss_admin_auth: false,
             show_workers_table: true,
             sync_worker_kpi_id: Some("sub-kpi-workers".to_string()),
         });
@@ -2198,7 +2181,6 @@ mod tests {
             save_url: "/dashboard/routing".to_string(),
             save_method: "POST".to_string(),
             csrf_token: Some("</script><script>alert(1)</script>".to_string()),
-            use_oss_admin_auth: false,
             show_workers_table: false,
             sync_worker_kpi_id: None,
         });
@@ -2213,7 +2195,6 @@ mod tests {
             save_url: "/dashboard/routing".to_string(),
             save_method: "POST".to_string(),
             csrf_token: None,
-            use_oss_admin_auth: false,
             show_workers_table: true,
             sync_worker_kpi_id: None,
         });

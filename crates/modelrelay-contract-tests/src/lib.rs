@@ -29,7 +29,7 @@ mod tests {
         SubmissionOutcome as HeartbeatSubmissionOutcome,
     };
     use crate::registration_harness::{
-        CloseCode, ConnectRequest, HandshakeFailure, ProviderConfig, RegisterAck, RegisterMessage,
+        ApiKey, CloseCode, ConnectRequest, HandshakeFailure, RegisterAck, RegisterMessage,
         RegistrationHarness, ServerToWorker, WorkerToServer,
     };
     use crate::response_harness::{
@@ -833,12 +833,16 @@ mod tests {
 
     #[test]
     fn worker_can_authenticate_and_receive_a_sanitized_register_ack() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
+        assert_eq!(
+            connection.account_id(),
+            "account-a",
+            "a worker serves the account its API key is in"
+        );
 
         let registration = RegisterMessage {
             worker_name: "gpu-box-a".to_string(),
@@ -876,11 +880,10 @@ mod tests {
 
     #[test]
     fn register_ack_warns_when_worker_name_is_truncated() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
 
         let ack = parse_register_ack(
@@ -903,11 +906,10 @@ mod tests {
 
     #[test]
     fn register_ack_warns_when_model_list_is_truncated_after_sanitization() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
 
         let ack = parse_register_ack(
@@ -946,11 +948,10 @@ mod tests {
 
     #[test]
     fn register_ack_warns_when_sanitization_accepts_no_models() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
 
         let ack = parse_register_ack(
@@ -978,11 +979,10 @@ mod tests {
 
     #[test]
     fn register_ack_clamps_zero_max_concurrent_to_one() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
 
         let ack = parse_register_ack(
@@ -1001,13 +1001,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_query_secret_can_authenticate_but_wrong_secret_is_rejected() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+    fn legacy_query_key_can_authenticate_but_unknown_key_is_rejected() {
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let accepted = harness
-            .connect(ConnectRequest::with_query_secret("openai", "top-secret"))
-            .expect("legacy query secret should still work for backward compatibility");
+            .connect(ConnectRequest::with_query_key("openai", "key-a"))
+            .expect("an API key in the legacy query parameter should still work for backward compatibility");
         let ack = parse_register_ack(
             &accepted
                 .exchange_text(&serialize_register_message(RegisterMessage {
@@ -1020,8 +1019,7 @@ mod tests {
         );
         assert_eq!(ack.worker_id, "worker-1".to_string());
 
-        let rejected =
-            harness.connect(ConnectRequest::with_header_secret("openai", "wrong-secret"));
+        let rejected = harness.connect(ConnectRequest::with_header_key("openai", "unknown-key"));
         assert_eq!(
             rejected,
             Err(HandshakeFailure {
@@ -1032,25 +1030,24 @@ mod tests {
     }
 
     #[test]
-    fn header_secret_takes_precedence_over_legacy_query_secret_when_both_are_present() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+    fn header_key_takes_precedence_over_legacy_query_key_when_both_are_present() {
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let accepted = harness.connect(ConnectRequest {
             provider: "openai".to_string(),
-            header_secret: Some("top-secret".to_string()),
-            query_secret: Some("wrong-secret".to_string()),
+            header_key: Some("key-a".to_string()),
+            query_key: Some("unknown-key".to_string()),
             client_identity: "198.51.100.24".to_string(),
         });
         assert!(
             accepted.is_ok(),
-            "a valid X-Worker-Secret header should authenticate even if the legacy query secret conflicts"
+            "a valid API key in the header should authenticate even if the legacy query parameter conflicts"
         );
 
         let rejected = harness.connect(ConnectRequest {
             provider: "openai".to_string(),
-            header_secret: Some("wrong-secret".to_string()),
-            query_secret: Some("top-secret".to_string()),
+            header_key: Some("unknown-key".to_string()),
+            query_key: Some("key-a".to_string()),
             client_identity: "203.0.113.10".to_string(),
         });
         assert_eq!(
@@ -1059,23 +1056,22 @@ mod tests {
                 code: CloseCode::PolicyViolation,
                 reason: "worker authentication failed".to_string(),
             }),
-            "a valid legacy query secret must not rescue a conflicting X-Worker-Secret header"
+            "a valid API key in the legacy query parameter must not rescue an unknown key in the header"
         );
     }
 
     #[test]
     fn repeated_failed_auth_attempts_are_rate_limited_by_client_identity() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
-        let repeated_bad_secret = || {
-            ConnectRequest::with_header_secret("openai", "wrong-secret")
+        let repeated_unknown_key = || {
+            ConnectRequest::with_header_key("openai", "unknown-key")
                 .with_client_identity("198.51.100.24")
         };
 
         for _ in 0..3 {
             assert_eq!(
-                harness.connect(repeated_bad_secret()),
+                harness.connect(repeated_unknown_key()),
                 Err(HandshakeFailure {
                     code: CloseCode::PolicyViolation,
                     reason: "worker authentication failed".to_string(),
@@ -1084,7 +1080,7 @@ mod tests {
         }
 
         assert_eq!(
-            harness.connect(repeated_bad_secret()),
+            harness.connect(repeated_unknown_key()),
             Err(HandshakeFailure {
                 code: CloseCode::PolicyViolation,
                 reason: "worker authentication rate limited for client `198.51.100.24`".to_string(),
@@ -1093,7 +1089,7 @@ mod tests {
 
         let other_client = harness
             .connect(
-                ConnectRequest::with_header_secret("openai", "top-secret")
+                ConnectRequest::with_header_key("openai", "key-a")
                     .with_client_identity("203.0.113.10"),
             )
             .expect("rate limit should be scoped to the failing client identity");
@@ -1115,11 +1111,10 @@ mod tests {
 
     #[test]
     fn failed_auth_rate_limit_entries_expire_and_allow_a_later_valid_connection() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let rate_limited_client = || {
-            ConnectRequest::with_header_secret("openai", "wrong-secret")
+            ConnectRequest::with_header_key("openai", "unknown-key")
                 .with_client_identity("198.51.100.24")
         };
 
@@ -1144,7 +1139,7 @@ mod tests {
 
         let accepted = harness
             .connect(
-                ConnectRequest::with_header_secret("openai", "top-secret")
+                ConnectRequest::with_header_key("openai", "key-a")
                     .with_client_identity("198.51.100.24"),
             )
             .expect("expired failed-auth limiter should allow a later valid connection");
@@ -1166,11 +1161,10 @@ mod tests {
 
     #[test]
     fn protocol_version_mismatch_is_rejected_before_registration_completes() {
-        let mut harness =
-            RegistrationHarness::new([("openai", ProviderConfig::enabled("top-secret"))]);
+        let mut harness = RegistrationHarness::new([("key-a", ApiKey::active("account-a"))]);
 
         let connection = harness
-            .connect(ConnectRequest::with_header_secret("openai", "top-secret"))
+            .connect(ConnectRequest::with_header_key("openai", "key-a"))
             .expect("worker should authenticate");
 
         let rejected = connection.exchange_text(&serialize_register_message(RegisterMessage {
@@ -1190,31 +1184,58 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_disabled_providers_are_rejected_before_register() {
+    fn unknown_or_revoked_keys_and_no_key_are_rejected_before_register() {
         let mut harness = RegistrationHarness::new([
-            ("openai", ProviderConfig::enabled("top-secret")),
-            ("anthropic", ProviderConfig::disabled("other-secret")),
+            ("key-a", ApiKey::active("account-a")),
+            ("revoked-key", ApiKey::revoked("account-a")),
         ]);
+        let authentication_failed = Err(HandshakeFailure {
+            code: CloseCode::PolicyViolation,
+            reason: "worker authentication failed".to_string(),
+        });
 
-        let unknown = harness.connect(ConnectRequest::with_header_secret("mystery", "top-secret"));
+        let unknown = harness.connect(
+            ConnectRequest::with_header_key("openai", "unknown-key")
+                .with_client_identity("198.51.100.24"),
+        );
+        assert_eq!(unknown, authentication_failed);
+
+        let revoked = harness.connect(
+            ConnectRequest::with_header_key("openai", "revoked-key")
+                .with_client_identity("203.0.113.10"),
+        );
         assert_eq!(
-            unknown,
-            Err(HandshakeFailure {
-                code: CloseCode::PolicyViolation,
-                reason: "unknown provider `mystery`".to_string(),
-            })
+            revoked, authentication_failed,
+            "a revoked API key must be refused like one the relay never knew"
         );
 
-        let disabled = harness.connect(ConnectRequest::with_header_secret(
-            "anthropic",
-            "other-secret",
-        ));
+        let nothing_presented = harness
+            .connect(ConnectRequest::without_key("openai").with_client_identity("192.0.2.7"));
+        assert_eq!(nothing_presented, authentication_failed);
+    }
+
+    #[test]
+    fn a_key_joins_any_provider_and_its_worker_serves_the_keys_account() {
+        let mut harness = RegistrationHarness::new([
+            ("key-a", ApiKey::active("account-a")),
+            ("key-b", ApiKey::active("account-b")),
+        ]);
+
+        for provider in ["openai", "anthropic", "mystery"] {
+            let connection = harness
+                .connect(ConnectRequest::with_header_key(provider, "key-a"))
+                .expect("an API key is not tied to a provider");
+            assert_eq!(connection.provider(), provider);
+            assert_eq!(connection.account_id(), "account-a");
+        }
+
+        let other_account = harness
+            .connect(ConnectRequest::with_header_key("openai", "key-b"))
+            .expect("the other account's key should authenticate");
         assert_eq!(
-            disabled,
-            Err(HandshakeFailure {
-                code: CloseCode::PolicyViolation,
-                reason: "provider `anthropic` is disabled".to_string(),
-            })
+            other_account.account_id(),
+            "account-b",
+            "each worker serves the account of the key it presented and no other"
         );
     }
 
@@ -1531,7 +1552,7 @@ mod tests {
             "/v1/responses",
             &body,
             [
-                ("authorization", "Bearer sk-openai"),
+                ("authorization", "Bearer account-api-key"),
                 ("content-type", "application/json"),
                 ("openai-organization", "org_123"),
                 ("user-agent", "codex-test"),
@@ -1547,11 +1568,11 @@ mod tests {
                 is_streaming: true,
                 raw_body: body,
                 headers: BTreeMap::from([
-                    ("authorization".to_string(), "Bearer sk-openai".to_string()),
                     ("content-type".to_string(), "application/json".to_string()),
                     ("openai-organization".to_string(), "org_123".to_string()),
                 ]),
-            }
+            },
+            "the API key is the relay's and must not be forwarded to a worker"
         );
     }
 
@@ -1571,7 +1592,7 @@ mod tests {
             "/v1/chat/completions",
             &body,
             [
-                ("authorization", "Bearer sk-openai"),
+                ("authorization", "Bearer account-api-key"),
                 ("content-type", "application/json"),
                 ("openai-organization", "org_123"),
                 ("user-agent", "codex-test"),
@@ -1587,11 +1608,11 @@ mod tests {
                 is_streaming: true,
                 raw_body: body,
                 headers: BTreeMap::from([
-                    ("authorization".to_string(), "Bearer sk-openai".to_string()),
                     ("content-type".to_string(), "application/json".to_string()),
                     ("openai-organization".to_string(), "org_123".to_string()),
                 ]),
-            }
+            },
+            "the API key is the relay's and must not be forwarded to a worker"
         );
     }
 
@@ -1611,7 +1632,7 @@ mod tests {
             "/v1/messages",
             &body,
             [
-                ("x-api-key", "anthropic-key"),
+                ("x-api-key", "account-api-key"),
                 ("anthropic-version", "2023-06-01"),
                 ("anthropic-beta", "tools-2024-04-04"),
                 ("content-type", "application/json"),
@@ -1631,9 +1652,9 @@ mod tests {
                     ("anthropic-beta".to_string(), "tools-2024-04-04".to_string()),
                     ("anthropic-version".to_string(), "2023-06-01".to_string()),
                     ("content-type".to_string(), "application/json".to_string()),
-                    ("x-api-key".to_string(), "anthropic-key".to_string()),
                 ]),
-            }
+            },
+            "the API key is the relay's and must not be forwarded to a worker"
         );
     }
 
@@ -2155,14 +2176,9 @@ mod tests {
             let parsed = Self::parse_client_request(path, body)?;
             let allowlist = match path {
                 "/v1/chat/completions" | "/v1/responses" => {
-                    &["authorization", "content-type", "openai-organization"][..]
+                    &["content-type", "openai-organization"][..]
                 }
-                "/v1/messages" => &[
-                    "x-api-key",
-                    "anthropic-version",
-                    "anthropic-beta",
-                    "content-type",
-                ][..],
+                "/v1/messages" => &["anthropic-version", "anthropic-beta", "content-type"][..],
                 unsupported => {
                     return Err(CompatibilityParseError::UnsupportedPath(
                         unsupported.to_string(),

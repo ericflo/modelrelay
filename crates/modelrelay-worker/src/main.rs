@@ -17,7 +17,9 @@ use tracing_subscriber::EnvFilter;
 struct FileConfig {
     proxy_url: Option<String>,
     provider: Option<String>,
-    worker_secret: Option<String>,
+    /// `worker_secret` is the name this had up to 0.1.15.
+    #[serde(alias = "worker_secret")]
+    api_key: Option<String>,
     worker_name: Option<String>,
     models: Option<Vec<String>>,
     max_concurrency: Option<u32>,
@@ -52,9 +54,19 @@ struct Args {
     #[arg(long, env = "PROVIDER_NAME")]
     provider: Option<String>,
 
-    /// Secret used to authenticate with the proxy (required)
-    #[arg(long, env = "WORKER_SECRET")]
-    worker_secret: Option<String>,
+    /// An API key of your account on the relay (required). The worker joins
+    /// that account: its models are served to the account's keys and to
+    /// nobody else. Make one on the relay's dashboard.
+    ///
+    /// `--worker-secret` and `WORKER_SECRET` are the names this had up to
+    /// 0.1.15 and are still read.
+    #[arg(
+        long,
+        env = "MODELRELAY_API_KEY",
+        alias = "worker-secret",
+        hide_env_values = true
+    )]
+    api_key: Option<String>,
 
     /// Human-readable name for this worker instance
     #[arg(long, env = "WORKER_NAME")]
@@ -149,14 +161,18 @@ async fn main() {
         .unwrap_or_else(|| "local".to_string())
         .trim()
         .to_string();
-    let worker_secret = args
-        .worker_secret
-        .or(file_cfg.worker_secret)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    // An empty value is no value: a compose file passes the variable along
+    // whether or not it was set.
+    let given = |value: String| Some(value.trim().to_string()).filter(|s| !s.is_empty());
+    let api_key = args
+        .api_key
+        .and_then(given)
+        .or_else(|| std::env::var("WORKER_SECRET").ok().and_then(given))
+        .or_else(|| file_cfg.api_key.and_then(given))
         .unwrap_or_else(|| {
             eprintln!(
-                "error: worker secret is required (--worker-secret, WORKER_SECRET env, or config file)"
+                "error: an API key of your account on the relay is required (--api-key, \
+                 MODELRELAY_API_KEY env, or api_key in the config file)"
             );
             std::process::exit(1);
         });
@@ -231,7 +247,7 @@ async fn main() {
     let mut config = WorkerDaemonConfig {
         proxy_base_url: proxy_url.clone(),
         provider: provider.clone(),
-        worker_secret: worker_secret.clone(),
+        api_key: api_key.clone(),
         worker_name: worker_name.clone(),
         models: models.clone(),
         max_concurrent: max_concurrency,

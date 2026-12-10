@@ -1,32 +1,81 @@
-# Production-ready docker-compose for ModelRelay.
+# docker-compose for running ModelRelay yourself.
 #
-# Runs one modelrelay-server and two modelrelay-worker instances.  Adapt for your
-# own setup by adding/removing worker services and adjusting MODELS and
-# BACKEND_URL for each GPU box.
+# It runs what the hosted service runs: the relay, the dashboard site and
+# Postgres. Workers are started afterwards, each with an API key from the
+# dashboard.
 #
 # Quick start:
-#   cp .env.example .env   # edit secrets and backend URLs
-#   docker compose up -d
+#   cp .env.example .env            # set the two secrets
+#   docker compose up -d            # relay on :8080, dashboard on :8081
+#   open http://localhost:8081      # make the first account: it administers the relay
 #
-# The proxy listens on http://localhost:8080 by default.
+# Then copy an API key from the dashboard into .env as MODELRELAY_API_KEY and
+# start a worker beside your model server:
+#   docker compose --profile worker up -d
+#
+# Workers usually run on other machines, next to the GPUs. There, run only the
+# worker (see crates/modelrelay-worker/README.md) with PROXY_URL set to this
+# relay's address.
 
 services:
-  # ── Proxy server ──────────────────────────────────────────────────
-  proxy:
+  # ── Postgres ──────────────────────────────────────────────────────
+  # One server, two databases: the relay's and the dashboard's.
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: modelrelay
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: modelrelay_relay
+    configs:
+      - source: dashboard-database
+        target: /docker-entrypoint-initdb.d/10-dashboard-database.sql
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U modelrelay -d modelrelay_relay"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - modelrelay
+
+  # ── Relay ─────────────────────────────────────────────────────────
+  # What workers connect to and clients send requests to. Every worker and
+  # every request presents an API key of an account.
+  relay:
     image: ghcr.io/ericflo/modelrelay/modelrelay-server:latest
     # Or build from source:
     # build:
     #   context: .
     #   dockerfile: Dockerfile.proxy
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "${LISTEN_PORT:-8080}:8080"
+      - "${RELAY_PORT:-8080}:8080"
     environment:
       LISTEN_ADDR: "0.0.0.0:8080"
-      WORKER_SECRET: "${WORKER_SECRET:?Set WORKER_SECRET in .env}"
+      # Where the relay keeps its API keys, routing settings and virtual
+      # models. A relay that already kept them in a Postgres of its own goes
+      # on using it: set RELAY_DATABASE_URL in .env.
+      DATABASE_URL: "${RELAY_DATABASE_URL:-postgres://modelrelay:${POSTGRES_PASSWORD}@postgres:5432/modelrelay_relay}"
+      # Shared with the dashboard and with nothing else. Nobody types it
+      # anywhere: it is how the dashboard makes keys for its accounts.
+      MODELRELAY_INTERNAL_SECRET: "${MODELRELAY_INTERNAL_SECRET:?Set MODELRELAY_INTERNAL_SECRET in .env}"
+      # For virtual models (docs/virtual-models.md): the address rented GPU
+      # machines reach this relay at, and a passphrase for stored cloud keys.
+      MODELRELAY_PUBLIC_URL: "${PUBLIC_RELAY_URL:-}"
+      MODELRELAY_SECRETS_KEY: "${MODELRELAY_SECRETS_KEY:-}"
       MAX_QUEUE_LEN: "${MAX_QUEUE_LEN:-100}"
       QUEUE_TIMEOUT_SECS: "${QUEUE_TIMEOUT_SECS:-30}"
       REQUEST_TIMEOUT_SECS: "${REQUEST_TIMEOUT_SECS:-300}"
-      RUST_LOG: "${PROXY_LOG_LEVEL:-info}"
+      LOG_LEVEL: "${RELAY_LOG_LEVEL:-info}"
     healthcheck:
       # Built-in healthcheck probe (works in minimal images without wget/curl).
       test: ["CMD", "modelrelay-server", "--healthcheck"]
@@ -47,25 +96,74 @@ services:
     networks:
       - modelrelay
 
-  # ── Worker 1 ──────────────────────────────────────────────────────
-  # Each worker connects *out* to the proxy and forwards requests to
-  # its local model backend.  Duplicate this block for more workers.
-  worker1:
+  # ── Dashboard ─────────────────────────────────────────────────────
+  # Where people make an account, sign in, and get their API keys. The first
+  # account made is the administrator, who then decides who else gets one.
+  dashboard:
+    image: ghcr.io/ericflo/modelrelay/modelrelay-dashboard:latest
+    # Or build from source:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile.cloud
+    depends_on:
+      postgres:
+        condition: service_healthy
+      relay:
+        condition: service_healthy
+    ports:
+      # 8081 on this machine, and not the 8000 the dashboard listens on
+      # inside: 8000 is where vLLM and other model servers usually are.
+      - "${DASHBOARD_PORT:-8081}:8000"
+    environment:
+      PORT: "8000"
+      DATABASE_URL: "postgres://modelrelay:${POSTGRES_PASSWORD}@postgres:5432/modelrelay_dashboard"
+      MODELRELAY_RELAY_URL: "http://relay:8080"
+      MODELRELAY_INTERNAL_SECRET: "${MODELRELAY_INTERNAL_SECRET:?Set MODELRELAY_INTERNAL_SECRET in .env}"
+      # The addresses people and their machines use, shown on the dashboard's
+      # pages. Over plain http the sign-in cookie is not marked Secure.
+      PUBLIC_RELAY_URL: "${PUBLIC_RELAY_URL:-http://localhost:8080}"
+      PUBLIC_SITE_URL: "${PUBLIC_SITE_URL:-http://localhost:8081}"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - modelrelay
+
+  # ── Worker ────────────────────────────────────────────────────────
+  # A worker connects *out* to the relay with an API key and forwards
+  # requests to its local model server. It serves the account the key belongs
+  # to. Duplicate this block for more workers, or run the worker on the
+  # machines that have the GPUs.
+  worker:
+    profiles: ["worker"]
     image: ghcr.io/ericflo/modelrelay/modelrelay-worker:latest
     # build:
     #   context: .
     #   dockerfile: Dockerfile.worker
     depends_on:
-      proxy:
+      relay:
         condition: service_healthy
     environment:
-      PROXY_URL: "http://proxy:8080"
-      WORKER_SECRET: "${WORKER_SECRET:?Set WORKER_SECRET in .env}"
-      BACKEND_URL: "${WORKER1_BACKEND_URL:-http://host.docker.internal:8000}"
-      MODELS: "${WORKER1_MODELS:-llama3.2:3b}"
-      WORKER_NAME: "worker1"
-      MAX_CONCURRENCY: "${WORKER1_MAX_CONCURRENCY:-1}"
-      RUST_LOG: "${WORKER_LOG_LEVEL:-info}"
+      PROXY_URL: "http://relay:8080"
+      # An API key of the account this worker serves, copied from the
+      # dashboard. The worker stops with a message if there is none.
+      MODELRELAY_API_KEY: "${MODELRELAY_API_KEY:-}"
+      # The model server on this machine: 8000 for vLLM, 11434 for Ollama,
+      # 1234 for LM Studio, and whatever llama-server was started on.
+      BACKEND_URL: "${WORKER_BACKEND_URL:-http://host.docker.internal:8000}"
+      MODELS: "${WORKER_MODELS:-llama3.2:3b}"
+      WORKER_NAME: "${WORKER_NAME:-worker1}"
+      MAX_CONCURRENCY: "${WORKER_MAX_CONCURRENCY:-1}"
+      LOG_LEVEL: "${WORKER_LOG_LEVEL:-info}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     deploy:
       resources:
@@ -79,35 +177,13 @@ services:
     networks:
       - modelrelay
 
-  # ── Worker 2 ──────────────────────────────────────────────────────
-  worker2:
-    image: ghcr.io/ericflo/modelrelay/modelrelay-worker:latest
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile.worker
-    depends_on:
-      proxy:
-        condition: service_healthy
-    environment:
-      PROXY_URL: "http://proxy:8080"
-      WORKER_SECRET: "${WORKER_SECRET:?Set WORKER_SECRET in .env}"
-      BACKEND_URL: "${WORKER2_BACKEND_URL:-http://host.docker.internal:8001}"
-      MODELS: "${WORKER2_MODELS:-codellama:7b}"
-      WORKER_NAME: "worker2"
-      MAX_CONCURRENCY: "${WORKER2_MAX_CONCURRENCY:-1}"
-      RUST_LOG: "${WORKER_LOG_LEVEL:-info}"
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: 128m
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    networks:
-      - modelrelay
+configs:
+  dashboard-database:
+    content: |
+      CREATE DATABASE modelrelay_dashboard;
+
+volumes:
+  postgres-data:
 
 networks:
   modelrelay:

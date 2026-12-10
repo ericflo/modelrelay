@@ -8,7 +8,7 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-pub use modelrelay_protocol::admin_api::{ApiKeyMetadata, RELAY_ACCOUNT};
+pub use modelrelay_protocol::admin_api::ApiKeyMetadata;
 
 pub const API_KEY_PREFIX: &str = "mr_live_";
 pub const API_KEY_RANDOM_LEN: usize = 32;
@@ -18,8 +18,6 @@ pub const API_KEY_RANDOM_LEN: usize = 32;
 pub enum StoreError {
     /// The provided id was not a valid format (e.g. not a UUID).
     BadId,
-    /// The provided API key did not use the native `mr_live_` format.
-    BadKey,
     /// An internal / database error.
     Internal(String),
 }
@@ -28,7 +26,6 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadId => write!(f, "invalid key id"),
-            Self::BadKey => write!(f, "invalid API key"),
             Self::Internal(msg) => write!(f, "store error: {msg}"),
         }
     }
@@ -47,18 +44,16 @@ pub const MAX_ACCOUNT_ID_LEN: usize = 128;
 /// between accounts.
 ///
 /// Every key is in exactly one account, and it is always one that was
-/// named: nothing puts a key in an account by default.
-///
-/// A relay has one account of its own from the start, named
-/// [`RELAY_ACCOUNT`] and `None` here. Its admin token and its worker secret
-/// act for it, and so does a request with no API key on a relay that asks
-/// for none.
+/// named: nothing puts a key in an account by default. A key is the only
+/// thing that acts for an account: a worker joins with one and a request
+/// carries one, and the relay has nothing of its own for either to reach
+/// without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidKey {
     /// The key's ID.
     pub key_id: String,
-    /// The account it belongs to, or `None` for the relay's own.
-    pub account_id: Option<String>,
+    /// The account it belongs to.
+    pub account_id: String,
 }
 
 /// What was given as an account ID cannot be one.
@@ -69,27 +64,25 @@ pub struct BadAccountId;
 pub const BAD_ACCOUNT_ID: &str =
     "an account ID is 1 to 128 characters from letters, digits and . _ : @ -";
 
-/// The account a caller named, as the relay keeps it: `None` for the
-/// relay's own, which is named [`RELAY_ACCOUNT`].
+/// The account a caller named, as the relay keeps it: trimmed.
+///
+/// An ID is 1 to 128 characters from letters, digits and `._:@-`.
 ///
 /// # Errors
 ///
 /// [`BadAccountId`] when what was named cannot be an account ID.
-pub fn named_account(named: &str) -> Result<Option<String>, BadAccountId> {
-    let id = clean_account_id(named).ok_or(BadAccountId)?;
-    Ok((id != RELAY_ACCOUNT).then_some(id))
-}
-
-/// An account ID as it is stored: trimmed, or `None` when it cannot be one.
-/// An ID is 1 to 128 characters from letters, digits and `._:@-`.
-fn clean_account_id(account_id: &str) -> Option<String> {
-    let id = account_id.trim();
+pub fn named_account(named: &str) -> Result<String, BadAccountId> {
+    let id = named.trim();
     let fits = !id.is_empty()
         && id.len() <= MAX_ACCOUNT_ID_LEN
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'));
-    fits.then(|| id.to_string())
+    if fits {
+        Ok(id.to_string())
+    } else {
+        Err(BadAccountId)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -99,26 +92,25 @@ fn clean_account_id(account_id: &str) -> Option<String> {
 /// Abstraction over API key storage so the HTTP layer is backend-agnostic.
 #[async_trait::async_trait]
 pub trait ApiKeyStore: Send + Sync + 'static {
-    /// Create a new API key in an account: `account_id`, or with `None` the
-    /// relay's own. Returns (metadata, `raw_secret`). The raw secret is
-    /// returned exactly once and never stored.
+    /// Create a new API key in the account `account_id`. Returns (metadata,
+    /// `raw_secret`). The raw secret is returned exactly once and never
+    /// stored.
     async fn create_key_in(
         &self,
         name: String,
-        account_id: Option<String>,
+        account_id: String,
     ) -> Result<(ApiKeyMetadata, String), StoreError>;
 
     /// Validate a raw API key. Returns the key and its account if the key is
     /// valid and not revoked.
     async fn validate_key(&self, raw_key: &str) -> Result<Option<ValidKey>, StoreError>;
 
-    /// Put a key in an account, or in the relay's own with `None`. Returns
-    /// the key as it is afterwards, or `None` when no key that has not been
-    /// revoked has that ID.
+    /// Put a key in an account. Returns the key as it is afterwards, or
+    /// `None` when no key that has not been revoked has that ID.
     async fn set_account(
         &self,
         id: &str,
-        account_id: Option<&str>,
+        account_id: &str,
     ) -> Result<Option<ApiKeyMetadata>, StoreError>;
 
     /// Revoke a key by id. Returns true if the key existed and was revoked.
@@ -175,7 +167,7 @@ impl ApiKeyStore for InMemoryApiKeyStore {
     async fn create_key_in(
         &self,
         name: String,
-        account_id: Option<String>,
+        account_id: String,
     ) -> Result<(ApiKeyMetadata, String), StoreError> {
         let raw_secret = generate_api_key();
         let hash = sha256_hash(raw_secret.as_bytes());
@@ -235,7 +227,7 @@ impl ApiKeyStore for InMemoryApiKeyStore {
     async fn set_account(
         &self,
         id: &str,
-        account_id: Option<&str>,
+        account_id: &str,
     ) -> Result<Option<ApiKeyMetadata>, StoreError> {
         let mut store = self.inner.write().await;
         Ok(store
@@ -243,7 +235,7 @@ impl ApiKeyStore for InMemoryApiKeyStore {
             .get_mut(id)
             .filter(|stored| !stored.metadata.revoked)
             .map(|stored| {
-                stored.metadata.account_id = account_id.map(ToOwned::to_owned);
+                account_id.clone_into(&mut stored.metadata.account_id);
                 stored.snapshot_metadata()
             }))
     }
@@ -290,16 +282,13 @@ mod postgres_store {
     use tokio::sync::RwLock;
 
     use super::{
-        API_KEY_PREFIX, ApiKeyMetadata, ApiKeyStore, BadAccountId, StoreError, ValidKey,
-        generate_api_key, named_account, sha256_hash, valid_api_key,
+        API_KEY_PREFIX, ApiKeyMetadata, ApiKeyStore, StoreError, ValidKey, generate_api_key,
+        sha256_hash,
     };
 
     const VALIDATION_CACHE_TTL: Duration = Duration::from_secs(15);
     const VALIDATION_CACHE_MAX_ENTRIES: usize = 10_000;
     const LAST_USED_UPDATE_DEBOUNCE_SECS: i64 = 300;
-    /// Fixed advisory transaction lock key for serializing bootstrap key imports
-    /// without taking a table-level lock that blocks concurrent `validate_key` calls.
-    const BOOTSTRAP_IMPORT_ADVISORY_LOCK_ID: i64 = 0x4D52_4B45_595F_494D;
 
     #[derive(Clone)]
     struct CachedValidation {
@@ -316,7 +305,7 @@ mod postgres_store {
         created_at: chrono::DateTime<chrono::Utc>,
         last_used_at: Option<chrono::DateTime<chrono::Utc>>,
         revoked_at: Option<chrono::DateTime<chrono::Utc>>,
-        account_id: Option<String>,
+        account_id: String,
     }
 
     impl From<KeyRow> for ApiKeyMetadata {
@@ -349,101 +338,6 @@ mod postgres_store {
                 validation_cache: Arc::new(RwLock::new(HashMap::new())),
             }
         }
-
-        /// Ensure a pre-existing raw key is represented in the persistent
-        /// store without ever retaining the raw value. This is intended for
-        /// recovery and migration, where clients already hold a key that must
-        /// remain valid after rebuilding the server database.
-        ///
-        /// The operation is idempotent. A previously revoked matching key is
-        /// never resurrected, and a key that is already there stays in the
-        /// account it is in.
-        ///
-        /// A key that is imported goes in the account named by `account`.
-        /// With none named it is the one key of a new account, named by the
-        /// key's own ID: it reaches nothing until it is put in an account
-        /// that has something.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`StoreError::BadKey`] when `raw_key` is malformed or
-        /// `account` cannot be an account ID, and a storage error when the
-        /// import cannot be read or committed.
-        pub async fn ensure_imported_key(
-            &self,
-            name: &str,
-            raw_key: &str,
-            account: Option<&str>,
-        ) -> Result<ApiKeyMetadata, StoreError> {
-            if !valid_api_key(raw_key) {
-                return Err(StoreError::BadKey);
-            }
-            let id = uuid::Uuid::new_v4();
-            let account_id = match account {
-                Some(named) => named_account(named).map_err(|BadAccountId| StoreError::BadKey)?,
-                None => Some(id.to_string()),
-            };
-
-            let hash = sha256_hash(raw_key.as_bytes());
-            let prefix: String = raw_key.chars().take(8 + API_KEY_PREFIX.len()).collect();
-            let mut transaction = self
-                .pool
-                .begin()
-                .await
-                .map_err(|error| StoreError::Internal(error.to_string()))?;
-
-            // Serialize bootstrap imports with an advisory transaction lock so
-            // concurrent starting replicas cannot duplicate rows while live
-            // validation queries on other replicas remain completely unblocked.
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(BOOTSTRAP_IMPORT_ADVISORY_LOCK_ID)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|error| StoreError::Internal(error.to_string()))?;
-
-            let existing = sqlx::query_as::<_, KeyRow>(
-                "SELECT id, name, prefix, created_at, last_used_at, revoked_at, account_id \
-                 FROM server_api_keys WHERE hash = $1 \
-                 ORDER BY (revoked_at IS NULL) DESC, created_at DESC LIMIT 1",
-            )
-            .bind(&hash[..])
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-
-            if let Some(row) = existing {
-                if row.revoked_at.is_some() {
-                    return Err(StoreError::Internal(
-                        "bootstrap API key was previously revoked".to_string(),
-                    ));
-                }
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|error| StoreError::Internal(error.to_string()))?;
-                return Ok(ApiKeyMetadata::from(row));
-            }
-
-            let row = sqlx::query_as::<_, KeyRow>(
-                "INSERT INTO server_api_keys (id, name, prefix, hash, account_id) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at, account_id",
-            )
-            .bind(id)
-            .bind(name)
-            .bind(prefix)
-            .bind(&hash[..])
-            .bind(account_id)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-
-            transaction
-                .commit()
-                .await
-                .map_err(|error| StoreError::Internal(error.to_string()))?;
-            Ok(ApiKeyMetadata::from(row))
-        }
     }
 
     #[async_trait::async_trait]
@@ -451,7 +345,7 @@ mod postgres_store {
         async fn create_key_in(
             &self,
             name: String,
-            account_id: Option<String>,
+            account_id: String,
         ) -> Result<(ApiKeyMetadata, String), StoreError> {
             let raw_secret = generate_api_key();
             let hash = sha256_hash(raw_secret.as_bytes());
@@ -490,19 +384,16 @@ mod postgres_store {
 
             // Read-only lookup avoids serializing concurrent inference requests
             // behind a Postgres row-level UPDATE lock on the same key row.
-            let row: Option<(
-                uuid::Uuid,
-                Option<chrono::DateTime<chrono::Utc>>,
-                Option<String>,
-            )> = sqlx::query_as(
-                "SELECT id, last_used_at, account_id FROM server_api_keys \
+            let row: Option<(uuid::Uuid, Option<chrono::DateTime<chrono::Utc>>, String)> =
+                sqlx::query_as(
+                    "SELECT id, last_used_at, account_id FROM server_api_keys \
                  WHERE hash = $1 AND revoked_at IS NULL \
                  LIMIT 1",
-            )
-            .bind(&hash[..])
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+                )
+                .bind(&hash[..])
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
 
             let Some((id, last_used_at, account_id)) = row else {
                 return Ok(None);
@@ -555,7 +446,7 @@ mod postgres_store {
         async fn set_account(
             &self,
             id: &str,
-            account_id: Option<&str>,
+            account_id: &str,
         ) -> Result<Option<ApiKeyMetadata>, StoreError> {
             let uuid: uuid::Uuid = id.parse().map_err(|_| StoreError::BadId)?;
             let row = sqlx::query_as::<_, KeyRow>(
@@ -639,14 +530,6 @@ pub fn sha256_hash(data: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn valid_api_key(raw_key: &str) -> bool {
-    raw_key.strip_prefix(API_KEY_PREFIX).is_some_and(|suffix| {
-        suffix.len() == API_KEY_RANDOM_LEN
-            && suffix.is_ascii()
-            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
-}
-
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -656,27 +539,23 @@ fn now_epoch() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{API_KEY_PREFIX, API_KEY_RANDOM_LEN, generate_api_key, valid_api_key};
+    use super::{API_KEY_PREFIX, API_KEY_RANDOM_LEN, generate_api_key, named_account};
 
     #[test]
-    fn generated_keys_are_importable() {
-        assert!(valid_api_key(&generate_api_key()));
+    fn a_generated_key_has_the_native_format() {
+        let key = generate_api_key();
+        let random = key.strip_prefix(API_KEY_PREFIX).expect("the prefix");
+        assert_eq!(random.len(), API_KEY_RANDOM_LEN);
+        assert!(random.bytes().all(|byte| byte.is_ascii_alphanumeric()));
     }
 
     #[test]
-    fn imported_keys_require_the_exact_native_format() {
-        assert!(valid_api_key(&format!(
-            "{API_KEY_PREFIX}{}",
-            "a".repeat(API_KEY_RANDOM_LEN)
-        )));
-        assert!(!valid_api_key("not-a-modelrelay-key"));
-        assert!(!valid_api_key(&format!(
-            "{API_KEY_PREFIX}{}",
-            "a".repeat(API_KEY_RANDOM_LEN - 1)
-        )));
-        assert!(!valid_api_key(&format!(
-            "{API_KEY_PREFIX}{}!",
-            "a".repeat(API_KEY_RANDOM_LEN - 1)
-        )));
+    fn an_account_is_named_by_a_plain_id_and_no_name_is_special() {
+        assert_eq!(named_account(" acct-1 ").as_deref(), Ok("acct-1"));
+        assert_eq!(named_account("relay").as_deref(), Ok("relay"));
+        assert!(named_account("").is_err());
+        assert!(named_account("   ").is_err());
+        assert!(named_account("two words").is_err());
+        assert!(named_account(&"a".repeat(129)).is_err());
     }
 }

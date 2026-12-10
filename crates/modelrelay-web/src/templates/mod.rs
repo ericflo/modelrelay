@@ -1,10 +1,8 @@
-mod dashboard;
 mod fleet;
 mod integrate;
 mod routing;
 mod setup;
 
-pub use dashboard::dashboard_page;
 pub use fleet::{FleetPanelAssets, FleetPanelConfig, render_fleet_panel};
 pub use integrate::{integrate_page, integrate_page_with_config};
 pub use routing::{RoutingPanelAssets, RoutingPanelConfig, render_routing_panel};
@@ -14,17 +12,18 @@ pub use setup::{setup_wizard_page, setup_wizard_page_with_config, setup_wizard_p
 /// served at `https://modelrelay.io/pi/modelrelay.ts` and embedded in docs & `/integrate`.
 pub const PI_EXTENSION_TS: &str = include_str!("../../assets/modelrelay.ts");
 
-/// Optional configuration for embedding interactive pages in a cloud context.
+/// What the dashboard site knows about a signed-in account, for the worker
+/// setup and client integration pages.
 ///
-/// When provided, page scripts pre-fill the public relay URL, active API key,
-/// and session-authenticated worker polling endpoint.
+/// When provided, page scripts pre-fill the public relay URL and the
+/// account's API key, and check connected workers through the dashboard's
+/// session-authenticated endpoint.
 pub struct CloudWizardConfig {
     /// The public relay server URL (e.g. `https://api.modelrelay.io`).
     pub server_url: String,
-    /// The user's API key to pre-fill for curl/Pi snippets and live tests.
+    /// The account's API key, pre-filled wherever a page needs one: the
+    /// worker's configuration, the curl and Pi snippets, and the live tests.
     pub api_key: Option<String>,
-    /// The user's worker secret (same as API key in hosted mode).
-    pub worker_secret: Option<String>,
     /// Proxy endpoint for polling connected workers (e.g. `/dashboard/workers`).
     pub workers_poll_url: String,
 }
@@ -56,9 +55,8 @@ pub(crate) fn cloud_config_script(config: Option<&CloudWizardConfig>) -> String 
     let server_url = escape(&cfg.server_url);
     let poll_url = escape(&cfg.workers_poll_url);
     let api_key_js = opt_js(&cfg.api_key);
-    let worker_secret_js = opt_js(&cfg.worker_secret);
     format!(
-        "<script>window.__mrCloudConfig = {{ serverUrl: \"{server_url}\", apiKey: {api_key_js}, workerSecret: {worker_secret_js}, workersPollUrl: \"{poll_url}\" }};</script>"
+        "<script>window.__mrCloudConfig = {{ serverUrl: \"{server_url}\", apiKey: {api_key_js}, workersPollUrl: \"{poll_url}\" }};</script>"
     )
 }
 
@@ -1004,6 +1002,74 @@ mod tests {
             !out_html.contains(r#"href="/signup""#),
             "nav must not link to closed /signup route"
         );
+    }
+
+    #[test]
+    fn an_api_key_is_the_only_credential_any_template_names() {
+        let signed_in = CloudWizardConfig {
+            server_url: "https://relay.example".to_string(),
+            api_key: Some("mr_live_test".to_string()),
+            workers_poll_url: "/dashboard/workers".to_string(),
+        };
+        let fleet = render_fleet_panel(&FleetPanelConfig {
+            api_base: "/dashboard/fleet".to_string(),
+            csrf_token: Some("tok".to_string()),
+        });
+        let routing = render_routing_panel(&RoutingPanelConfig {
+            get_url: "/dashboard/routing".to_string(),
+            save_url: "/dashboard/routing".to_string(),
+            save_method: "POST".to_string(),
+            csrf_token: Some("tok".to_string()),
+            show_workers_table: true,
+            sync_worker_kpi_id: None,
+        });
+        let texts = [
+            ("setup, signed out", setup_wizard_page()),
+            (
+                "setup, signed in",
+                setup_wizard_page_with_config(Some(&signed_in)),
+            ),
+            ("integrate, signed out", integrate_page()),
+            (
+                "integrate, signed in",
+                integrate_page_with_config(Some(&signed_in)),
+            ),
+            ("virtual models panel", fleet.css + &fleet.html + &fleet.js),
+            ("routing panel", routing.css + &routing.html + &routing.js),
+            ("Pi extension", PI_EXTENSION_TS.to_string()),
+        ];
+        for (name, text) in &texts {
+            let lower = text.to_lowercase();
+            // Lower case, so these also cover `WORKER_SECRET`,
+            // `--worker-secret`, `x-worker-secret`, `MODELRELAY_ADMIN_TOKEN`
+            // and `MODELRELAY_REQUIRE_API_KEYS`.
+            for gone in [
+                "worker secret",
+                "worker_secret",
+                "worker-secret",
+                "workersecret",
+                "admin token",
+                "admin_token",
+                "require_api_keys",
+            ] {
+                assert!(!lower.contains(gone), "{name} still says {gone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_in_page_is_given_the_relay_url_and_the_api_key() {
+        let script = cloud_config_script(Some(&CloudWizardConfig {
+            server_url: "https://relay.example".to_string(),
+            api_key: Some("mr_live_</script>".to_string()),
+            workers_poll_url: "/dashboard/workers".to_string(),
+        }));
+        assert_eq!(
+            script,
+            "<script>window.__mrCloudConfig = { serverUrl: \"https://relay.example\", \
+             apiKey: \"mr_live_\\u003c/script\\u003e\", workersPollUrl: \"/dashboard/workers\" };</script>"
+        );
+        assert_eq!(cloud_config_script(None), "");
     }
 
     #[test]

@@ -34,7 +34,7 @@ use crate::state::{
     CredentialRecord, EventRecord, InstanceRecord, ModelKey, ModelNote, ModelRecord, RemoteView,
     Scope, SettingsRecord, WorkerLoad, scoped_key,
 };
-use crate::store::{FleetStore, RecordKind, StoreError};
+use crate::store::{FleetStore, RecordKind, StoreError, StoredRecord};
 
 /// How long one read-only cloud call may take.
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -230,13 +230,75 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Takes in one stored record. A record that is not filed under the
+    /// account it names is saved again where it belongs, and its old kind
+    /// and key are returned for the caller to delete.
+    fn read_record(&mut self, record: StoredRecord) -> Option<(RecordKind, String)> {
+        match record.kind {
+            RecordKind::Meta => {
+                if record.key == "fleet_id"
+                    && let Some(id) = record.value.as_str()
+                {
+                    self.fleet_id = id.to_string();
+                } else if let Some(owner) = record.key.strip_prefix(RETIRED_PREFIX) {
+                    self.retired.insert(owner.to_string());
+                }
+            }
+            RecordKind::Model => {
+                let model = serde_json::from_value::<ModelRecord>(record.value).ok()?;
+                let key = model.key();
+                let misplaced = record.key != scoped_key(&key.0, &key.1);
+                if misplaced {
+                    self.save_model_record(&model);
+                }
+                self.models.insert(key, model);
+                return misplaced.then_some((RecordKind::Model, record.key));
+            }
+            RecordKind::Credential => {
+                let credential = serde_json::from_value::<CredentialRecord>(record.value).ok()?;
+                let key = (credential.owner.clone(), credential.provider);
+                let misplaced = record.key != scoped_key(&key.0, key.1.as_str());
+                self.credentials.insert(key.clone(), credential);
+                if misplaced {
+                    self.save_credential(&key);
+                }
+                return misplaced.then_some((RecordKind::Credential, record.key));
+            }
+            RecordKind::Settings => {
+                let settings = serde_json::from_value::<SettingsRecord>(record.value).ok()?;
+                let owner = settings.owner.clone();
+                let misplaced = record.key != scoped_key(&owner, "");
+                self.settings.insert(settings.owner, settings.settings);
+                if misplaced {
+                    self.save_settings(&owner);
+                }
+                return misplaced.then_some((RecordKind::Settings, record.key));
+            }
+            RecordKind::Instance => {
+                let instance = serde_json::from_value::<InstanceRecord>(record.value).ok()?;
+                self.tokens
+                    .insert(instance.token_hash.clone(), instance.id.clone());
+                self.instances.insert(instance.id.clone(), instance);
+            }
+            RecordKind::Event => {
+                let event = serde_json::from_value::<EventRecord>(record.value).ok()?;
+                self.events.push_back(event);
+            }
+        }
+        None
+    }
+
     pub(crate) fn save_model(&mut self, key: &ModelKey) {
-        if let Some(record) = self.models.get(key)
-            && let Ok(value) = serde_json::to_value(record)
-        {
+        if let Some(record) = self.models.get(key).cloned() {
+            self.save_model_record(&record);
+        }
+    }
+
+    fn save_model_record(&mut self, record: &ModelRecord) {
+        if let Ok(value) = serde_json::to_value(record) {
             self.pending.push(Write::Put(
                 RecordKind::Model,
-                scoped_key(&key.0, &key.1),
+                scoped_key(&record.owner, &record.spec.model_id),
                 value,
             ));
         }
@@ -502,52 +564,23 @@ impl Fleet {
             started_at: clock(),
             ..Inner::default()
         };
+        // Records a release before accounts filed under no account. They are
+        // read into the account that holds what such a relay had, and filed
+        // again under it.
+        let mut misfiled: Vec<(RecordKind, String)> = Vec::new();
         for record in store.load().await? {
-            match record.kind {
-                RecordKind::Meta => {
-                    if record.key == "fleet_id"
-                        && let Some(id) = record.value.as_str()
-                    {
-                        inner.fleet_id = id.to_string();
-                    } else if let Some(owner) = record.key.strip_prefix(RETIRED_PREFIX) {
-                        inner.retired.insert(owner.to_string());
-                    }
-                }
-                RecordKind::Model => {
-                    if let Ok(model) = serde_json::from_value::<ModelRecord>(record.value) {
-                        inner.models.insert(model.key(), model);
-                    }
-                }
-                RecordKind::Credential => {
-                    if let Ok(credential) = serde_json::from_value::<CredentialRecord>(record.value)
-                    {
-                        inner
-                            .credentials
-                            .insert((credential.owner.clone(), credential.provider), credential);
-                    }
-                }
-                RecordKind::Settings => {
-                    if let Ok(settings) = serde_json::from_value::<SettingsRecord>(record.value) {
-                        inner.settings.insert(settings.owner, settings.settings);
-                    }
-                }
-                RecordKind::Instance => {
-                    if let Ok(instance) = serde_json::from_value::<InstanceRecord>(record.value) {
-                        inner
-                            .tokens
-                            .insert(instance.token_hash.clone(), instance.id.clone());
-                        inner.instances.insert(instance.id.clone(), instance);
-                    }
-                }
-                RecordKind::Event => {
-                    if let Ok(event) = serde_json::from_value::<EventRecord>(record.value) {
-                        inner.events.push_back(event);
-                    }
-                }
-            }
+            misfiled.extend(inner.read_record(record));
         }
         inner.events.make_contiguous().sort_by_key(|event| event.id);
         inner.next_event_id = inner.events.back().map_or(1, |event| event.id + 1);
+        for write in std::mem::take(&mut inner.pending) {
+            if let Write::Put(kind, key, value) = write {
+                store.put(kind, &key, &value).await?;
+            }
+        }
+        for (kind, key) in misfiled {
+            store.delete(kind, &key).await?;
+        }
         if inner.fleet_id.is_empty() {
             inner.fleet_id = random_hex(4);
             store
@@ -1791,15 +1824,11 @@ impl Inner {
         let done = self
             .retired
             .iter()
-            .filter(|owner| {
-                !self
-                    .live()
-                    .any(|instance| instance.owner.as_deref() == Some(owner.as_str()))
-            })
+            .filter(|owner| !self.live().any(|instance| instance.owner == **owner))
             .cloned()
             .collect::<Vec<_>>();
         for owner in done {
-            let scope = Some(owner.clone());
+            let scope = owner.clone();
             let keys = self
                 .credentials
                 .keys()

@@ -14,13 +14,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
-const ADMIN_TOKEN: &str = "test-admin-secret";
+/// The secret the relay shares with the dashboard service: the only thing
+/// `/admin/*` answers to.
+const INTERNAL_SECRET: &str = "test-internal-secret";
 
 async fn spawn_server() -> SocketAddr {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     let store: Arc<dyn modelrelay_server::ApiKeyStore> = Arc::new(InMemoryApiKeyStore::new());
     let app = ProxyHttpApp::new(core)
-        .with_admin_token(Some(ADMIN_TOKEN.to_string()))
+        .with_internal_secret(Some(INTERNAL_SECRET.to_string()))
         .with_api_key_store(store)
         .router();
 
@@ -90,7 +92,7 @@ async fn create_key_deserializes_into_shared_type() {
         addr,
         "POST",
         "/admin/keys",
-        &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        &[("Authorization", &format!("Bearer {INTERNAL_SECRET}"))],
         Some(r#"{"name": "contract-test-key", "account_id": "contract-account"}"#),
     )
     .await;
@@ -101,10 +103,7 @@ async fn create_key_deserializes_into_shared_type() {
         .expect("deserialize server response into shared CreateKeyResponse");
 
     assert_eq!(response.metadata.name, "contract-test-key");
-    assert_eq!(
-        response.metadata.account_id.as_deref(),
-        Some("contract-account")
-    );
+    assert_eq!(response.metadata.account_id, "contract-account");
     assert!(!response.metadata.id.is_empty(), "id must be non-empty");
     assert!(
         response.secret.starts_with("mr_live_"),
@@ -126,7 +125,7 @@ async fn list_keys_deserializes_into_shared_type() {
             addr,
             "POST",
             "/admin/keys",
-            &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+            &[("Authorization", &format!("Bearer {INTERNAL_SECRET}"))],
             Some(&format!(
                 r#"{{"name": "{name}", "account_id": "contract-account"}}"#
             )),
@@ -139,7 +138,7 @@ async fn list_keys_deserializes_into_shared_type() {
         addr,
         "GET",
         "/admin/keys",
-        &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        &[("Authorization", &format!("Bearer {INTERNAL_SECRET}"))],
         None,
     )
     .await;
@@ -169,7 +168,7 @@ async fn list_keys_deserializes_into_shared_type() {
 #[tokio::test]
 async fn full_key_lifecycle_via_shared_types() {
     let addr = spawn_server().await;
-    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let auth = format!("Bearer {INTERNAL_SECRET}");
 
     // Create
     let (status, body) = http_request(

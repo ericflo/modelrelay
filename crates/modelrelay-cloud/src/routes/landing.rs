@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use crate::state::CloudState;
 
@@ -492,6 +492,12 @@ pub async fn page(
     OptionalSession(session): OptionalSession,
     State(state): State<Arc<CloudState>>,
 ) -> Response {
+    // This page is the project's and the hosted relay's. The front page of
+    // a relay someone runs for themselves is its dashboard.
+    if !state.has_front_page() {
+        return Redirect::to("/dashboard").into_response();
+    }
+
     let logged_in = match session {
         Some(s) => s.get::<String>("user_id").await.ok().flatten().is_some(),
         None => false,

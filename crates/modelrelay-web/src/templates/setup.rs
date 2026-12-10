@@ -3,21 +3,25 @@ use super::{CloudWizardConfig, cloud_config_script, html_escape, page_shell_cust
 const DEFAULT_RELAY_URL: &str = "https://api.modelrelay.io";
 const DEFAULT_SITE_URL: &str = "https://modelrelay.io";
 
-/// Build the worker setup page (default public URLs, logged-out).
+/// Build the worker setup page (default public URLs, signed out).
 #[must_use]
 pub fn setup_wizard_page() -> String {
     setup_wizard_page_with_urls(None, DEFAULT_RELAY_URL, DEFAULT_SITE_URL)
 }
 
-/// Build the worker setup page, optionally pre-configured for logged-in cloud users.
+/// Build the worker setup page, pre-filled with a signed-in account's relay URL
+/// and API key when `cloud_config` is given.
 #[must_use]
 pub fn setup_wizard_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> String {
     let relay_url = cloud_config.map_or(DEFAULT_RELAY_URL, |c| c.server_url.as_str());
     setup_wizard_page_with_urls(cloud_config, relay_url, DEFAULT_SITE_URL)
 }
 
-/// Build the worker setup page with explicit public relay and site URLs
-/// (allowing self-hosted instances to override the default `api.modelrelay.io` / `modelrelay.io`).
+/// Build the worker setup page with explicit public relay and site URLs (a
+/// dashboard site in front of its own relay names its own, in place of the
+/// default `api.modelrelay.io` / `modelrelay.io`). The relay URL shown is the
+/// one given here; the API key is the signed-in account's, or one the person
+/// copies from their dashboard.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn setup_wizard_page_with_urls(
@@ -353,7 +357,7 @@ pub fn setup_wizard_page_with_urls(
   else if (ua.includes('win')) selectedOs = 'windows';
 
   const relayInput = $('#cfg-server-url');
-  const secretInput = $('#cfg-worker-secret');
+  const keyInput = $('#cfg-api-key');
   const nameInput = $('#cfg-worker-name');
   const backendUrlInput = $('#cfg-backend-url');
   const testModelInput = $('#test-model');
@@ -378,20 +382,19 @@ pub fn setup_wizard_page_with_urls(
     const banner = $('#setup-cloud-banner');
     if (banner) banner.classList.add('visible');
     if (cloudCfg.serverUrl) relayInput.value = cloudCfg.serverUrl;
-    if (cloudCfg.workerSecret) secretInput.value = cloudCfg.workerSecret;
-    else if (cloudCfg.apiKey) secretInput.value = cloudCfg.apiKey;
+    if (cloudCfg.apiKey) keyInput.value = cloudCfg.apiKey;
   }}
-  if (!relayInput.value) relayInput.value = localStorage.getItem('mr_server_url') || DEFAULT_RELAY;
-  if (!secretInput.value) secretInput.value = localStorage.getItem('mr_test_api_key') || '';
+  if (!relayInput.value) relayInput.value = DEFAULT_RELAY;
+  if (!keyInput.value) keyInput.value = localStorage.getItem('mr_test_api_key') || '';
   if (!nameInput.value) nameInput.value = localStorage.getItem('mr_worker_name') || 'my-gpu-box';
   if (!backendUrlInput.value) backendUrlInput.value = 'http://127.0.0.1:8000';
   if (!testModelInput.value) testModelInput.value = localStorage.getItem('mr_model_name') || '';
 
-  const toggleBtn = $('#toggle-worker-secret');
+  const toggleBtn = $('#toggle-api-key');
   if (toggleBtn) {{
     toggleBtn.addEventListener('click', () => {{
-      const isPwd = secretInput.type === 'password';
-      secretInput.type = isPwd ? 'text' : 'password';
+      const isPwd = keyInput.type === 'password';
+      keyInput.type = isPwd ? 'text' : 'password';
       toggleBtn.textContent = isPwd ? 'Hide' : 'Show';
     }});
   }}
@@ -405,7 +408,7 @@ pub fn setup_wizard_page_with_urls(
   }}
 
   function sv() {{ return (relayInput.value.trim() || DEFAULT_RELAY).replace(/\/+$/, ''); }}
-  function sk() {{ return secretInput.value.trim() || 'mr_live_your_api_key'; }}
+  function ak() {{ return keyInput.value.trim() || 'mr_live_your_api_key'; }}
   function wn() {{ return nameInput.value.trim() || 'my-gpu-box'; }}
   function bu() {{ return (backendUrlInput.value.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, ''); }}
   function tm() {{ return testModelInput.value.trim() || 'your-model'; }}
@@ -413,7 +416,7 @@ pub fn setup_wizard_page_with_urls(
 
   function renderAll() {{
     const relay = sv();
-    const secret = sk();
+    const apiKey = ak();
     const name = wn();
     const backend = bu();
     const model = tm();
@@ -454,7 +457,7 @@ pub fn setup_wizard_page_with_urls(
     // Step 2: TOML, 1-command paste, env vars
     const toml =
       'proxy_url = "' + relay + '"\n' +
-      'worker_secret = "' + secret + '"\n' +
+      'api_key = "' + apiKey + '"\n' +
       'worker_name = "' + name + '"\n' +
       'provider = "local"\n' +
       'backend_url = "' + backend + '"\n' +
@@ -465,7 +468,7 @@ pub fn setup_wizard_page_with_urls(
 
     const envText =
       'export PROXY_URL=' + shQuote(relay) + '\n' +
-      'export WORKER_SECRET=' + shQuote(secret) + '\n' +
+      'export MODELRELAY_API_KEY=' + shQuote(apiKey) + '\n' +
       'export WORKER_NAME=' + shQuote(name) + '\n' +
       'export BACKEND_URL=' + shQuote(backend) + '\n' +
       'export MODELS="*"\n' +
@@ -567,7 +570,7 @@ pub fn setup_wizard_page_with_urls(
     $('#curl-test').textContent =
       'curl -N ' + relay + '/v1/chat/completions \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
-      '  -H "Authorization: Bearer ' + secret + '" \\\n' +
+      '  -H "Authorization: Bearer ' + apiKey + '" \\\n' +
       '  -d \'{{"model":"' + model + '","stream":true,"max_tokens":64,"messages":[{{"role":"user","content":"Reply with OK."}}]}}\'';
   }}
 
@@ -618,23 +621,27 @@ pub fn setup_wizard_page_with_urls(
     }});
   }});
 
-  relayInput.addEventListener('input', () => {{ localStorage.setItem('mr_server_url', relayInput.value.trim()); renderAll(); }});
-  secretInput.addEventListener('input', () => {{ localStorage.setItem('mr_test_api_key', secretInput.value.trim()); renderAll(); }});
+  relayInput.addEventListener('input', renderAll);
+  keyInput.addEventListener('input', () => {{ localStorage.setItem('mr_test_api_key', keyInput.value.trim()); renderAll(); }});
   nameInput.addEventListener('input', () => {{ localStorage.setItem('mr_worker_name', nameInput.value.trim()); renderAll(); }});
   backendUrlInput.addEventListener('input', renderAll);
   testModelInput.addEventListener('input', () => {{ localStorage.setItem('mr_model_name', testModelInput.value.trim()); renderAll(); }});
 
-  // Live worker check
+  // Live worker check, through the dashboard as the signed-in account
   const checkWorkerBtn = $('#check-workers-btn');
   const statusDot = $('#worker-dot');
   const statusText = $('#worker-status-text');
   async function checkWorkers() {{
-    const pollUrl = (cloudCfg && cloudCfg.workersPollUrl) ? cloudCfg.workersPollUrl : (sv() + '/admin/workers');
+    const pollUrl = cloudCfg && cloudCfg.workersPollUrl;
+    if (!pollUrl) {{
+      statusDot.className = 'status-dot';
+      statusText.textContent = 'Sign in (or use Fetch live models below) to check live workers.';
+      return;
+    }}
     statusDot.className = 'status-dot searching';
     statusText.textContent = 'Checking connected workers…';
     try {{
-      const opts = cloudCfg ? {{ credentials: 'same-origin' }} : {{}};
-      const r = await fetch(pollUrl, opts);
+      const r = await fetch(pollUrl, {{ credentials: 'same-origin' }});
       if (!r.ok) {{
         statusDot.className = 'status-dot';
         statusText.textContent = r.status === 401 || r.status === 403
@@ -680,12 +687,16 @@ pub fn setup_wizard_page_with_urls(
   const testOutput = $('#test-result');
   if (discoverBtn) {{
     discoverBtn.addEventListener('click', async () => {{
+      const key = keyInput.value.trim();
+      if (!key) {{
+        testOutput.className = 'test-output visible';
+        testOutput.textContent = 'Enter your API key above to fetch live models.';
+        return;
+      }}
       discoverBtn.disabled = true;
       discoverChips.textContent = '';
       try {{
-        const headers = {{}};
-        const key = secretInput.value.trim();
-        if (key) headers['Authorization'] = 'Bearer ' + key;
+        const headers = {{ 'Authorization': 'Bearer ' + key }};
         const r = await fetch(sv() + '/v1/models', {{ headers }});
         if (!r.ok) {{
           testOutput.className = 'test-output visible';
@@ -737,14 +748,17 @@ pub fn setup_wizard_page_with_urls(
   const testBtn = $('#test-btn');
   if (testBtn) {{
     testBtn.addEventListener('click', async () => {{
+      const key = keyInput.value.trim();
+      testOutput.className = 'test-output visible';
+      if (!key) {{
+        testOutput.textContent = 'Enter your API key above to send a test request.';
+        return;
+      }}
       testBtn.disabled = true;
       testBtn.textContent = 'Sending…';
-      testOutput.className = 'test-output visible';
       testOutput.textContent = 'Sending test chat completion to ' + sv() + '/v1/chat/completions…';
       try {{
-        const headers = {{ 'Content-Type': 'application/json' }};
-        const key = secretInput.value.trim();
-        if (key) headers['Authorization'] = 'Bearer ' + key;
+        const headers = {{ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }};
         const r = await fetch(sv() + '/v1/chat/completions', {{
           method: 'POST',
           headers,
@@ -904,10 +918,10 @@ pub fn setup_wizard_page_with_urls(
             <input id="cfg-server-url" type="text" placeholder="{esc_relay_url}">
           </div>
           <div class="cfg-field">
-            <label for="cfg-worker-secret">API Key / Worker Secret</label>
+            <label for="cfg-api-key">API Key</label>
             <div class="cfg-input-wrap">
-              <input id="cfg-worker-secret" type="password" placeholder="mr_live_...">
-              <button type="button" class="cfg-toggle" id="toggle-worker-secret">Show</button>
+              <input id="cfg-api-key" type="password" placeholder="mr_live_...">
+              <button type="button" class="cfg-toggle" id="toggle-api-key">Show</button>
             </div>
           </div>
           <div class="cfg-field">
@@ -954,7 +968,7 @@ pub fn setup_wizard_page_with_urls(
             <span class="step-num">2</span>
             <h3>Write <code>worker.toml</code> (<code>chmod 600</code>) &amp; Start</h3>
           </div>
-          <p><code>models = ["*"]</code> automatically discovers your local backend&rsquo;s live models and passes through context windows, reasoning efforts, and vision support to clients.</p>
+          <p>The worker joins the relay with an API key of your account (<code>api_key</code>) &mdash; sign in and copy one from your <a href="/dashboard">dashboard</a>. <code>models = ["*"]</code> automatically discovers your local backend&rsquo;s live models and passes through context windows, reasoning efforts, and vision support to clients.</p>
           <div class="tab-group">
             <div class="tab-bar">
               <button type="button" class="tab-btn active" data-tab="cfg-oneline">1-Command Terminal Paste</button>
@@ -1058,4 +1072,51 @@ pub fn setup_wizard_page_with_urls(
         &extra_css,
         &extra_body_end,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_in() -> CloudWizardConfig {
+        CloudWizardConfig {
+            server_url: "https://relay.example".to_string(),
+            api_key: Some("mr_live_test".to_string()),
+            workers_poll_url: "/dashboard/workers".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_worker_is_given_an_api_key() {
+        let html = setup_wizard_page();
+        assert!(html.contains(r#"<label for="cfg-api-key">API Key</label>"#));
+        assert!(html.contains(r#"'api_key = "' + apiKey + '"\n'"#));
+        assert!(html.contains("'export MODELRELAY_API_KEY=' + shQuote(apiKey)"));
+    }
+
+    #[test]
+    fn the_relay_url_is_the_one_the_page_was_given() {
+        let html =
+            setup_wizard_page_with_urls(None, "https://relay.example/", "https://site.example");
+        assert!(html.contains(r#"const DEFAULT_RELAY = "https://relay.example";"#));
+        assert!(html.contains(r#"placeholder="https://relay.example""#));
+        // Not one a browser remembered from somewhere else.
+        assert!(!html.contains("mr_server_url"));
+    }
+
+    #[test]
+    fn signed_in_or_not_it_is_the_same_page() {
+        let signed_out = setup_wizard_page_with_urls(None, "https://relay.example", "");
+        let signed_in = setup_wizard_page_with_config(Some(&signed_in()));
+        assert!(signed_in.contains(r#"apiKey: "mr_live_test""#));
+        assert!(!signed_out.contains("__mrCloudConfig = "));
+        for html in [&signed_out, &signed_in] {
+            // Workers are checked through the dashboard, as the account
+            // signed in to it, and never by asking the relay directly.
+            assert!(html.contains("const pollUrl = cloudCfg && cloudCfg.workersPollUrl;"));
+            assert!(!html.contains("/admin/"));
+            // No request goes out without an API key.
+            assert!(!html.contains("if (key) headers"));
+        }
+    }
 }

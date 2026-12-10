@@ -9,18 +9,32 @@ use tower_sessions::{MemoryStore, SessionManagerLayer};
 use modelrelay_cloud::routes;
 use modelrelay_cloud::state::CloudState;
 
-/// Build the cloud router with no database and no Stripe — the minimum viable
-/// state for smoke-testing routes that don't require either.
+/// The state of a site that sells subscriptions, as the hosted one does,
+/// with no database: enough for the routes that need none. Nothing here
+/// reaches Stripe, the key is only what says that payments are set up.
 ///
 /// NOTE: These tests run without a session layer, so the CSRF middleware
 /// passes through (no session in request extensions = skip validation).
 fn test_state() -> Arc<CloudState> {
+    state_with_stripe_key(Some("sk_test_never_used"))
+}
+
+/// The state of a relay someone runs for themselves: at an address of its
+/// own, charging nothing.
+fn free_state() -> Arc<CloudState> {
+    let mut state = (*state_with_stripe_key(None)).clone();
+    state.public_relay_url = "http://relay.selfhosted.test:8080".into();
+    state.public_site_url = "http://ui.selfhosted.test:8081".into();
+    Arc::new(state)
+}
+
+fn state_with_stripe_key(stripe_key: Option<&str>) -> Arc<CloudState> {
     Arc::new(CloudState {
         db: None,
-        stripe_key: None,
+        stripe_key: stripe_key.map(str::to_string),
         webhook_secret: Some("whsec_test_secret".into()),
-        admin_url: None,
-        admin_token: None,
+        internal_url: None,
+        internal_secret: None,
         public_relay_url: modelrelay_cloud::state::DEFAULT_PUBLIC_RELAY_URL.into(),
         public_site_url: modelrelay_cloud::state::DEFAULT_PUBLIC_SITE_URL.into(),
         http_client: modelrelay_cloud::state::default_http_client(),
@@ -189,7 +203,7 @@ async fn health_returns_503_when_db_unavailable() {
     let json: serde_json::Value = serde_json::from_str(&body).expect("health response is JSON");
     assert_eq!(json["status"], "degraded");
     assert_eq!(json["db_connected"], false);
-    assert_eq!(json["stripe_configured"], false);
+    assert_eq!(json["stripe_configured"], true);
 }
 
 // ─── Pricing page ──────────────────────────────────────────────────────────
@@ -208,17 +222,67 @@ async fn pricing_returns_503_without_session_layer() {
 // ─── Auth pages ────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn signup_page_is_closed_without_session_layer() {
-    let (status, body) = get("/signup").await;
-    assert_eq!(status, StatusCode::GONE);
-    assert!(
-        body.contains("Signups Closed"),
-        "expected closed-signup page"
-    );
-    assert!(
-        body.contains(r#"href="/pricing""#),
-        "closed signup page should direct visitors to /pricing"
-    );
+async fn signup_page_is_unavailable_without_a_database() {
+    // Whether an account can be made is something only the database says.
+    for (status, body) in [get("/signup").await, get_with_session("/signup").await] {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("Not available right now"), "{body}");
+        assert!(!body.contains("<form method=\"POST\" action=\"/signup\""));
+    }
+}
+
+#[tokio::test]
+async fn a_site_that_charges_nothing_leads_from_its_front_page_to_the_dashboard() {
+    for path in ["/", "/pricing"] {
+        let resp = routes::router(free_state())
+            .layer(SessionManagerLayer::new(MemoryStore::default()))
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(resp.headers().get("location").unwrap(), "/dashboard");
+    }
+}
+
+/// The hosted site is the project's own. Its front page and its pricing
+/// page are there whether or not payments are set up on it.
+#[tokio::test]
+async fn the_hosted_site_keeps_its_front_page_and_pricing_page_without_payments() {
+    for path in ["/", "/pricing"] {
+        let resp = routes::router(state_with_stripe_key(None))
+            .layer(SessionManagerLayer::new(MemoryStore::default()))
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_login_page_of_a_site_that_charges_nothing_says_nothing_of_pricing() {
+    let resp = routes::router(free_state())
+        .layer(SessionManagerLayer::new(MemoryStore::default()))
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains(r#"href="/pricing""#));
+    assert!(body.contains("made by an administrator"));
+}
+
+#[tokio::test]
+async fn there_is_no_admin_token_page() {
+    for path in ["/admin", "/admin/", "/admin/dashboard", "/admin/setup"] {
+        let (status, _) = get_with_session(path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -234,18 +298,15 @@ async fn login_page_returns_503_without_session_layer() {
 // ─── POST /signup without DB returns error ─────────────────────────────────
 
 #[tokio::test]
-async fn signup_submit_without_session_is_closed() {
+async fn signup_submit_without_a_database_is_unavailable() {
     let (status, body) = post(
         "/signup",
         "application/x-www-form-urlencoded",
         "email=test%40example.com&password=longpassword123",
     )
     .await;
-    assert_eq!(status, StatusCode::GONE);
-    assert!(
-        body.contains("Signups Closed"),
-        "expected closed-signup page"
-    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("Not available right now"), "{body}");
 }
 
 // ─── POST /login with no DB returns error ──────────────────────────────────
@@ -403,21 +464,6 @@ async fn sitemap_xml_includes_legal_pages() {
     assert!(
         body.contains("<loc>https://modelrelay.io/privacy</loc>"),
         "sitemap missing /privacy"
-    );
-}
-
-#[tokio::test]
-async fn signup_is_closed_even_with_session() {
-    let (status, body) = get_with_session("/signup").await;
-    assert_eq!(status, StatusCode::GONE, "/signup should remain closed");
-    assert!(body.contains("Signups Closed"));
-    assert!(
-        body.contains(r#"href="/pricing""#),
-        "closed signup page should direct visitors to /pricing"
-    );
-    assert!(
-        !body.contains("<form"),
-        "closed signup must not render a form"
     );
 }
 
@@ -749,7 +795,7 @@ async fn login_page_has_per_page_og_url_and_canonical() {
 #[tokio::test]
 async fn signup_page_has_per_page_og_url_and_canonical() {
     let (status, body) = get_with_session("/signup").await;
-    assert_eq!(status, StatusCode::GONE, "/signup should remain closed");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         body.contains(r#"<meta property="og:url" content="https://modelrelay.io/signup""#),
         "/signup should have og:url pointing at /signup"
@@ -825,8 +871,8 @@ async fn webhook_without_secret_configured_returns_500() {
         db: None,
         stripe_key: None,
         webhook_secret: None, // no secret configured
-        admin_url: None,
-        admin_token: None,
+        internal_url: None,
+        internal_secret: None,
         public_relay_url: modelrelay_cloud::state::DEFAULT_PUBLIC_RELAY_URL.into(),
         public_site_url: modelrelay_cloud::state::DEFAULT_PUBLIC_SITE_URL.into(),
         http_client: modelrelay_cloud::state::default_http_client(),
@@ -894,10 +940,10 @@ async fn csrf_rejects_text_plain_and_multipart_posts_without_token() {
 async fn csp_connect_src_includes_public_relay_origin() {
     let state = Arc::new(CloudState {
         db: None,
-        stripe_key: None,
+        stripe_key: Some("sk_test_never_used".into()),
         webhook_secret: None,
-        admin_url: Some("http://proxy.internal:8080".into()),
-        admin_token: Some("secret".into()),
+        internal_url: Some("http://proxy.internal:8080".into()),
+        internal_secret: Some("secret".into()),
         public_relay_url: "https://relay.example.com".into(),
         public_site_url: "https://site.example.com".into(),
         http_client: modelrelay_cloud::state::default_http_client(),
@@ -924,7 +970,7 @@ async fn csp_connect_src_includes_public_relay_origin() {
     );
     assert!(
         !csp.contains("proxy.internal"),
-        "CSP must never expose internal admin_url: {csp}"
+        "CSP must never expose internal internal_url: {csp}"
     );
 }
 
@@ -1363,13 +1409,76 @@ async fn landing_page_includes_agent_bootstrap_prompts_and_agents_md_link() {
 }
 
 #[tokio::test]
-async fn custom_public_urls_override_landing_agents_md_and_pi_extension() {
+async fn every_page_of_a_site_that_is_not_the_hosted_one_names_its_own_relay() {
     let state = Arc::new(CloudState {
         db: None,
         stripe_key: None,
         webhook_secret: None,
-        admin_url: None,
-        admin_token: None,
+        internal_url: None,
+        internal_secret: None,
+        public_relay_url: "http://relay.selfhosted.test:8080".into(),
+        public_site_url: "http://ui.selfhosted.test:8000".into(),
+        http_client: modelrelay_cloud::state::default_http_client(),
+        admin_emails: vec![],
+        rate_limiter: std::sync::Arc::new(modelrelay_cloud::state::RateLimiter::new(
+            5,
+            std::time::Duration::from_mins(15),
+        )),
+    });
+    let router = routes::router(state).layer(SessionManagerLayer::new(MemoryStore::default()));
+
+    for path in [
+        "/login",
+        "/docs",
+        "/docs/api",
+        "/docs/pi",
+        "/docs/workers",
+        "/docs/self-hosting",
+        "/docs/architecture",
+        "/downloads",
+        "/integrate",
+        "/terms",
+        "/a-page-there-is-not",
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        // Someone following a page would otherwise send their requests,
+        // and their API key, to the hosted relay.
+        assert!(!body.contains("api.modelrelay.io"), "{path}");
+        assert!(!body.contains("https://modelrelay.io"), "{path}");
+        assert!(body.contains("</html>"), "{path}");
+    }
+
+    let page = |path: &'static str| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8_lossy(&body).into_owned()
+        }
+    };
+    let api = page("/docs/api").await;
+    assert!(api.contains("http://relay.selfhosted.test:8080/v1/chat/completions"));
+    // An address that is not the relay's or the site's stays as written.
+    assert!(page("/terms").await.contains("support@modelrelay.io"));
+}
+
+#[tokio::test]
+async fn custom_public_urls_override_landing_agents_md_and_pi_extension() {
+    let state = Arc::new(CloudState {
+        db: None,
+        stripe_key: Some("sk_test_never_used".into()),
+        webhook_secret: None,
+        internal_url: None,
+        internal_secret: None,
         public_relay_url: "https://relay.selfhosted.test".into(),
         public_site_url: "https://ui.selfhosted.test".into(),
         http_client: modelrelay_cloud::state::default_http_client(),

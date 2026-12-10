@@ -34,6 +34,7 @@ const PREFIX_LEN: usize = 16;
 #[derive(Debug, sqlx::FromRow)]
 struct CloudKey {
     id: uuid::Uuid,
+    user_id: uuid::Uuid,
     key_id: String,
     raw_key: String,
     name: String,
@@ -80,7 +81,7 @@ async fn main() {
 
     // Read active keys from the cloud database.
     let keys: Vec<CloudKey> = match sqlx::query_as::<_, CloudKey>(
-        "SELECT id, key_id, raw_key, name, created_at \
+        "SELECT id, user_id, key_id, raw_key, name, created_at \
          FROM api_keys \
          WHERE revoked_at IS NULL \
          ORDER BY created_at",
@@ -125,8 +126,8 @@ async fn main() {
         };
 
         let result = sqlx::query(
-            "INSERT INTO server_api_keys (id, name, prefix, hash, created_at) \
-             SELECT $1, $2, $3, $4, $5 \
+            "INSERT INTO server_api_keys (id, name, prefix, hash, created_at, account_id) \
+             SELECT $1, $2, $3, $4, $5, $6 \
              WHERE NOT EXISTS ( \
                  SELECT 1 FROM server_api_keys WHERE id = $1 OR hash = $4 \
              )",
@@ -136,6 +137,9 @@ async fn main() {
         .bind(&prefix)
         .bind(&hash)
         .bind(key.created_at)
+        // Every key is in the account of the user who holds it, which the
+        // relay knows by the user's ID.
+        .bind(key.user_id.to_string())
         .execute(&server_pool)
         .await;
 

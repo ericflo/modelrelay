@@ -6,6 +6,7 @@ use modelrelay_server::routing::{
     CandidateWorker, ModelLoadedState, RouteReason, RoutingPolicy, RoutingState, RoutingStrategy,
     SpilloverMode,
 };
+use modelrelay_server::testing::ACCOUNT;
 use proptest::prelude::*;
 
 const TEST_MODEL: &str = "prop-test-model";
@@ -146,7 +147,7 @@ fn build_scenario(
                 total_prompt_bytes: total_bytes,
             };
             state.record_dispatch(
-                None,
+                ACCOUNT,
                 TEST_MODEL,
                 &worker_id,
                 &warm_hints,
@@ -180,7 +181,7 @@ fn build_scenario(
                 total_prompt_bytes: 0,
             };
             state.record_dispatch(
-                None,
+                ACCOUNT,
                 TEST_MODEL,
                 &worker_id,
                 &sess_hints,
@@ -295,7 +296,7 @@ proptest! {
 
         let decision = state
             .select_worker(
-                None,
+                ACCOUNT,
                 TEST_MODEL,
                 &candidates,
                 &hints,
@@ -359,7 +360,7 @@ proptest! {
         };
 
         let decision = state
-            .select_worker(None, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
+            .select_worker(ACCOUNT, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
                 Some(s[0].worker_id.clone())
             })
             .expect("decision expected");
@@ -418,7 +419,7 @@ proptest! {
                 spec.load = 0;
                 spec.penalized = false;
                 state.record_dispatch(
-                    None,
+                    ACCOUNT,
                     TEST_MODEL,
                     &worker_id,
                     &warm_branch,
@@ -438,7 +439,7 @@ proptest! {
                 spec.load = 0;
                 spec.penalized = false;
                 state.record_dispatch(
-                    None,
+                    ACCOUNT,
                     TEST_MODEL,
                     &worker_id,
                     &warm_branch,
@@ -489,7 +490,7 @@ proptest! {
 
         let decision = state
             .select_worker(
-                None,
+                ACCOUNT,
                 TEST_MODEL,
                 &candidates,
                 &incoming_divergent,
@@ -545,7 +546,7 @@ proptest! {
         };
 
         let decision = state
-            .select_worker(None, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
+            .select_worker(ACCOUNT, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
                 Some(s[0].worker_id.clone())
             })
             .expect("decision expected");
@@ -591,7 +592,7 @@ proptest! {
         };
 
         let decision = state
-            .select_worker(None, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
+            .select_worker(ACCOUNT, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
                 Some(s[0].worker_id.clone())
             })
             .expect("decision expected");
@@ -619,7 +620,7 @@ proptest! {
         };
 
         let decision = state
-            .select_worker(None, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
+            .select_worker(ACCOUNT, TEST_MODEL, &candidates, &hints, &policy, now, |s| {
                 Some(s[0].worker_id.clone())
             })
             .expect("decision expected");
@@ -665,7 +666,8 @@ proptest! {
         owner_b_idx in 0_usize..3,
     ) {
         prop_assume!(owner_a_idx != owner_b_idx);
-        let owners = [None, Some("tenant-alpha"), Some("tenant-beta")];
+        // `relay` is an account name like any other.
+        let owners = ["relay", "tenant-alpha", "tenant-beta"];
         let owner_a = owners[owner_a_idx];
         let owner_b = owners[owner_b_idx];
 
@@ -805,7 +807,7 @@ proptest! {
             ..RequestRoutingHints::default()
         };
         let decision = state.select_worker(
-            None,
+            ACCOUNT,
             TEST_MODEL,
             &candidates,
             &hints,
@@ -842,7 +844,7 @@ proptest! {
             total_prompt_bytes: checkpoints.last().map_or(0, |c| c.cumulative_bytes),
         };
         state.record_dispatch(
-            None,
+            ACCOUNT,
             TEST_MODEL,
             "w-0",
             &hints,
@@ -855,7 +857,7 @@ proptest! {
             512,
             now,
         );
-        state.record_response_affinity(None, "resp_cleanup".to_string(), "w-0", now);
+        state.record_response_affinity(ACCOUNT, "resp_cleanup".to_string(), "w-0", now);
 
         let candidate = CandidateWorker {
             worker_id: "w-0".to_string(),
@@ -873,7 +875,7 @@ proptest! {
             prop_assert!(
                 state
                     .match_prefix_for_candidates(
-                        None,
+                        ACCOUNT,
                         TEST_MODEL,
                         &checkpoints,
                         std::slice::from_ref(&candidate),
@@ -882,24 +884,24 @@ proptest! {
                     )
                     .is_empty()
             );
-            prop_assert_eq!(state.worker_warm_prefix_count("w-0", None), 0);
+            prop_assert_eq!(state.worker_warm_prefix_count("w-0", ACCOUNT), 0);
             prop_assert_eq!(
-                state.lookup_explicit_affinity(None, TEST_MODEL, &hints, now, ttl),
+                state.lookup_explicit_affinity(ACCOUNT, TEST_MODEL, &hints, now, ttl),
                 None
             );
             state.sweep_expired(now, ttl);
-            prop_assert_eq!(state.telemetry_snapshot().tracked_prefix_nodes, 0);
+            prop_assert_eq!(state.telemetry_snapshot(ACCOUNT).tracked_prefix_nodes, 0);
         } else {
             let expired = now + ttl + Duration::from_secs(1);
             state.sweep_expired(expired, ttl);
-            prop_assert_eq!(state.telemetry_snapshot().tracked_prefix_nodes, 0);
+            prop_assert_eq!(state.telemetry_snapshot(ACCOUNT).tracked_prefix_nodes, 0);
             prop_assert!(
                 state
-                    .match_prefix_for_candidates(None, TEST_MODEL, &checkpoints, &[candidate], expired, ttl)
+                    .match_prefix_for_candidates(ACCOUNT, TEST_MODEL, &checkpoints, &[candidate], expired, ttl)
                     .is_empty()
             );
             prop_assert_eq!(
-                state.lookup_explicit_affinity(None, TEST_MODEL, &hints, expired, ttl),
+                state.lookup_explicit_affinity(ACCOUNT, TEST_MODEL, &hints, expired, ttl),
                 None
             );
         }

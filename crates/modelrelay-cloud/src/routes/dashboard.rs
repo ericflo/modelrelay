@@ -1,12 +1,14 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use modelrelay_protocol::admin_api::{RoutingStateResponse, UpdateRoutingConfigRequest};
+use axum::{Form, Json};
+use modelrelay_protocol::admin_api::{
+    ApiKeyMetadata, RoutingStateResponse, UpdateRoutingConfigRequest,
+};
 use modelrelay_web::templates::{
     FleetPanelConfig, RoutingPanelConfig, render_fleet_panel, render_routing_panel,
 };
@@ -14,7 +16,7 @@ use tower_sessions::Session;
 
 use crate::state::CloudState;
 
-use super::{OptionalSession, csrf};
+use super::{OptionalSession, accounts, csrf};
 
 // ─── Helpers shared across handlers ─────────────────────────────────────────
 
@@ -34,6 +36,7 @@ struct UserRow {
     email: String,
     stripe_customer_id: Option<String>,
     is_admin: bool,
+    has_password: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -43,14 +46,12 @@ struct SubscriptionRow {
     #[allow(dead_code)]
     stripe_subscription_id: String,
     status: String,
-    api_key_id: Option<String>,
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(sqlx::FromRow)]
 struct ApiKeyRow {
     id: uuid::Uuid,
-    #[allow(dead_code)]
     key_id: String,
     raw_key: String,
     name: String,
@@ -59,7 +60,9 @@ struct ApiKeyRow {
 
 // ─── GET /dashboard ─────────────────────────────────────────────────────────
 
-/// GET /dashboard — show live relay telemetry, workers, API keys, and Pi/curl quick connect.
+/// GET /dashboard — the signed-in account's relay: its machines, API keys,
+/// routing, virtual models and quick connect. Every account gets the same
+/// page. An administrator's also lists the accounts.
 #[allow(clippy::too_many_lines)]
 pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Response {
     let Some(ref pool) = state.db else {
@@ -81,7 +84,9 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
     let csrf_field = format!(r#"<input type="hidden" name="_csrf" value="{csrf_token}">"#);
 
     let user = sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, stripe_customer_id, is_admin FROM users WHERE id = $1",
+        "SELECT id, email, stripe_customer_id, is_admin, \
+                password_hash IS NOT NULL AS has_password \
+         FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -102,127 +107,109 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
         }
     };
 
-    if user.is_admin {
-        let keys = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, key_id, raw_key, name, created_at FROM api_keys \
-             WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
-        )
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+    let entitled = accounts::may_use_relay(&state, pool, user_id).await;
 
-        let fleet_panel = render_fleet_panel(&FleetPanelConfig {
-            api_base: FLEET_PROXY_BASE.to_string(),
-            csrf_token: Some(csrf_token.clone()),
-            use_oss_admin_auth: false,
-        });
-        let routing_panel = render_routing_panel(&RoutingPanelConfig {
-            get_url: "/dashboard/routing".to_string(),
-            save_url: "/dashboard/routing".to_string(),
-            save_method: "POST".to_string(),
-            csrf_token: Some(csrf_token),
-            use_oss_admin_auth: false,
-            show_workers_table: false,
-            sync_worker_kpi_id: None,
-        });
-        let html = admin_dashboard_html(
-            &user.email,
-            &state.public_relay_url,
-            &keys,
-            &csrf_field,
-            &routing_panel.html,
-            &fleet_panel.html,
-        );
-        let extra_css = format!(
-            "{}\n{}\n{}",
-            dashboard_css(),
-            routing_panel.css,
-            fleet_panel.css
-        );
-        let extra_js = format!(
-            "{}\n{}\n{}",
-            routing_panel.js,
-            fleet_panel.js,
-            dashboard_shared_js()
-        );
-        Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
-    } else {
-        let subscription = sqlx::query_as::<_, SubscriptionRow>(
-            "SELECT id, stripe_subscription_id, status, api_key_id, updated_at \
+    let keys = sqlx::query_as::<_, ApiKeyRow>(
+        "SELECT id, key_id, raw_key, name, created_at FROM api_keys \
+         WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // Keys the relay has for the account that were not made here, such as
+    // the ones a relay had before it had accounts. They work, so they are
+    // shown, and can be revoked.
+    let other_keys: Vec<ApiKeyMetadata> = match accounts::relay_keys(&state, user_id).await {
+        Ok(listed) => listed
+            .into_iter()
+            .filter(|key| !keys.iter().any(|mine| mine.key_id == key.id))
+            .collect(),
+        Err(error) => {
+            tracing::debug!(
+                error,
+                "could not ask the relay which keys it has for the account"
+            );
+            Vec::new()
+        }
+    };
+
+    let subscription = if state.billing() {
+        sqlx::query_as::<_, SubscriptionRow>(
+            "SELECT id, stripe_subscription_id, status, updated_at \
              FROM subscriptions WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1",
         )
         .bind(user_id)
         .fetch_optional(pool)
-        .await;
+        .await
+        .inspect_err(|e| tracing::error!("dashboard subscription query error: {e}"))
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let billing = state.billing().then(|| BillingView {
+        sub: subscription.as_ref(),
+        has_stripe_customer: user.stripe_customer_id.is_some(),
+    });
 
-        let sub = match subscription {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("dashboard subscription query error: {e}");
-                None
-            }
-        };
-
-        let api_key_display: Option<String> = if sub.is_some() {
-            sqlx::query_scalar(
-                "SELECT raw_key FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL \
-                 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
-
-        let has_stripe_customer = user.stripe_customer_id.is_some();
-        // An account's own virtual models, for an account with a key to
-        // ask for them with.
-        let fleet_panel = api_key_display.as_ref().map(|_| {
-            render_fleet_panel(&FleetPanelConfig {
-                api_base: FLEET_PROXY_BASE.to_string(),
-                csrf_token: Some(csrf_token.clone()),
-                use_oss_admin_auth: false,
-            })
+    // What an account does with the relay, for an account that may use it.
+    let panels = entitled.then(|| {
+        let fleet = render_fleet_panel(&FleetPanelConfig {
+            api_base: FLEET_PROXY_BASE.to_string(),
+            csrf_token: Some(csrf_token.clone()),
         });
-        let routing_panel = api_key_display.as_ref().map(|_| {
-            render_routing_panel(&RoutingPanelConfig {
-                get_url: "/dashboard/routing".to_string(),
-                save_url: "/dashboard/routing".to_string(),
-                save_method: "POST".to_string(),
-                csrf_token: Some(csrf_token),
-                use_oss_admin_auth: false,
-                show_workers_table: true,
-                sync_worker_kpi_id: Some("sub-kpi-workers".to_string()),
-            })
+        let routing = render_routing_panel(&RoutingPanelConfig {
+            get_url: "/dashboard/routing".to_string(),
+            save_url: "/dashboard/routing".to_string(),
+            save_method: "POST".to_string(),
+            csrf_token: Some(csrf_token.clone()),
+            show_workers_table: false,
+            sync_worker_kpi_id: None,
         });
-        let html = subscriber_dashboard_html(
-            &user.email,
-            &state.public_relay_url,
-            sub.as_ref(),
-            has_stripe_customer,
-            api_key_display.as_deref(),
-            &csrf_field,
-            routing_panel.as_ref().map_or("", |p| p.html.as_str()),
-            fleet_panel.as_ref().map_or("", |p| p.html.as_str()),
-        );
-        let extra_css = format!(
-            "{}\n{}\n{}",
-            dashboard_css(),
-            routing_panel.as_ref().map_or("", |p| p.css.as_str()),
-            fleet_panel.as_ref().map_or("", |p| p.css.as_str()),
-        );
-        let extra_js = format!(
-            "{}\n{}\n{}",
-            routing_panel.as_ref().map_or("", |p| p.js.as_str()),
-            fleet_panel.as_ref().map_or("", |p| p.js.as_str()),
-            dashboard_shared_js()
-        );
-        Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
-    }
+        (fleet, routing)
+    });
+    let (fleet_panel, routing_panel) = match &panels {
+        Some((fleet, routing)) => (Some(fleet), Some(routing)),
+        None => (None, None),
+    };
+
+    let accounts_panel = if user.is_admin {
+        Some(accounts::accounts_panel_html(pool, user_id, state.billing(), &csrf_field).await)
+    } else {
+        None
+    };
+    let password_card = accounts::password_card_html(user.has_password, &csrf_field);
+
+    let html = dashboard_html(&DashboardView {
+        email: &user.email,
+        is_admin: user.is_admin,
+        relay_url: &state.public_relay_url,
+        entitled,
+        keys: &keys,
+        other_keys: &other_keys,
+        billing,
+        csrf_field: &csrf_field,
+        routing_panel_html: routing_panel.map_or("", |p| p.html.as_str()),
+        fleet_panel_html: fleet_panel.map_or("", |p| p.html.as_str()),
+        password_card_html: &password_card,
+        accounts_panel_html: accounts_panel.as_deref(),
+    });
+    let extra_css = format!(
+        "{}\n{}\n{}\n{}",
+        dashboard_css(),
+        accounts::accounts_css(),
+        routing_panel.map_or("", |p| p.css.as_str()),
+        fleet_panel.map_or("", |p| p.css.as_str()),
+    );
+    let extra_js = format!(
+        "{}\n{}\n{}",
+        routing_panel.map_or("", |p| p.js.as_str()),
+        fleet_panel.map_or("", |p| p.js.as_str()),
+        dashboard_shared_js()
+    );
+    Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
 }
 
 // ─── POST /dashboard/billing-portal ─────────────────────────────────────────
@@ -261,9 +248,10 @@ pub async fn billing_portal(session: Session, State(state): State<Arc<CloudState
         .into_response();
     };
 
+    let return_url = format!("{}/dashboard", state.public_site_url.trim_end_matches('/'));
     let params = [
         ("customer", customer_id.as_str()),
-        ("return_url", "https://modelrelay.io/dashboard"),
+        ("return_url", return_url.as_str()),
     ];
 
     let resp = state
@@ -319,9 +307,24 @@ pub async fn billing_portal(session: Session, State(state): State<Arc<CloudState
 
 // ─── POST /dashboard/keys/generate ──────────────────────────────────────────
 
-pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>>) -> Response {
+#[derive(serde::Deserialize)]
+pub struct KeyForm {
+    #[serde(default)]
+    name: Option<String>,
+    #[allow(dead_code)]
+    _csrf: Option<String>,
+}
+
+/// POST /dashboard/keys/generate — make another API key in the signed-in
+/// account.
+pub async fn keys_generate(
+    session: Session,
+    State(state): State<Arc<CloudState>>,
+    Form(form): Form<KeyForm>,
+) -> Response {
+    const PATH: &str = "/dashboard/keys/generate";
     let Some(ref pool) = state.db else {
-        return error_page("/dashboard/keys/generate", "Database not available").into_response();
+        return error_page(PATH, "Database not available").into_response();
     };
 
     let user_id = match require_user(&session).await {
@@ -329,95 +332,32 @@ pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>
         Err(r) => return r.into_response(),
     };
 
-    let is_admin: Option<bool> = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-    if is_admin != Some(true) {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    if !accounts::may_use_relay(&state, pool, user_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            error_page(
+                PATH,
+                if state.billing() {
+                    "An active subscription is needed to make API keys."
+                } else {
+                    "This account can no longer make API keys."
+                },
+            ),
+        )
+            .into_response();
     }
 
-    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
-        return error_page(
-            "/dashboard/keys/generate",
-            "Admin API not configured. Cannot generate API keys at this time.",
-        )
-        .into_response();
-    };
-
-    let email: String = match sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-    {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!("keys_generate user lookup error: {e}");
-            return error_page(
-                "/dashboard/keys/generate",
-                "Could not look up your account.",
-            )
-            .into_response();
-        }
-    };
-
-    let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
-    let key_name = format!("admin-{email}-{ts}");
-
-    match super::webhook::provision_api_key(
-        &state.http_client,
-        admin_url,
-        admin_token,
-        &key_name,
-        &super::webhook::account_id(user_id),
-    )
-    .await
-    {
-        Ok((key_id, raw_key)) => {
-            if let Err(e) = sqlx::query(
-                "INSERT INTO api_keys (user_id, key_id, raw_key, name) VALUES ($1, $2, $3, $4)",
-            )
-            .bind(user_id)
-            .bind(&key_id)
-            .bind(&raw_key)
-            .bind(&key_name)
-            .execute(pool)
-            .await
-            {
-                tracing::error!(
-                    "keys_generate db insert error: {e}; attempting compensating revoke"
-                );
-                if let Err(revoke_err) = super::webhook::revoke_api_key(
-                    &state.http_client,
-                    admin_url,
-                    admin_token,
-                    &key_id,
-                )
-                .await
-                {
-                    tracing::error!(
-                        key_id = %key_id,
-                        error = %revoke_err,
-                        "compensating revoke failed after DB insert error"
-                    );
-                }
-                return error_page(
-                    "/dashboard/keys/generate",
-                    "Could not save the generated API key. Please try again.",
-                )
-                .into_response();
-            }
-            tracing::info!(key_id = %key_id, email = %email, "admin generated new API key");
+    let name = accounts::key_name(form.name.as_deref());
+    match accounts::make_key(&state, pool, user_id, &name).await {
+        Ok(key_id) => {
+            tracing::info!(key_id = %key_id, account = %user_id, "API key made");
             Redirect::to("/dashboard").into_response()
         }
         Err(e) => {
-            tracing::error!("keys_generate provision error: {e}");
+            tracing::error!("keys_generate error: {e}");
             error_page(
-                "/dashboard/keys/generate",
-                "Could not generate API key. The relay server may be unreachable. Please try again later.",
+                PATH,
+                "Could not generate an API key. The relay may be unreachable. Please try again later.",
             )
             .into_response()
         }
@@ -426,6 +366,8 @@ pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>
 
 // ─── POST /dashboard/keys/:id/revoke ────────────────────────────────────────
 
+/// POST /dashboard/keys/{id}/revoke — revoke one of the signed-in account's
+/// API keys.
 pub async fn keys_revoke(
     session: Session,
     State(state): State<Arc<CloudState>>,
@@ -441,17 +383,6 @@ pub async fn keys_revoke(
         Err(r) => return r.into_response(),
     };
 
-    let is_admin: Option<bool> = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-    if is_admin != Some(true) {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-
     let key_row: Option<(String,)> = sqlx::query_as(
         "SELECT key_id FROM api_keys WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
     )
@@ -466,10 +397,16 @@ pub async fn keys_revoke(
         return error_page(&path, "API key not found or already revoked.").into_response();
     };
 
-    if let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) {
-        if let Err(e) =
-            super::webhook::revoke_api_key(&state.http_client, admin_url, admin_token, &key_id)
-                .await
+    if let (Some(internal_url), Some(internal_secret)) =
+        (&state.internal_url, &state.internal_secret)
+    {
+        if let Err(e) = super::webhook::revoke_api_key(
+            &state.http_client,
+            internal_url,
+            internal_secret,
+            &key_id,
+        )
+        .await
         {
             tracing::error!(key_id = %key_id, error = %e, "keys_revoke server call failed");
             return error_page(
@@ -479,7 +416,7 @@ pub async fn keys_revoke(
             .into_response();
         }
     } else {
-        tracing::warn!("admin API not configured — revoking key locally only");
+        tracing::warn!("relay connection not configured — revoking key locally only");
     }
 
     if let Err(e) = sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
@@ -491,36 +428,76 @@ pub async fn keys_revoke(
         return error_page(&path, "Could not revoke key. Please try again.").into_response();
     }
 
-    tracing::info!(key_id = %key_id, "admin revoked API key");
+    tracing::info!(key_id = %key_id, account = %user_id, "API key revoked");
     Redirect::to("/dashboard").into_response()
 }
 
-async fn user_is_admin(state: &CloudState, user_id: uuid::Uuid) -> bool {
-    let Some(ref pool) = state.db else {
-        return false;
+/// `POST /dashboard/keys/relay/{key_id}/revoke` — revoke a key the relay has
+/// for the signed-in account that was not made on this dashboard, such as
+/// one from before the relay had accounts.
+pub async fn relay_key_revoke(
+    session: Session,
+    State(state): State<Arc<CloudState>>,
+    Path(key_id): Path<String>,
+) -> Response {
+    const PATH: &str = "/dashboard/keys/relay/revoke";
+    let user_id = match require_user(&session).await {
+        Ok(id) => id,
+        Err(r) => return r.into_response(),
     };
-    sqlx::query_scalar::<_, bool>("SELECT is_admin FROM users WHERE id = $1")
+    let (Some(internal_url), Some(internal_secret)) = (&state.internal_url, &state.internal_secret)
+    else {
+        return error_page(PATH, "This dashboard is not connected to the relay.").into_response();
+    };
+
+    // Only a key the relay says is in this account.
+    let listed = match accounts::relay_keys(&state, user_id).await {
+        Ok(listed) => listed,
+        Err(e) => {
+            tracing::error!("relay_key_revoke list error: {e}");
+            return error_page(PATH, "Could not reach the relay server. Please retry.")
+                .into_response();
+        }
+    };
+    if !listed.iter().any(|key| key.id == key_id) {
+        return error_page(PATH, "API key not found or already revoked.").into_response();
+    }
+
+    if let Err(e) =
+        super::webhook::revoke_api_key(&state.http_client, internal_url, internal_secret, &key_id)
+            .await
+    {
+        tracing::error!(key_id = %key_id, error = %e, "relay_key_revoke server call failed");
+        return error_page(
+            PATH,
+            "Could not revoke the API key on the relay server. The key is still active — please retry.",
+        )
+        .into_response();
+    }
+    if let Some(ref pool) = state.db
+        && let Err(e) = sqlx::query(
+            "UPDATE api_keys SET revoked_at = now() \
+             WHERE key_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(&key_id)
         .bind(user_id)
-        .fetch_optional(pool)
+        .execute(pool)
         .await
-        .ok()
-        .flatten()
-        == Some(true)
+    {
+        tracing::error!("relay_key_revoke db update error: {e}");
+    }
+
+    tracing::info!(key_id = %key_id, account = %user_id, "API key revoked");
+    Redirect::to("/dashboard").into_response()
 }
 
-/// Whether a user holds an API key that has not been revoked. Without one
-/// nothing can ask for the account's models.
-async fn user_has_api_key(state: &CloudState, user_id: uuid::Uuid) -> bool {
-    let Some(ref pool) = state.db else {
-        return false;
-    };
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL)",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false)
+/// Whether the signed-in account may use the relay. See
+/// [`accounts::may_use_relay`].
+async fn may_use_relay(state: &CloudState, user_id: uuid::Uuid) -> bool {
+    match &state.db {
+        Some(pool) => accounts::may_use_relay(state, pool, user_id).await,
+        None => false,
+    }
 }
 
 // ─── GET /dashboard/workers ─────────────────────────────────────────────────
@@ -531,25 +508,21 @@ pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> 
         Err(r) => return r.into_response(),
     };
 
-    if !user_is_admin(&state, user_id).await {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({"error": "admin access required", "workers": []})),
-        )
-            .into_response();
-    }
-
-    let Some(ref admin_url) = state.admin_url else {
+    let Some(ref internal_url) = state.internal_url else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "admin API not configured", "workers": []})),
+            axum::Json(
+                serde_json::json!({"error": "relay connection not configured", "workers": []}),
+            ),
         )
             .into_response();
     };
-    let Some(ref admin_token) = state.admin_token else {
+    let Some(ref internal_secret) = state.internal_secret else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "admin API not configured", "workers": []})),
+            axum::Json(
+                serde_json::json!({"error": "relay connection not configured", "workers": []}),
+            ),
         )
             .into_response();
     };
@@ -557,13 +530,13 @@ pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> 
     // The signed-in account's own machines, like everything else here.
     let url = format!(
         "{}/admin/workers?account_id={}",
-        admin_url.trim_end_matches('/'),
+        internal_url.trim_end_matches('/'),
         percent_encode_query_value(&super::webhook::account_id(user_id))
     );
     match state
         .http_client
         .get(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .send()
         .await
     {
@@ -594,13 +567,12 @@ pub async fn stats(session: Session, State(state): State<Arc<CloudState>>) -> Re
         Err(r) => return r.into_response(),
     };
 
-    let is_admin = user_is_admin(&state, user_id).await;
     let empty_stats = || serde_json::json!({"queue_depth": {}, "active_workers": 0});
 
-    let Some(ref admin_url) = state.admin_url else {
+    let Some(ref internal_url) = state.internal_url else {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(empty_stats())).into_response();
     };
-    let Some(ref admin_token) = state.admin_token else {
+    let Some(ref internal_secret) = state.internal_secret else {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(empty_stats())).into_response();
     };
 
@@ -608,37 +580,18 @@ pub async fn stats(session: Session, State(state): State<Arc<CloudState>>) -> Re
     // else's machines are.
     let url = format!(
         "{}/admin/stats?account_id={}",
-        admin_url.trim_end_matches('/'),
+        internal_url.trim_end_matches('/'),
         percent_encode_query_value(&super::webhook::account_id(user_id))
     );
     match state
         .http_client
         .get(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .send()
         .await
     {
         Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-            Ok(body) => {
-                if is_admin {
-                    axum::Json(body).into_response()
-                } else {
-                    let active_workers = body["active_workers"].as_u64().unwrap_or(0);
-                    let total_queued: u64 = body["queue_depth"].as_object().map_or(0, |m| {
-                        m.values().filter_map(serde_json::Value::as_u64).sum()
-                    });
-                    let queue_depth = if total_queued > 0 {
-                        serde_json::json!({"total": total_queued})
-                    } else {
-                        serde_json::json!({})
-                    };
-                    axum::Json(serde_json::json!({
-                        "queue_depth": queue_depth,
-                        "active_workers": active_workers,
-                    }))
-                    .into_response()
-                }
-            }
+            Ok(body) => axum::Json(body).into_response(),
             Err(e) => {
                 tracing::error!("stats proxy parse error: {e}");
                 axum::Json(empty_stats()).into_response()
@@ -685,52 +638,37 @@ fn percent_encode_query_value(input: &str) -> String {
     out
 }
 
+/// The account whose routing settings the dashboard reads and saves: the
+/// signed-in one, when it may use the relay.
 async fn resolve_dashboard_routing_scope(
     state: &CloudState,
     user_id: uuid::Uuid,
-) -> Result<Option<String>, (StatusCode, Json<RoutingErrorPayload>)> {
-    // An administrator signed in here is a user like any other, with an
-    // account of their own. The relay's own account is its operator's, with
-    // the relay's admin token.
-    if user_is_admin(state, user_id).await {
-        return Ok(Some(super::webhook::account_id(user_id)));
-    }
-    let Some(ref pool) = state.db else {
+) -> Result<String, (StatusCode, Json<RoutingErrorPayload>)> {
+    if state.db.is_none() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(RoutingErrorPayload {
                 error: "database unavailable".to_string(),
             }),
         ));
-    };
-    let has_key: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL)",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-    if !has_key {
+    }
+    if !may_use_relay(state, user_id).await {
         return Err((
             StatusCode::FORBIDDEN,
             Json(RoutingErrorPayload {
-                error: "an active API key is required to manage smart routing".to_string(),
+                error: "an active subscription is required to manage smart routing".to_string(),
             }),
         ));
     }
-    // Routing is kept by account, so it is the same through every key.
-    Ok(Some(super::webhook::account_id(user_id)))
+    Ok(super::webhook::account_id(user_id))
 }
 
-fn build_server_routing_url(admin_url: &str, account_id: Option<&str>) -> String {
-    let base = format!("{}/admin/routing", admin_url.trim_end_matches('/'));
-    match account_id {
-        Some(account_id) => format!(
-            "{base}?account_id={}",
-            percent_encode_query_value(account_id)
-        ),
-        None => base,
-    }
+fn build_server_routing_url(internal_url: &str, account_id: &str) -> String {
+    format!(
+        "{}/admin/routing?account_id={}",
+        internal_url.trim_end_matches('/'),
+        percent_encode_query_value(account_id)
+    )
 }
 
 /// `GET /dashboard/routing` — typed proxy to the relay server's unified
@@ -741,12 +679,13 @@ pub async fn routing_get(session: Session, State(state): State<Arc<CloudState>>)
         Err(r) => return r.into_response(),
     };
 
-    let owner_key_id = match resolve_dashboard_routing_scope(&state, user_id).await {
+    let account_id = match resolve_dashboard_routing_scope(&state, user_id).await {
         Ok(scope) => scope,
         Err(resp) => return resp.into_response(),
     };
 
-    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
+    let (Some(internal_url), Some(internal_secret)) = (&state.internal_url, &state.internal_secret)
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(RoutingErrorPayload {
@@ -756,11 +695,11 @@ pub async fn routing_get(session: Session, State(state): State<Arc<CloudState>>)
             .into_response();
     };
 
-    let url = build_server_routing_url(admin_url, owner_key_id.as_deref());
+    let url = build_server_routing_url(internal_url, &account_id);
     match state
         .http_client
         .get(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .send()
         .await
     {
@@ -813,12 +752,13 @@ pub async fn routing_save(
         Err(r) => return r.into_response(),
     };
 
-    let owner_key_id = match resolve_dashboard_routing_scope(&state, user_id).await {
+    let account_id = match resolve_dashboard_routing_scope(&state, user_id).await {
         Ok(scope) => scope,
         Err(resp) => return resp.into_response(),
     };
 
-    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
+    let (Some(internal_url), Some(internal_secret)) = (&state.internal_url, &state.internal_secret)
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(RoutingErrorPayload {
@@ -828,11 +768,11 @@ pub async fn routing_save(
             .into_response();
     };
 
-    let url = build_server_routing_url(admin_url, owner_key_id.as_deref());
+    let url = build_server_routing_url(internal_url, &account_id);
     match state
         .http_client
         .put(&url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .json(&payload)
         .send()
         .await
@@ -907,7 +847,6 @@ async fn load_cloud_config(
 
     Some(modelrelay_web::templates::CloudWizardConfig {
         server_url: state.public_relay_url.clone(),
-        worker_secret: api_key.clone(),
         api_key,
         workers_poll_url: "/dashboard/workers".to_string(),
     })
@@ -950,10 +889,10 @@ fn fleet_error(status: StatusCode, message: &str) -> Response {
 
 /// The relay URL for one fleet API call made for `account_id`, or `None`
 /// when the path is not part of the fleet API an account may use. The proxy
-/// cannot be pointed at the rest of the relay's admin API, and the account
+/// cannot be pointed at the rest of what the relay keeps for the dashboard, and the account
 /// is the one given here whatever the caller's query says.
 fn build_server_fleet_url(
-    admin_url: &str,
+    internal_url: &str,
     path: &str,
     query: Option<&str>,
     account_id: &str,
@@ -965,7 +904,7 @@ fn build_server_fleet_url(
     if !allowed {
         return None;
     }
-    let mut url = format!("{}/admin", admin_url.trim_end_matches('/'));
+    let mut url = format!("{}/admin", internal_url.trim_end_matches('/'));
     for segment in path.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return None;
@@ -1018,10 +957,10 @@ pub async fn fleet_proxy(
     let Some(user_id) = user_id else {
         return fleet_error(StatusCode::UNAUTHORIZED, "Sign in again to continue.");
     };
-    if !user_has_api_key(&state, user_id).await {
+    if !may_use_relay(&state, user_id).await {
         return fleet_error(
             StatusCode::FORBIDDEN,
-            "An active API key is needed to manage virtual models.",
+            "An active subscription is needed to manage virtual models.",
         );
     }
     if method != Method::GET {
@@ -1036,21 +975,23 @@ pub async fn fleet_proxy(
             );
         }
     }
-    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
+    let (Some(internal_url), Some(internal_secret)) = (&state.internal_url, &state.internal_secret)
+    else {
         return fleet_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "The relay's admin API is not configured.",
+            "This dashboard is not connected to the relay.",
         );
     };
     let account_id = super::webhook::account_id(user_id);
-    let Some(url) = build_server_fleet_url(admin_url, &path, query.as_deref(), &account_id) else {
+    let Some(url) = build_server_fleet_url(internal_url, &path, query.as_deref(), &account_id)
+    else {
         return fleet_error(StatusCode::NOT_FOUND, "No such fleet endpoint.");
     };
 
     let mut request = state
         .http_client
         .request(method, &url)
-        .bearer_auth(admin_token)
+        .bearer_auth(internal_secret)
         .timeout(FLEET_PROXY_TIMEOUT);
     if !body.is_empty() {
         request = request
@@ -1425,6 +1366,12 @@ fn dashboard_css() -> &'static str {
       display: grid; grid-template-columns: 1.45fr 0.85fr; gap: 16px; align-items: start;
     }
     .dash-keys-grid > * { min-width: 0; }
+    .key-make-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .key-make-form input[type=text] {
+      width: 180px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--dash-hairline);
+      background: var(--dash-well); color: var(--text); font: inherit; font-size: 0.85rem;
+    }
+    .key-others-note { margin: 18px 0 10px; }
     .key-list {
       display: flex; flex-direction: column;
       border: 1px solid var(--dash-hairline); border-radius: 12px;
@@ -1777,7 +1724,7 @@ fn dashboard_shared_js() -> &'static str {
   }
 
   // Shared header & fleet status strip updater
-  function updateFleetPulse(workers, liveModels, telemetry, isSubscriber) {
+  function updateFleetPulse(workers, liveModels, telemetry) {
     var ws = workers || [];
     var used = 0, cap = 0;
     ws.forEach(function(w) {
@@ -1798,33 +1745,33 @@ fn dashboard_shared_js() -> &'static str {
       }
     }
 
-    var wKpi = document.getElementById(isSubscriber ? 'sub-kpi-workers' : 'kpi-workers');
+    var wKpi = document.getElementById('kpi-workers');
     if (wKpi) {
       wKpi.textContent = String(ws.length);
       wKpi.style.color = ws.length > 0 ? 'var(--success)' : 'var(--warning)';
     }
-    var wSub = document.getElementById(isSubscriber ? 'sub-kpi-workers-sub' : 'kpi-workers-sub');
+    var wSub = document.getElementById('kpi-workers-sub');
     if (wSub) {
       wSub.textContent = ws.length > 0 ? 'online' : 'standby';
     }
 
-    var slotsVal = document.getElementById(isSubscriber ? 'sub-kpi-slots' : 'kpi-slots');
+    var slotsVal = document.getElementById('kpi-slots');
     if (slotsVal) {
       slotsVal.textContent = cap > 0 ? (used + ' / ' + cap) : '0';
     }
-    var slotsSub = document.getElementById(isSubscriber ? 'sub-kpi-slots-sub' : 'kpi-slots-sub');
+    var slotsSub = document.getElementById('kpi-slots-sub');
     if (slotsSub) {
       slotsSub.textContent = cap > 0 ? (pct + '% busy') : 'idle';
     }
-    var slotsFill = document.getElementById(isSubscriber ? 'sub-kpi-slots-fill' : 'kpi-slots-fill');
+    var slotsFill = document.getElementById('kpi-slots-fill');
     if (slotsFill) {
       slotsFill.style.width = pct + '%';
       slotsFill.className = 'fleet-meter-fill' + (pct >= 85 ? ' warn' : '');
     }
 
     if (liveModels) {
-      var mKpi = document.getElementById(isSubscriber ? 'sub-kpi-models' : 'kpi-models');
-      var mSub = document.getElementById(isSubscriber ? 'sub-kpi-models-sub' : 'kpi-models-sub');
+      var mKpi = document.getElementById('kpi-models');
+      var mSub = document.getElementById('kpi-models-sub');
       var pools = liveModels.filter(function(m) { return m.is_unified_pool; }).length;
       if (mKpi) mKpi.textContent = String(liveModels.length);
       if (mSub) {
@@ -1835,12 +1782,12 @@ fn dashboard_shared_js() -> &'static str {
     }
   }
 
-  function updateQueuePulse(d, isSubscriber) {
+  function updateQueuePulse(d) {
     var qd = (d && d.queue_depth) || {};
     var total = 0;
     Object.keys(qd).forEach(function(k) { total += Number(qd[k]) || 0; });
-    var kq = document.getElementById(isSubscriber ? 'sub-kpi-queue' : 'kpi-queue');
-    var kqTag = document.getElementById(isSubscriber ? 'sub-kpi-queue-tag' : 'kpi-queue-tag');
+    var kq = document.getElementById('kpi-queue');
+    var kqTag = document.getElementById('kpi-queue-tag');
     if (kq) {
       kq.textContent = String(total);
       kq.style.color = total > 0 ? 'var(--warning)' : 'var(--text-strong)';
@@ -1851,13 +1798,13 @@ fn dashboard_shared_js() -> &'static str {
     }
   }
 
-  // Admin live fleet sync (merges /dashboard/workers + routing telemetry immediately)
-  var adminWorkersEl = document.getElementById('admin-workers');
-  if (adminWorkersEl) {
+  // The account's connected machines (merges /dashboard/workers + routing telemetry immediately)
+  var machinesEl = document.getElementById('dash-machines');
+  if (machinesEl) {
     var latestRawWorkers = null;
     var latestRoutingState = window.__mrLastRoutingState || null;
 
-    function renderMergedAdminWorkers() {
+    function renderMachines() {
       var rtWorkers = (latestRoutingState && latestRoutingState.workers) || window.__mrLastRoutingWorkers || [];
       var rtMap = {};
       rtWorkers.forEach(function(rw) { rtMap[rw.worker_id] = rw; });
@@ -1878,18 +1825,17 @@ fn dashboard_shared_js() -> &'static str {
         return;
       }
 
-      var cnt = document.getElementById('admin-workers-count');
+      var cnt = document.getElementById('dash-machines-count');
       if (cnt) cnt.textContent = String(merged.length);
 
       updateFleetPulse(
         merged,
         latestRoutingState ? latestRoutingState.live_models : null,
-        latestRoutingState ? latestRoutingState.telemetry : null,
-        false
+        latestRoutingState ? latestRoutingState.telemetry : null
       );
 
       if (typeof window.__mrRenderWorkerCards === 'function') {
-        window.__mrRenderWorkerCards(adminWorkersEl, merged, {
+        window.__mrRenderWorkerCards(machinesEl, merged, {
           emptyText: 'No GPU machines connected right now. Launch ModelRelay Desktop or modelrelay-worker on your GPU boxes.',
           emptyCtaHref: '/downloads',
           emptyCtaLabel: 'Download Desktop App \u2192'
@@ -1899,67 +1845,36 @@ fn dashboard_shared_js() -> &'static str {
 
     window.addEventListener('mr:routing-updated', function(ev) {
       latestRoutingState = ev.detail || null;
-      renderMergedAdminWorkers();
+      renderMachines();
     });
 
-    function pollAdminWorkers() {
+    function pollMachines() {
       fetch('/dashboard/workers', { credentials: 'same-origin' })
         .then(function(r) { return r.json(); })
         .then(function(d) {
           latestRawWorkers = d.workers || [];
-          renderMergedAdminWorkers();
+          renderMachines();
         })
         .catch(function() {
           if (!latestRawWorkers) {
-            adminWorkersEl.textContent = '';
+            machinesEl.textContent = '';
             var p = document.createElement('p');
             p.className = 'empty-msg';
             p.textContent = 'Could not load connected machines right now.';
-            adminWorkersEl.appendChild(p);
+            machinesEl.appendChild(p);
           }
         });
     }
-    function pollAdminStats() {
+    function pollStats() {
       fetch('/dashboard/stats', { credentials: 'same-origin' })
         .then(function(r) { return r.json(); })
-        .then(function(d) { updateQueuePulse(d, false); })
+        .then(function(d) { updateQueuePulse(d); })
         .catch(function() {});
     }
 
-    pollAdminWorkers();
-    pollAdminStats();
-    setInterval(function() { pollAdminWorkers(); pollAdminStats(); }, 5000);
-  }
-
-  // Subscriber live pulse sync
-  var subQueueEl = document.getElementById('sub-kpi-queue');
-  if (subQueueEl) {
-    window.addEventListener('mr:routing-updated', function(ev) {
-      var st = ev.detail;
-      if (!st) return;
-      updateFleetPulse(st.workers || [], st.live_models || [], st.telemetry || {}, true);
-    });
-    if (window.__mrLastRoutingState) {
-      var s0 = window.__mrLastRoutingState;
-      updateFleetPulse(s0.workers || [], s0.live_models || [], s0.telemetry || {}, true);
-    }
-    function pollSubStats() {
-      fetch('/dashboard/stats', { credentials: 'same-origin' })
-        .then(function(r) { return r.json(); })
-        .then(function(d) {
-          updateQueuePulse(d, true);
-          if (!window.__mrLastRoutingState && d && typeof d.active_workers === 'number') {
-            var kw = document.getElementById('sub-kpi-workers');
-            if (kw) {
-              kw.textContent = String(d.active_workers);
-              kw.style.color = d.active_workers > 0 ? 'var(--success)' : 'var(--warning)';
-            }
-          }
-        })
-        .catch(function() {});
-    }
-    pollSubStats();
-    setInterval(pollSubStats, 5000);
+    pollMachines();
+    pollStats();
+    setInterval(function() { pollMachines(); pollStats(); }, 5000);
   }
 })();
 </script>"
@@ -1968,6 +1883,8 @@ fn dashboard_shared_js() -> &'static str {
 const ICON_OVERVIEW: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>"#;
 const ICON_KEY: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/></svg>"#;
 const ICON_CLOUD: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12.5h7a3 3 0 0 0 .4-5.97 4 4 0 0 0-7.7-.9A3.5 3.5 0 0 0 4.5 12.5Z"/><path d="M8 7.2v3.3M6.5 9l1.5 1.5L9.5 9"/></svg>"#;
+const ICON_ACCOUNT: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.6-2.4 2.6-3.7 5-3.7s4.4 1.3 5 3.7"/></svg>"#;
+const ICON_ACCOUNTS: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5.5" r="2.2"/><path d="M1.8 13c.5-2.1 2.2-3.3 4.2-3.3s3.7 1.2 4.2 3.3"/><circle cx="11.6" cy="6.2" r="1.7"/><path d="M11.4 9.8c1.5.1 2.6 1.1 2.9 2.7"/></svg>"#;
 const ICON_TERMINAL: &str = r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6.5 8l-4 3.5"/><path d="M8.5 11.5h5"/></svg>"#;
 
 #[allow(clippy::too_many_lines)]
@@ -2132,25 +2049,86 @@ fn render_quick_connect_panel(relay_url: &str, first_key: Option<&str>) -> Strin
     )
 }
 
+/// The account's subscription, on a site that sells them.
+struct BillingView<'a> {
+    sub: Option<&'a SubscriptionRow>,
+    has_stripe_customer: bool,
+}
+
+/// Everything the dashboard page shows. It is the same page for every
+/// account: what differs is what the account holds, and that an
+/// administrator's also has the accounts.
+struct DashboardView<'a> {
+    email: &'a str,
+    is_admin: bool,
+    relay_url: &'a str,
+    /// Whether the account may hold keys and use the relay.
+    entitled: bool,
+    keys: &'a [ApiKeyRow],
+    /// Keys the relay has for the account that were not made here.
+    other_keys: &'a [ApiKeyMetadata],
+    /// `None` where nothing is charged.
+    billing: Option<BillingView<'a>>,
+    csrf_field: &'a str,
+    routing_panel_html: &'a str,
+    fleet_panel_html: &'a str,
+    password_card_html: &'a str,
+    /// The accounts, for an administrator.
+    accounts_panel_html: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_lines)]
-fn admin_dashboard_html(
-    email: &str,
-    relay_url: &str,
-    keys: &[ApiKeyRow],
-    csrf_field: &str,
-    routing_panel_html: &str,
-    fleet_panel_html: &str,
-) -> String {
-    let email_escaped = html_escape(email);
-    let relay_escaped = html_escape(relay_url);
-    let key_count = keys.len();
-    let first_key = keys.first().map(|k| k.raw_key.as_str());
-    let fleet_tab = if fleet_panel_html.is_empty() {
+fn dashboard_html(view: &DashboardView<'_>) -> String {
+    let csrf_field = view.csrf_field;
+    let email_escaped = html_escape(view.email);
+    let relay_escaped = html_escape(view.relay_url);
+    let key_count = view.keys.len() + view.other_keys.len();
+    let first_key = view.keys.first().map(|k| k.raw_key.as_str());
+    let fleet_tab = if view.fleet_panel_html.is_empty() {
         String::new()
     } else {
         format!(
             r#"<button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="virtual-models">{ICON_CLOUD}<span>Virtual Models</span></button>"#
         )
+    };
+    let accounts_tab = if view.accounts_panel_html.is_some() {
+        format!(
+            r#"<button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="accounts">{ICON_ACCOUNTS}<span>Accounts</span></button>"#
+        )
+    } else {
+        String::new()
+    };
+
+    // What sets accounts apart, shown beside the email: being an
+    // administrator, and where subscriptions are sold, the plan.
+    let mut pills = String::new();
+    if view.is_admin {
+        pills.push_str(
+            r#"<span class="dash-user-sep" aria-hidden="true">&middot;</span><span class="badge badge-active">Admin</span>"#,
+        );
+    }
+    let sub_pill = view.billing.as_ref().map(|billing| {
+        billing
+            .sub
+            .map_or("<span class=\"badge\">No Plan</span>", |s| {
+                status_badge(&s.status)
+            })
+    });
+    if let Some(sub_pill) = sub_pill {
+        let _ = write!(
+            pills,
+            r#"<span class="dash-user-sep" aria-hidden="true">&middot;</span>{sub_pill}"#
+        );
+    }
+    let billing_chrome_btn = match &view.billing {
+        Some(billing) if billing.has_stripe_customer => format!(
+            "<form method=\"POST\" action=\"/dashboard/billing-portal\" style=\"display:inline;\">\
+               {csrf_field}\
+               <button type=\"submit\" class=\"dash-chrome-link-btn\">Billing &#8599;</button>\
+             </form>"
+        ),
+        Some(_) => "<a href=\"/pricing\">Pricing &#8599;</a>".to_string(),
+        None => String::new(),
     };
 
     let mut out = String::new();
@@ -2166,13 +2144,12 @@ fn admin_dashboard_html(
                   <h1>Control Plane</h1>
                   <div class="dash-status-pill" id="dash-status-pill">
                     <span class="dash-status-dot" aria-hidden="true"></span>
-                    <span id="dash-status-text">Checking relay fleet&hellip;</span>
+                    <span id="dash-status-text">Checking your machines&hellip;</span>
                   </div>
                 </div>
                 <div class="dash-user">
                   <strong>{email_escaped}</strong>
-                  <span class="dash-user-sep" aria-hidden="true">&middot;</span>
-                  <span class="badge badge-active">Admin</span>
+                  {pills}
                 </div>
               </div>
 
@@ -2200,10 +2177,15 @@ fn admin_dashboard_html(
                 <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
                   {ICON_TERMINAL}<span>Quick Connect</span>
                 </button>
+                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="account">
+                  {ICON_ACCOUNT}<span>Account</span>
+                </button>
+                {accounts_tab}
               </div>
               <div class="dash-tab-links">
                 <a href="/integrate#pi">Pi &amp; API Setup &#8599;</a>
                 <a href="/downloads">Downloads &#8599;</a>
+                {billing_chrome_btn}
               </div>
             </div>
           </div>
@@ -2213,7 +2195,7 @@ fn admin_dashboard_html(
           <div class="container">"#
     );
 
-    // ── Tab 1: Overview (Fleet Status Strip + Connected Machines + Smart Multi-Worker Routing) ──
+    // ── Overview: status strip, connected machines, smart routing ──
     out.push_str(
         r#"<div class="dash-panel" data-tab-panel="overview" role="tabpanel">
           <div class="fleet-strip">
@@ -2259,50 +2241,85 @@ fn admin_dashboard_html(
           <div class="dash-surface">
             <div class="dash-surface-head">
               <div>
-                <h2><span class="mr-rt-live-dot" aria-hidden="true"></span> Connected Machines <span class="dash-count-pill" id="admin-workers-count">&mdash;</span></h2>
+                <h2><span class="mr-rt-live-dot" aria-hidden="true"></span> Connected Machines <span class="dash-count-pill" id="dash-machines-count">&mdash;</span></h2>
                 <p class="dash-surface-sub">Live slot occupancy, EWMA time-to-first-token, and warm KV prefix nodes per GPU box.</p>
               </div>
             </div>
-            <div id="admin-workers">
+            <div id="dash-machines">
               <div class="dash-skel dash-skel-w70"></div>
               <div class="dash-skel dash-skel-w45"></div>
             </div>
           </div>"#,
     );
 
-    if !routing_panel_html.is_empty() {
-        out.push_str(routing_panel_html);
+    if !view.routing_panel_html.is_empty() {
+        out.push_str(view.routing_panel_html);
+    } else if !view.entitled {
+        out.push_str(
+            "<div class=\"dash-surface\"><div class=\"card--empty\">\
+               <h3>Start Routing Inference Requests</h3>\
+               <p>Subscribe for a hosted relay key to connect unlimited GPU workers, or self-host ModelRelay for free.</p>\
+               <div style=\"display:flex;gap:10px;justify-content:center;flex-wrap:wrap;\">\
+                 <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
+                 <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-Hosting Guide</a>\
+               </div>\
+             </div></div>",
+        );
     }
 
     out.push_str("</div>"); // close overview panel
 
-    // ── Tab 2: API Keys (Dedicated Credential Workspace) ──
-    out.push_str(r#"<div class="dash-panel" data-tab-panel="keys" id="keys-section" role="tabpanel" hidden>"#);
+    // ── API Keys, and where subscriptions are sold, the plan beside them ──
+    out.push_str(
+        r#"<div class="dash-panel" data-tab-panel="keys" id="keys-section" role="tabpanel" hidden>"#,
+    );
+    if view.billing.is_some() {
+        out.push_str(r#"<div class="dash-keys-grid">"#);
+    }
+    let generate_form = if view.entitled {
+        format!(
+            r#"<form method="POST" action="/dashboard/keys/generate" data-stay-tab="keys" class="key-make-form">
+              {csrf_field}
+              <input type="text" name="name" maxlength="64" placeholder="Name (optional)" aria-label="Name for the new key">
+              <button type="submit" class="btn btn-sm">+ Generate Key</button>
+            </form>"#
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         out,
         r#"<div class="dash-surface">
           <div class="dash-surface-head">
             <div>
               <h2>API Keys <span class="dash-count-pill">{key_count}</span></h2>
-              <p class="dash-surface-sub">Single credential format authenticates GPU workers and OpenAI, Anthropic, and Pi clients.</p>
+              <p class="dash-surface-sub">One kind of key connects your GPU workers and authenticates OpenAI, Anthropic, and Pi clients.</p>
             </div>
-            <form method="POST" action="/dashboard/keys/generate" data-stay-tab="keys" style="display:inline;">
-              {csrf_field}
-              <button type="submit" class="btn btn-sm">+ Generate Key</button>
-            </form>
+            {generate_form}
           </div>"#
     );
 
-    if keys.is_empty() {
-        out.push_str(
-            "<div class=\"card--empty\">\
-               <h3>No active API keys</h3>\
-               <p>Generate a key to connect GPU workers and configure Pi Coding Agent.</p>\
-             </div>",
-        );
-    } else {
+    if key_count == 0 {
+        if view.entitled {
+            out.push_str(
+                "<div class=\"card--empty\">\
+                   <h3>No active API keys</h3>\
+                   <p>Generate a key to connect GPU workers and configure Pi Coding Agent.</p>\
+                 </div>",
+            );
+        } else {
+            out.push_str(
+                "<div class=\"card--empty\">\
+                   <h3>Get Your API Key</h3>\
+                   <p>An active subscription is required for hosted API key access.</p>\
+                   <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
+                 </div>",
+            );
+        }
+    }
+    if !view.keys.is_empty() {
         out.push_str("<div class=\"key-list\">");
-        for (idx, key) in keys.iter().enumerate() {
+        for (idx, key) in view.keys.iter().enumerate() {
             let name_escaped = html_escape(&key.name);
             let key_escaped = html_escape(&key.raw_key);
             let masked = html_escape(&mask_key(&key.raw_key));
@@ -2319,9 +2336,9 @@ fn admin_dashboard_html(
                     <span class="key-item-date">Created {created}</span>
                   </div>
                   <div class="key-item-bottom">
-                    <span class="key-token-well" id="adm-key-{idx}" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
+                    <span class="key-token-well" id="dash-key-{idx}" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
                     <div class="key-item-btns">
-                      <button type="button" class="copy-btn" data-toggle-key="adm-key-{idx}">Reveal</button>
+                      <button type="button" class="copy-btn" data-toggle-key="dash-key-{idx}">Reveal</button>
                       <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy</button>
                       <button type="button" class="copy-btn" data-copy-text="{auth_snippet}">Pi auth.json</button>
                       <form method="POST" action="/dashboard/keys/{}/revoke" data-stay-tab="keys" style="display:inline">
@@ -2339,332 +2356,126 @@ fn admin_dashboard_html(
         }
         out.push_str("</div>");
     }
+    if !view.other_keys.is_empty() {
+        out.push_str(
+            "<p class=\"dash-surface-sub key-others-note\">These keys work for this account but were not made on this page, \
+             so the keys themselves are not kept here. A relay that was running before it had accounts hands its keys to the first account.</p>\
+             <div class=\"key-list\">",
+        );
+        for key in view.other_keys {
+            let name_escaped = html_escape(&key.name);
+            let created = i64::try_from(key.created_at)
+                .ok()
+                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+                .map_or_else(String::new, |at| at.format("%b %d, %Y").to_string());
+            let prefix_escaped = html_escape(&key.prefix);
+            let id_escaped = html_escape(&percent_encode_query_value(&key.id));
+            let _ = write!(
+                out,
+                r#"<div class="key-item">
+                  <div class="key-item-top">
+                    <span class="key-item-name">{name_escaped}</span>
+                    <span class="key-item-date">Created {created}</span>
+                  </div>
+                  <div class="key-item-bottom">
+                    <span class="key-token-well">{prefix_escaped}&hellip;</span>
+                    <div class="key-item-btns">
+                      <form method="POST" action="/dashboard/keys/relay/{id_escaped}/revoke" data-stay-tab="keys" style="display:inline">
+                        {csrf_field}
+                        <button type="submit" class="btn btn-sm btn-danger"
+                          onclick="return confirm('Revoke this API key? This cannot be undone.')">
+                          Revoke
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+                </div>"#
+            );
+        }
+        out.push_str("</div>");
+    }
 
     out.push_str(
         r#"<div class="key-usage-notes">
             <div class="key-usage-note">
               <strong>GPU Workers</strong>
-              Set as <code>worker_secret</code> in <code>worker.toml</code> or sign in inside ModelRelay Desktop.
+              Set as <code>api_key</code> in <code>worker.toml</code> or sign in inside ModelRelay Desktop.
             </div>
             <div class="key-usage-note">
               <strong>Clients &amp; Agents</strong>
               Pass via <code>Authorization: Bearer</code> or authenticate Pi automatically via <code>/login modelrelay</code>.
             </div>
           </div>
-        </div>
-      </div>"#,
+        </div>"#,
     );
+
+    if let Some(billing) = &view.billing {
+        let billing_action = if billing.has_stripe_customer {
+            format!(
+                "<form method=\"POST\" action=\"/dashboard/billing-portal\">\
+                   {csrf_field}\
+                   <button type=\"submit\" class=\"btn btn-sm btn-secondary\" style=\"width:100%\">Manage billing &amp; invoices &rarr;</button>\
+                 </form>"
+            )
+        } else {
+            "<a href=\"/pricing\" class=\"btn btn-sm\" style=\"width:100%\">View plans &rarr;</a>"
+                .to_string()
+        };
+        let sub_updated = billing.sub.map_or_else(
+            || "Not subscribed".to_string(),
+            |s| format!("Updated {}", s.updated_at.format("%b %d, %Y")),
+        );
+        let sub_pill = sub_pill.unwrap_or_default();
+        let _ = write!(
+            out,
+            r#"<div class="dash-surface sub-plan-card">
+              <div class="dash-surface-head" style="margin-bottom:0;">
+                <div>
+                  <h2>Subscription &amp; Billing</h2>
+                  <p class="dash-surface-sub">Flat-rate relay with unlimited GPU workers and zero per-request fees.</p>
+                </div>
+              </div>
+              <div class="sub-plan-row">
+                <div class="sub-plan-meta">
+                  <strong>Hosted Cloud Relay</strong>
+                  <span>{sub_updated}</span>
+                </div>
+                {sub_pill}
+              </div>
+              {billing_action}
+            </div>
+          </div>"#
+        );
+    }
+    out.push_str("</div>"); // close keys panel
 
     // ── Virtual Models (models, GPU cloud keys, fleet and spend) ──
-    if !fleet_panel_html.is_empty() {
+    if !view.fleet_panel_html.is_empty() {
         out.push_str(
             r#"<div class="dash-panel" data-tab-panel="virtual-models" role="tabpanel" hidden>"#,
         );
-        out.push_str(fleet_panel_html);
+        out.push_str(view.fleet_panel_html);
         out.push_str("</div>");
     }
 
-    // ── Tab 3: Quick Connect & Diagnostics ──
+    // ── Quick Connect & Diagnostics ──
     out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
-    out.push_str(&render_quick_connect_panel(relay_url, first_key));
+    out.push_str(&render_quick_connect_panel(view.relay_url, first_key));
     out.push_str("</div>");
 
-    out.push_str("</div></div>"); // close .container and .dash-main
-    out
-}
+    // ── Account: the signed-in account's own password ──
+    out.push_str(r#"<div class="dash-panel" data-tab-panel="account" role="tabpanel" hidden>"#);
+    out.push_str(view.password_card_html);
+    out.push_str("</div>");
 
-#[allow(clippy::too_many_lines)]
-// One argument per part of the page, each from a different query.
-#[allow(clippy::too_many_arguments)]
-fn subscriber_dashboard_html(
-    email: &str,
-    relay_url: &str,
-    sub: Option<&SubscriptionRow>,
-    has_stripe_customer: bool,
-    api_key: Option<&str>,
-    csrf_field: &str,
-    routing_panel_html: &str,
-    fleet_panel_html: &str,
-) -> String {
-    let email_escaped = html_escape(email);
-    let relay_escaped = html_escape(relay_url);
-    let mut out = String::new();
-    let fleet_tab = if fleet_panel_html.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="virtual-models">{ICON_CLOUD}<span>Virtual Models</span></button>"#
-        )
-    };
-
-    let sub_pill = sub.map_or("<span class=\"badge\">No Plan</span>", |s| {
-        status_badge(&s.status)
-    });
-    let key_badge = if api_key.is_some() { "1" } else { "0" };
-
-    let billing_chrome_btn = if has_stripe_customer {
-        format!(
-            "<form method=\"POST\" action=\"/dashboard/billing-portal\" style=\"display:inline;\">\
-               {csrf_field}\
-               <button type=\"submit\" class=\"dash-chrome-link-btn\">Billing &#8599;</button>\
-             </form>"
-        )
-    } else {
-        "<a href=\"/pricing\">Pricing &#8599;</a>".to_string()
-    };
-
-    let billing_action = if has_stripe_customer {
-        format!(
-            "<form method=\"POST\" action=\"/dashboard/billing-portal\">\
-               {csrf_field}\
-               <button type=\"submit\" class=\"btn btn-sm btn-secondary\" style=\"width:100%\">Manage billing &amp; invoices &rarr;</button>\
-             </form>"
-        )
-    } else {
-        "<a href=\"/pricing\" class=\"btn btn-sm\" style=\"width:100%\">View plans &rarr;</a>"
-            .to_string()
-    };
-
-    let sub_updated = sub.map_or_else(
-        || "Not subscribed".to_string(),
-        |s| format!("Updated {}", s.updated_at.format("%b %d, %Y")),
-    );
-
-    // ── Full-Bleed Workspace Chrome + Flush Tabs ──
-    let _ = write!(
-        out,
-        r#"<header class="dash-chrome">
-          <div class="container">
-            <div class="dash-chrome-top">
-              <div class="dash-identity">
-                <div class="dash-title-lockup">
-                  <h1>Control Plane</h1>
-                  <div class="dash-status-pill" id="dash-status-pill">
-                    <span class="dash-status-dot" aria-hidden="true"></span>
-                    <span id="dash-status-text">Checking relay fleet&hellip;</span>
-                  </div>
-                </div>
-                <div class="dash-user">
-                  <strong>{email_escaped}</strong>
-                  <span class="dash-user-sep" aria-hidden="true">&middot;</span>
-                  {sub_pill}
-                </div>
-              </div>
-
-              <div class="dash-chrome-actions">
-                <div class="dash-endpoint-pill" title="Public relay base URL">
-                  <span class="dash-ep-left">
-                    <span class="dash-ep-dot" aria-hidden="true"></span>
-                    <span class="dash-ep-url">{relay_escaped}</span>
-                  </span>
-                  <button type="button" class="copy-btn" data-copy-text="{relay_escaped}">Copy</button>
-                </div>
-                <a href="/setup" class="btn btn-sm">+ Connect Machine</a>
-              </div>
-            </div>
-
-            <div class="dash-tabs-bar">
-              <div class="dash-tabs" role="tablist" aria-label="Dashboard sections">
-                <button type="button" class="dash-tab is-active js-dash-tab" role="tab" aria-selected="true" data-dash-tab="overview">
-                  {ICON_OVERVIEW}<span>Overview</span>
-                </button>
-                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="keys">
-                  {ICON_KEY}<span>API Key &amp; Billing</span><span class="dash-tab-badge">{key_badge}</span>
-                </button>
-                {fleet_tab}
-                <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
-                  {ICON_TERMINAL}<span>Quick Connect</span>
-                </button>
-              </div>
-              <div class="dash-tab-links">
-                <a href="/integrate#pi">Pi &amp; API Setup &#8599;</a>
-                <a href="/downloads">Downloads &#8599;</a>
-                {billing_chrome_btn}
-              </div>
-            </div>
-          </div>
-        </header>
-
-        <div class="dash-main">
-          <div class="container">"#
-    );
-
-    // ── Tab 1: Overview ──
-    out.push_str(
-        r#"<div class="dash-panel" data-tab-panel="overview" role="tabpanel">
-          <div class="fleet-strip">
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Machines</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="sub-kpi-workers">&mdash;</span>
-                  <span class="fleet-meta" id="sub-kpi-workers-sub">checking</span>
-                </div>
-              </div>
-            </div>
-            <div class="fleet-cell fleet-cell--meter">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">GPU Slots</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="sub-kpi-slots">&mdash;</span>
-                  <span class="fleet-meta" id="sub-kpi-slots-sub">loading</span>
-                </div>
-              </div>
-              <div class="fleet-meter" aria-hidden="true"><span class="fleet-meter-fill" id="sub-kpi-slots-fill"></span></div>
-            </div>
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Queue</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="sub-kpi-queue">&mdash;</span>
-                </div>
-              </div>
-              <span class="fleet-pill" id="sub-kpi-queue-tag">Checking</span>
-            </div>
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Live Models</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="sub-kpi-models">&mdash;</span>
-                  <span class="fleet-meta" id="sub-kpi-models-sub">discovering</span>
-                </div>
-              </div>
-            </div>
-          </div>"#,
-    );
-
-    if routing_panel_html.is_empty() {
+    // ── Accounts: who has one, for an administrator ──
+    if let Some(accounts_panel_html) = view.accounts_panel_html {
         out.push_str(
-            "<div class=\"dash-surface\"><div class=\"card--empty\">\
-               <h3>Start Routing Inference Requests</h3>\
-               <p>Subscribe for a hosted relay key to connect unlimited GPU workers, or self-host ModelRelay for free.</p>\
-               <div style=\"display:flex;gap:10px;justify-content:center;flex-wrap:wrap;\">\
-                 <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
-                 <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-Hosting Guide</a>\
-               </div>\
-             </div></div>",
+            r#"<div class="dash-panel" data-tab-panel="accounts" role="tabpanel" hidden>"#,
         );
-    } else {
-        out.push_str(routing_panel_html);
-    }
-    out.push_str("</div>"); // close overview panel
-
-    // ── Tab 2: API Key & Billing ──
-    out.push_str(r#"<div class="dash-panel" data-tab-panel="keys" id="keys-section" role="tabpanel" hidden><div class="dash-keys-grid">"#);
-
-    if let Some(s) = sub {
-        if let Some(key) = api_key {
-            let key_escaped = html_escape(key);
-            let masked = html_escape(&mask_key(key));
-            let auth_snippet = html_escape(&format!(
-                "{{\n  \"modelrelay\": {{\n    \"type\": \"api_key\",\n    \"key\": \"{key}\"\n  }}\n}}"
-            ));
-            let _ = write!(
-                out,
-                r#"<div class="dash-surface">
-                  <div class="dash-surface-head">
-                    <div>
-                      <h2>Your API Key <span class="badge badge-active">Active</span></h2>
-                      <p class="dash-surface-sub">Single credential for GPU workers, <code>curl</code>, OpenAI/Anthropic SDKs, and Pi Coding Agent.</p>
-                    </div>
-                  </div>
-                  <div class="key-list">
-                    <div class="key-item">
-                      <div class="key-item-bottom">
-                        <span class="key-token-well" id="sub-api-key" data-masked="{masked}" data-full="{key_escaped}" data-revealed="false">{masked}</span>
-                        <div class="key-item-btns">
-                          <button type="button" class="copy-btn" data-toggle-key="sub-api-key">Reveal</button>
-                          <button type="button" class="copy-btn" data-copy-text="{key_escaped}">Copy</button>
-                          <button type="button" class="copy-btn" data-copy-text="{auth_snippet}">Pi auth.json</button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="key-usage-notes">
-                    <div class="key-usage-note">
-                      <strong>GPU Workers</strong>
-                      Set as <code>worker_secret</code> in <code>worker.toml</code> or sign in inside Desktop settings.
-                    </div>
-                    <div class="key-usage-note">
-                      <strong>Clients &amp; Agents</strong>
-                      Send via <code>Authorization: Bearer</code> or run <code>/login modelrelay</code> inside Pi.
-                    </div>
-                  </div>
-                </div>"#
-            );
-        } else if s.api_key_id.is_some() {
-            out.push_str(
-                "<div class=\"dash-surface\">\
-                   <div class=\"dash-surface-head\"><div><h2>Your API Key <span class=\"badge badge-active\">Provisioned</span></h2>\
-                   <p class=\"dash-surface-sub\">Your API key has been provisioned and stored securely.</p></div></div>\
-                   <div class=\"dash-links-row\"><a href=\"/integrate\">Pi &amp; API Setup &rarr;</a></div>\
-                 </div>",
-            );
-        } else if s.status == "active" {
-            out.push_str(
-                "<div class=\"dash-surface\">\
-                   <div class=\"dash-surface-head\"><div><h2>Your API Key <span class=\"badge\">Provisioning&hellip;</span></h2>\
-                   <p class=\"dash-surface-sub\">Your subscription is active. Your API key is being provisioned and will appear here shortly.</p></div></div>\
-                   <div class=\"dash-skel dash-skel-w70\"></div>\
-                 </div>",
-            );
-        } else {
-            out.push_str(
-                "<div class=\"dash-surface\"><div class=\"card--empty\">\
-                   <h3>Get Your API Key</h3>\
-                   <p>An active subscription is required for hosted API key access.</p>\
-                   <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
-                 </div></div>",
-            );
-        }
-    } else {
-        out.push_str(
-            "<div class=\"dash-surface\"><div class=\"card--empty\">\
-               <h3>Get Your API Key</h3>\
-               <p>Subscribe for a hosted relay key, or self-host ModelRelay for free.</p>\
-               <div style=\"display:flex;gap:10px;justify-content:center;flex-wrap:wrap;\">\
-                 <a href=\"/pricing\" class=\"btn btn-sm\">View Pricing &rarr;</a>\
-                 <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-Hosting Guide</a>\
-               </div>\
-             </div></div>",
-        );
-    }
-
-    // Right column of Subscriber Keys tab: Subscription & Billing card
-    let _ = write!(
-        out,
-        r#"<div class="dash-surface sub-plan-card">
-          <div class="dash-surface-head" style="margin-bottom:0;">
-            <div>
-              <h2>Subscription &amp; Billing</h2>
-              <p class="dash-surface-sub">Flat-rate relay with unlimited GPU workers and zero per-request fees.</p>
-            </div>
-          </div>
-          <div class="sub-plan-row">
-            <div class="sub-plan-meta">
-              <strong>Hosted Cloud Relay</strong>
-              <span>{sub_updated}</span>
-            </div>
-            {sub_pill}
-          </div>
-          {billing_action}
-        </div>
-      </div></div>"#
-    );
-
-    // ── Tab 3: Virtual Models ──
-    if !fleet_panel_html.is_empty() {
-        out.push_str(
-            r#"<div class="dash-panel" data-tab-panel="virtual-models" role="tabpanel" hidden>"#,
-        );
-        out.push_str(fleet_panel_html);
+        out.push_str(accounts_panel_html);
         out.push_str("</div>");
     }
-
-    // ── Tab 4: Quick Connect & Diagnostics ──
-    out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
-    out.push_str(&render_quick_connect_panel(relay_url, api_key));
-    out.push_str("</div>");
 
     out.push_str("</div></div>"); // close .container and .dash-main
     out
@@ -2738,81 +2549,174 @@ mod tests {
         assert!(!masked.contains("567890ab"));
     }
 
+    /// A page for an account that may use the relay and holds nothing yet.
+    fn view<'a>() -> DashboardView<'a> {
+        DashboardView {
+            email: "someone@example.com",
+            is_admin: false,
+            relay_url: "https://api.modelrelay.io",
+            entitled: true,
+            keys: &[],
+            other_keys: &[],
+            billing: None,
+            csrf_field: "",
+            routing_panel_html: "",
+            fleet_panel_html: "",
+            password_card_html: "",
+            accounts_panel_html: None,
+        }
+    }
+
+    fn key(name: &str, raw_key: &str) -> ApiKeyRow {
+        ApiKeyRow {
+            id: uuid::Uuid::nil(),
+            key_id: "key_1".to_string(),
+            raw_key: raw_key.to_string(),
+            name: name.to_string(),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-11-26T09:14:22Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        }
+    }
+
+    /// The tabs a page has, in order.
+    fn tabs(html: &str) -> Vec<&str> {
+        html.split(r#"data-dash-tab=""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect()
+    }
+
     #[test]
-    fn both_admin_and_subscriber_dashboards_mount_shared_routing_panel() {
-        let panel = render_routing_panel(&RoutingPanelConfig {
+    fn every_account_gets_the_same_page_and_an_administrator_also_gets_the_accounts() {
+        let routing = render_routing_panel(&RoutingPanelConfig {
             get_url: "/dashboard/routing".to_string(),
             save_url: "/dashboard/routing".to_string(),
             save_method: "POST".to_string(),
             csrf_token: Some("tok-test".to_string()),
-            use_oss_admin_auth: false,
-            show_workers_table: true,
-            sync_worker_kpi_id: Some("sub-kpi-workers".to_string()),
+            show_workers_table: false,
+            sync_worker_kpi_id: None,
         });
-        let admin_html = admin_dashboard_html(
-            "admin@example.com",
-            "https://api.modelrelay.io",
-            &[],
-            "",
-            &panel.html,
-            "",
+        let fleet = render_fleet_panel(&FleetPanelConfig {
+            api_base: FLEET_PROXY_BASE.to_string(),
+            csrf_token: Some("tok-test".to_string()),
+        });
+        let account = dashboard_html(&DashboardView {
+            routing_panel_html: &routing.html,
+            fleet_panel_html: &fleet.html,
+            ..view()
+        });
+        let administrator = dashboard_html(&DashboardView {
+            is_admin: true,
+            routing_panel_html: &routing.html,
+            fleet_panel_html: &fleet.html,
+            accounts_panel_html: Some("<p>accounts-panel-marker</p>"),
+            ..view()
+        });
+
+        assert_eq!(
+            tabs(&account),
+            ["overview", "keys", "virtual-models", "connect", "account"]
         );
-        let sub_html = subscriber_dashboard_html(
-            "user@example.com",
-            "https://api.modelrelay.io",
-            None,
-            false,
-            Some("mr_live_1234567890abcdef"),
-            "",
-            &panel.html,
-            "",
+        assert_eq!(
+            tabs(&administrator),
+            [
+                "overview",
+                "keys",
+                "virtual-models",
+                "connect",
+                "account",
+                "accounts"
+            ]
         );
-        for html in [&admin_html, &sub_html] {
+        for html in [&account, &administrator] {
             assert!(html.contains("Smart Multi-Worker Routing"));
             assert!(html.contains("+ Tie Models Together"));
             assert!(html.contains("mr-rt-telemetry"));
+            assert!(html.contains(r#"data-tab-panel="virtual-models""#));
+            assert!(html.contains("mr-fl-section"));
+            assert!(html.contains(r#"id="dash-machines""#));
+            assert!(html.contains(r#"action="/dashboard/keys/generate""#));
+        }
+        assert!(fleet.js.contains(r#""apiBase":"/dashboard/fleet""#));
+
+        // What differs is the badge, and the accounts.
+        assert!(administrator.contains(r#"<span class="badge badge-active">Admin</span>"#));
+        assert!(!account.contains(">Admin</span>"));
+        assert!(administrator.contains("accounts-panel-marker"));
+        assert!(!account.contains(r#"data-tab-panel="accounts""#));
+    }
+
+    #[test]
+    fn every_stylesheet_of_the_page_is_a_style_element() {
+        // What goes in the page's head is markup: styles outside a style
+        // element are printed on the page as text.
+        for css in [dashboard_css(), accounts::accounts_css()] {
+            assert!(css.trim_start().starts_with("<style>"));
+            assert!(css.trim_end().ends_with("</style>"));
         }
     }
 
     #[test]
-    fn the_virtual_models_panel_is_mounted_for_whoever_has_a_key_to_use_it_with() {
-        let panel = render_fleet_panel(&FleetPanelConfig {
-            api_base: FLEET_PROXY_BASE.to_string(),
-            csrf_token: Some("tok-test".to_string()),
-            use_oss_admin_auth: false,
+    fn where_nothing_is_charged_the_page_says_nothing_of_plans() {
+        let html = dashboard_html(&view());
+        for word in ["/pricing", "billing-portal", "Subscription", "No Plan"] {
+            assert!(!html.contains(word), "{word}");
+        }
+        assert!(html.contains("No active API keys"));
+    }
+
+    #[test]
+    fn where_subscriptions_are_sold_an_account_without_one_is_shown_how_to_get_keys() {
+        let html = dashboard_html(&DashboardView {
+            entitled: false,
+            billing: Some(BillingView {
+                sub: None,
+                has_stripe_customer: false,
+            }),
+            ..view()
         });
-        let admin = |fleet: &str| {
-            admin_dashboard_html(
-                "admin@example.com",
-                "https://api.modelrelay.io",
-                &[],
-                "",
-                "",
-                fleet,
-            )
-        };
-        let subscriber = |fleet: &str| {
-            subscriber_dashboard_html(
-                "user@example.com",
-                "https://api.modelrelay.io",
-                None,
-                false,
-                Some("mr_live_1234567890abcdef"),
-                "",
-                "",
-                fleet,
-            )
-        };
-        for html in [admin(&panel.html), subscriber(&panel.html)] {
-            assert!(html.contains(r#"data-dash-tab="virtual-models""#));
-            assert!(html.contains(r#"data-tab-panel="virtual-models""#));
-            assert!(html.contains("mr-fl-section"));
-        }
-        assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
-        for html in [admin(""), subscriber("")] {
-            assert!(!html.contains("virtual-models"));
-            assert!(!html.contains("mr-fl-section"));
-        }
+        assert!(html.contains("Get Your API Key"));
+        assert!(html.contains("No Plan"));
+        assert!(html.contains(r#"href="/pricing""#));
+        assert!(html.contains("Subscription &amp; Billing"));
+        // No keys to make, no routing or virtual models to manage.
+        assert!(!html.contains(r#"action="/dashboard/keys/generate""#));
+        assert!(!html.contains("virtual-models"));
+        assert_eq!(tabs(&html), ["overview", "keys", "connect", "account"]);
+    }
+
+    #[test]
+    fn an_account_sees_every_key_it_holds_and_can_revoke_each() {
+        let keys = [
+            key("laptop", "mr_live_1234567890abcdef9876543210"),
+            key("server", "mr_live_abcdef1234567890abcdef1234"),
+        ];
+        let others = [ApiKeyMetadata {
+            id: "0b0e7d0c-0000-4000-8000-00000000000a".to_string(),
+            name: "from <before>".to_string(),
+            prefix: "mr_live_oldprefix".to_string(),
+            created_at: 1_764_000_000,
+            last_used_at: None,
+            revoked: false,
+            account_id: "acct".to_string(),
+        }];
+        let html = dashboard_html(&DashboardView {
+            keys: &keys,
+            other_keys: &others,
+            ..view()
+        });
+        assert!(html.contains(r#"<span class="dash-tab-badge">3</span>"#));
+        assert!(html.contains("laptop"));
+        assert!(html.contains("server"));
+        assert_eq!(html.matches("data-toggle-key=").count(), 2);
+        // A key that was not made here is listed by name and prefix, with
+        // nothing to reveal, and a way to revoke it.
+        assert!(html.contains("from &lt;before&gt;"));
+        assert!(html.contains("mr_live_oldprefix&hellip;"));
+        assert!(html.contains(
+            r#"action="/dashboard/keys/relay/0b0e7d0c-0000-4000-8000-00000000000a/revoke""#
+        ));
     }
 
     #[test]
@@ -2859,7 +2763,7 @@ mod tests {
             assert!(url(path, None).is_some(), "{path}");
         }
         // Moving things between accounts is the relay operator's, and the
-        // rest of the admin API is out of reach.
+        // rest of what the relay keeps for the dashboard is out of reach.
         for path in [
             "fleet/transfer",
             "fleet",
@@ -2889,35 +2793,19 @@ mod tests {
     #[test]
     fn build_server_routing_url_names_the_account() {
         assert_eq!(
-            build_server_routing_url("http://127.0.0.1:8080/", None),
-            "http://127.0.0.1:8080/admin/routing"
-        );
-        assert_eq!(
-            build_server_routing_url("http://127.0.0.1:8080", Some("acct_abc+123")),
+            build_server_routing_url("http://127.0.0.1:8080/", "acct_abc+123"),
             "http://127.0.0.1:8080/admin/routing?account_id=acct_abc%2B123"
         );
     }
 
     #[test]
-    fn admin_quick_connect_masks_raw_key_in_visible_curl_snippet() {
+    fn quick_connect_masks_raw_key_in_visible_curl_snippet() {
         let raw_key = "mr_live_1234567890abcdef9876543210";
-        let keys = vec![ApiKeyRow {
-            id: uuid::Uuid::nil(),
-            key_id: "key_1".to_string(),
-            raw_key: raw_key.to_string(),
-            name: "primary-key".to_string(),
-            created_at: chrono::DateTime::parse_from_rfc3339("2026-11-26T09:14:22Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        }];
-        let html = admin_dashboard_html(
-            "admin@example.com",
-            "https://api.modelrelay.io",
-            &keys,
-            "",
-            "",
-            "",
-        );
+        let keys = [key("primary-key", raw_key)];
+        let html = dashboard_html(&DashboardView {
+            keys: &keys,
+            ..view()
+        });
         assert!(html.contains("dash-endpoint-pill"));
         assert!(html.contains("fleet-strip"));
         assert!(html.contains("dash-tabs"));

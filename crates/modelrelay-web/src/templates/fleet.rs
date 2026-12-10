@@ -2,10 +2,9 @@
 //!
 //! One panel, three views: the virtual models themselves, the GPU cloud keys
 //! and spending limits they rent with, and the fleet (what is rented right
-//! now, what it has done, and what it has cost). Rendered in the self-hosted
-//! `modelrelay-web` dashboard, where the browser calls the relay's `/admin`
-//! API with the stored admin token, and in the hosted `modelrelay-cloud`
-//! dashboard, where it calls a same-origin proxy.
+//! now, what it has done, and what it has cost). Rendered in the
+//! `modelrelay-cloud` dashboard, where it calls a same-origin proxy with the
+//! signed-in account's session.
 //!
 //! No external JS or CSS. Everything the server sends is put on the page
 //! with `textContent`, never as markup.
@@ -16,18 +15,14 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetPanelConfig {
-    /// Base URL of the fleet API when `use_oss_admin_auth` is `false`, such
-    /// as `/dashboard/fleet`. Paths like `/virtual-models` are appended.
+    /// Base URL of the fleet API, such as `/dashboard/fleet`. Paths like
+    /// `/virtual-models` are appended, and every request carries the session
+    /// cookie. Whatever answers there decides the account, as the dashboard
+    /// does with the signed-in one, so the panel shows one account: to see
+    /// another, sign in as it.
     pub api_base: String,
     /// Optional CSRF token sent as `X-CSRF-Token` on every write.
     pub csrf_token: Option<String>,
-    /// When `true`, read `mr_admin_token` and `mr_server_url` from
-    /// `localStorage` and call `<serverUrl || origin>/admin`. The admin
-    /// token acts for the relay's own account, so that is what the panel
-    /// shows. Otherwise whatever answers at `api_base` decides the account,
-    /// as the hosted dashboard does with the signed-in one. Either way the
-    /// panel shows one account: to see another, sign in as it.
-    pub use_oss_admin_auth: bool,
 }
 
 /// Rendered CSS, HTML, and JavaScript fragments for embedding the panel.
@@ -578,35 +573,18 @@ const FLEET_JS: &str = r#"
   }
 
   // ── Talking to the relay ──
-  function ossBaseUrl() {
-    var stored = '';
-    try { stored = (localStorage.getItem('mr_server_url') || '').trim().replace(/\/+$/, ''); } catch (_) {}
-    return stored || window.location.origin;
-  }
-  function ossAdminToken() {
-    try { return (localStorage.getItem('mr_admin_token') || '').trim(); } catch (_) { return ''; }
-  }
-  function needsToken() { return !!cfg.useOssAdminAuth && !ossAdminToken(); }
   function modelPath(id) {
     return '/virtual-models/' + String(id).split('/').map(encodeURIComponent).join('/');
   }
   async function api(method, path, body) {
     var headers = {};
-    var opts = { method: method, headers: headers };
+    var opts = { method: method, headers: headers, credentials: 'same-origin' };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    var base;
-    if (cfg.useOssAdminAuth) {
-      base = ossBaseUrl() + '/admin';
-      var tok = ossAdminToken();
-      if (tok) headers['Authorization'] = 'Bearer ' + tok;
-    } else {
-      base = String(cfg.apiBase || '').replace(/\/+$/, '');
-      opts.credentials = 'same-origin';
-      if (method !== 'GET' && cfg.csrfToken) headers['X-CSRF-Token'] = cfg.csrfToken;
-    }
+    if (method !== 'GET' && cfg.csrfToken) headers['X-CSRF-Token'] = cfg.csrfToken;
+    var base = String(cfg.apiBase || '').replace(/\/+$/, '');
     var resp = await fetch(base + path, opts);
     var text = await resp.text();
     var parsed = null;
@@ -639,17 +617,15 @@ const FLEET_JS: &str = r#"
   function gate(container, err) {
     clear(container);
     var text;
-    if (needsToken()) {
-      text = 'Enter your admin token in Queue & Settings to manage virtual models.';
-    } else if (err && (err.status === 401 || err.status === 403)) {
-      text = cfg.useOssAdminAuth ? 'Invalid admin token.' : 'You are not allowed to manage virtual models here.';
+    if (err && (err.status === 401 || err.status === 403)) {
+      text = 'You are not allowed to manage virtual models here.';
     } else if (err && err.status === 404) {
       text = 'This relay does not have virtual models. Update modelrelay-server to use them.';
     } else {
       text = 'Could not reach the relay just now.';
     }
     var box = el('div', 'mr-fl-empty', text);
-    if (err && err.status !== 404 && !needsToken()) box.style.color = 'var(--danger-fg)';
+    if (err && err.status !== 404) box.style.color = 'var(--danger-fg)';
     container.appendChild(box);
   }
 
@@ -1603,7 +1579,6 @@ const FLEET_JS: &str = r#"
   async function refresh(force) {
     if (state.busy || root.offsetParent === null) return;
     if (!force && (document.hidden || !$('mr-fl-backdrop').hidden)) return;
-    if (needsToken()) { gate(viewBox(), null); return; }
     state.busy = true;
     try {
       if (state.seg === 'models') await loadModels();
@@ -1649,7 +1624,6 @@ mod tests {
         FleetPanelConfig {
             api_base: "/dashboard/fleet".to_string(),
             csrf_token: Some("tok</script><script>alert(1)".to_string()),
-            use_oss_admin_auth: false,
         }
     }
 
@@ -1668,8 +1642,8 @@ mod tests {
         }
         assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
         assert!(!panel.js.contains("allScopes"));
-        // One account, and never a choice of which: the admin token is the
-        // relay's own account, and a signed-in user is their own.
+        // One account, and never a choice of which: a signed-in user sees
+        // their own.
         for gone in [
             "scope=all",
             "account_id=",
@@ -1681,8 +1655,18 @@ mod tests {
                 "{gone}"
             );
         }
-        assert!(panel.js.contains(r#""useOssAdminAuth":false"#));
         assert!(panel.css.contains(".mr-fl-surface"));
+    }
+
+    #[test]
+    fn the_panel_asks_only_its_api_base_with_the_session_cookie() {
+        assert!(FLEET_JS.contains("credentials: 'same-origin'"));
+        assert!(FLEET_JS.contains("headers['X-CSRF-Token'] = cfg.csrfToken"));
+        // Nothing a person types into the page is a credential, and the
+        // relay is never called directly.
+        for gone in ["localStorage", "Authorization", "Bearer", "/admin"] {
+            assert!(!FLEET_JS.contains(gone), "{gone}");
+        }
     }
 
     #[test]

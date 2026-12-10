@@ -49,7 +49,7 @@ ModelRelay Desktop is a native tray application that wraps the worker daemon in 
 
 **Features:**
 - System tray icon showing connection status (connected / disconnected / relaying)
-- Settings UI for backend URL, relay server, worker secret, model selection, and poll interval
+- Settings UI for backend URL, relay server, API key, model selection, and poll interval
 - Auto-reconnect on connection loss with status notifications
 - Auto-start on login
 - Live model list that refreshes as your backend models change
@@ -80,7 +80,7 @@ ModelRelay Desktop is a native tray application that wraps the worker daemon in 
 1. Download and install the app for your platform
 2. Launch ModelRelay Desktop — it appears in your system tray
 3. Right-click the tray icon and open **Settings**
-4. Enter your backend URL (e.g. `http://127.0.0.1:8000`), relay server URL, and worker secret
+4. Enter your backend URL (e.g. `http://127.0.0.1:8000`), relay server URL, and an API key from your dashboard
 5. Click **Connect** — the tray icon updates to show your connection status
 
 The desktop app uses the same `modelrelay-worker` library under the hood, so it supports all the same backends (llama-server, Ollama, vLLM, LM Studio, etc.).
@@ -103,7 +103,7 @@ The desktop app uses the same `modelrelay-worker` library under the hood, so it 
 
 ## Hosted Version
 
-Don't want to run the infrastructure yourself? A fully-managed hosted version is available at [modelrelay.io](https://modelrelay.io) — no server setup, no infrastructure to manage. Just get an API key, point your workers at it, and start routing requests. Same open protocol, zero ops burden.
+Don't want to run the infrastructure yourself? A fully-managed hosted version is available at [modelrelay.io](https://modelrelay.io) — no server setup, no infrastructure to manage. Just get an API key, point your workers at it, and start routing requests. Same open protocol, zero ops burden. It runs the same relay and dashboard you would run yourself.
 
 The hosted service's delivery path is repository-owned and cluster-run: a push
 to `main` enforces the TLA+ protocol model check (including all 14 negative
@@ -126,9 +126,72 @@ both current production digests are left untouched.
 
 ## Quickstart
 
-### Pre-built binaries (recommended)
+ModelRelay is two programs and Postgres. The relay (`modelrelay-server`) is what workers connect to and clients send requests to. The dashboard (`modelrelay-cloud`) is where people make an account, sign in, and get API keys. Workers (`modelrelay-worker`) run next to your model servers and join with an API key. The hosted service runs exactly this.
 
-Pre-built binaries are the fastest way to get started. Download the latest release for your platform from the [Releases page](https://github.com/ericflo/modelrelay/releases):
+### Docker Compose (recommended)
+
+**1. Start the relay, the dashboard and Postgres:**
+
+```bash
+git clone https://github.com/ericflo/modelrelay.git
+cd modelrelay
+cp .env.example .env   # set POSTGRES_PASSWORD and MODELRELAY_INTERNAL_SECRET
+docker compose up -d   # relay on :8080, dashboard on :8081
+```
+
+**2. Make the first account.** Open `http://localhost:8081` and sign up. The first account made is the administrator. After that, registration is closed until an administrator opens it or makes accounts for people on the dashboard's **Accounts** tab.
+
+**3. Copy an API key** from the dashboard's **API Keys** tab.
+
+**4. Start a worker** with that key, next to `llama-server`, Ollama, vLLM, or any OpenAI-compatible backend. On the same machine, put the key in `.env` as `MODELRELAY_API_KEY`, set `WORKER_BACKEND_URL` and `WORKER_MODELS` there to your backend and its models, and run:
+
+```bash
+docker compose --profile worker up -d
+```
+
+On another machine, run only the worker and point it at the relay:
+
+```bash
+./modelrelay-worker \
+  --proxy-url http://<relay-host>:8080 \
+  --api-key mr_live_... \
+  --backend-url http://127.0.0.1:8000 \
+  --models llama3.2:3b,llama3.2:1b
+```
+
+When other machines connect, set `PUBLIC_RELAY_URL` and `PUBLIC_SITE_URL` in `.env` to the addresses they use. The dashboard shows those addresses on its pages.
+
+### Try it
+
+Every request carries an API key. Without a valid one the relay answers `401`.
+
+```bash
+export MODELRELAY_API_KEY=mr_live_...
+
+# Non-streaming
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $MODELRELAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "llama3.2:3b",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": false
+  }'
+
+# Streaming (SSE chunks pass through from the backend)
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $MODELRELAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "llama3.2:3b",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": true
+  }'
+```
+
+### Pre-built binaries
+
+Download the latest release for your platform from the [Releases page](https://github.com/ericflo/modelrelay/releases):
 
 | Platform | modelrelay-server | modelrelay-worker |
 |----------|-------------------|-------------------|
@@ -139,65 +202,55 @@ Pre-built binaries are the fastest way to get started. Download the latest relea
 | Windows x86_64 | `modelrelay-server-windows-amd64.exe` | `modelrelay-worker-windows-amd64.exe` |
 | Windows arm64 | `modelrelay-server-windows-arm64.exe` | `modelrelay-worker-windows-arm64.exe` |
 
-**Start the proxy:**
+The dashboard has no pre-built binary. Run it from its Docker image, or build it with `cargo build --release -p modelrelay-cloud`.
+
+**Run the relay and the dashboard by hand.** Both need Postgres, each with a database of its own, and both are given the same internal secret:
 
 ```bash
-./modelrelay-server \
-  --listen 0.0.0.0:8080 \
-  --worker-secret mysecret
+export MODELRELAY_INTERNAL_SECRET="$(openssl rand -hex 32)"
+
+# The relay
+DATABASE_URL=postgres://modelrelay:<password>@localhost:5432/modelrelay_relay \
+  ./modelrelay-server --listen 0.0.0.0:8080
+
+# The dashboard, pointed at the relay
+DATABASE_URL=postgres://modelrelay:<password>@localhost:5432/modelrelay_dashboard \
+MODELRELAY_RELAY_URL=http://127.0.0.1:8080 \
+PUBLIC_RELAY_URL=http://<relay-host>:8080 \
+PUBLIC_SITE_URL=http://<relay-host>:8081 \
+PORT=8081 \
+  ./modelrelay-cloud
 ```
 
-**Start a worker** (on a GPU box with `llama-server`, Ollama, vLLM, or any OpenAI-compatible backend):
-
-```bash
-./modelrelay-worker \
-  --proxy-url http://<proxy-host>:8080 \
-  --worker-secret mysecret \
-  --backend-url http://127.0.0.1:8000 \
-  --models llama3.2:3b,llama3.2:1b
-```
+Then make the first account on the dashboard, copy an API key, and start a worker with it as above.
 
 ### Docker
 
 Pre-built public images are published to GitHub Container Registry for versioned releases.
 
 ```bash
-# Pull the latest images
-docker pull ghcr.io/ericflo/modelrelay/modelrelay-server:latest
-docker pull ghcr.io/ericflo/modelrelay/modelrelay-worker:latest
+docker pull ghcr.io/ericflo/modelrelay/modelrelay-server:latest      # the relay
+docker pull ghcr.io/ericflo/modelrelay/modelrelay-dashboard:latest   # the dashboard
+docker pull ghcr.io/ericflo/modelrelay/modelrelay-worker:latest      # a worker
+```
 
-# Run the proxy
-docker run -p 8080:8080 \
-  -e WORKER_SECRET=mysecret \
-  -e LISTEN_ADDR=0.0.0.0:8080 \
-  ghcr.io/ericflo/modelrelay/modelrelay-server:latest
+[`docker-compose.yml`](docker-compose.yml) runs the first two with Postgres. To run only a worker on a GPU box:
 
-# Run a worker (on a GPU box)
+```bash
 docker run \
-  -e PROXY_URL=http://<proxy-host>:8080 \
-  -e WORKER_SECRET=mysecret \
+  --add-host host.docker.internal:host-gateway \
+  -e PROXY_URL=http://<relay-host>:8080 \
+  -e MODELRELAY_API_KEY=mr_live_... \
   -e BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELS=llama3.2:3b \
   ghcr.io/ericflo/modelrelay/modelrelay-worker:latest
 ```
 
-For pinned versions, replace `:latest` with a release tag (e.g. `:0.2.1`).
-
-### Docker Compose (easiest for local dev)
-
-```bash
-git clone https://github.com/ericflo/modelrelay.git
-cd modelrelay
-
-# Start the proxy + one worker (assumes llama-server on host port 8081)
-docker compose up
-```
-
-The proxy is now listening on `http://localhost:8080`. The worker connects to it automatically and forwards requests to your backend.
+For pinned versions, replace `:latest` with a release tag.
 
 ### From crates.io
 
-> **Note:** The crates are not yet published to crates.io. Use [pre-built binaries](#pre-built-binaries-recommended) or [Docker](#docker) in the meantime. See [CONTRIBUTING.md](CONTRIBUTING.md#ci-secrets) for how to configure the `CRATES_IO_TOKEN` secret for publishing.
+> **Note:** The crates are not yet published to crates.io. Use [pre-built binaries](#pre-built-binaries) or [Docker](#docker) in the meantime. See [CONTRIBUTING.md](CONTRIBUTING.md#ci-secrets) for how to configure the `CRATES_IO_TOKEN` secret for publishing.
 
 ```bash
 cargo install modelrelay-server modelrelay-worker
@@ -206,42 +259,21 @@ cargo install modelrelay-server modelrelay-worker
 ### Build from source
 
 ```bash
-cargo build --release
-# Binaries: target/release/modelrelay-server  target/release/modelrelay-worker
-```
-
-### Try it
-
-```bash
-# Non-streaming
-curl http://localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "llama3.2:3b",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "stream": false
-  }'
-
-# Streaming (SSE chunks pass through from the backend)
-curl http://localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "llama3.2:3b",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "stream": true
-  }'
+cargo build --release -p modelrelay-server -p modelrelay-cloud -p modelrelay-worker
+# Binaries: target/release/modelrelay-server  target/release/modelrelay-cloud  target/release/modelrelay-worker
 ```
 
 ## Connecting your tools
 
-Once the proxy is running, point your existing tools at it — no special client needed.
+Once the relay is running, point your existing tools at it — no special client needed. Each tool needs the relay's URL and an API key.
 
 **curl** — see [Try it](#try-it) above.
 
-**Claude Code / Claude Desktop** — set the base URL to your proxy:
+**Claude Code** — set the base URL and the key:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8080
+export ANTHROPIC_AUTH_TOKEN=mr_live_...
 claude    # requests now route through ModelRelay
 ```
 
@@ -253,15 +285,17 @@ model_list:
     litellm_params:
       model: openai/llama3.2:3b
       api_base: http://localhost:8080/v1
+      api_key: mr_live_...
 ```
 
-**Open WebUI** — point the OpenAI-compatible backend at the proxy:
+**Open WebUI** — point the OpenAI-compatible backend at the relay:
 
 ```bash
 export OPENAI_API_BASE_URL=http://localhost:8080/v1
+export OPENAI_API_KEY=mr_live_...
 ```
 
-Any tool that speaks OpenAI or Anthropic API formats works — just change the base URL.
+Any tool that speaks OpenAI or Anthropic API formats works — change the base URL and give it the key as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
 ## Make it persistent
 
@@ -269,9 +303,9 @@ Once your worker is running, set it up as a system service so it starts automati
 
 - **Linux (systemd):** Use the template unit in [`extras/modelrelay-worker@.service`](extras/modelrelay-worker@.service) — supports multiple workers per machine (`modelrelay-worker@gpu0`, `@gpu1`, etc.). See [Systemd](#systemd-bare-metal--vm) below for full instructions.
 - **macOS (launchd):** Create a Launch Daemon plist pointing at the binary and your `config.toml`. The worker starts on boot and restarts on crash.
-- **Windows (Service):** Register with `sc.exe create` and set env vars with `[Environment]::SetEnvironmentVariable`. See [Windows Service](#windows-service) below for full instructions.
+- **Windows (Service):** Install with the NSSM-based script in [`extras/`](extras/) and set env vars with `[Environment]::SetEnvironmentVariable`. See [Windows Service](#windows-service) below for full instructions.
 
-The setup wizard at `/setup` in the web UI walks through this interactively with copy-paste commands.
+The setup wizard at `/setup` on the dashboard walks through this interactively with copy-paste commands.
 
 ## llamafile Integration
 
@@ -286,7 +320,7 @@ The `extras/modelrelay-llamafile` script is a self-contained CLI for downloading
 
 # Save your relay config once
 ./extras/modelrelay-llamafile config set proxy-url https://relay.example.com
-./extras/modelrelay-llamafile config set worker-secret mysecret
+./extras/modelrelay-llamafile config set api-key mr_live_...
 
 # Now just serve — no flags needed
 ./extras/modelrelay-llamafile serve qwen3.5-4b
@@ -321,6 +355,7 @@ Run `./extras/modelrelay-llamafile help` for full usage, or `./extras/modelrelay
 - **Graceful drain** — workers can shut down while replacement workers pick up queued work
 - **Model catalog refresh** — workers can update their model list without reconnecting
 - **Auth cooldown recovery** — workers recover gracefully from authentication failures
+- **Accounts** — every API key, worker, model and setting belongs to one account, and no account sees another's
 - **Virtual models** — register a model ID with nothing behind it; the first request rents a GPU (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp or your Dockerfile there, attaches a worker, and gives the machine back when idle. See [Virtual models](docs/virtual-models.md)
 
 ## Configuration
@@ -330,147 +365,150 @@ Run `./extras/modelrelay-llamafile help` for full usage, or `./extras/modelrelay
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
 | `--listen` | `LISTEN_ADDR` | `127.0.0.1:8080` | Address to listen on |
-| `--worker-secret` | `WORKER_SECRET` | *(required)* | Secret workers must present to authenticate |
 | `--provider` | `PROVIDER_NAME` | `local` | Provider name used for worker routing and request dispatch |
 | `--max-queue-len` | `MAX_QUEUE_LEN` | `100` | Maximum number of queued requests (0 = unlimited) |
 | `--queue-timeout` | `QUEUE_TIMEOUT_SECS` | `30` | Seconds before a queued request times out (0 = no timeout) |
-| `--request-timeout` | `REQUEST_TIMEOUT_SECS` | `300` | Seconds before an in-flight HTTP request times out (0 = no timeout) |
+| `--request-timeout` | `REQUEST_TIMEOUT_SECS` | `300` | Seconds before an in-flight HTTP request, or a gap between streaming chunks, times out (0 = no timeout) |
+| `--max-body-mb` | `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB |
+| `--max-ws-message-mb` | `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` | Maximum WebSocket frame/message size in MiB for worker traffic |
 | `--log-level` | `LOG_LEVEL` | `info` | Log level filter (e.g. `info`, `debug`, or `modelrelay_server=debug`). Overridden by `RUST_LOG` if set. |
-| `--admin-token` | `MODELRELAY_ADMIN_TOKEN` | *(none)* | Bearer token for `/admin/*` endpoints. If unset, admin endpoints return 403. |
-| `--require-api-keys` | `MODELRELAY_REQUIRE_API_KEYS` | `false` | When `true`, client inference requests must include a valid API key as Bearer token. |
+| `--internal-secret` | `MODELRELAY_INTERNAL_SECRET` | *(none)* | The secret shared with the dashboard. Set the same value on both. Without it `/admin/*` answers nothing and no API key can be made. See [The internal secret](#the-internal-secret). |
+| `--database-url` | `DATABASE_URL` | *(none)* | PostgreSQL URL where API keys, routing settings and virtual model state are kept. Without it keys live in memory and are lost at restart, which is only good for trying the relay out. |
+| `--routing-config` | `ROUTING_CONFIG_PATH` | *(none)* | JSON file for routing settings when `DATABASE_URL` is not set. |
+| `--cors-allowed-origins` | `CORS_ALLOWED_ORIGINS` | *(any origin)* | Comma-separated origins that may call `/v1/*` and `/health` from a browser, `*` for any, or `none` for no other origin. `/admin/*` never allows another origin. |
+| `--trust-proxy-headers` | `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` / `Forwarded` when rate-limiting failed worker sign-ins. Only enable behind a trusted reverse proxy. |
 | `--public-url` | `MODELRELAY_PUBLIC_URL` | *(none)* | URL rented GPU machines use to reach this relay. [Virtual models](docs/virtual-models.md) rent nothing without it. |
 | `--fleet-state` | `MODELRELAY_FLEET_STATE` | *(none)* | JSON file for virtual model state when `DATABASE_URL` is not set. With neither, nothing is rented. |
 | `--secrets-key` | `MODELRELAY_SECRETS_KEY` | *(none)* | Passphrase that encrypts stored GPU cloud keys at rest. |
+| `--fleet-worker-url` | `MODELRELAY_FLEET_WORKER_URL` | *(none)* | URL rented machines download `modelrelay-worker` from, tried before the GitHub release. |
+| `--fleet-worker-binary` | `MODELRELAY_FLEET_WORKER_BINARY` | *(none)* | Path of a Linux x86-64 `modelrelay-worker` this relay serves to its rented machines, tried before the GitHub release. |
+| `--healthcheck` | | | Probe the local `/health` and exit 0 if healthy, 1 otherwise. For container health checks. |
 
 ### modelrelay-worker
 
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
-| `--proxy-url` | `PROXY_URL` | `http://127.0.0.1:8080` | Base URL of the proxy server |
-| `--worker-secret` | `WORKER_SECRET` | *(required)* | Secret used to authenticate with the proxy |
+| `--config` | | *(none)* | Path to a TOML configuration file |
+| `--proxy-url` | `PROXY_URL` | `http://127.0.0.1:8080` | Base URL of the relay |
+| `--api-key` | `MODELRELAY_API_KEY` | *(required)* | An API key of the account the worker serves. Its models are served to that account's keys and to nobody else. |
 | `--backend-url` | `BACKEND_URL` | `http://127.0.0.1:8000` | Base URL of the local model backend |
-| `--models` | `MODELS` | `default` | Comma-separated list of model names this worker supports |
-| `--provider` | `PROVIDER_NAME` | `local` | Provider name to register with on the proxy |
+| `--models` | `MODELS` | `default` | Comma-separated list of model names this worker supports. `*` advertises whatever the backend's `/v1/models` lists. |
+| `--provider` | `PROVIDER_NAME` | `local` | Provider name to register with on the relay |
 | `--worker-name` | `WORKER_NAME` | `worker` | Human-readable name for this worker instance |
 | `--max-concurrency` | `MAX_CONCURRENCY` | `1` | Maximum number of concurrent requests this worker will handle |
+| `--endpoint-prefixes` | `ENDPOINT_PREFIXES` | *(any)* | Comma-separated endpoint path prefixes this worker supports (e.g. `/v1/chat,/v1/messages`). Empty accepts any endpoint. |
+| `--models-poll-interval` | `MODELS_POLL_INTERVAL_SECS` | `30` | Seconds between `/v1/models` polls of the backend when `models` contains `*` (0 = disabled) |
+| `--max-body-mb` | `MAX_BODY_MB` | `64` | Maximum HTTP request body size in MiB this worker supports |
+| `--max-ws-message-mb` | `MAX_WS_MESSAGE_MB` | `2 * MAX_BODY_MB + 1` | Maximum WebSocket frame/message size in MiB |
 | `--log-level` | `LOG_LEVEL` | `info` | Log level filter (e.g. `info`, `debug`, or `modelrelay_worker=debug`). Overridden by `RUST_LOG` if set. |
 
-All flags can be passed as CLI arguments or set via the corresponding environment variable.
+The worker also reads these from a TOML file given with `--config`: `proxy_url`, `api_key`, `backend_url`, `models` (a list), `provider`, `worker_name`, `max_concurrency`, `endpoint_prefixes` (a list), `models_poll_interval_secs`, `max_body_mb`, `max_ws_message_mb` and `log_level`. Flags override environment variables, which override the file.
 
-## Admin API & Web Dashboard
+### Dashboard (modelrelay-cloud)
 
-ModelRelay includes built-in admin endpoints for monitoring and an embedded web dashboard for managing your deployment.
+The dashboard is set with environment variables only.
 
-### Admin API Endpoints
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `DATABASE_URL` | *(none)* | PostgreSQL URL of the dashboard's own database, separate from the relay's. Accounts and sign-ins are kept there. |
+| `MODELRELAY_RELAY_URL` | *(none)* | Where the dashboard reaches the relay, e.g. `http://relay:8080` |
+| `MODELRELAY_INTERNAL_SECRET` | *(none)* | The secret shared with the relay. Set the same value on both. |
+| `PUBLIC_RELAY_URL` | `https://api.modelrelay.io` | The relay address people and their machines use, shown on the dashboard's pages |
+| `PUBLIC_SITE_URL` | `https://modelrelay.io` | The dashboard address people use. The sign-in cookie is marked `Secure` only when this is an `https://` address. Set it: a site left at the default takes itself for the hosted one, and shows the project's front page at `/` where yours leads to the dashboard. |
+| `PORT` | `8000` | Port to listen on |
+| `ADMIN_EMAILS` | *(none)* | Comma-separated emails. Accounts with these emails are made administrators at start. |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID` | *(none)* | Only for a site that sells subscriptions. Without `STRIPE_SECRET_KEY` nothing is charged, every account may use the relay, and `/` and `/pricing` lead to the dashboard. |
 
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| GET | `/health` | None | Basic health check — returns version, worker count, queue depth, and uptime |
-| GET | `/admin/workers` | Admin token | List connected workers with models, load, and capabilities |
-| GET | `/admin/stats` | Admin token | Request counts, queue depth per provider |
-| GET | `/admin/keys` | Admin token | List client API key metadata (no secrets) |
-| POST | `/admin/keys` | Admin token | Create a new client API key in the account it names — returns the secret once |
-| DELETE | `/admin/keys/{id}` | Admin token | Revoke a client API key |
-| PUT | `/admin/keys/{id}/account` | Admin token | Put a client API key in an account |
-| GET | `/admin/accounts` | Admin token | List the accounts with their keys |
-| * | `/admin/virtual-models`, `/admin/fleet/*` | Admin token | Virtual models, GPU cloud keys, spending limits, rented machines and spend — see [Virtual models](docs/virtual-models.md) |
-
-### Admin Authentication
-
-All `/admin/*` endpoints require a Bearer token matching `MODELRELAY_ADMIN_TOKEN`:
-
-```bash
-# Set the admin token when starting the server
-modelrelay-server --worker-secret mysecret --admin-token my-admin-secret
-
-# Query admin endpoints
-curl -H "Authorization: Bearer my-admin-secret" http://localhost:8080/admin/workers
-curl -H "Authorization: Bearer my-admin-secret" http://localhost:8080/admin/stats
-```
-
-If `MODELRELAY_ADMIN_TOKEN` is not set, all admin endpoints return `403 Forbidden`.
-
-### Client API Key Authentication
-
-When `MODELRELAY_REQUIRE_API_KEYS` is set to `true`, clients must include a valid API key as a Bearer token on inference requests (`/v1/chat/completions`, `/v1/messages`, etc.). Without a valid key, requests are rejected with `401 Unauthorized`.
-
-```bash
-# Start the server with API key auth enabled
-modelrelay-server --worker-secret mysecret --admin-token my-admin-secret --require-api-keys true
-
-# Create a client API key (the secret is returned only once). Every key
-# names its account; "relay" is the relay's own, see Accounts below.
-curl -X POST -H "Authorization: Bearer my-admin-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "my-app", "account_id": "relay"}' \
-  http://localhost:8080/admin/keys
-
-# Use the key for inference
-curl -H "Authorization: Bearer mr-..." \
-  -H "Content-Type: application/json" \
-  -d '{"model": "llama3.2:3b", "messages": [{"role": "user", "content": "Hello"}]}' \
-  http://localhost:8080/v1/chat/completions
-
-# Revoke a key
-curl -X DELETE -H "Authorization: Bearer my-admin-secret" \
-  http://localhost:8080/admin/keys/{key-id}
-```
-
-When `MODELRELAY_REQUIRE_API_KEYS` is `false` (the default), inference endpoints accept requests without any authentication.
+## Accounts, API Keys & the Dashboard
 
 ### Accounts
 
-Everything a relay holds belongs to exactly one account: the workers that join it and the models they serve, routing settings, virtual models and cloud keys. A request reaches its own account's and nothing else. Nothing is shared between accounts.
+A relay has accounts. Everything on it belongs to exactly one account: API keys, connected workers, the models those workers serve, routing settings, virtual models, GPU cloud keys and spending limits. Nothing is shared across accounts, and no account sees another's.
 
-Every relay has one account of its own, named `relay`. Its admin token and its worker secret act for it, and so does a request with no API key on a relay that asks for none. On a relay you run for yourself that is the only account there is, and everything works together.
+People make an account and sign in on the dashboard. On a new install nobody has an account, and the first one made on the dashboard's `/signup` is the administrator. After that registration is closed. An administrator either opens it, so that anyone who reaches the site can sign up, or makes accounts for people (an email and a first password) on the dashboard's **Accounts** tab. An administrator can also make another account an administrator and set an account's password.
 
-Every API key is in an account, and the account is always named when the key is made: `POST /admin/keys` with no `account_id` is refused. Name `relay` for a key of the relay's own account, or any other ID to keep someone apart. A worker serves the account of the secret it joins with: the relay's own with `WORKER_SECRET`, or another account with one of that account's API keys as its worker secret.
+Accounts differ only in being an administrator or not. An administrator's dashboard has the extra **Accounts** tab; everything else is the same for every account. Every account can change its own password on the **Account** tab.
 
-```bash
-# A key in the account "alice". Every key made in it sees the same workers and models,
-# and no key outside it does.
-curl -X POST -H "Authorization: Bearer my-admin-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "alice-laptop", "account_id": "alice"}' \
-  http://localhost:8080/admin/keys
+### API keys
 
-# Alice's machine joins her account by using her key as its worker secret.
-modelrelay-worker --proxy-url http://localhost:8080 --worker-secret mr_live_... --backend-url http://127.0.0.1:8000
+Each account makes as many API keys as it wants on the dashboard's **API Keys** tab and can revoke any of them. One kind of key does everything for its account:
 
-# Move an existing key into another account.
-curl -X PUT -H "Authorization: Bearer my-admin-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"account_id": "alice"}' \
-  http://localhost:8080/admin/keys/{key-id}/account
-```
+- **Clients** send it as `Authorization: Bearer <key>` or `x-api-key: <key>`. Without a valid key the relay answers `401`. A request reaches only the workers and models of the key's account. The key is never passed on to a worker or its backend.
+- **Workers** join with it (`--api-key`, `MODELRELAY_API_KEY`, or `api_key` in the config file) and serve the key's account.
 
-See [Accounts](docs/virtual-models.md#accounts) for moving things between accounts, and [Upgrading from 0.1.14 or earlier](docs/virtual-models.md#upgrading-from-0114-or-earlier) for what changed: API keys no longer reach workers that joined with `WORKER_SECRET` until they are put in the `relay` account.
+Where the dashboard sells subscriptions, an account may hold keys while its subscription is active. With no payments configured, every account may.
 
-### Web Dashboard & Setup Wizard
+### Relay endpoints
 
-The `modelrelay-web` crate provides an embedded web UI served by the proxy:
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/health` | None | Reports `status`, `version`, `workers_connected`, `queue_depth`, `uptime_secs` and `models_provider`. It names no worker and no model. |
+| GET | `/v1/models` | API key | The models the account's workers serve |
+| POST | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | API key | Inference, routed to the account's workers |
+| GET, PUT | `/v1/routing` | API key | The account's routing settings |
+| GET | `/v1/routing/stats` | API key | Routing counters for the account's own requests |
+| * | `/v1/virtual-models`, `/v1/fleet/*` | API key | The account's virtual models, GPU cloud keys, spending limits, rented machines and spend — see [Virtual models](docs/virtual-models.md) |
+| GET | `/v1/worker/connect` | API key | The WebSocket workers join on |
+| * | `/admin/*` | Internal secret | The interface between the dashboard and the relay. Not for people or scripts. |
 
-- **Dashboard** at `/dashboard` — real-time view of connected workers, request metrics, and queue depth
-- **Setup Wizard** at `/setup` — step-by-step guide for connecting new workers (platform detection, backend configuration, worker binary download, and live connection verification)
+### The internal secret
 
-The setup wizard is always accessible — not just on first run. Use it to add additional GPU boxes to your fleet at any time.
+The relay and the dashboard share one secret, `MODELRELAY_INTERNAL_SECRET`, set to the same value on both. It is a link between the two programs, not a login. Nobody types it into a page, it acts for no account, and no worker or request is accepted with it.
+
+With it the dashboard calls the relay's `/admin/*` routes to make and revoke keys and to show each account its own workers, models and settings. Every call that acts for an account names it with `?account_id=`; one that names none is refused with `400` and `account_required`. Without the secret, or with a wrong one, `/admin/*` answers `403`.
+
+To script what the dashboard does for an account, use that account's API key on `/v1/routing`, `/v1/virtual-models` and `/v1/fleet/*`.
+
+### Dashboard & Setup Wizard
+
+The dashboard is the only UI. Signed in, an account sees:
+
+- **Overview** — its connected workers with live load, queue depth and routing settings
+- **API Keys** — make and revoke keys
+- **Virtual Models** — models that rent a GPU when a request arrives
+- **Quick Connect** — copy-paste setup for clients
+- **Account** — change the password
+- **Accounts** (administrators only) — open or close registration, make accounts, make an account an administrator, set an account's password
+
+The **Setup Wizard** at `/setup` walks through connecting a worker: installing `modelrelay-worker`, writing its config file with your key filled in, starting it on boot, and verifying the connection. Use it whenever you add a GPU box.
 
 ## Production deployment
 
-### Docker Compose (multi-worker)
+### Docker Compose
 
-The included [`docker-compose.yml`](docker-compose.yml) runs the proxy with two workers, health checks, restart policies, memory limits, and log rotation:
+The included [`docker-compose.yml`](docker-compose.yml) runs Postgres, the relay and the dashboard, with health checks, restart policies, memory limits, and log rotation. One Postgres server holds two databases, the relay's and the dashboard's.
 
 ```bash
-cp .env.example .env   # edit WORKER_SECRET and backend URLs
+cp .env.example .env   # set POSTGRES_PASSWORD, MODELRELAY_INTERNAL_SECRET and the public addresses
 docker compose up -d
 ```
 
-Add more workers by duplicating a worker service block and adjusting `MODELS`, `BACKEND_URL`, and `WORKER_NAME`.
+Set `PUBLIC_RELAY_URL` and `PUBLIC_SITE_URL` to the addresses people and their machines use. Use `https://` addresses behind TLS.
+
+A worker is included under the `worker` profile: put an API key in `.env` as `MODELRELAY_API_KEY`, set `WORKER_BACKEND_URL` and `WORKER_MODELS`, and run `docker compose --profile worker up -d`. Add more workers by duplicating the worker service block and adjusting `MODELS`, `BACKEND_URL`, and `WORKER_NAME`. Workers usually run on other machines, next to the GPUs; there, run only the worker with `PROXY_URL` set to the relay's address.
+
+### Upgrading from 0.1.15 or earlier
+
+Releases up to 0.1.15 ran the relay alone, with a worker secret, an admin token, and an admin page. All three are gone.
+
+1. Start the Compose stack with the relay on its existing data, and make the first account on the dashboard. A relay that kept its data in a Postgres of its own goes on using it: set `RELAY_DATABASE_URL` in `.env` to the URL its `DATABASE_URL` named. A relay started from the old `docker-compose.yml` kept everything in memory and has nothing to bring. The first account takes over what the relay kept before it had accounts: the API keys made on the old admin page, routing settings, virtual models, GPU cloud keys and limits. Those keys keep working. They show on the **API Keys** tab without their secret and can be revoked there.
+
+   Keys from 0.1.14 and earlier, which 0.1.15 kept each in an account of its own, are all in the first account afterwards and reach one another's workers: revoke the ones that should not. An account you named yourself on 0.1.15 is not taken over; its keys keep working and show on no dashboard. To hand it to a dashboard account, copy that account's ID from the **Accounts** tab and ask the relay:
+
+   ```bash
+   curl -X POST "$RELAY/admin/accounts/transfer" \
+     -H "Authorization: Bearer $MODELRELAY_INTERNAL_SECRET" \
+     -H 'Content-Type: application/json' \
+     -d '{"from_account_id": "the-name", "to_account_id": "the-id"}'
+   ```
+2. Give every worker an API key in place of the worker secret. A worker from 0.1.15 or earlier can stay installed as it is if the key is put where the worker secret was: the worker still reads `--worker-secret`, `WORKER_SECRET` and `worker_secret` as the API key, and the relay still reads the key from the old `x-worker-secret` header and `worker_secret` query parameter.
+3. Give a key to every client that sent none. Requests without a key now get `401`.
+
+The relay no longer reads `WORKER_SECRET`, `MODELRELAY_REQUIRE_API_KEYS`, `MODELRELAY_BOOTSTRAP_API_KEY` or `MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT`, and logs a warning at start for each one still set. `MODELRELAY_ADMIN_TOKEN` is read as the internal secret when `MODELRELAY_INTERNAL_SECRET` is not set, and the dashboard reads `MODELRELAY_ADMIN_URL` as `MODELRELAY_RELAY_URL` the same way.
 
 ### Systemd (bare metal / VM)
 
-Service files live in [`extras/`](extras/):
+Service files for the relay and for workers live in [`extras/`](extras/). The relay still needs Postgres and the dashboard beside it; run the dashboard from its Docker image or build `modelrelay-cloud`.
 
 ```bash
 # Install binaries (from a release archive or cargo build --release)
@@ -480,16 +518,16 @@ sudo install -m 755 modelrelay-server modelrelay-worker /usr/local/bin/
 sudo useradd --system --no-create-home modelrelay
 sudo mkdir -p /var/lib/modelrelay /etc/modelrelay
 
-# Proxy
+# Relay
 sudo cp extras/modelrelay-server.service /etc/systemd/system/
 sudo cp extras/proxy.env.example /etc/modelrelay/proxy.env
-sudo vim /etc/modelrelay/proxy.env   # set WORKER_SECRET
+sudo vim /etc/modelrelay/proxy.env   # set DATABASE_URL and MODELRELAY_INTERNAL_SECRET
 sudo systemctl enable --now modelrelay-server
 
 # Workers — the template unit lets you run multiple instances:
 sudo cp extras/modelrelay-worker@.service /etc/systemd/system/
 sudo cp extras/worker.env.example /etc/modelrelay/worker-gpu0.env
-sudo vim /etc/modelrelay/worker-gpu0.env   # set PROXY_URL, BACKEND_URL, MODELS
+sudo vim /etc/modelrelay/worker-gpu0.env   # set PROXY_URL, MODELRELAY_API_KEY, BACKEND_URL, MODELS
 sudo systemctl enable --now modelrelay-worker@gpu0
 ```
 
@@ -497,38 +535,34 @@ See [`extras/`](extras/) for the full service files and annotated env examples.
 
 ### Windows Service
 
-ModelRelay ships Windows binaries that can run as native Windows Services using `sc.exe`. No third-party service wrappers required.
+ModelRelay ships Windows binaries. They are console programs, so a service wrapper such as [NSSM](https://nssm.cc) runs them as Windows Services. Two install scripts do this: [`extras/install-windows-service.ps1`](extras/install-windows-service.ps1) for the relay and [`extras/install-windows-service-worker.ps1`](extras/install-windows-service-worker.ps1) for a worker. Run them as Administrator, then set the environment variables the service reads and start it:
 
 ```powershell
-# Install the server as a service (run as Administrator)
-sc.exe create ModelRelayServer binPath= "C:\ModelRelay\modelrelay-server.exe" start= auto
-
-# Set environment variables for the service (system-wide, persists across reboots)
-[Environment]::SetEnvironmentVariable("WORKER_SECRET", "your-secret-here", "Machine")
+# Relay
 [Environment]::SetEnvironmentVariable("LISTEN_ADDR", "0.0.0.0:8080", "Machine")
-
-# Start the service
+[Environment]::SetEnvironmentVariable("DATABASE_URL", "postgres://modelrelay:<password>@localhost:5432/modelrelay_relay", "Machine")
+[Environment]::SetEnvironmentVariable("MODELRELAY_INTERNAL_SECRET", "<the secret the dashboard has>", "Machine")
 Start-Service ModelRelayServer
 
-# Install a worker service
-sc.exe create ModelRelayWorker binPath= '"C:\ModelRelay\modelrelay-worker.exe" --models llama3-8b' start= auto
-[Environment]::SetEnvironmentVariable("PROXY_URL", "http://your-proxy:8080", "Machine")
+# Worker
+[Environment]::SetEnvironmentVariable("PROXY_URL", "http://your-relay:8080", "Machine")
+[Environment]::SetEnvironmentVariable("MODELRELAY_API_KEY", "mr_live_...", "Machine")
 [Environment]::SetEnvironmentVariable("BACKEND_URL", "http://localhost:8000", "Machine")
 Start-Service ModelRelayWorker
 ```
 
-For fully annotated install scripts with error handling and uninstall support, see [`extras/install-windows-service.ps1`](extras/install-windows-service.ps1) and [`extras/install-windows-service-worker.ps1`](extras/install-windows-service-worker.ps1). The service runs as `LocalSystem` by default; to use a dedicated account, set the service log-on via `services.msc` or pass `obj=` and `password=` to `sc.exe create`.
+The service runs as `LocalSystem` by default; to use a dedicated account, set the service log-on via `services.msc`.
 
 ### TLS
 
-The proxy and workers communicate over plain HTTP/WebSocket by default. For production, terminate TLS at a reverse proxy like nginx. An annotated configuration is provided at [`examples/tls-nginx.conf`](examples/tls-nginx.conf) — it handles HTTPS for client requests and `wss://` WebSocket upgrades for workers, with streaming-friendly settings (buffering disabled, long timeouts).
+The relay, the dashboard and workers communicate over plain HTTP/WebSocket by default. For production, terminate TLS at a reverse proxy like nginx, in front of both the relay and the dashboard. An annotated configuration for the relay is provided at [`examples/tls-nginx.conf`](examples/tls-nginx.conf) — it handles HTTPS for client requests and `wss://` WebSocket upgrades for workers, with streaming-friendly settings (buffering disabled, long timeouts). See [TLS Setup](docs/tls.md).
 
 ### Load Testing
 
-A ready-made load test script lives at [`extras/load-test.sh`](extras/load-test.sh). It uses `hey` if installed, falls back to `wrk`, and finally to parallel `curl` loops:
+A ready-made load test script lives at [`extras/load-test.sh`](extras/load-test.sh). It uses `hey` if installed, falls back to `wrk`, and finally to parallel `curl` loops. It sends requests with the API key in `MODELRELAY_API_KEY`:
 
 ```bash
-./extras/load-test.sh -n 200 -c 20 -m llama3-8b
+MODELRELAY_API_KEY=mr_live_... ./extras/load-test.sh -n 200 -c 20 -m llama3-8b
 ```
 
 ### Shell Completions

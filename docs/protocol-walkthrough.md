@@ -11,7 +11,9 @@ major scenario.  Message types reference the structs in the
 ```
   Worker                         Proxy Server
     │                                │
-    │──── WebSocket UPGRADE ────────►│  GET /v1/worker/connect
+    │──── WebSocket UPGRADE ────────►│  GET /v1/worker/connect?provider=local
+    │     Authorization: Bearer <key>│  Proxy looks up the API key; the
+    │                                │  worker serves that key's account
     │◄─── 101 Switching Protocols ──│
     │                                │
     │  WorkerToServerMessage::Register
@@ -23,9 +25,7 @@ major scenario.  Message types reference the structs in the
     │    "protocol_version": "1",    │
     │    "current_load": 0           │
     │  }                             │
-    │──────────────────────────────►│  Proxy validates worker_secret
-    │                                │  (passed as query param or header
-    │                                │   during WebSocket upgrade)
+    │──────────────────────────────►│
     │                                │
     │  ServerToWorkerMessage::RegisterAck
     │  {                             │
@@ -36,7 +36,7 @@ major scenario.  Message types reference the structs in the
     │  }                             │
     │◄──────────────────────────────│
     │                                │
-    │         ┌──── heartbeat loop (HEARTBEAT_INTERVAL) ────┐
+    │         ┌──── heartbeat loop (every 30 seconds) ──────┐
     │         │                      │                       │
     │  ServerToWorkerMessage::Ping   │                       │
     │  { "type": "ping",            │                       │
@@ -51,6 +51,11 @@ major scenario.  Message types reference the structs in the
     │         └─────────────────────────────────────────────┘
 ```
 
+The worker presents an API key of the account it serves. If the key is
+missing, unknown or revoked, the proxy completes the upgrade and at once
+closes the WebSocket with code 1008 and reason
+`"worker authentication failed"`. No `Register` is read.
+
 If the worker misses heartbeats, the proxy closes the WebSocket with
 reason `"worker heartbeat timed out"` and requeues any in-flight requests
 (up to `MAX_REQUEUE_COUNT = 3` retries).
@@ -63,15 +68,21 @@ reason `"worker heartbeat timed out"` and requeues any in-flight requests
   Client                 Proxy Server                Worker              Backend
     │                        │                         │                    │
     │  POST /v1/chat/completions                       │                    │
+    │  Authorization: Bearer <key>                     │                    │
     │  {"model":"llama3-8b", │                         │                    │
     │   "stream": false,     │                         │                    │
     │   "messages":[...]}    │                         │                    │
     │───────────────────────►│                         │                    │
     │                        │                         │                    │
+    │                        │  API key → account       │                    │
+    │                        │  (401 without a valid    │                    │
+    │                        │   key)                   │                    │
+    │                        │                         │                    │
     │                        │  Queue lookup:           │                    │
     │                        │  provider="local",       │                    │
     │                        │  model="llama3-8b"       │                    │
     │                        │  → worker "gpu-box-1"    │                    │
+    │                        │  of the same account     │                    │
     │                        │  has capacity             │                    │
     │                        │                         │                    │
     │                        │  ServerToWorkerMessage::Request              │
@@ -237,8 +248,9 @@ Cancel reasons (from `CancelReason` enum):
   If requeue_count >= MAX_REQUEUE_COUNT (3):
     │                        │                         │
     │◄───────────────────────│  503 Service Unavailable │
-    │  {"error": "requeue    │  Cancel with reason:     │
-    │   attempts exhausted"} │  "requeue_exhausted"     │
+    │  Request could not be  │  Cancel with reason:     │
+    │  processed after       │  "requeue_exhausted"     │
+    │  multiple attempts     │                          │
 ```
 
 ---
@@ -255,9 +267,10 @@ Cancel reasons (from `CancelReason` enum):
     │                        │  (configured via MAX_QUEUE_LEN,
     │                        │   default: 100)
     │                        │
-    │◄───────────────────────│  429 Too Many Requests
-    │  {"error":             │
-    │   "queue full"}        │
+    │◄───────────────────────│  503 Service Unavailable
+    │  Service temporarily   │
+    │  at capacity, please   │
+    │  retry                 │
 ```
 
 ---
@@ -271,20 +284,17 @@ Cancel reasons (from `CancelReason` enum):
     │  {"model": "llama3-8b"}│
     │───────────────────────►│
     │                        │
-    │                        │  No provider registered
-    │                        │  for model "llama3-8b",
-    │                        │  or no workers connected
+    │                        │  No worker of the key's
+    │                        │  account serves "llama3-8b"
     │                        │
-    │                        │  If a provider exists but
-    │                        │  no workers: request is queued
-    │                        │  (will timeout after
-    │                        │   QUEUE_TIMEOUT_SECS = 30)
+    │                        │  The request is queued and
+    │                        │  waits for one to connect
+    │                        │  (QUEUE_TIMEOUT_SECS = 30)
     │                        │
-    │                        │  If no provider matches at all:
-    │◄───────────────────────│  404 Not Found
-    │  {"error":             │
-    │   "no provider for     │
-    │    model llama3-8b"}   │
+    │                        │  If none does:
+    │◄───────────────────────│  503 Service Unavailable
+    │  Request timed out     │
+    │  waiting for worker    │
 ```
 
 ---
@@ -294,8 +304,8 @@ Cancel reasons (from `CancelReason` enum):
 ```
   Proxy Server                Worker
     │                           │
-    │  (admin triggers drain    │
-    │   or server shutting down)│
+    │  (server shutting down, or│
+    │   a rented machine idle)  │
     │                           │
     │  ServerToWorkerMessage::GracefulShutdown
     │  { "type": "graceful_shutdown",
@@ -363,9 +373,9 @@ Cancel reasons (from `CancelReason` enum):
     │  {"model": "llama3-8b"}│
     │───────────────────────►│
     │                        │
-    │                        │  Provider exists but all
-    │                        │  workers are busy (at
-    │                        │  max_concurrent).
+    │                        │  All of the account's
+    │                        │  workers for the model are
+    │                        │  busy (at max_concurrent).
     │                        │  Request enters queue.
     │                        │
     │                        │  ┌── QUEUE_TIMEOUT_SECS (30) ──┐
@@ -377,15 +387,13 @@ Cancel reasons (from `CancelReason` enum):
     │                        │
     │                        │  Cancel with reason: "timeout"
     │                        │
-    │◄───────────────────────│  504 Gateway Timeout
-    │  {"error":             │
-    │   "queue timeout:      │
-    │    no worker available  │
-    │    within deadline"}   │
+    │◄───────────────────────│  503 Service Unavailable
+    │  Request timed out     │
+    │  waiting for worker    │
 ```
 
 The request never reaches a worker.  The proxy removes it from the queue
-and returns 504 to the client.  No `Cancel` message is sent over WebSocket
+and returns 503 to the client.  No `Cancel` message is sent over WebSocket
 because no worker was ever assigned.
 
 ---
@@ -420,8 +428,8 @@ because no worker was ever assigned.
     │                        │                         │───── abort ────────►│
     │                        │                         │                    │
     │◄───────────────────────│  504 Gateway Timeout     │                    │
-    │  {"error":             │                         │                    │
-    │   "request timeout"}   │                         │                    │
+    │  {"error": {"type":    │                         │                    │
+    │    "timeout", ...}}    │                         │                    │
 ```
 
 Unlike queue timeout, the request was dispatched to a worker, so the proxy

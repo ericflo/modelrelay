@@ -5,6 +5,9 @@
 #   sudo cp proxy.env.example /etc/modelrelay/proxy.env  # edit values
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now modelrelay-server
+#
+# The relay needs Postgres (DATABASE_URL) and runs beside the dashboard,
+# which shares MODELRELAY_INTERNAL_SECRET with it. Set both in proxy.env.
 
 [Unit]
 Description=ModelRelay central proxy server

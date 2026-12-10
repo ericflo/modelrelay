@@ -90,14 +90,20 @@ impl RateLimiter {
 pub struct CloudState {
     /// `PostgreSQL` pool — `None` when `DATABASE_URL` is not set.
     pub db: Option<PgPool>,
-    /// Stripe secret key — `None` when `STRIPE_SECRET_KEY` is not set.
+    /// Stripe secret key — `None` when `STRIPE_SECRET_KEY` is not set, which
+    /// is a site that charges nothing: see [`CloudState::billing`].
     pub stripe_key: Option<String>,
     /// Stripe webhook signing secret — `None` when `STRIPE_WEBHOOK_SECRET` is not set.
     pub webhook_secret: Option<String>,
-    /// Internal base URL of the modelrelay-server admin API (e.g. `http://modelrelay-server:8080`).
-    pub admin_url: Option<String>,
-    /// Bearer token for authenticating with the modelrelay-server admin API.
-    pub admin_token: Option<String>,
+    /// Where this service reaches the relay (e.g. `http://modelrelay-server:8080`),
+    /// from `MODELRELAY_RELAY_URL`.
+    pub internal_url: Option<String>,
+    /// The secret this service and the relay share, from
+    /// `MODELRELAY_INTERNAL_SECRET`. With it the dashboard makes API keys for
+    /// its accounts and shows each account its own workers, models and
+    /// settings. It is never shown to anyone and acts for no account: every
+    /// call names the signed-in account.
+    pub internal_secret: Option<String>,
     /// Publicly reachable relay URL shown to end users in `/`, `/setup`, `/integrate`,
     /// `/AGENTS.md`, `/pi/modelrelay.ts`, and allowed by CSP `connect-src`
     /// (e.g. `https://api.modelrelay.io`).
@@ -115,6 +121,42 @@ pub struct CloudState {
 
 /// Parse the `ADMIN_EMAILS` environment variable into a deduplicated list of
 /// lowercase, trimmed email addresses.
+impl CloudState {
+    /// Whether this site sells subscriptions. Where it does, an account
+    /// uses the relay while its subscription is active. Where it does not,
+    /// as on a relay someone runs for themselves, every account does.
+    #[must_use]
+    pub const fn billing(&self) -> bool {
+        self.stripe_key.is_some()
+    }
+
+    /// Whether this is the project's own site, at the hosted address. A site
+    /// is taken to be that one until `PUBLIC_SITE_URL` gives it an address
+    /// of its own.
+    #[must_use]
+    pub fn at_hosted_address(&self) -> bool {
+        self.public_site_url.trim().trim_end_matches('/') == DEFAULT_PUBLIC_SITE_URL
+    }
+
+    /// Whether `/` and `/pricing` are pages of their own. They describe the
+    /// project and the hosted relay, so the hosted site has them whether or
+    /// not payments are set up there, and so does a site that sells
+    /// subscriptions. On any other site, a relay someone runs for
+    /// themselves, both lead to the dashboard.
+    #[must_use]
+    pub fn has_front_page(&self) -> bool {
+        self.billing() || self.at_hosted_address()
+    }
+
+    /// Whether the site is served over HTTPS, as its public URL says. The
+    /// session cookie is marked `Secure` only then, so that signing in
+    /// works on a plain-HTTP address on a private network.
+    #[must_use]
+    pub fn served_over_https(&self) -> bool {
+        self.public_site_url.starts_with("https://")
+    }
+}
+
 #[must_use = "returns the parsed email list"]
 pub fn parse_admin_emails(raw: &str) -> Vec<String> {
     raw.split(',')

@@ -17,7 +17,7 @@ This guide is for coding agents (**Claude Code**, **OpenAI Codex CLI**, **Pi Cod
    - **Local loopback OAuth** (spin up a temporary `127.0.0.1` callback server so the key goes straight from `https://modelrelay.io/oauth/token` to a `chmod 600` file on disk — **never print the raw key to stdout**),
    - **Pi's built-in `/login modelrelay`** (opens browser OAuth directly inside Pi), or
    - **Pre-filled copy-paste pages** at `https://modelrelay.io/integrate` (clients) or `https://modelrelay.io/setup` (workers), where the logged-in user can copy exact commands with their key pre-filled and run them directly in their own terminal outside the LLM.
-2. **Assume `https://api.modelrelay.io` as the relay URL.** Do not ask the user for a relay URL or offer to set up a self-hosted `modelrelay-server` unless they explicitly ask for self-hosting (in which case see `https://modelrelay.io/docs/self-hosting`).
+2. **Assume `https://api.modelrelay.io` as the relay URL.** Do not ask the user for a relay URL or offer to set up a relay of their own unless they explicitly ask for self-hosting (in which case see `https://modelrelay.io/docs/self-hosting`).
 3. **Never overwrite existing commercial providers.** Merge into `~/.pi/agent/auth.json`, `~/.codex/config.toml`, or a separate `claude-local` shell helper so existing Anthropic/OpenAI/Google credentials stay untouched.
 4. **Lock down every file that holds a key with `chmod 600`** and never print, log, or commit the raw `mr_live_...` secret.
 
@@ -29,7 +29,7 @@ ModelRelay supports RFC 7636 PKCE OAuth 2.0 with loopback `http://127.0.0.1:<por
 - Authorize: `GET https://modelrelay.io/oauth/authorize?callback_url=...&code_challenge=...&code_challenge_method=S256&state=...&key_label=...`
 - Exchange: `POST https://modelrelay.io/oauth/token` with `{ code, code_verifier, code_challenge_method: "S256", callback_url }` → returns `{ "key": "mr_live_...", "api_base_url": "https://api.modelrelay.io/v1" }`
 
-**Note:** On `https://api.modelrelay.io`, the same `mr_live_...` account key authenticates **both** `modelrelay-worker` (`worker_secret`) and API clients (`Authorization: Bearer ...`).
+**Note:** On `https://api.modelrelay.io`, the same `mr_live_...` account key authenticates **both** `modelrelay-worker` (`api_key` in `worker.toml`) and API clients (`Authorization: Bearer ...`). A worker serves the account of the key it joins with, and a request reaches only the workers of its own key's account.
 
 ### Succinct Loopback OAuth Helper (Writes Key Straight to Disk, Never Prints Secret)
 
@@ -125,7 +125,7 @@ mkdir -p ~/.config/modelrelay
   KEY="$(tr -d '\r\n' < ~/.config/modelrelay/api_key)"
   cat > ~/.config/modelrelay/worker.toml <<EOF
 proxy_url = "https://api.modelrelay.io"
-worker_secret = "${KEY}"
+api_key = "${KEY}"
 worker_name = "$(hostname)"
 provider = "local"
 backend_url = "http://127.0.0.1:<DETECTED_PORT>"
@@ -323,8 +323,8 @@ claude-local() {
 | Symptom | Cause & Fix |
 |---|---|
 | `401 Unauthorized` | Missing or revoked key — re-run `/login modelrelay` or local OAuth helper. |
-| `503 Service Unavailable` | No connected worker advertises that model ID, or worker is using a different account key. Check `GET https://api.modelrelay.io/v1/models`. |
+| `503 Service Unavailable` | No connected worker of this key's account advertises that model ID (a worker that joined with another account's key does not count). Check `GET https://api.modelrelay.io/v1/models`. |
 | `502 Bad Gateway` | Local LLM backend isn't reachable on `backend_url`. Verify `curl http://127.0.0.1:<port>/v1/models` on the GPU box. |
-| Worker WS closes with `1008` | Invalid/revoked `worker_secret` in `worker.toml`. Re-authenticate via OAuth or `https://modelrelay.io/setup`. |
+| Worker WS closes with `1008` | Missing, unknown or revoked `api_key` in `worker.toml`. Re-authenticate via OAuth or `https://modelrelay.io/setup`. |
 
-*(Looking to self-host the `modelrelay-server` binary itself? See `https://modelrelay.io/docs/self-hosting`.)*
+*(Looking to run a relay and dashboard of your own? See `https://modelrelay.io/docs/self-hosting`.)*

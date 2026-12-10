@@ -1,5 +1,10 @@
-use axum::response::{Html, IntoResponse, Response};
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use tower_sessions::Session;
+
+use crate::state::CloudState;
 
 use super::csrf;
 
@@ -43,7 +48,13 @@ const PRICING_CSS: &str = r"
   }
 ";
 
-pub async fn page(session: Session) -> Response {
+pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Response {
+    // What the hosted relay costs. A relay someone runs for themselves
+    // sells nothing, and has no such page.
+    if !state.has_front_page() {
+        return Redirect::to("/dashboard").into_response();
+    }
+
     let logged_in = session
         .get::<String>("user_id")
         .await

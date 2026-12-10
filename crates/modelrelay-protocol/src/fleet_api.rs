@@ -461,14 +461,13 @@ pub struct VirtualModelView {
     /// The registration.
     #[serde(flatten)]
     pub spec: VirtualModelSpec,
-    /// The account it belongs to, by its ID. `None` here is the relay's
-    /// own account, written `relay`.
+    /// The account it belongs to, by its ID.
     #[serde(
-        default,
+        default = "crate::admin_api::stored_account::unnamed",
         alias = "owner_scope",
-        with = "crate::admin_api::account_json"
+        deserialize_with = "crate::admin_api::stored_account::deserialize"
     )]
-    pub account_id: Option<String>,
+    pub account_id: String,
     /// Unix seconds when it was first registered.
     pub created_at: u64,
     /// Unix seconds when it was last changed.
@@ -693,11 +692,11 @@ pub struct InstanceView {
     pub id: String,
     /// The account that pays for it.
     #[serde(
-        default,
+        default = "crate::admin_api::stored_account::unnamed",
         alias = "owner_scope",
-        with = "crate::admin_api::account_json"
+        deserialize_with = "crate::admin_api::stored_account::deserialize"
     )]
-    pub account_id: Option<String>,
+    pub account_id: String,
     /// The virtual model it serves.
     pub model_id: String,
     /// The runtime it runs.
@@ -777,11 +776,11 @@ pub struct FleetEventView {
     pub at: u64,
     /// The account it belongs to.
     #[serde(
-        default,
+        default = "crate::admin_api::stored_account::unnamed",
         alias = "owner_scope",
-        with = "crate::admin_api::account_json"
+        deserialize_with = "crate::admin_api::stored_account::deserialize"
     )]
-    pub account_id: Option<String>,
+    pub account_id: String,
     /// What happened, such as `"instance_rented"` or `"launch_failed"`.
     pub kind: String,
     /// The virtual model involved.
@@ -808,14 +807,10 @@ pub struct FleetEventsResponse {
 /// holds for one account to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetTransferRequest {
-    /// The account to move from. Left out or `relay`, the relay's own
-    /// account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_account_id: Option<String>,
-    /// The account to move to. Left out or `relay`, the relay's own
-    /// account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to_account_id: Option<String>,
+    /// The account to move from.
+    pub from_account_id: String,
+    /// The account to move to.
+    pub to_account_id: String,
 }
 
 /// What a transfer moved, and what it left because the account it moved to

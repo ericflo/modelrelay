@@ -37,6 +37,8 @@ pub fn validate_http_url(candidate: &str, field: &str) -> Result<(), String> {
 pub struct AppSettings {
     pub backend_url: String,
     pub relay_url: String,
+    /// An API key of the user's account on the relay. The field keeps the
+    /// name saved settings have used since before accounts.
     pub worker_secret: String,
     pub provider: String,
     pub worker_name: String,
@@ -225,7 +227,7 @@ impl WorkerManager {
         let mut config = WorkerDaemonConfig {
             proxy_base_url: settings.relay_url.clone(),
             provider: settings.provider.clone(),
-            worker_secret: settings.worker_secret.clone(),
+            api_key: settings.worker_secret.clone(),
             worker_name: settings.worker_name.clone(),
             models: settings.models.clone(),
             max_concurrent: settings.max_concurrent,
@@ -247,7 +249,7 @@ impl WorkerManager {
     /// duplicate daemons.
     ///
     /// # Errors
-    /// Returns an error if settings are invalid or the worker secret is empty.
+    /// Returns an error if settings are invalid or there is no API key.
     #[allow(clippy::too_many_lines)]
     pub async fn start_worker(&self) -> Result<(), String> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
@@ -257,14 +259,14 @@ impl WorkerManager {
         validate_http_url(&settings.backend_url, "Backend URL")?;
         validate_http_url(&settings.relay_url, "Relay Server URL")?;
         if settings.worker_secret.is_empty() {
-            return Err("Worker secret is required".to_string());
+            return Err("An API key is required".to_string());
         }
 
         let wildcard_discovery = settings.models.iter().any(|m| m.trim() == "*");
         let mut config = WorkerDaemonConfig {
             proxy_base_url: settings.relay_url.clone(),
             provider: settings.provider.clone(),
-            worker_secret: settings.worker_secret.clone(),
+            api_key: settings.worker_secret.clone(),
             worker_name: settings.worker_name.clone(),
             models: settings.models.clone(),
             max_concurrent: settings.max_concurrent,

@@ -7,8 +7,9 @@ use modelrelay_protocol::{
     ResponseCompleteMessage, ServerToWorkerMessage, WorkerToServerMessage,
 };
 use modelrelay_server::{
-    CancelReason as ProxyCancelReason, ProxyServerCore, RequestState, SubmissionOutcome,
-    WorkerSocketApp, WorkerSocketProviderConfig,
+    ApiKeyStore, CancelReason as ProxyCancelReason, ProviderQueuePolicy, ProxyHttpApp,
+    ProxyServerCore, RequestState, SubmissionOutcome, WorkerSocketApp,
+    testing::{self, OneAccount},
 };
 use tokio::{
     net::TcpListener,
@@ -23,21 +24,30 @@ use tokio_tungstenite::{
 type TestSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
-    spawn_server_with_provider_config(WorkerSocketProviderConfig::enabled("top-secret")).await
+/// A key no store knows.
+const UNKNOWN_KEY: &str = "mr_live_no_such_key";
+
+/// A worker socket, and an API key of the account its workers join: the one
+/// account these tests use.
+async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>, String) {
+    let (store, key) = testing::account_key().await;
+    let (addr, core) = spawn_server_with_key_store(Some(store)).await;
+    (addr, core, key)
 }
 
-async fn spawn_server_with_provider_config(
-    provider_config: WorkerSocketProviderConfig,
+/// A worker socket that knows the API keys in `store`, or none at all.
+async fn spawn_server_with_key_store(
+    store: Option<Arc<dyn ApiKeyStore>>,
 ) -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", provider_config)
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        )
-        .router();
+    let mut app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
+    if let Some(store) = store {
+        app = app.with_api_key_store(store);
+    }
+    let app = app.router();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -56,21 +66,98 @@ async fn spawn_server_with_provider_config(
     (addr, core)
 }
 
-fn worker_connect_request(addr: SocketAddr, secret: &str) -> http::Request<()> {
-    let mut request = format!("ws://{addr}/v1/worker/connect?provider=openai")
-        .into_client_request()
-        .expect("build websocket request");
+/// A relay that answers HTTP requests and takes workers on the same
+/// listener, with the store its API keys are in and a key of the account
+/// these tests use. A request no worker can take is refused at once.
+async fn spawn_http_relay() -> (
+    SocketAddr,
+    Arc<Mutex<ProxyServerCore>>,
+    Arc<dyn ApiKeyStore>,
+    String,
+) {
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    core.lock().await.configure_provider_queue(
+        "openai",
+        ProviderQueuePolicy {
+            max_queue_len: 0,
+            queue_timeout_ticks: None,
+        },
+    );
+    let (store, key) = testing::account_key().await;
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
+    let app = ProxyHttpApp::new(core.clone())
+        .with_worker_socket_app(worker_socket_app)
+        .with_api_key_store(Arc::clone(&store))
+        .with_internal_secret(Some(INTERNAL_SECRET.to_string()))
+        .router();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("listener local addr");
+
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve proxy http app");
+    });
+
+    (addr, core, store, key)
+}
+
+/// What the dashboard presents to the relay of [`spawn_http_relay`].
+const INTERNAL_SECRET: &str = "internal-secret";
+
+/// The request a worker joins with: its account's API key as a bearer token.
+fn worker_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
+    let mut request = connect_request_without_credential(addr);
     request.headers_mut().insert(
-        "x-worker-secret",
-        secret.parse().expect("parse worker secret header"),
+        "authorization",
+        format!("Bearer {key}")
+            .parse()
+            .expect("parse authorization header"),
     );
     request
 }
 
-fn worker_connect_request_with_query_secret(addr: SocketAddr, secret: &str) -> http::Request<()> {
-    format!("ws://{addr}/v1/worker/connect?provider=openai&worker_secret={secret}")
+/// The request a worker up to 0.1.15 joins with: the same API key, in the
+/// `x-worker-secret` header.
+fn legacy_header_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
+    let mut request = connect_request_without_credential(addr);
+    request.headers_mut().insert(
+        "x-worker-secret",
+        key.parse().expect("parse legacy key header"),
+    );
+    request
+}
+
+/// The request of a worker that cannot set a header: the same API key, in
+/// the query parameter released workers name `worker_secret`.
+fn query_parameter_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
+    format!("ws://{addr}/v1/worker/connect?provider=openai&worker_secret={key}")
         .into_client_request()
         .expect("build websocket request")
+}
+
+/// A request to join that presents nothing.
+fn connect_request_without_credential(addr: SocketAddr) -> http::Request<()> {
+    format!("ws://{addr}/v1/worker/connect?provider=openai")
+        .into_client_request()
+        .expect("build websocket request")
+}
+
+/// A chat request for the model the test workers serve, carrying `key`.
+fn chat_request(addr: SocketAddr, key: &str) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&serde_json::json!({
+            "model": "llama-3.1-70b",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
 }
 
 async fn next_text_message(socket: &mut TestSocket, context: &str) -> String {
@@ -445,8 +532,8 @@ async fn submit_graceful_shutdown_test_requests(
 
 #[tokio::test]
 async fn authenticated_worker_can_register_and_receive_register_ack() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
 
@@ -497,8 +584,8 @@ async fn authenticated_worker_can_register_and_receive_register_ack() {
 
 #[tokio::test]
 async fn mismatched_protocol_version_is_closed_with_protocol_error() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
 
@@ -526,10 +613,21 @@ async fn mismatched_protocol_version_is_closed_with_protocol_error() {
     assert_eq!(core.provider_models("openai"), Vec::<String>::new());
 }
 
+/// Waits for the close a refused join ends with, and checks it is the one
+/// every failed authentication gets.
+async fn assert_closed_as_unauthenticated(socket: &mut TestSocket, context: &str) {
+    let close_frame = next_close_message(socket, context).await;
+    assert_eq!(u16::from(close_frame.code), 1008, "{context}");
+    assert_eq!(
+        close_frame.reason, "worker authentication failed",
+        "{context}"
+    );
+}
+
 #[tokio::test]
-async fn rejected_auth_connection_is_closed_with_policy_violation() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "wrong-secret"))
+async fn unknown_api_key_connection_is_closed_with_policy_violation() {
+    let (addr, core, _key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, UNKNOWN_KEY))
         .await
         .expect("connect websocket");
 
@@ -550,20 +648,200 @@ async fn rejected_auth_connection_is_closed_with_policy_violation() {
 }
 
 #[tokio::test]
+async fn unknown_api_key_is_refused_however_it_is_presented() {
+    let (addr, core, _key) = spawn_server().await;
+
+    for (context, request) in [
+        (
+            "unknown key in the legacy header",
+            legacy_header_connect_request(addr, UNKNOWN_KEY),
+        ),
+        (
+            "unknown key in the query parameter",
+            query_parameter_connect_request(addr, UNKNOWN_KEY),
+        ),
+    ] {
+        let (mut socket, _) = connect_async(request).await.expect("connect websocket");
+        assert_closed_as_unauthenticated(&mut socket, context).await;
+    }
+
+    let core = core.lock().await;
+    assert_eq!(core.provider_models("openai"), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn revoked_api_key_connection_is_closed_with_policy_violation() {
+    let (store, key) = testing::account_key().await;
+    let revoked_key = testing::key_in(&store, testing::ACCOUNT).await;
+    let revoked_key_id = store
+        .validate_key(&revoked_key)
+        .await
+        .expect("look the key up")
+        .expect("the key is known before it is revoked")
+        .key_id;
+    assert!(
+        store
+            .revoke_key(&revoked_key_id)
+            .await
+            .expect("revoke the key")
+    );
+    let (addr, core) = spawn_server_with_key_store(Some(store)).await;
+
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &revoked_key))
+        .await
+        .expect("connect websocket");
+    assert_closed_as_unauthenticated(&mut socket, "revoked key rejection").await;
+    assert_eq!(
+        core.lock().await.provider_models("openai"),
+        Vec::<String>::new()
+    );
+
+    // The account is still there: a key of it that was not revoked joins.
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+    let ack = register_test_worker(&mut socket).await;
+    assert_eq!(ack.worker_id, "worker-1");
+}
+
+#[tokio::test]
+async fn routing_counters_are_an_accounts_own_however_they_are_asked_for() {
+    let (addr, core, store, key) = spawn_http_relay().await;
+    let other_key = testing::key_in(&store, "other-account").await;
+
+    // One account's worker takes one of that account's requests.
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+    let ack = register_test_worker(&mut socket).await;
+    submit_heartbeat_initial_request(&core, &ack.worker_id).await;
+
+    let http = reqwest::Client::new();
+    let routed = |path: &'static str, bearer: String| {
+        let http = http.clone();
+        async move {
+            let answer = http
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .expect("ask for the counters");
+            assert_eq!(answer.status().as_u16(), 200, "{path}");
+            let body: serde_json::Value = answer.json().await.expect("parse the counters");
+            // `/v1/routing` carries the counters beside the settings.
+            body.get("telemetry").unwrap_or(&body)["total_routed"].clone()
+        }
+    };
+    let internal = || INTERNAL_SECRET.to_string();
+    let mine = format!("/admin/routing/stats?account_id={}", testing::ACCOUNT);
+
+    assert_eq!(routed("/v1/routing/stats", key.clone()).await, 1);
+    assert_eq!(routed("/v1/routing", key.clone()).await, 1);
+    assert_eq!(routed(mine.clone().leak(), internal()).await, 1);
+
+    // The other account is shown nothing of it.
+    assert_eq!(routed("/v1/routing/stats", other_key.clone()).await, 0);
+    assert_eq!(routed("/v1/routing", other_key).await, 0);
+    assert_eq!(
+        routed("/admin/routing/stats?account_id=other-account", internal()).await,
+        0
+    );
+
+    // The internal secret acts for no account, so it has to name one.
+    let unnamed = http
+        .get(format!("http://{addr}/admin/routing/stats"))
+        .bearer_auth(INTERNAL_SECRET)
+        .send()
+        .await
+        .expect("ask without naming an account");
+    assert_eq!(unnamed.status().as_u16(), 400);
+    let refusal: serde_json::Value = unnamed.json().await.expect("parse the refusal");
+    assert_eq!(refusal["error"]["type"], "account_required");
+}
+
+#[tokio::test]
+async fn revoking_an_api_key_disconnects_the_workers_that_joined_with_it() {
+    let (addr, core, store, key) = spawn_http_relay().await;
+    let second_key = testing::key_in(&store, testing::ACCOUNT).await;
+    let key_id = |key: String| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .validate_key(&key)
+                .await
+                .expect("look the key up")
+                .expect("the key is known")
+                .key_id
+        }
+    };
+    let first_key_id = key_id(key.clone()).await;
+
+    // Two workers of one account, each joined with a key of its own.
+    let (mut first, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+    let first_ack = register_test_worker(&mut first).await;
+    let (mut second, _) = connect_async(worker_connect_request(addr, &second_key))
+        .await
+        .expect("connect websocket");
+    let second_ack = register_test_worker(&mut second).await;
+
+    let revoked = reqwest::Client::new()
+        .delete(format!("http://{addr}/admin/keys/{first_key_id}"))
+        .bearer_auth(INTERNAL_SECRET)
+        .send()
+        .await
+        .expect("revoke the key");
+    assert_eq!(revoked.status().as_u16(), 204);
+
+    // The worker that joined with it is told to go, and is gone.
+    let close = next_close_message(&mut first, "after its key was revoked").await;
+    assert_eq!(u16::from(close.code), 1000);
+    assert_eq!(close.reason, "worker disconnected by the relay");
+    wait_for_worker_disconnect(&core, &first_ack.worker_id).await;
+
+    // It cannot come back with the key.
+    let (mut again, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+    assert_closed_as_unauthenticated(&mut again, "revoked key rejection").await;
+
+    // The account's other key is as good as it was, and so is its worker.
+    assert_no_non_heartbeat_message(&mut second, std::time::Duration::from_millis(150)).await;
+    let core = core.lock().await;
+    let workers = core.admin_workers_of(None);
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].worker_id, second_ack.worker_id);
+}
+
+#[tokio::test]
+async fn connection_with_no_credential_is_closed_with_policy_violation() {
+    let (addr, core, _key) = spawn_server().await;
+    let (mut socket, _) = connect_async(connect_request_without_credential(addr))
+        .await
+        .expect("connect websocket");
+
+    assert_closed_as_unauthenticated(&mut socket, "no credential rejection").await;
+
+    let core = core.lock().await;
+    assert_eq!(core.provider_models("openai"), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn repeated_failed_auth_attempts_are_rate_limited_until_cooldown_expires() {
-    let (addr, core) = spawn_server().await;
+    let (addr, core, key) = spawn_server().await;
 
     for _ in 0..3 {
-        let (mut socket, _) = connect_async(worker_connect_request(addr, "wrong-secret"))
+        let (mut socket, _) = connect_async(worker_connect_request(addr, UNKNOWN_KEY))
             .await
             .expect("connect websocket");
 
-        let close_frame = next_close_message(&mut socket, "bad secret rejection").await;
+        let close_frame = next_close_message(&mut socket, "unknown key rejection").await;
         assert_eq!(u16::from(close_frame.code), 1008);
         assert_eq!(close_frame.reason, "worker authentication failed");
     }
 
-    let (mut throttled_socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut throttled_socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let close_frame = next_close_message(&mut throttled_socket, "auth rate limit rejection").await;
@@ -575,7 +853,7 @@ async fn repeated_failed_auth_attempts_are_rate_limited_until_cooldown_expires()
 
     sleep(std::time::Duration::from_millis(300)).await;
 
-    let (mut recovered_socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut recovered_socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut recovered_socket).await;
@@ -589,12 +867,30 @@ async fn repeated_failed_auth_attempts_are_rate_limited_until_cooldown_expires()
 }
 
 #[tokio::test]
-async fn worker_secret_query_string_fallback_authenticates_connection() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) =
-        connect_async(worker_connect_request_with_query_secret(addr, "top-secret"))
-            .await
-            .expect("connect websocket");
+async fn api_key_in_legacy_x_worker_secret_header_authenticates_connection() {
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(legacy_header_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+
+    let ack = register_test_worker(&mut socket).await;
+
+    // The worker serves the account of the key, as one that sent the key
+    // as a bearer token does.
+    let core = core.lock().await;
+    assert_eq!(ack.worker_id, "worker-1");
+    assert_eq!(
+        core.provider_models("openai"),
+        vec!["llama-3.1-70b".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn api_key_in_query_string_fallback_authenticates_connection() {
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(query_parameter_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
 
     let ack = register_test_worker(&mut socket).await;
 
@@ -607,14 +903,16 @@ async fn worker_secret_query_string_fallback_authenticates_connection() {
 }
 
 #[tokio::test]
-async fn disabled_provider_connection_is_closed_with_policy_violation() {
-    let (addr, core) =
-        spawn_server_with_provider_config(WorkerSocketProviderConfig::disabled("top-secret")).await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+async fn worker_socket_that_knows_no_api_keys_closes_every_connection_with_policy_violation() {
+    // The key is a real one, of a store this socket was not given. Nothing
+    // but an API key the relay knows lets a worker join.
+    let (_store, key) = testing::account_key().await;
+    let (addr, core) = spawn_server_with_key_store(None).await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
 
-    let close_frame = next_close_message(&mut socket, "disabled provider rejection").await;
+    let close_frame = next_close_message(&mut socket, "no key store rejection").await;
 
     assert_eq!(u16::from(close_frame.code), 1008);
     assert_eq!(close_frame.reason, "worker authentication failed");
@@ -624,15 +922,81 @@ async fn disabled_provider_connection_is_closed_with_policy_violation() {
 }
 
 #[tokio::test]
+async fn worker_serves_the_account_of_its_api_key_and_no_other_accounts_request_reaches_it() {
+    let (addr, core, store, key) = spawn_http_relay().await;
+    let other_key = testing::key_in(&store, "other-account").await;
+
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect websocket");
+    let ack = register_test_worker(&mut socket).await;
+
+    // The worker is its key's account's: that account has its model, and
+    // no other account does.
+    {
+        let core = core.lock().await;
+        let workers = core.admin_workers_of(None);
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].worker_id, ack.worker_id);
+        assert_eq!(workers[0].account_id, testing::ACCOUNT);
+        assert_eq!(
+            core.provider_models_for_owner("openai", testing::ACCOUNT),
+            vec!["llama-3.1-70b".to_string()]
+        );
+        assert_eq!(
+            core.provider_models_for_owner("openai", "other-account"),
+            Vec::<String>::new()
+        );
+    }
+
+    // A request that carries another account's key finds no worker, and
+    // this one hears nothing of it.
+    let refused = chat_request(addr, &other_key)
+        .send()
+        .await
+        .expect("response to the other account");
+    assert_eq!(refused.status().as_u16(), 503);
+    assert_no_non_heartbeat_message(&mut socket, std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        core.lock()
+            .await
+            .worker_in_flight_request_ids(&ack.worker_id),
+        Vec::<String>::new()
+    );
+
+    // The same request with a key of the worker's account reaches it. The
+    // key itself stays with the relay.
+    let answer = tokio::spawn(chat_request(addr, &key).send());
+    let ServerToWorkerMessage::Request(request) =
+        next_server_message(&mut socket, "the account's own request").await
+    else {
+        panic!("expected the account's own request");
+    };
+    assert_eq!(request.model, "llama-3.1-70b");
+    assert!(
+        !request.headers.contains_key("authorization"),
+        "{:?}",
+        request.headers
+    );
+    send_response_complete(&mut socket, &request.request_id).await;
+    let answer = timeout(std::time::Duration::from_secs(2), answer)
+        .await
+        .expect("the account's own request is answered")
+        .expect("join")
+        .expect("response to the account");
+    assert_eq!(answer.status().as_u16(), 200);
+}
+
+#[tokio::test]
 async fn registered_worker_receives_request_and_response_complete_dispatches_next_queued_request() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
 
     let first_headers = HeaderMap::from([
-        ("authorization".to_string(), "Bearer token-1".to_string()),
+        ("x-client-tag".to_string(), "tag-1".to_string()),
         ("x-trace-id".to_string(), "trace-1".to_string()),
     ]);
     let second_headers = HeaderMap::from([("x-trace-id".to_string(), "trace-2".to_string())]);
@@ -725,8 +1089,8 @@ async fn registered_worker_receives_request_and_response_complete_dispatches_nex
 
 #[tokio::test]
 async fn worker_models_update_dispatches_newly_compatible_queued_request_without_reconnect() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack =
@@ -805,8 +1169,8 @@ async fn worker_models_update_dispatches_newly_compatible_queued_request_without
 
 #[tokio::test]
 async fn streaming_response_chunks_preserve_in_flight_request_until_response_complete() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -910,8 +1274,8 @@ async fn streaming_response_chunks_preserve_in_flight_request_until_response_com
 
 #[tokio::test]
 async fn canceling_in_flight_request_emits_single_worker_cancel_until_response_complete() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -970,8 +1334,8 @@ async fn canceling_in_flight_request_emits_single_worker_cancel_until_response_c
 
 #[tokio::test]
 async fn timing_out_in_flight_request_emits_single_worker_cancel_until_response_complete() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -1028,8 +1392,8 @@ async fn timing_out_in_flight_request_emits_single_worker_cancel_until_response_
 
 #[tokio::test]
 async fn heartbeat_ping_pong_updates_live_worker_load_without_reconnect_or_early_dispatch() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack =
@@ -1103,8 +1467,8 @@ async fn heartbeat_ping_pong_updates_live_worker_load_without_reconnect_or_early
 
 #[tokio::test]
 async fn stale_heartbeat_worker_is_disconnected_and_removed_from_routing() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -1143,8 +1507,8 @@ async fn stale_heartbeat_worker_is_disconnected_and_removed_from_routing() {
 #[tokio::test]
 async fn graceful_shutdown_drains_in_flight_request_and_disconnects_without_dispatching_queued_work()
  {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -1202,8 +1566,8 @@ async fn graceful_shutdown_drains_in_flight_request_and_disconnects_without_disp
 
 #[tokio::test]
 async fn graceful_shutdown_timeout_disconnects_worker_and_removes_in_flight_request() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;
@@ -1266,8 +1630,8 @@ async fn graceful_shutdown_timeout_disconnects_worker_and_removes_in_flight_requ
 
 #[tokio::test]
 async fn server_models_refresh_signal_is_forwarded_to_connected_worker() {
-    let (addr, core) = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (addr, core, key) = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
         .await
         .expect("connect websocket");
     let ack = register_test_worker(&mut socket).await;

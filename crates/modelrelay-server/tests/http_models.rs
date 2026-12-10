@@ -7,7 +7,7 @@ use modelrelay_protocol::{
 };
 use modelrelay_server::{
     DispatchAssignment, ProxyHttpApp, ProxyServerCore, RequestFailure, WorkerSocketApp,
-    WorkerSocketProviderConfig,
+    testing::{self, OneAccount},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -20,16 +20,18 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
+/// A relay, and an API key of the one account these tests use: the account
+/// the workers they register serve.
+async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>, String) {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"))
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        );
+    let (store, key) = testing::account_key().await;
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
     let app = ProxyHttpApp::new(core.clone())
         .with_worker_socket_app(worker_socket_app)
+        .with_api_key_store(store)
         .router();
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -43,14 +45,40 @@ async fn spawn_server() -> (SocketAddr, Arc<Mutex<ProxyServerCore>>) {
             .expect("serve proxy http app");
     });
 
-    (addr, core)
+    (addr, core, key)
 }
 
-async fn get_json(addr: SocketAddr, path: &str) -> (u16, Value) {
+/// The request a worker joins with: its account's API key as a bearer token.
+fn worker_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
+    let mut request = format!("ws://{addr}/v1/worker/connect?provider=openai")
+        .into_client_request()
+        .expect("ws request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {key}").parse().expect("bearer header"),
+    );
+    request
+}
+
+/// The request a worker up to 0.1.15 joins with: the same API key, in the
+/// `x-worker-secret` header.
+fn legacy_worker_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
+    let mut request = format!("ws://{addr}/v1/worker/connect?provider=openai")
+        .into_client_request()
+        .expect("ws request");
+    request
+        .headers_mut()
+        .insert("x-worker-secret", key.parse().expect("legacy key header"));
+    request
+}
+
+async fn get_json(addr: SocketAddr, path: &str, key: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect to test server");
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"
+    );
 
     stream
         .write_all(request.as_bytes())
@@ -95,7 +123,7 @@ fn register_message(models: &[&str]) -> RegisterMessage {
 
 #[tokio::test]
 async fn models_endpoint_returns_openai_compatible_catalog_shape_for_live_workers() {
-    let (addr, core) = spawn_server().await;
+    let (addr, core, key) = spawn_server().await;
 
     {
         let mut core = core.lock().await;
@@ -105,7 +133,7 @@ async fn models_endpoint_returns_openai_compatible_catalog_shape_for_live_worker
         );
     }
 
-    let (status, body) = get_json(addr, "/v1/models").await;
+    let (status, body) = get_json(addr, "/v1/models", &key).await;
 
     assert_eq!(status, 200);
     assert_eq!(
@@ -130,7 +158,7 @@ async fn models_endpoint_returns_openai_compatible_catalog_shape_for_live_worker
 
 #[tokio::test]
 async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale_entries() {
-    let (addr, core) = spawn_server().await;
+    let (addr, core, key) = spawn_server().await;
 
     let (first_worker_id, second_worker_id) = {
         let mut core = core.lock().await;
@@ -139,7 +167,7 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
         (first.worker_id, second.worker_id)
     };
 
-    let (initial_status, initial_body) = get_json(addr, "/v1/models").await;
+    let (initial_status, initial_body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(initial_status, 200);
     assert_eq!(
         initial_body,
@@ -186,7 +214,7 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
         );
     }
 
-    let (updated_status, updated_body) = get_json(addr, "/v1/models").await;
+    let (updated_status, updated_body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(updated_status, 200);
     assert_eq!(
         updated_body,
@@ -216,7 +244,7 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
         assert_eq!(disconnect.failed_requests, Vec::<RequestFailure>::new());
     }
 
-    let (after_disconnect_status, after_disconnect_body) = get_json(addr, "/v1/models").await;
+    let (after_disconnect_status, after_disconnect_body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(after_disconnect_status, 200);
     assert_eq!(
         after_disconnect_body,
@@ -235,7 +263,7 @@ async fn models_endpoint_tracks_live_model_updates_and_disconnects_without_stale
 
 #[tokio::test]
 async fn models_endpoint_preserves_backend_metadata_from_register_and_updates() {
-    let (addr, core) = spawn_server().await;
+    let (addr, core, key) = spawn_server().await;
 
     let mut initial_metadata = ModelMetadataMap::new();
     initial_metadata.insert(
@@ -273,7 +301,7 @@ async fn models_endpoint_preserves_backend_metadata_from_register_and_updates() 
         .worker_id
     };
 
-    let (status, body) = get_json(addr, "/v1/models").await;
+    let (status, body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(status, 200);
     assert_eq!(body["data"][0]["id"], "qwen3.5-27b");
     assert_eq!(body["data"][0]["owned_by"], "loom");
@@ -316,7 +344,7 @@ async fn models_endpoint_preserves_backend_metadata_from_register_and_updates() 
         );
     }
 
-    let (updated_status, updated_body) = get_json(addr, "/v1/models").await;
+    let (updated_status, updated_body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(updated_status, 200);
     assert_eq!(updated_body["data"][0]["context_length"], 262_144);
     assert_eq!(
@@ -328,10 +356,10 @@ async fn models_endpoint_preserves_backend_metadata_from_register_and_updates() 
 #[tokio::test]
 async fn models_endpoint_probes_legacy_workers_and_caches_metadata() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"));
+    let (store, key) = testing::account_key().await;
     let app = ProxyHttpApp::new(core.clone())
-        .with_worker_socket_app(worker_socket_app)
+        .with_worker_socket_app(WorkerSocketApp::new(core.clone()))
+        .with_api_key_store(store)
         .with_legacy_models_probe(true)
         .router();
 
@@ -343,14 +371,9 @@ async fn models_endpoint_probes_legacy_workers_and_caches_metadata() {
         axum::serve(listener, app).await.expect("serve proxy app");
     });
 
-    let mut req = format!("ws://{addr}/v1/worker/connect?provider=openai")
-        .into_client_request()
-        .expect("ws request");
-    req.headers_mut().insert(
-        "x-worker-secret",
-        "top-secret".parse().expect("secret header"),
-    );
-    let (mut ws, _) = connect_async(req).await.expect("connect legacy worker");
+    let (mut ws, _) = connect_async(legacy_worker_connect_request(addr, &key))
+        .await
+        .expect("connect legacy worker");
 
     // Register WITHOUT model_metadata (legacy worker payload)
     let legacy_reg = r#"{"type":"register","worker_name":"legacy-gpu","models":["inkling-2-mini"],"max_concurrent":2,"protocol_version":"2026-04-bridge-v1","current_load":0}"#;
@@ -401,7 +424,7 @@ async fn models_endpoint_probes_legacy_workers_and_caches_metadata() {
     });
 
     // First call probes the legacy worker and returns rich metadata.
-    let (status1, body1) = get_json(addr, "/v1/models").await;
+    let (status1, body1) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(status1, 200);
     assert_eq!(body1["data"][0]["id"], "inkling-2-mini");
     assert_eq!(body1["data"][0]["context_length"], 131_072);
@@ -412,12 +435,61 @@ async fn models_endpoint_probes_legacy_workers_and_caches_metadata() {
     );
 
     // Second call uses the cached metadata without re-probing the worker.
-    let (status2, body2) = get_json(addr, "/v1/models").await;
+    let (status2, body2) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(status2, 200);
     assert_eq!(body2, body1);
     assert_eq!(probe_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     worker_task.abort();
+}
+
+#[tokio::test]
+async fn models_endpoint_needs_an_api_key_and_lists_only_its_accounts_models() {
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let (store, key) = testing::account_key().await;
+    let other_key = testing::key_in(&store, "other-account").await;
+    let app = ProxyHttpApp::new(core.clone())
+        .with_api_key_store(store)
+        .router();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve proxy app");
+    });
+
+    core.lock()
+        .await
+        .register_worker("openai", register_message(&["llama-3.1-70b"]));
+
+    for path in ["/v1/models", "/models"] {
+        // The account the worker serves sees its model.
+        let (status, body) = get_json(addr, path, &key).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(body["data"][0]["id"], "llama-3.1-70b", "{path}");
+
+        // Another account's key sees none of it.
+        let (status, body) = get_json(addr, path, &other_key).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(body, json!({"object": "list", "data": []}), "{path}");
+
+        // A key the relay does not know is refused, and so is no key.
+        let (status, body) = get_json(addr, path, "mr_live_not_a_key").await;
+        assert_eq!(status, 401, "{path}");
+        assert_eq!(
+            body,
+            json!({"error": {"type": "auth_error", "message": "Invalid API key"}}),
+            "{path}"
+        );
+        let status = send_raw_http_status(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 401, "{path}");
+    }
 }
 
 async fn send_raw_http_status(addr: SocketAddr, request: &str) -> u16 {
@@ -445,7 +517,7 @@ async fn send_raw_http_status(addr: SocketAddr, request: &str) -> u16 {
 
 #[tokio::test]
 async fn unsupported_probe_endpoints_fast_fail_with_404_instead_of_queuing() {
-    let (addr, core) = spawn_server().await;
+    let (addr, core, key) = spawn_server().await;
 
     {
         let mut core = core.lock().await;
@@ -466,16 +538,16 @@ async fn unsupported_probe_endpoints_fast_fail_with_404_instead_of_queuing() {
 
     let requests = [
         format!(
-            "GET /props?model=qwen3.5-27b&autoload=false HTTP/1.1\r\nHost: {addr}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
+            "GET /props?model=qwen3.5-27b&autoload=false HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
         ),
         format!(
-            "GET /api/v1/models HTTP/1.1\r\nHost: {addr}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
+            "GET /api/v1/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
         ),
         format!(
-            "GET /api/v0/models HTTP/1.1\r\nHost: {addr}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
+            "GET /api/v0/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
         ),
         format!(
-            "POST /api/show HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 23\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n{{\"model\":\"qwen3.5-27b\"}}"
+            "POST /api/show HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 23\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n{{\"model\":\"qwen3.5-27b\"}}"
         ),
     ];
 
@@ -493,10 +565,10 @@ async fn unsupported_probe_endpoints_fast_fail_with_404_instead_of_queuing() {
 #[tokio::test]
 async fn hanging_metadata_probe_times_out_promptly_instead_of_request_timeout() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"));
+    let (store, key) = testing::account_key().await;
     let app = ProxyHttpApp::new(core.clone())
-        .with_worker_socket_app(worker_socket_app)
+        .with_worker_socket_app(WorkerSocketApp::new(core.clone()))
+        .with_api_key_store(store)
         .with_request_timeout(Some(tokio::time::Duration::from_secs(300)))
         .router();
 
@@ -508,14 +580,9 @@ async fn hanging_metadata_probe_times_out_promptly_instead_of_request_timeout() 
         axum::serve(listener, app).await.expect("serve proxy app");
     });
 
-    let mut req = format!("ws://{addr}/v1/worker/connect?provider=openai")
-        .into_client_request()
-        .expect("ws request");
-    req.headers_mut().insert(
-        "x-worker-secret",
-        "top-secret".parse().expect("secret header"),
-    );
-    let (mut ws, _) = connect_async(req).await.expect("connect silent worker");
+    let (mut ws, _) = connect_async(worker_connect_request(addr, &key))
+        .await
+        .expect("connect silent worker");
     let reg = r#"{"type":"register","worker_name":"silent-worker","models":["qwen3.5-27b"],"max_concurrent":2,"protocol_version":"2026-04-bridge-v1","current_load":0}"#;
     ws.send(Message::Text(reg.into()))
         .await
@@ -527,7 +594,7 @@ async fn hanging_metadata_probe_times_out_promptly_instead_of_request_timeout() 
 
     let started = std::time::Instant::now();
     let raw_req = format!(
-        "GET /props?model=qwen3.5-27b&autoload=false HTTP/1.1\r\nHost: {addr}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
+        "GET /props?model=qwen3.5-27b&autoload=false HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nX-Model: qwen3.5-27b\r\nConnection: close\r\n\r\n"
     );
     let status = tokio::time::timeout(
         tokio::time::Duration::from_secs(7),
@@ -548,10 +615,10 @@ async fn hanging_metadata_probe_times_out_promptly_instead_of_request_timeout() 
 #[tokio::test]
 async fn models_endpoint_legacy_probe_falls_back_from_v1_models_to_models() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"));
+    let (store, key) = testing::account_key().await;
     let app = ProxyHttpApp::new(core.clone())
-        .with_worker_socket_app(worker_socket_app)
+        .with_worker_socket_app(WorkerSocketApp::new(core.clone()))
+        .with_api_key_store(store)
         .with_legacy_models_probe(true)
         .router();
 
@@ -563,14 +630,9 @@ async fn models_endpoint_legacy_probe_falls_back_from_v1_models_to_models() {
         axum::serve(listener, app).await.expect("serve proxy app");
     });
 
-    let mut req = format!("ws://{addr}/v1/worker/connect?provider=openai")
-        .into_client_request()
-        .expect("ws request");
-    req.headers_mut().insert(
-        "x-worker-secret",
-        "top-secret".parse().expect("secret header"),
-    );
-    let (mut ws, _) = connect_async(req).await.expect("connect legacy worker");
+    let (mut ws, _) = connect_async(legacy_worker_connect_request(addr, &key))
+        .await
+        .expect("connect legacy worker");
 
     let legacy_reg = r#"{"type":"register","worker_name":"ryzen-box","models":["inkling-2-mini"],"max_concurrent":2,"protocol_version":"2026-04-bridge-v1","current_load":0,"endpoint_prefixes":["/v1/chat/completions","/v1/messages","/v1/responses"]}"#;
     ws.send(Message::Text(legacy_reg.into()))
@@ -625,7 +687,7 @@ async fn models_endpoint_legacy_probe_falls_back_from_v1_models_to_models() {
         }
     });
 
-    let (status, body) = get_json(addr, "/v1/models").await;
+    let (status, body) = get_json(addr, "/v1/models", &key).await;
     assert_eq!(status, 200);
     assert_eq!(body["data"][0]["id"], "inkling-2-mini");
     assert_eq!(body["data"][0]["context_window"], 262_144);

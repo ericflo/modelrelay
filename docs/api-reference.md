@@ -4,20 +4,24 @@ ModelRelay exposes a single OpenAI- and Anthropic-compatible HTTPS endpoint — 
 
 ## Authentication
 
-Send your ModelRelay API key in either header format:
+Every request needs an API key. Make one on the dashboard's **API Keys** tab, and send it in either header format:
 
 - `Authorization: Bearer <MODELRELAY_API_KEY>` (OpenAI Chat Completions, Responses, `/v1/models`)
 - `x-api-key: <MODELRELAY_API_KEY>` (Anthropic Messages `/v1/messages`)
+
+Without a valid key the relay answers `401`. A request reaches only the workers and models of the key's account. The key is never passed on to a worker or its backend.
 
 ## Endpoints
 
 | Method & Path | Protocol | Notes |
 |---|---|---|
-| `GET /v1/models` | OpenAI model list | Live models across your workers, preserving backend metadata (context length, max tokens, reasoning efforts, modalities) |
+| `GET /v1/models` | OpenAI model list | Live models across your account's workers, preserving backend metadata (context length, max tokens, reasoning efforts, modalities) |
 | `POST /v1/chat/completions` | OpenAI Chat Completions | Unary JSON or unbuffered SSE streaming (`"stream": true`) |
 | `POST /v1/responses` | OpenAI Responses API | Supports `input` and SSE event pass-through |
 | `POST /v1/messages` | Anthropic Messages API | Send `x-api-key` and `anthropic-version: 2023-06-01` |
-| `GET /health` | Relay health | Unauthenticated JSON status (`status`, `version`, `uptime_secs`) |
+| `GET /health` | Relay health | Unauthenticated JSON status (`status`, `version`, `workers_connected`, `queue_depth`, `uptime_secs`, `models_provider`) |
+| `GET` `PUT /v1/routing` | Routing settings | Your account's routing settings |
+| `GET /v1/routing/stats` | Routing counters | What your account's requests did: how many were routed, how many landed on a warm cache, and so on. Counted per account |
 | `/v1/virtual-models`, `/v1/fleet/*` | Virtual models | Register models that rent a GPU on the first request, with your own GPU cloud keys and spending limits. See [Virtual Models](virtual-models.md) |
 
 ## `curl` Examples
@@ -86,7 +90,7 @@ curl https://api.modelrelay.io/v1/messages \
 
 - Model selection reads the JSON `"model"` field (or falls back to an `X-Model` header).
 - Optional worker-group routing accepts `X-Provider: <name>` or `"provider": "<name>"`.
-- `400` missing `model`, `401` invalid/missing API key, `413` request exceeds the configured HTTP body limit (default 64 MiB) or WebSocket message limit (default 129 MiB, including JSON envelope/escaping overhead), `502` local backend error, `503` no eligible worker or queue full, `504` queue/backend timeout.
+- `400` missing `model`, `401` invalid/missing API key, `413` request exceeds the configured HTTP body limit (default 64 MiB) or WebSocket message limit (default 129 MiB, including JSON envelope/escaping overhead), `502` local backend error, `503` no eligible worker, queue full, or timed out waiting in the queue, `504` timed out waiting for the worker's response.
 
 ## OAuth PKCE for Browser & Web Apps
 

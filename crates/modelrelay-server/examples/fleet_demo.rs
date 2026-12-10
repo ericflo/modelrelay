@@ -1,20 +1,29 @@
-//! A relay with virtual models and a pretend GPU cloud, for trying the
-//! dashboard and the API without renting anything.
+//! A relay with virtual models and a pretend GPU cloud, for trying the API
+//! without renting anything.
 //!
 //! ```text
 //! cargo run -p modelrelay-server --example fleet_demo
 //! ```
 //!
-//! It listens on `127.0.0.1:8089` with the admin token `demo`. Two cloud keys
-//! are already stored, three virtual models are registered, and two weeks of
-//! made-up launch history are loaded. Machines "rented" here are simulated in
-//! this process: each one boots for a few seconds, then connects a real
-//! worker to a tiny chat backend. Ask for a model to watch one start:
+//! It listens on `127.0.0.1:8089`. Everything on it belongs to one account,
+//! `demo`: at start-up it makes an API key of that account and prints it.
+//! Two cloud keys are already stored for the account, three virtual models
+//! are registered, and two weeks of made-up launch history are loaded.
+//! Machines "rented" here are simulated in this process: each one boots for
+//! a few seconds, then connects a real worker to a tiny chat backend. Ask
+//! for a model, with the key it printed, to watch one start:
 //!
 //! ```text
 //! curl http://127.0.0.1:8089/v1/chat/completions \
+//!   -H 'Authorization: Bearer <the key it printed>' \
+//!   -H 'Content-Type: application/json' \
 //!   -d '{"model":"acme/chat","messages":[{"role":"user","content":"hi"}]}'
 //! ```
+//!
+//! The same key reads and changes what the account holds, under
+//! `/v1/virtual-models` and `/v1/fleet/*`. `/admin/*` answers to the internal
+//! secret `demo`, as it would to a dashboard service, and each call there
+//! names the account with `?account_id=demo`.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -28,8 +37,8 @@ use modelrelay_fleet::{
 };
 use modelrelay_protocol::fleet_api::{CloudKind, CredentialInput, VirtualModelSpec};
 use modelrelay_server::{
-    CoreRelay, FleetHttpOptions, ProxyHttpApp, ProxyServerCore, WorkerSocketApp,
-    WorkerSocketProviderConfig,
+    ApiKeyStore, CoreRelay, FleetHttpOptions, InMemoryApiKeyStore, ProxyHttpApp, ProxyServerCore,
+    WorkerSocketApp,
 };
 use modelrelay_worker::{WorkerDaemon, WorkerDaemonConfig};
 use serde_json::{Value, json};
@@ -39,7 +48,10 @@ use tokio::time::sleep;
 use tower_http::cors::CorsLayer;
 
 const LISTEN: &str = "127.0.0.1:8089";
-const ADMIN_TOKEN: &str = "demo";
+/// The one account of the demo. Everything on the relay belongs to it.
+const ACCOUNT: &str = "demo";
+/// What `/admin/*` answers to, as a dashboard service would present it.
+const INTERNAL_SECRET: &str = "demo";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -86,7 +98,7 @@ async fn seed_history(store: &MemoryFleetStore) {
         let id = format!("{n:012x}");
         let record = json!({
             "id": id,
-            "owner": null,
+            "owner": ACCOUNT,
             "model_id": model,
             "runtime": runtime,
             "fingerprint": "demo",
@@ -182,7 +194,7 @@ async fn play_instance(fleet: Arc<Fleet>, token: String, backend: SocketAddr) {
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{LISTEN}"),
         provider: "local".to_string(),
-        worker_secret: token,
+        api_key: token,
         worker_name: "pretend-gpu".to_string(),
         models: vec!["*".to_string()],
         max_concurrent: 8,
@@ -202,6 +214,46 @@ fn join_token(script: &str) -> Option<String> {
 
 fn spec(value: Value) -> VirtualModelSpec {
     serde_json::from_value(value).expect("demo spec")
+}
+
+/// Gives the demo's account what a real one would have set up: a key for
+/// each pretend cloud, and three virtual models.
+async fn stock_account(fleet: &Fleet) {
+    let account = ACCOUNT.to_string();
+    for (provider, key) in [
+        (CloudKind::Runpod, "rpa_DEMODEMODEMO4f2a"),
+        (CloudKind::Vast, "vast_DEMODEMODEMO91c7"),
+    ] {
+        fleet
+            .put_credential(
+                &account,
+                provider.into(),
+                CredentialInput {
+                    api_key: Some(key.to_string()),
+                    organization: None,
+                    project: None,
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("demo key");
+        let _ = fleet.verify_credential(&account, provider.into()).await;
+    }
+    for model in [
+        json!({"model_id": "acme/chat", "type": "vllm", "source": "Qwen/Qwen2.5-7B-Instruct",
+               "scaling": {"max_instances": 2, "idle_timeout_secs": 120}}),
+        json!({"model_id": "acme/coder-gguf", "type": "llama_cpp",
+               "source": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M",
+               "scaling": {"min_instances": 1}}),
+        json!({"model_id": "acme/embed", "type": "dockerfile",
+               "dockerfile": "FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD [\"--model-id\", \"BAAI/bge-small-en-v1.5\", \"--port\", \"8080\"]",
+               "constraints": {"min_vram_gb": 8}}),
+    ] {
+        fleet
+            .put_model(&account, spec(model), true)
+            .await
+            .expect("demo model");
+    }
 }
 
 #[tokio::main]
@@ -227,6 +279,14 @@ async fn main() {
     .expect("open fleet");
     core.lock().await.set_demand_notifier(fleet.waker());
 
+    // The account's API key: what a request carries, and what a machine of
+    // the account's own would join with.
+    let keys: Arc<dyn ApiKeyStore> = Arc::new(InMemoryApiKeyStore::new());
+    let (_, api_key) = keys
+        .create_key_in("fleet demo".to_string(), ACCOUNT.to_string())
+        .await
+        .expect("demo API key");
+
     let runpod: MockCloud = clouds.cloud(CloudKind::Runpod);
     runpod.set_offers(vec![
         runpod.offer("rp-4090", "RTX 4090", 24, 0.69),
@@ -239,40 +299,7 @@ async fn main() {
         vast.offer("v-3060", "RTX 3060", 12, 0.09),
         vast.offer("v-4090", "RTX 4090", 24, 0.41),
     ]);
-    for (provider, key) in [
-        (CloudKind::Runpod, "rpa_DEMODEMODEMO4f2a"),
-        (CloudKind::Vast, "vast_DEMODEMODEMO91c7"),
-    ] {
-        fleet
-            .put_credential(
-                &None,
-                provider.into(),
-                CredentialInput {
-                    api_key: Some(key.to_string()),
-                    organization: None,
-                    project: None,
-                    enabled: true,
-                },
-            )
-            .await
-            .expect("demo key");
-        let _ = fleet.verify_credential(&None, provider.into()).await;
-    }
-    for model in [
-        json!({"model_id": "acme/chat", "type": "vllm", "source": "Qwen/Qwen2.5-7B-Instruct",
-               "scaling": {"max_instances": 2, "idle_timeout_secs": 120}}),
-        json!({"model_id": "acme/coder-gguf", "type": "llama_cpp",
-               "source": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M",
-               "scaling": {"min_instances": 1}}),
-        json!({"model_id": "acme/embed", "type": "dockerfile",
-               "dockerfile": "FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD [\"--model-id\", \"BAAI/bge-small-en-v1.5\", \"--port\", \"8080\"]",
-               "constraints": {"min_vram_gb": 8}}),
-    ] {
-        fleet
-            .put_model(&None, spec(model), true)
-            .await
-            .expect("demo model");
-    }
+    stock_account(&fleet).await;
 
     // Every machine the pretend clouds are asked for gets played.
     let backend = spawn_backend().await;
@@ -293,23 +320,45 @@ async fn main() {
         }
     });
 
-    let worker_socket_app = WorkerSocketApp::new(Arc::clone(&core)).with_provider(
-        "local",
-        WorkerSocketProviderConfig::enabled("demo-worker-secret"),
-    );
     let app = ProxyHttpApp::new(Arc::clone(&core))
         .with_models_provider("local")
-        .with_worker_socket_app(worker_socket_app)
-        .with_admin_token(Some(ADMIN_TOKEN.to_string()))
+        .with_worker_socket_app(WorkerSocketApp::new(Arc::clone(&core)))
+        .with_internal_secret(Some(INTERNAL_SECRET.to_string()))
+        .with_api_key_store(keys)
         .with_request_timeout(Some(Duration::from_secs(300)))
         .with_public_cors(Some(CorsLayer::permissive()))
-        .with_admin_cors(Some(CorsLayer::permissive()))
         .with_fleet(Arc::clone(&fleet), FleetHttpOptions::default())
         .router();
     tokio::spawn(fleet.run(std::future::pending()));
 
     let listener = TcpListener::bind(LISTEN).await.expect("bind");
-    println!("fleet demo: http://{LISTEN}  (admin token: {ADMIN_TOKEN})");
-    println!("point the dashboard at it: Server URL http://{LISTEN}, Admin Token {ADMIN_TOKEN}");
+    print_instructions(&api_key);
     axum::serve(listener, app).await.expect("serve");
+}
+
+/// Says where the demo listens and how to use it. Every request carries the
+/// account's API key, so the key is printed with the commands that use it.
+fn print_instructions(api_key: &str) {
+    let auth = format!("-H 'Authorization: Bearer {api_key}'");
+    println!("fleet demo: http://{LISTEN}");
+    println!("everything on it belongs to the account `{ACCOUNT}`. Its API key, made just now:");
+    println!("  {api_key}");
+    println!("every request carries the key. Ask for a model to watch a machine start:");
+    println!("  curl http://{LISTEN}/v1/chat/completions {auth} \\");
+    println!("    -H 'Content-Type: application/json' \\");
+    println!(
+        "    -d '{{\"model\":\"acme/chat\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'"
+    );
+    println!("the same key shows what the account holds:");
+    println!("  curl http://{LISTEN}/v1/virtual-models {auth}");
+    println!("  curl http://{LISTEN}/v1/fleet/instances {auth}");
+    println!("  curl http://{LISTEN}/v1/fleet/spend {auth}");
+    println!(
+        "/admin/* answers to the internal secret `{INTERNAL_SECRET}`, as to a dashboard service, \
+         and each call names the account:"
+    );
+    println!(
+        "  curl 'http://{LISTEN}/admin/virtual-models?account_id={ACCOUNT}' \
+         -H 'Authorization: Bearer {INTERNAL_SECRET}'"
+    );
 }

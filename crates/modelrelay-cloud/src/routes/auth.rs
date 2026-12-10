@@ -1,27 +1,24 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-#[cfg(test)]
-use argon2::PasswordHasher;
-#[cfg(test)]
 use argon2::password_hash::SaltString;
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::Form;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-#[cfg(test)]
 use rand_core::OsRng;
 use serde::Deserialize;
 use tower_sessions::Session;
 
 use crate::state::CloudState;
 
+use super::accounts::{self, Registration};
 use super::csrf;
 
 /// Extract the client IP from the `X-Forwarded-For` header (first entry),
 /// falling back to 127.0.0.1 if unavailable.
-fn client_ip(headers: &HeaderMap) -> IpAddr {
+pub(super) fn client_ip(headers: &HeaderMap) -> IpAddr {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -33,15 +30,15 @@ fn client_ip(headers: &HeaderMap) -> IpAddr {
 /// Render a 429 Too Many Requests page.
 ///
 /// `path` is the canonical URL path of the request that triggered the rate limit
-/// (currently `/login`), used for per-page og:url and canonical.
-fn rate_limit_response(path: &str) -> Response {
+/// (`/login` or `/signup`), used for per-page og:url and canonical.
+pub(super) fn rate_limit_response(path: &str) -> Response {
     let body = "\
 <div class=\"card\" style=\"border-left: 3px solid var(--warning);\">\
   <h2 style=\"display:flex;align-items:center;gap:10px;\">\
     <svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--warning)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><polyline points=\"12 6 12 12 16 14\"/></svg>\
     Slow down\
   </h2>\
-  <p>You've made too many login attempts. Please wait <strong>15 minutes</strong> before trying again.</p>\
+  <p>You've made too many attempts. Please wait <strong>15 minutes</strong> before trying again.</p>\
   <p style=\"margin-top:12px;color:var(--text-secondary);font-size:0.9rem;\">This limit protects your account from unauthorized access attempts.</p>\
   <a href=\"/\" class=\"btn\" style=\"margin-top:20px;\">Back to Home</a>\
 </div>";
@@ -80,17 +77,76 @@ fn safe_next_path(raw: Option<&str>) -> Option<&str> {
     Some(s)
 }
 
-/// GET /login — render the login form.
-pub async fn login_page(session: Session, Query(query): Query<LoginQuery>) -> Response {
+/// What the login page says around its form: which relay this is, and how
+/// someone without an account gets one.
+struct LoginPage {
+    relay_host: String,
+    switch_html: &'static str,
+}
+
+impl LoginPage {
+    fn new(state: &CloudState, registration: Registration) -> Self {
+        let relay = state.public_relay_url.trim().trim_end_matches('/');
+        let relay_host = relay
+            .strip_prefix("https://")
+            .or_else(|| relay.strip_prefix("http://"))
+            .unwrap_or(relay)
+            .to_string();
+        let switch_html = match (registration, state.billing()) {
+            (Registration::First | Registration::Open, _) => {
+                "No account yet? <a href=\"/signup\">Create one</a>"
+            }
+            (Registration::Closed, true) => {
+                "Need a hosted account? <a href=\"/pricing\">View pricing</a> &middot; \
+                 <a href=\"/docs/self-hosting\">Self-host free (MIT) &rarr;</a>"
+            }
+            (Registration::Closed, false) => {
+                "No account yet? Accounts here are made by an administrator."
+            }
+        };
+        Self {
+            relay_host,
+            switch_html,
+        }
+    }
+}
+
+/// Whether an account can be made, for what the login page offers. A
+/// database that cannot say reads as closed.
+async fn registration_now(state: &CloudState) -> Registration {
+    match &state.db {
+        Some(pool) => accounts::registration(pool)
+            .await
+            .unwrap_or(Registration::Closed),
+        None => Registration::Closed,
+    }
+}
+
+/// GET /login — render the login form. While nobody has an account there
+/// is nobody to log in, and the first account is made instead.
+pub async fn login_page(
+    session: Session,
+    State(state): State<Arc<CloudState>>,
+    Query(query): Query<LoginQuery>,
+) -> Response {
     let next = safe_next_path(query.next.as_deref());
     if let Ok(Some(_)) = session.get::<String>("user_id").await {
         return Redirect::to(next.unwrap_or("/dashboard")).into_response();
+    }
+    let registration = registration_now(&state).await;
+    if registration == Registration::First {
+        return Redirect::to("/signup").into_response();
     }
     let csrf_field = csrf::hidden_field(&session).await;
     Html(modelrelay_web::templates::page_shell(
         "Log In",
         "/login",
-        &login_form_html(None, &csrf_field, next),
+        &login_form_html(
+            None,
+            &csrf_field,
+            next,
+            &LoginPage::new(&state, registration),
+        ),
         false,
     ))
     .into_response()
@@ -110,6 +166,7 @@ pub async fn login_submit(
 
     let csrf_field = csrf::hidden_field(&session).await;
     let next = safe_next_path(form.next.as_deref());
+    let page = LoginPage::new(&state, registration_now(&state).await);
 
     let Some(ref pool) = state.db else {
         return Html(modelrelay_web::templates::page_shell(
@@ -141,6 +198,7 @@ pub async fn login_submit(
                             Some("Service temporarily unavailable. Please try again in a moment."),
                             &csrf_field,
                             next,
+                            &page,
                         ),
                         false,
                     )),
@@ -154,7 +212,7 @@ pub async fn login_submit(
         return Html(modelrelay_web::templates::page_shell(
             "Log In",
             "/login",
-            &login_form_html(Some("Invalid email or password."), &csrf_field, next),
+            &login_form_html(Some("Invalid email or password."), &csrf_field, next, &page),
             false,
         ))
         .into_response();
@@ -165,7 +223,7 @@ pub async fn login_submit(
         return Html(modelrelay_web::templates::page_shell(
             "Log In",
             "/login",
-            &login_form_html(Some("Invalid email or password."), &csrf_field, next),
+            &login_form_html(Some("Invalid email or password."), &csrf_field, next, &page),
             false,
         ))
         .into_response();
@@ -189,8 +247,7 @@ pub async fn logout(session: Session) -> Response {
     Redirect::to("/").into_response()
 }
 
-#[cfg(test)]
-fn hash_password(password: &str) -> Result<String, String> {
+pub(super) fn hash_password(password: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
     argon2
@@ -199,7 +256,7 @@ fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("argon2 hash error: {e}"))
 }
 
-fn verify_password(password: &str, hash: &str) -> bool {
+pub(super) fn verify_password(password: &str, hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(hash) else {
         return false;
     };
@@ -208,7 +265,14 @@ fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-fn login_form_html(error: Option<&str>, csrf_field: &str, next: Option<&str>) -> String {
+fn login_form_html(
+    error: Option<&str>,
+    csrf_field: &str,
+    next: Option<&str>,
+    page: &LoginPage,
+) -> String {
+    let relay_host = modelrelay_web::templates::html_escape(&page.relay_host);
+    let switch_html = page.switch_html;
     let error_html = error
         .map(|e| format!("<div class=\"error-msg\">{e}</div>"))
         .unwrap_or_default();
@@ -225,7 +289,7 @@ fn login_form_html(error: Option<&str>, csrf_field: &str, next: Option<&str>) ->
         r#"<div class="auth-split">
   <div class="auth-value">
     <h1 class="auth-value-headline">Welcome back.</h1>
-    <p class="auth-value-sub">Log in to copy your API key for Pi <code>auth.json</code>, inspect connected GPU workers, and check live models on <code>api.modelrelay.io</code>.</p>
+    <p class="auth-value-sub">Log in to copy your API key for Pi <code>auth.json</code>, inspect connected GPU workers, and check live models on <code>{relay_host}</code>.</p>
     <ul class="auth-benefits">
       <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>One-click API key &amp; Pi <code>auth.json</code> copy</span></li>
       <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Live worker telemetry, load bars, and model lists</span></li>
@@ -255,7 +319,7 @@ fn login_form_html(error: Option<&str>, csrf_field: &str, next: Option<&str>) ->
         </div>
         <button type="submit" class="btn auth-submit">Log In</button>
       </form>
-      <p class="auth-switch">Need a hosted account? <a href="/pricing">View pricing</a> &middot; <a href="/docs/self-hosting">Self-host free (MIT) &rarr;</a></p>
+      <p class="auth-switch">{switch_html}</p>
     </div>
   </div>
 </div>

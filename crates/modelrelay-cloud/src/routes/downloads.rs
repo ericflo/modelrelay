@@ -249,7 +249,7 @@ curl -fsSL https://github.com/ericflo/modelrelay/releases/latest/download/modelr
 # Connect local backend (llama-server / Ollama / vLLM) to api.modelrelay.io
 ./modelrelay-worker \
   --proxy-url https://api.modelrelay.io \
-  --worker-secret "$MODELRELAY_API_KEY" \
+  --api-key "$MODELRELAY_API_KEY" \
   --backend-url http://127.0.0.1:8000 \
   --models "*"</code></pre>
           </div>
@@ -285,16 +285,15 @@ curl -fsSL https://github.com/ericflo/modelrelay/releases/latest/download/modelr
             <pre><code id="cli-docker"># Run worker container
 docker run -d --restart unless-stopped \
   -e PROXY_URL=https://api.modelrelay.io \
-  -e WORKER_SECRET="$MODELRELAY_API_KEY" \
+  -e MODELRELAY_API_KEY="$MODELRELAY_API_KEY" \
   -e BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELS="*" \
   ghcr.io/ericflo/modelrelay/modelrelay-worker:latest
 
-# Or self-host the relay server
-docker run -d -p 8080:8080 \
-  -e WORKER_SECRET=my-worker-secret \
-  -e LISTEN_ADDR=0.0.0.0:8080 \
-  ghcr.io/ericflo/modelrelay/modelrelay-server:latest</code></pre>
+# Or run the relay yourself: the relay, the dashboard and Postgres together
+git clone https://github.com/ericflo/modelrelay.git &amp;&amp; cd modelrelay
+cp .env.example .env   # set POSTGRES_PASSWORD and MODELRELAY_INTERNAL_SECRET
+docker compose up -d   # relay on :8080, dashboard on :8081</code></pre>
           </div>
         </div>
       </div>

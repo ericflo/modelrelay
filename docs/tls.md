@@ -1,14 +1,19 @@
 # TLS Setup
 
-ModelRelay's proxy server listens on plain HTTP by default.  For
-production deployments you should terminate TLS in front of it so that:
+ModelRelay's proxy server and its dashboard listen on plain HTTP by
+default.  For production deployments you should terminate TLS in front
+of them so that:
 
 - **Clients** reach the API over HTTPS (`https://your-domain/v1/...`)
 - **Workers** connect over secure WebSockets (`wss://your-domain/v1/worker/connect`)
+- **People** sign in to the dashboard over HTTPS
 
-Without TLS the worker secret and all inference traffic travel in the
-clear.  This matters especially when workers connect over the public
-internet rather than a private network.
+Without TLS, API keys, dashboard passwords and all inference traffic
+travel in the clear.  This matters especially when workers connect over
+the public internet rather than a private network.
+
+Options 1 to 3 below cover the proxy server.  The dashboard is covered
+under [The dashboard](#the-dashboard).
 
 ---
 
@@ -49,6 +54,10 @@ Two `location` blocks handle the different traffic types:
   proxy_cache off;
   proxy_read_timeout 300s;   # match REQUEST_TIMEOUT_SECS
   ```
+
+Nothing else is passed through, so the proxy server's `/admin/*` routes
+are not reachable from outside.  The dashboard calls them on the proxy
+server's private address.
 
 ### Quick start
 
@@ -138,6 +147,40 @@ prefer (HAProxy, Traefik, etc.).
 
 ---
 
+## The dashboard
+
+The dashboard needs TLS as well: people type their password into it, and
+it shows them their API keys.  Give it a name of its own and proxy that
+name to the dashboard's port (`8081` where `docker-compose.yml`
+publishes it).  With Caddy:
+
+```caddyfile
+relay.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+
+dashboard.example.com {
+    reverse_proxy 127.0.0.1:8081
+}
+```
+
+Then tell the dashboard the addresses people use, and restart it:
+
+```bash
+PUBLIC_RELAY_URL=https://relay.example.com
+PUBLIC_SITE_URL=https://dashboard.example.com
+```
+
+With Docker Compose these go in `.env`.  The dashboard shows both
+addresses on its pages, and marks its sign-in cookie `Secure` only when
+`PUBLIC_SITE_URL` is an `https://` address.
+
+The dashboard reaches the proxy server at `MODELRELAY_RELAY_URL`.  Keep
+that a private address, such as `http://relay:8080` or
+`http://127.0.0.1:8080`.
+
+---
+
 ## Configuring workers for TLS
 
 Once TLS is in place, update the worker's `PROXY_URL` to use the secure
@@ -155,7 +198,7 @@ automatically.
 ```bash
 # Example: worker connecting over TLS
 PROXY_URL=https://your-domain.example.com \
-WORKER_SECRET=your-secret \
+MODELRELAY_API_KEY=mr_live_... \
 BACKEND_URL=http://localhost:8000 \
   modelrelay-worker --models llama3-8b
 ```
@@ -170,7 +213,7 @@ BACKEND_URL=http://localhost:8000 \
 
 ### Workers can't connect after enabling TLS
 
-1. Verify the certificate is valid: `curl -v https://your-domain.example.com/v1/models`
+1. Verify the certificate is valid: `curl -v -H "Authorization: Bearer $MODELRELAY_API_KEY" https://your-domain.example.com/v1/models`
 2. Confirm WebSocket upgrade works: `curl -v -H 'Upgrade: websocket' -H 'Connection: upgrade' https://your-domain.example.com/v1/worker/connect`  (should get a 101 or 400, not a connection error)
 3. Check that `proxy_read_timeout` / `proxy_send_timeout` are long enough for the WebSocket (the nginx config uses 86400s)
 

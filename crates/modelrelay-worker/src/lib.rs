@@ -153,7 +153,9 @@ enum SessionOutcome {
 pub struct WorkerDaemonConfig {
     pub proxy_base_url: String,
     pub provider: String,
-    pub worker_secret: String,
+    /// An API key of the account this worker joins on the relay, or the
+    /// join token of the rented instance it runs on.
+    pub api_key: String,
     pub worker_name: String,
     pub models: Vec<String>,
     pub max_concurrent: u32,
@@ -511,9 +513,14 @@ impl WorkerDaemon {
         });
 
         let mut request = self.config.websocket_url().into_client_request()?;
+        let key = self.config.api_key.trim();
         request
             .headers_mut()
-            .insert("x-worker-secret", self.config.worker_secret.trim().parse()?);
+            .insert("authorization", format!("Bearer {key}").parse()?);
+        // A relay up to 0.1.15 reads the key from this header only.
+        request
+            .headers_mut()
+            .insert("x-worker-secret", key.parse()?);
 
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(self.max_ws_message_bytes))
@@ -1056,7 +1063,7 @@ impl WorkerDaemon {
                         attempt,
                         delay_ms,
                         reason = %reason,
-                        "proxy rejected worker authentication (close 1008); check WORKER_SECRET / API key"
+                        "the relay refused this worker (close 1008); check that --api-key is an API key of your account that has not been revoked"
                     );
                     self.update_status(|s| {
                         s.state = WorkerConnectionState::AuthFailed;
@@ -2011,7 +2018,7 @@ mod tests {
         WorkerDaemonConfig {
             proxy_base_url: proxy_base_url.to_string(),
             provider: "test-provider".to_string(),
-            worker_secret: "secret".to_string(),
+            api_key: "secret".to_string(),
             worker_name: "test-worker".to_string(),
             models: vec!["model-a".to_string()],
             max_concurrent: 4,

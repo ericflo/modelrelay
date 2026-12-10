@@ -5,7 +5,12 @@
 # reports throughput.  Uses `hey` if available, `wrk` as fallback,
 # or plain `curl` loops as a last resort.
 #
+# Every request needs an API key. Make one on the dashboard's API Keys tab
+# and give it in MODELRELAY_API_KEY (or with -k). The model must be one a
+# worker of that key's account serves.
+#
 # Usage:
+#   export MODELRELAY_API_KEY=mr_live_...
 #   ./extras/load-test.sh                           # defaults: 100 requests, 10 concurrent
 #   ./extras/load-test.sh -n 500 -c 20              # 500 requests, 20 concurrent
 #   ./extras/load-test.sh -u http://proxy:8080      # custom proxy URL
@@ -16,6 +21,7 @@ set -euo pipefail
 # --- Defaults ---
 URL="${URL:-http://127.0.0.1:8080}"
 MODEL="${MODEL:-llama3-8b}"
+API_KEY="${MODELRELAY_API_KEY:-}"
 REQUESTS=100
 CONCURRENCY=10
 
@@ -26,19 +32,27 @@ while [[ $# -gt 0 ]]; do
         -c|--concurrency) CONCURRENCY="$2";  shift 2 ;;
         -u|--url)         URL="$2";          shift 2 ;;
         -m|--model)       MODEL="$2";        shift 2 ;;
+        -k|--api-key)     API_KEY="$2";      shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [-n requests] [-c concurrency] [-u proxy_url] [-m model]"
+            echo "Usage: $0 [-n requests] [-c concurrency] [-u proxy_url] [-m model] [-k api_key]"
             echo ""
             echo "Options:"
             echo "  -n, --requests     Total requests to send (default: 100)"
             echo "  -c, --concurrency  Concurrent requests (default: 10)"
             echo "  -u, --url          Proxy server URL (default: http://127.0.0.1:8080)"
             echo "  -m, --model        Model name (default: llama3-8b)"
+            echo "  -k, --api-key      API key to send (default: \$MODELRELAY_API_KEY)"
             exit 0
             ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+if [[ -z "${API_KEY}" ]]; then
+    echo "An API key is required: set MODELRELAY_API_KEY or pass -k." >&2
+    echo "Make one on the dashboard's API Keys tab." >&2
+    exit 1
+fi
 
 ENDPOINT="${URL}/v1/chat/completions"
 
@@ -68,6 +82,7 @@ if command -v hey &>/dev/null; then
         -c "${CONCURRENCY}" \
         -m POST \
         -T "application/json" \
+        -H "Authorization: Bearer ${API_KEY}" \
         -D /dev/stdin \
         "${ENDPOINT}"
     exit 0
@@ -83,6 +98,7 @@ if command -v wrk &>/dev/null; then
     cat > "${TMPSCRIPT}" <<LUAEOF
 wrk.method = "POST"
 wrk.headers["Content-Type"] = "application/json"
+wrk.headers["Authorization"] = "Bearer ${API_KEY}"
 wrk.body = [[${BODY}]]
 LUAEOF
 
@@ -112,6 +128,7 @@ run_request() {
     http_code=$(curl -s -o "${outfile}.body" -w "%{http_code}" \
         -X POST \
         -H "Content-Type: application/json" \
+        -H "Authorization: Bearer ${API_KEY}" \
         -d "${BODY}" \
         --max-time 120 \
         "${ENDPOINT}" 2>/dev/null || echo "000")

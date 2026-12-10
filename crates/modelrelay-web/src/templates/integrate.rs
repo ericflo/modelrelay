@@ -1,12 +1,13 @@
 use super::{CloudWizardConfig, PI_EXTENSION_TS, cloud_config_script, page_shell_custom};
 
-/// Build the Pi & API integration page (unauthenticated / self-hosted default).
+/// Build the Pi & API integration page (signed out).
 #[must_use]
 pub fn integrate_page() -> String {
     integrate_page_with_config(None)
 }
 
-/// Build the Pi & API integration page, optionally pre-configured for logged-in cloud users.
+/// Build the Pi & API integration page, pre-filled with a signed-in account's
+/// relay URL and API key when `cloud_config` is given.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> String {
@@ -218,7 +219,7 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
 
   const defaultUrl = (cloudCfg && cloudCfg.serverUrl)
     ? cloudCfg.serverUrl
-    : (window.location.hostname === 'modelrelay.io' ? 'https://api.modelrelay.io' : (localStorage.getItem('mr_server_url') || 'https://api.modelrelay.io'));
+    : 'https://api.modelrelay.io';
 
   urlInput.value = defaultUrl;
   keyInput.value = (cloudCfg && cloudCfg.apiKey)
@@ -285,7 +286,7 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
     });
   });
 
-  urlInput.addEventListener('input', () => { localStorage.setItem('mr_server_url', urlInput.value.trim()); renderAllSnippets(); });
+  urlInput.addEventListener('input', renderAllSnippets);
   keyInput.addEventListener('input', () => { localStorage.setItem('mr_test_api_key', keyInput.value.trim()); renderAllSnippets(); });
   modelInput.addEventListener('input', () => { localStorage.setItem('mr_model_name', modelInput.value.trim()); renderAllSnippets(); });
   renderAllSnippets();
@@ -313,12 +314,15 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
     discoverBtn.addEventListener('click', async () => {
       const url = sv();
       const key = keyInput.value.trim();
+      if (!key) {
+        discoverStatus.textContent = 'Enter your API key above to fetch live models.';
+        return;
+      }
       discoverBtn.disabled = true;
       discoverStatus.textContent = 'Querying ' + url + '/v1/models…';
       discoverChips.textContent = '';
       try {
-        const headers = {};
-        if (key) headers['Authorization'] = 'Bearer ' + key;
+        const headers = { 'Authorization': 'Bearer ' + key };
         const res = await fetch(url + '/v1/models', { headers });
         if (!res.ok) {
           discoverStatus.textContent = 'HTTP ' + res.status + (res.status === 401 ? ' — check your API key.' : ' — could not fetch models.');
@@ -633,7 +637,7 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
           <button type="button" class="tab-btn" data-tab="c-messages">Anthropic Messages</button>
         </div>
         <div class="tab-panel active" data-tab="c-models">
-          <p class="tab-note">Verify your token and inspect live models plus metadata relayed from your workers:</p>
+          <p class="tab-note">Verify your API key and inspect live models plus metadata relayed from your workers:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; GET /v1/models</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_models}"></code></pre>
@@ -654,7 +658,7 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
           </div>
         </div>
         <div class="tab-panel" data-tab="c-responses">
-          <p class="tab-note">Route OpenAI Responses API calls through the same endpoint and token:</p>
+          <p class="tab-note">Route OpenAI Responses API calls through the same endpoint and API key:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; POST /v1/responses</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_responses}"></code></pre>

@@ -21,7 +21,6 @@ use modelrelay_protocol::{
     WorkerToServerMessage,
 };
 use serde::Deserialize;
-use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::{Duration, timeout};
 
@@ -30,7 +29,8 @@ use crate::{
     ProxyServerCore, WorkerCancelSignal, WorkerModelsRefreshSignal,
 };
 
-const WORKER_SECRET_HEADER: &str = "x-worker-secret";
+/// The header workers up to 0.1.15 send their API key or join token in.
+const LEGACY_KEY_HEADER: &str = "x-worker-secret";
 const WORKER_PROTOCOL_VERSION: &str = "2026-04-bridge-v1";
 const CLOSE_REASON_AUTH_FAILED: &str = "worker authentication failed";
 const CLOSE_REASON_PROTOCOL_ERROR: &str = "worker registration protocol error";
@@ -55,30 +55,6 @@ const SOCKET_SEND_FLOOR_BYTES_PER_SEC: usize = 512 * 1024;
 const SOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkerSocketProviderConfig {
-    pub worker_secret: String,
-    pub enabled: bool,
-}
-
-impl WorkerSocketProviderConfig {
-    #[must_use]
-    pub fn enabled(worker_secret: impl Into<String>) -> Self {
-        Self {
-            worker_secret: worker_secret.into(),
-            enabled: true,
-        }
-    }
-
-    #[must_use]
-    pub fn disabled(worker_secret: impl Into<String>) -> Self {
-        Self {
-            worker_secret: worker_secret.into(),
-            enabled: false,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct WorkerSocketApp {
     state: WorkerSocketState,
@@ -92,7 +68,6 @@ impl WorkerSocketApp {
         Self {
             state: WorkerSocketState {
                 core,
-                providers: HashMap::new(),
                 api_key_store: None,
                 heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
                 heartbeat_pong_timeout: DEFAULT_HEARTBEAT_PONG_TIMEOUT,
@@ -145,29 +120,29 @@ impl WorkerSocketApp {
         self
     }
 
-    #[must_use]
-    pub fn with_provider(
-        mut self,
-        provider: impl Into<String>,
-        config: WorkerSocketProviderConfig,
-    ) -> Self {
-        self.state.providers.insert(provider.into(), config);
-        self
-    }
-
-    /// Enable API-key-based worker authentication.
+    /// The API keys workers join with.
     ///
-    /// When set, workers can authenticate with any valid (non-revoked) API key
-    /// as their `worker_secret`. The worker joins the provider specified in the
-    /// connection query string and is scoped to that API key's owner identity.
+    /// A worker presents an API key that has not been revoked and serves
+    /// the account that key is in: every key of that account reaches it,
+    /// and no other account does. Nothing else lets a worker join, apart
+    /// from the join token of an instance the fleet rented. Mounted on a
+    /// [`crate::ProxyHttpApp`], the app's own key store is used unless one
+    /// was given here.
     #[must_use]
     pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
         self.state.api_key_store = Some(store);
         self
     }
 
+    pub(crate) fn with_api_key_store_unless_set(mut self, store: &Arc<dyn ApiKeyStore>) -> Self {
+        if self.state.api_key_store.is_none() {
+            self.state.api_key_store = Some(Arc::clone(store));
+        }
+        self
+    }
+
     /// Accept workers started by `fleet` on rented instances. Such a worker
-    /// presents its instance's join token as the worker secret, joins
+    /// presents its instance's join token in place of an API key, joins
     /// `provider`, and serves only the model its instance was rented for.
     #[must_use]
     pub fn with_fleet(mut self, fleet: Arc<Fleet>, provider: impl Into<String>) -> Self {
@@ -190,7 +165,6 @@ impl WorkerSocketApp {
 #[derive(Clone)]
 struct WorkerSocketState {
     core: Arc<Mutex<ProxyServerCore>>,
-    providers: HashMap<String, WorkerSocketProviderConfig>,
     api_key_store: Option<Arc<dyn ApiKeyStore>>,
     heartbeat_interval: Duration,
     heartbeat_pong_timeout: Duration,
@@ -213,16 +187,18 @@ impl WorkerSocketState {
 #[derive(Debug, Deserialize)]
 struct WorkerConnectQuery {
     provider: Option<String>,
+    /// The API key, for a client that cannot set a header. Named as
+    /// released workers send it.
     #[serde(default, rename = "worker_secret")]
-    worker_secret: Option<String>,
+    key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AuthOutcome {
     Authenticated {
         provider: String,
-        /// The account the worker serves. `None` is the relay's own.
-        owner_key_id: Option<String>,
+        /// The account the worker serves.
+        account_id: String,
         /// The API key that was presented, when one was.
         joined_key_id: Option<String>,
         /// Set when a fleet instance's join token was presented.
@@ -235,8 +211,8 @@ enum AuthOutcome {
 
 /// Whose a joining worker is.
 struct WorkerOwner {
-    /// The account it serves. `None` is the relay's own.
-    account_id: Option<String>,
+    /// The account it serves.
+    account_id: String,
     /// The API key it joined with, when it joined with one. The worker
     /// follows that key if the key is put in another account.
     joined_key_id: Option<String>,
@@ -321,12 +297,12 @@ async fn worker_connect_handler(
     match authenticate_connection(&state, &client_identity, &headers, &query).await {
         AuthOutcome::Authenticated {
             provider,
-            owner_key_id,
+            account_id,
             joined_key_id,
             managed,
         } => ws.on_upgrade(move |socket| async move {
             let owner = WorkerOwner {
-                account_id: owner_key_id,
+                account_id,
                 joined_key_id,
             };
             handle_authenticated_socket(socket, state, provider, owner, managed).await;
@@ -356,29 +332,23 @@ async fn authenticate_connection(
         };
     }
 
-    let presented_secret = headers
-        .get(WORKER_SECRET_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned)
-        .or_else(|| query.worker_secret.clone());
-
-    let Some(presented_secret) = presented_secret else {
+    let Some(presented) = presented_credential(headers, query) else {
         record_failed_auth(state, client_identity.to_string()).await;
         return AuthOutcome::Rejected {
             reason: CLOSE_REASON_AUTH_FAILED,
         };
     };
 
-    // 0. A fleet instance's join token. It names its own scope and model, so
+    // A fleet instance's join token. It names its own account and model, so
     // whatever provider the worker asked for is ignored.
-    if presented_secret.starts_with(JOIN_TOKEN_PREFIX) {
+    if presented.starts_with(JOIN_TOKEN_PREFIX) {
         if let Some((fleet, provider)) = &state.fleet
-            && let Some(grant) = fleet.authorize_worker(&presented_secret).await
+            && let Some(grant) = fleet.authorize_worker(&presented).await
         {
             clear_failed_auth(state, client_identity).await;
             return AuthOutcome::Authenticated {
                 provider: provider.clone(),
-                owner_key_id: grant.owner,
+                account_id: grant.owner,
                 joined_key_id: None,
                 managed: Some(ManagedWorker {
                     instance_id: grant.instance_id,
@@ -392,38 +362,17 @@ async fn authenticate_connection(
         };
     }
 
-    let provider = query.provider.as_deref().unwrap_or("local");
-
-    // 1. The relay's own worker secret. The worker serves the relay's own
-    // account: requests made with no API key, where the relay does not
-    // require one, or with a key that was put in no other account.
-    if let Some(config) = state.providers.get(provider)
-        && config.enabled
-    {
-        let secret_matches: bool = presented_secret
-            .as_bytes()
-            .ct_eq(config.worker_secret.as_bytes())
-            .into();
-        if secret_matches {
-            clear_failed_auth(state, client_identity).await;
-            return AuthOutcome::Authenticated {
-                provider: provider.to_string(),
-                owner_key_id: None,
-                joined_key_id: None,
-                managed: None,
-            };
-        }
-    }
-
-    // 2. An API key. The worker serves the account of the key it presents,
-    // so every key of that account reaches it and no other account does.
+    // An API key. The worker serves the account of the key it presents, so
+    // every key of that account reaches it and no other account does.
+    // Nothing else lets a worker join: the relay has no secret of its own
+    // and no account of its own for a worker to serve.
     if let Some(ref store) = state.api_key_store {
-        match store.validate_key(&presented_secret).await {
+        match store.validate_key(&presented).await {
             Ok(Some(key)) => {
                 clear_failed_auth(state, client_identity).await;
                 return AuthOutcome::Authenticated {
-                    provider: provider.to_string(),
-                    owner_key_id: key.account_id,
+                    provider: query.provider.as_deref().unwrap_or("local").to_string(),
+                    account_id: key.account_id,
                     joined_key_id: Some(key.key_id),
                     managed: None,
                 };
@@ -439,6 +388,31 @@ async fn authenticate_connection(
     AuthOutcome::Rejected {
         reason: CLOSE_REASON_AUTH_FAILED,
     }
+}
+
+/// What a joining worker presents: its account's API key, or the join token
+/// of the rented instance it runs on. It comes as a bearer token; released
+/// workers send it in a header of their own, which is read the same way.
+fn presented_credential(
+    headers: &axum::http::HeaderMap,
+    query: &WorkerConnectQuery,
+) -> Option<String> {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+        });
+    let legacy = headers
+        .get(LEGACY_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    bearer
+        .or(legacy)
+        .filter(|presented| !presented.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| query.key.clone())
 }
 
 async fn client_is_rate_limited(state: &WorkerSocketState, client_identity: &str) -> bool {

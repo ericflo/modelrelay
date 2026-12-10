@@ -527,9 +527,9 @@
             <div class="field-error" id="wizRelayUrlError"></div>
           </div>
           <div class="form-group">
-            <label for="wizWorkerSecret">Worker Secret / API Key</label>
-            <input type="password" id="wizWorkerSecret" placeholder="Enter your worker secret">
-            <div class="hint">Get your worker secret from the ModelRelay dashboard.</div>
+            <label for="wizWorkerSecret">API Key</label>
+            <input type="password" id="wizWorkerSecret" placeholder="mr_live_...">
+            <div class="hint">An API key of your account, from the ModelRelay dashboard. This computer joins that account.</div>
           </div>
         </div>
         <div class="wizard-nav">
@@ -641,8 +641,8 @@
           <div class="field-error" id="relayUrlError"></div>
         </div>
         <div class="form-group">
-          <label for="workerSecret">Worker Secret / API Key</label>
-          <input type="password" id="workerSecret" placeholder="Enter your worker secret">
+          <label for="workerSecret">API Key</label>
+          <input type="password" id="workerSecret" placeholder="mr_live_...">
         </div>
       </div>
 
@@ -780,7 +780,7 @@
           text.textContent = "Reconnecting\u2026";
         } else if (state === "auth_failed") {
           dot.className = "status-dot";
-          dot.title = "Authentication failed — check your worker secret or API key";
+          dot.title = "Authentication failed — check your API key";
           text.className = "status-text error";
           text.textContent = "Authentication Failed";
         } else {

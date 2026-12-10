@@ -705,8 +705,12 @@ until mr_healthy; do
   sleep 2
 done
 
+# The worker joins with this instance's join token, which it presents where
+# any other worker presents an API key. WORKER_SECRET is the name workers up
+# to 0.1.15 read it from.
 mr_start_worker() {
-  PROXY_URL="$MR_RELAY" WORKER_SECRET="$MR_TOKEN" WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID" \
+  PROXY_URL="$MR_RELAY" MODELRELAY_API_KEY="$MR_TOKEN" WORKER_SECRET="$MR_TOKEN" \
+    WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID" \
     BACKEND_URL="http://127.0.0.1:$MR_PORT" MAX_CONCURRENCY="$MR_CONCURRENCY" \
     "$MR_WORKER" >> "$MR_DATA/worker.log" 2>&1 &
   MR_WORKER_PID=$!

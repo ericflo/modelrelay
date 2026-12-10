@@ -13,8 +13,9 @@
 #
 # The script installs a Windows Service named "ModelRelayWorker" via NSSM that
 # starts automatically on boot. After installation, configure your environment
-# variables (PROXY_URL, WORKER_SECRET, BACKEND_URL, MODELS) and start the
-# service.
+# variables (PROXY_URL, MODELRELAY_API_KEY, BACKEND_URL, MODELS) and start the
+# service. MODELRELAY_API_KEY is an API key of your account, from the
+# dashboard's API Keys tab.
 #
 # To run multiple workers on the same machine, copy this script, change
 # $ServiceName to something unique (e.g. "ModelRelayWorkerGPU1"), and set
@@ -79,7 +80,7 @@ Write-Host "  1. Set required environment variables for the service:"
 Write-Host ""
 Write-Host "     # System-wide env vars (persist across reboots):"
 Write-Host '     [Environment]::SetEnvironmentVariable("PROXY_URL", "http://your-proxy:8080", "Machine")'
-Write-Host '     [Environment]::SetEnvironmentVariable("WORKER_SECRET", "your-secret-here", "Machine")'
+Write-Host '     [Environment]::SetEnvironmentVariable("MODELRELAY_API_KEY", "mr_live_...", "Machine")'
 Write-Host '     [Environment]::SetEnvironmentVariable("BACKEND_URL", "http://localhost:8000", "Machine")'
 Write-Host '     [Environment]::SetEnvironmentVariable("WORKER_NAME", "gpu-box-1", "Machine")'
 Write-Host ""
@@ -89,8 +90,8 @@ Write-Host ""
 Write-Host "  3. Verify it is running:"
 Write-Host "     Get-Service $ServiceName"
 Write-Host ""
-Write-Host "  4. Confirm it registered with the proxy:"
-Write-Host '     curl http://your-proxy:8080/v1/models'
+Write-Host "  4. Confirm it registered with the proxy, with the same API key:"
+Write-Host '     curl.exe -H "Authorization: Bearer mr_live_..." http://your-proxy:8080/v1/models'
 Write-Host ""
 
 # ---------------------------------------------------------------------------

@@ -20,9 +20,10 @@ use modelrelay_protocol::{
     ProviderRouting, RegisterMessage, ResponseChunkMessage, ServerToWorkerMessage,
     WorkerToServerMessage,
 };
+use modelrelay_server::testing::{self, OneAccount};
 use modelrelay_server::{
     ApiKeyStore, InMemoryApiKeyStore, ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore,
-    WorkerSocketApp, WorkerSocketProviderConfig,
+    WorkerSocketApp,
 };
 use modelrelay_worker::{
     WorkerConnectionState, WorkerDaemon, WorkerDaemonConfig, WorkerStatusSnapshot,
@@ -39,13 +40,31 @@ use tokio_tungstenite::{
     tungstenite::{Bytes, Message, client::IntoClientRequest},
 };
 
+/// Starts a relay that one account uses. Returns its address and an API key
+/// of that account: what its workers join with and what its requests carry.
 async fn spawn_proxy(
     core: Arc<Mutex<ProxyServerCore>>,
     worker_socket_app: WorkerSocketApp,
     http_builder: impl FnOnce(ProxyHttpApp) -> ProxyHttpApp,
+) -> (SocketAddr, String) {
+    let (store, api_key) = testing::account_key().await;
+    let addr = spawn_proxy_with_keys(core, worker_socket_app, store, http_builder).await;
+    (addr, api_key)
+}
+
+/// Starts a relay whose accounts' API keys are those in `store`.
+async fn spawn_proxy_with_keys(
+    core: Arc<Mutex<ProxyServerCore>>,
+    worker_socket_app: WorkerSocketApp,
+    store: Arc<dyn ApiKeyStore>,
+    http_builder: impl FnOnce(ProxyHttpApp) -> ProxyHttpApp,
 ) -> SocketAddr {
-    let app =
-        http_builder(ProxyHttpApp::new(core).with_worker_socket_app(worker_socket_app)).router();
+    let app = http_builder(
+        ProxyHttpApp::new(core)
+            .with_worker_socket_app(worker_socket_app)
+            .with_api_key_store(store),
+    )
+    .router();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -125,6 +144,7 @@ async fn wait_for_connected(rx: &mut watch::Receiver<WorkerStatusSnapshot>) {
 /// F-01: Cancelling an in-flight request on a real `WorkerDaemon` with `max_concurrent=1`
 /// must send `ResponseComplete(499)` and immediately free the worker slot for the next request.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn cancel_frees_worker_slot_immediately_on_max_concurrent_one() {
     let started_first = Arc::new(Notify::new());
     let started_first_clone = Arc::clone(&started_first);
@@ -174,19 +194,19 @@ async fn cancel_frees_worker_slot_immediately_on_max_concurrent_one() {
     });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "w1".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -205,7 +225,7 @@ async fn cancel_frees_worker_slot_immediately_on_max_concurrent_one() {
     let mut client = TcpStream::connect(proxy_addr).await.unwrap();
     let body = r#"{"model":"m1","stream":true}"#;
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {proxy_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {proxy_addr}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     client.write_all(req.as_bytes()).await.unwrap();
@@ -225,7 +245,10 @@ async fn cancel_frees_worker_slot_immediately_on_max_concurrent_one() {
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","stream":false}"#),
         ),
     )
@@ -317,19 +340,19 @@ async fn split_multibyte_utf8_stream_does_not_crash_worker() {
     });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "utf8-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 2,
@@ -348,7 +371,10 @@ async fn split_multibyte_utf8_stream_does_not_crash_worker() {
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":true}"#),
     )
     .await;
@@ -402,19 +428,19 @@ async fn single_backend_failure_does_not_abort_sibling_or_disconnect_worker() {
     });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "isolated-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 2,
@@ -430,12 +456,16 @@ async fn single_backend_failure_does_not_abort_sibling_or_disconnect_worker() {
     wait_for_connected(&mut status_rx).await;
     let initial_worker_id = status_rx.borrow().worker_id.clone();
 
+    let sibling_auth = auth.clone();
     let sibling_fut = tokio::spawn(async move {
         send_raw_http(
             proxy_addr,
             "POST",
             "/v1/healthy",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &sibling_auth),
+            ],
             Some(r#"{"model":"m1","stream":false}"#),
         )
         .await
@@ -447,7 +477,10 @@ async fn single_backend_failure_does_not_abort_sibling_or_disconnect_worker() {
         proxy_addr,
         "POST",
         "/v1/crash",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":false}"#),
     )
     .await;
@@ -470,18 +503,18 @@ async fn single_backend_failure_does_not_abort_sibling_or_disconnect_worker() {
 async fn server_json_heartbeat_fires_despite_faster_client_ws_pings() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"))
         .with_heartbeat(Duration::from_millis(120), Duration::from_millis(200));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
         .into_client_request()
         .unwrap();
     req.headers_mut()
-        .insert("x-worker-secret", "secret".parse().unwrap());
+        .insert("authorization", auth.parse().unwrap());
     let (mut ws, _) = connect_async(req).await.unwrap();
 
     let reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
@@ -545,19 +578,20 @@ async fn server_json_heartbeat_fires_despite_faster_client_ws_pings() {
 #[tokio::test]
 async fn mid_stream_disconnect_emits_sse_error_without_requeueing() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
+    let worker_auth = auth.as_str();
     let connect_raw = |name: &'static str| async move {
         let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
             .into_client_request()
             .unwrap();
         req.headers_mut()
-            .insert("x-worker-secret", "secret".parse().unwrap());
+            .insert("authorization", worker_auth.parse().unwrap());
         let (mut ws, _) = connect_async(req).await.unwrap();
         let reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
             worker_name: name.to_string(),
@@ -578,12 +612,16 @@ async fn mid_stream_disconnect_emits_sse_error_without_requeueing() {
     let mut w1 = connect_raw("w1").await;
     let mut w2 = connect_raw("w2").await;
 
+    let client_auth = auth.clone();
     let http_task = tokio::spawn(async move {
         send_raw_http(
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &client_auth),
+            ],
             Some(r#"{"model":"m1","stream":true}"#),
         )
         .await
@@ -649,19 +687,19 @@ async fn streaming_non_2xx_backend_error_relays_real_http_status() {
     });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "err-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -680,7 +718,10 @@ async fn streaming_non_2xx_backend_error_relays_real_http_status() {
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":true}"#),
     )
     .await;
@@ -693,8 +734,8 @@ async fn streaming_non_2xx_backend_error_relays_real_http_status() {
 }
 
 /// F-09, F-11, F-30: API key auth accepts `x-api-key`, enforces strict tenant isolation between
-/// API-key workers, strips client credentials before forwarding, protects `/v1/models`, and
-/// hides per-worker topology on `/health`.
+/// the workers of different accounts, strips client credentials before forwarding, protects
+/// `/v1/models`, and hides per-worker topology on `/health`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
@@ -733,14 +774,8 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
 
     let store: Arc<dyn ApiKeyStore> = Arc::new(InMemoryApiKeyStore::new());
     // Two accounts. Each one's worker joins with that account's key.
-    let (_, secret_a) = store
-        .create_key_in("tenant-a".to_string(), Some("acct-a".to_string()))
-        .await
-        .unwrap();
-    let (_, secret_b) = store
-        .create_key_in("tenant-b".to_string(), Some("acct-b".to_string()))
-        .await
-        .unwrap();
+    let secret_a = testing::key_in(&store, "acct-a").await;
+    let secret_b = testing::key_in(&store, "acct-b").await;
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     core.lock()
@@ -749,11 +784,9 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
             max_queue_len: 0,
             queue_timeout_ticks: None,
         });
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core)).with_api_key_store(Arc::clone(&store));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let proxy_addr = spawn_proxy_with_keys(Arc::clone(&core), ws_app, store, |app| {
         app.with_models_provider("local")
-            .with_require_api_keys(true)
-            .with_api_key_store(Arc::clone(&store))
     })
     .await;
 
@@ -762,7 +795,7 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
     let daemon_a = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: secret_a.clone(),
+        api_key: secret_a.clone(),
         worker_name: "worker-a".to_string(),
         models: vec!["shared-model".to_string(), "only-a".to_string()],
         max_concurrent: 1,
@@ -781,7 +814,7 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
     let daemon_b = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: secret_b.clone(),
+        api_key: secret_b.clone(),
         worker_name: "worker-b".to_string(),
         models: vec!["shared-model".to_string(), "only-b".to_string()],
         max_concurrent: 1,
@@ -795,7 +828,7 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
     });
     wait_for_connected(&mut rx_b).await;
 
-    // 1. /health must NOT leak worker topology when require_api_keys = true
+    // 1. /health is open to anyone and must NOT leak worker topology
     let (h_status, _, h_body) = send_raw_http(proxy_addr, "GET", "/health", &[], None).await;
     assert_eq!(h_status, 200);
     let h_json: Value = serde_json::from_str(h_body.trim()).unwrap();
@@ -901,19 +934,19 @@ async fn stream_null_query_string_v1_dedup_and_hop_by_hop_stripping() {
     tokio::spawn(async move { axum::serve(backend_listener, backend).await.unwrap() });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (tx, mut rx) = watch::channel(WorkerStatusSnapshot::default());
     let (stop_tx, stop_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "v1-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -932,7 +965,10 @@ async fn stream_null_query_string_v1_dedup_and_hop_by_hop_stripping() {
         proxy_addr,
         "POST",
         "/v1/chat/completions?api-version=2024-10-21",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":null,"provider":"local"}"#),
     )
     .await;
@@ -965,19 +1001,19 @@ async fn stream_null_query_string_v1_dedup_and_hop_by_hop_stripping() {
 #[tokio::test]
 async fn request_timeout_emits_504_json_and_cancels_worker() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
             .with_request_timeout(Some(Duration::from_millis(150)))
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
         .into_client_request()
         .unwrap();
     req.headers_mut()
-        .insert("x-worker-secret", "secret".parse().unwrap());
+        .insert("authorization", auth.parse().unwrap());
     let (mut ws, _) = connect_async(req).await.unwrap();
     let reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
         worker_name: "slow-worker".to_string(),
@@ -998,7 +1034,10 @@ async fn request_timeout_emits_504_json_and_cancels_worker() {
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","stream":false}"#),
         )
         .await
@@ -1109,13 +1148,12 @@ fn queued_dispatch_enforces_provider_routing_only_and_ignore() {
 }
 
 /// F-08 & F-16: Worker daemon reports `AuthFailed` over its status watch channel when the
-/// proxy closes the connection with code 1008.
+/// proxy closes the connection with code 1008, as it does for an API key it does not know.
 #[tokio::test]
 async fn worker_status_watch_reports_auth_failed_on_close_1008() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("right-secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
@@ -1125,7 +1163,8 @@ async fn worker_status_watch_reports_auth_failed_on_close_1008() {
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "wrong-secret".to_string(),
+        // Not an API key of any account on this relay.
+        api_key: format!("{api_key}-unknown"),
         worker_name: "bad-auth".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -1310,19 +1349,19 @@ async fn payload_above_16_mib_succeeds_end_to_end_and_keeps_worker_connected() {
     });
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "large-payload-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 2,
@@ -1366,7 +1405,10 @@ async fn payload_above_16_mib_succeeds_end_to_end_and_keeps_worker_connected() {
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(&large_body),
         ),
     )
@@ -1383,7 +1425,10 @@ async fn payload_above_16_mib_succeeds_end_to_end_and_keeps_worker_connected() {
             proxy_addr,
             "POST",
             "/v1/large-response",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","stream":false}"#),
         ),
     )
@@ -1403,7 +1448,10 @@ async fn payload_above_16_mib_succeeds_end_to_end_and_keeps_worker_connected() {
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         ),
     )
@@ -1456,20 +1504,20 @@ async fn oversized_http_body_returns_final_413_and_same_worker_serves_next_small
 
     let max_body_bytes = 64 * 1024;
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
             .with_max_body_bytes(max_body_bytes)
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "w-http-limit".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -1495,7 +1543,10 @@ async fn oversized_http_body_returns_final_413_and_same_worker_serves_next_small
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(&oversized_body),
     )
     .await;
@@ -1516,7 +1567,10 @@ async fn oversized_http_body_returns_final_413_and_same_worker_serves_next_small
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         &oversized_body,
     )
     .await;
@@ -1537,7 +1591,10 @@ async fn oversized_http_body_returns_final_413_and_same_worker_serves_next_small
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         ),
     )
@@ -1583,21 +1640,21 @@ async fn encoding_overhead_exceeding_ws_limit_returns_final_413_and_keeps_worker
     let max_body_bytes = 64 * 1024;
     let max_ws_bytes = 70 * 1024;
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
             .with_max_body_bytes(max_body_bytes)
             .with_max_ws_message_bytes(max_ws_bytes)
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "w-encoding-limit".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -1627,7 +1684,10 @@ async fn encoding_overhead_exceeding_ws_limit_returns_final_413_and_keeps_worker
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(&body),
         )
         .await;
@@ -1652,7 +1712,10 @@ async fn encoding_overhead_exceeding_ws_limit_returns_final_413_and_keeps_worker
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         ),
     )
@@ -1698,12 +1761,12 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
 
     // Part 1: Upgraded worker explicitly configured with a tighter 32 KiB WS limit.
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let worker_limit = 32 * 1024;
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
@@ -1711,7 +1774,7 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "small-limit-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -1736,7 +1799,10 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(&too_big_for_worker),
     )
     .await;
@@ -1755,7 +1821,10 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         ),
     )
@@ -1769,12 +1838,13 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
     let _ = worker_task.await;
 
     // Part 2: Legacy v0.1.9 worker (default tungstenite 16 MiB frame limit,
-    // omitting `max_ws_message_bytes` in RegisterMessage).
+    // omitting `max_ws_message_bytes` in RegisterMessage). A worker that old
+    // sends its API key in the `x-worker-secret` header and nowhere else.
     let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
         .into_client_request()
         .unwrap();
     req.headers_mut()
-        .insert("x-worker-secret", "secret".parse().unwrap());
+        .insert("x-worker-secret", api_key.parse().unwrap());
     let (mut legacy_ws, _) = connect_async(req).await.unwrap();
     let legacy_reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
         worker_name: "legacy-v019-worker".to_string(),
@@ -1803,7 +1873,10 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(&legacy_oversized),
     )
     .await;
@@ -1820,7 +1893,10 @@ async fn worker_smaller_and_legacy_limits_reject_with_final_413_without_disconne
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"legacy-m1","messages":[{"role":"user","content":"hi"}]}"#),
         )
         .await
@@ -1888,19 +1964,19 @@ async fn mixed_fleet_routes_large_payload_only_to_capable_worker() {
     let large_backend = spawn_tagged_backend("large").await;
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (tx_small, mut rx_small) = watch::channel(WorkerStatusSnapshot::default());
     let (stop_small, stop_rx_small) = watch::channel(false);
     let daemon_small = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "small-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 2,
@@ -1921,7 +1997,7 @@ async fn mixed_fleet_routes_large_payload_only_to_capable_worker() {
     let daemon_large = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "large-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 2,
@@ -1945,7 +2021,10 @@ async fn mixed_fleet_routes_large_payload_only_to_capable_worker() {
         proxy_addr,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(&medium_body),
     )
     .await;
@@ -1971,19 +2050,20 @@ async fn mixed_fleet_routes_large_payload_only_to_capable_worker() {
 #[allow(clippy::too_many_lines)]
 async fn close_1009_fails_oversized_request_as_final_413_and_requeues_small_sibling() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
+    let worker_auth = auth.as_str();
     let connect_raw = |name: &'static str, max_concurrent: u32| async move {
         let mut req = format!("ws://{proxy_addr}/v1/worker/connect?provider=local")
             .into_client_request()
             .unwrap();
         req.headers_mut()
-            .insert("x-worker-secret", "secret".parse().unwrap());
+            .insert("authorization", worker_auth.parse().unwrap());
         let (mut ws, _) = connect_async(req).await.unwrap();
         let reg = serde_json::to_string(&WorkerToServerMessage::Register(RegisterMessage {
             worker_name: name.to_string(),
@@ -2007,12 +2087,16 @@ async fn close_1009_fails_oversized_request_as_final_413_and_requeues_small_sibl
         r#"{{"model":"m1","stream":false,"messages":[{{"role":"user","content":"{}"}}]}}"#,
         "b".repeat(40 * 1024)
     );
+    let big_auth = auth.clone();
     let big_http = tokio::spawn(async move {
         send_raw_http_concurrent(
             proxy_addr,
             "POST",
             "/v1/chat/completions",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &big_auth),
+            ],
             Some(&big_body),
         )
         .await
@@ -2023,12 +2107,16 @@ async fn close_1009_fails_oversized_request_as_final_413_and_requeues_small_sibl
     assert!(matches!(first, Message::Text(_)));
 
     // Submit a small sibling request onto w1 as well (concurrency slot 2).
+    let small_auth = auth.clone();
     let small_http = tokio::spawn(async move {
         send_raw_http_concurrent(
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &small_auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         )
         .await
@@ -2144,21 +2232,21 @@ async fn worker_guards_oversized_unary_response_and_splits_oversized_sse_chunk()
 
     let ws_limit = 32 * 1024;
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let ws_app = WorkerSocketApp::new(Arc::clone(&core))
-        .with_provider("local", WorkerSocketProviderConfig::enabled("secret"));
-    let proxy_addr = spawn_proxy(Arc::clone(&core), ws_app, |app| {
+    let ws_app = WorkerSocketApp::new(Arc::clone(&core));
+    let (proxy_addr, api_key) = spawn_proxy(Arc::clone(&core), ws_app, |app| {
         app.with_models_provider("local")
             .with_max_body_bytes(16 * 1024)
             .with_max_ws_message_bytes(ws_limit)
     })
     .await;
+    let auth = format!("Bearer {api_key}");
 
     let (status_tx, mut status_rx) = watch::channel(WorkerStatusSnapshot::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{proxy_addr}"),
         provider: "local".to_string(),
-        worker_secret: "secret".to_string(),
+        api_key: api_key.clone(),
         worker_name: "outbound-guard-worker".to_string(),
         models: vec!["m1".to_string()],
         max_concurrent: 1,
@@ -2180,7 +2268,10 @@ async fn worker_guards_oversized_unary_response_and_splits_oversized_sse_chunk()
         proxy_addr,
         "POST",
         "/v1/huge-response",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":false}"#),
     )
     .await;
@@ -2197,7 +2288,10 @@ async fn worker_guards_oversized_unary_response_and_splits_oversized_sse_chunk()
         proxy_addr,
         "POST",
         "/v1/huge-stream",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth),
+        ],
         Some(r#"{"model":"m1","stream":true}"#),
     )
     .await;
@@ -2217,7 +2311,10 @@ async fn worker_guards_oversized_unary_response_and_splits_oversized_sse_chunk()
             proxy_addr,
             "POST",
             "/v1/messages/count_tokens",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
             Some(r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#),
         ),
     )

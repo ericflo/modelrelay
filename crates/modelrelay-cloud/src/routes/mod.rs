@@ -13,6 +13,7 @@ use tower_sessions::Session;
 
 use crate::state::CloudState;
 
+mod accounts;
 mod auth;
 mod checkout;
 pub mod csrf;
@@ -26,6 +27,7 @@ mod pricing;
 mod updater;
 mod webhook;
 
+pub use accounts::hand_the_first_account_what_the_relay_held;
 pub use webhook::reconcile_key_accounts;
 
 /// Non-failing extractor for `tower_sessions::Session` on session-exempt public routes.
@@ -46,7 +48,52 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalSession {
     }
 }
 
-/// Build the full cloud router: commercial routes + OSS admin routes.
+/// What a signed-in account does on its dashboard, and what an
+/// administrator decides there about the accounts.
+fn dashboard_routes() -> Router<Arc<CloudState>> {
+    Router::new()
+        .route("/dashboard", get(dashboard::page))
+        .route("/dashboard/billing-portal", post(dashboard::billing_portal))
+        .route("/dashboard/keys/generate", post(dashboard::keys_generate))
+        .route("/dashboard/keys/{id}/revoke", post(dashboard::keys_revoke))
+        .route(
+            "/dashboard/keys/relay/{key_id}/revoke",
+            post(dashboard::relay_key_revoke),
+        )
+        .route("/dashboard/password", post(accounts::password_change))
+        .route(
+            "/dashboard/accounts/registration",
+            post(accounts::registration_set),
+        )
+        .route("/dashboard/accounts/create", post(accounts::account_create))
+        .route(
+            "/dashboard/accounts/{id}/admin",
+            post(accounts::account_admin_set),
+        )
+        .route(
+            "/dashboard/accounts/{id}/remove",
+            post(accounts::account_remove),
+        )
+        .route(
+            "/dashboard/accounts/{id}/password",
+            post(accounts::account_password_set),
+        )
+        .route("/dashboard/workers", get(dashboard::workers))
+        .route("/dashboard/stats", get(dashboard::stats))
+        .route(
+            "/dashboard/routing",
+            get(dashboard::routing_get).post(dashboard::routing_save),
+        )
+        .route(
+            "/dashboard/fleet/{*path}",
+            get(dashboard::fleet_proxy)
+                .post(dashboard::fleet_proxy)
+                .put(dashboard::fleet_proxy)
+                .delete(dashboard::fleet_proxy),
+        )
+}
+
+/// Build the dashboard site's router.
 #[must_use = "returns the configured router"]
 pub fn router(state: Arc<CloudState>) -> Router {
     Router::new()
@@ -66,7 +113,10 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .route("/health", get(health))
         .route("/pricing", get(pricing::page))
         .route("/privacy", get(legal::privacy_page))
-        .route("/signup", get(signup_closed).post(signup_closed))
+        .route(
+            "/signup",
+            get(accounts::signup_page).post(accounts::signup_submit),
+        )
         .route("/terms", get(legal::terms_page))
         .route("/login", get(auth::login_page).post(auth::login_submit))
         .route("/logout", post(auth::logout))
@@ -85,23 +135,7 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .route("/checkout", post(checkout::create))
         .route("/checkout/success", get(checkout::success))
         .route("/checkout/cancel", get(checkout::cancel))
-        .route("/dashboard", get(dashboard::page))
-        .route("/dashboard/billing-portal", post(dashboard::billing_portal))
-        .route("/dashboard/keys/generate", post(dashboard::keys_generate))
-        .route("/dashboard/keys/{id}/revoke", post(dashboard::keys_revoke))
-        .route("/dashboard/workers", get(dashboard::workers))
-        .route("/dashboard/stats", get(dashboard::stats))
-        .route(
-            "/dashboard/routing",
-            get(dashboard::routing_get).post(dashboard::routing_save),
-        )
-        .route(
-            "/dashboard/fleet/{*path}",
-            get(dashboard::fleet_proxy)
-                .post(dashboard::fleet_proxy)
-                .put(dashboard::fleet_proxy)
-                .delete(dashboard::fleet_proxy),
-        )
+        .merge(dashboard_routes())
         .route("/setup", get(dashboard::setup))
         .route("/integrate", get(dashboard::integrate))
         .route("/webhook/stripe", post(webhook::handle))
@@ -129,44 +163,15 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
+            own_addresses_in_pages,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
             security_headers,
         ))
         .layer(middleware::from_fn(csrf::csrf_middleware))
         .layer(middleware::from_fn(session_guard))
         .with_state(state)
-}
-
-/// Direct account registration on `/signup` is intentionally closed (HTTP 410).
-/// New hosted accounts are provisioned through paid checkout on `/pricing`.
-/// This is deliberately a fixed route, not a runtime flag, so a missing or
-/// stale environment variable cannot reopen free signup.
-async fn signup_closed(OptionalSession(session): OptionalSession) -> impl IntoResponse {
-    let logged_in = match session {
-        Some(s) => s.get::<String>("user_id").await.ok().flatten().is_some(),
-        None => false,
-    };
-
-    let body = r#"<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:55vh;text-align:center;padding:2rem">
-<h1 style="font-size:2.6rem;font-weight:800;color:var(--accent-bright);line-height:1.1;margin:0">Signups Closed</h1>
-<p style="color:var(--text-secondary);max-width:34rem;margin:1.25rem 0 2rem">Direct account registration is closed. New hosted accounts are created by subscribing on the <a href="/pricing">pricing page</a>. Existing users can log in below, or anyone can self-host ModelRelay for free.</p>
-<div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">
-  <a href="/pricing" class="btn">View Pricing</a>
-  <a href="/login" class="btn btn-secondary">Log In</a>
-  <a href="/docs/self-hosting" class="btn btn-secondary">Self-Hosting Guide</a>
-</div>
-</div>"#;
-
-    (
-        StatusCode::GONE,
-        Html(modelrelay_web::templates::page_shell_custom(
-            "Signups Closed",
-            "/signup",
-            body,
-            logged_in,
-            "",
-            "",
-        )),
-    )
 }
 
 /// Redirect `/download` to the `#download` section on the landing page.
@@ -214,27 +219,121 @@ async fn robots_txt() -> impl IntoResponse {
 
 static AGENTS_MD_TEXT: &str = include_str!("../../assets/AGENTS.md");
 
+/// The name the hosted service is at, as the pages are written with it.
+const HOSTED_NAME: &str = "modelrelay.io";
+
+/// A page as this site serves it: with its own addresses where the page was
+/// written with the hosted service's.
 fn rewrite_public_urls(template: &str, state: &CloudState) -> String {
     let relay = state.public_relay_url.trim().trim_end_matches('/');
     let site = state.public_site_url.trim().trim_end_matches('/');
-    let mut out = template.to_string();
-    if relay != crate::state::DEFAULT_PUBLIC_RELAY_URL {
-        out = out.replace(crate::state::DEFAULT_PUBLIC_RELAY_URL, relay);
-        let relay_host = relay
-            .strip_prefix("https://")
-            .or_else(|| relay.strip_prefix("http://"))
-            .unwrap_or(relay);
-        out = out.replace("api.modelrelay.io", relay_host);
+    with_own_addresses(
+        template,
+        (relay != crate::state::DEFAULT_PUBLIC_RELAY_URL).then_some(relay),
+        (site != crate::state::DEFAULT_PUBLIC_SITE_URL).then_some(site),
+    )
+}
+
+/// Puts `relay` where a text names the hosted relay (`https://api.modelrelay.io`,
+/// or `api.modelrelay.io` alone) and `site` where it names the hosted site
+/// (`https://modelrelay.io`, or `modelrelay.io` alone). `None` leaves that one
+/// as written.
+///
+/// Only those names are touched. One that is part of a longer name, as an
+/// email address is or another host under the same domain, stays as it is.
+fn with_own_addresses(text: &str, relay: Option<&str>, site: Option<&str>) -> String {
+    fn host(url: &str) -> &str {
+        url.strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url)
     }
-    if site != crate::state::DEFAULT_PUBLIC_SITE_URL {
-        out = out.replace(crate::state::DEFAULT_PUBLIC_SITE_URL, site);
-        let site_host = site
-            .strip_prefix("https://")
-            .or_else(|| site.strip_prefix("http://"))
-            .unwrap_or(site);
-        out = out.replace("modelrelay.io", site_host);
+    /// Whether what stands before a name is more of the same name.
+    fn mid_name(before: &str) -> bool {
+        before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '@' | '_'))
     }
+    /// Whether what follows a name is more of the same name. A full stop
+    /// that ends a sentence is not.
+    fn name_goes_on(after: &str) -> bool {
+        let mut chars = after.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphanumeric() || c == '-' => true,
+            Some('.') => chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+            _ => false,
+        }
+    }
+
+    if relay.is_none() && site.is_none() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(HOSTED_NAME) {
+        let (before, found) = rest.split_at(at);
+        let after = &found[HOSTED_NAME.len()..];
+        // What of `before` stays, and what stands for the rest of it and
+        // the name.
+        let (kept, own) = if name_goes_on(after) {
+            (before, None)
+        } else if let Some(kept) = before.strip_suffix("https://api.") {
+            (kept, relay.map(str::to_string))
+        } else if let Some(kept) = before.strip_suffix("api.").filter(|kept| !mid_name(kept)) {
+            (kept, relay.map(|relay| host(relay).to_string()))
+        } else if let Some(kept) = before.strip_suffix("https://") {
+            (kept, site.map(str::to_string))
+        } else if mid_name(before) {
+            (before, None)
+        } else {
+            (before, site.map(|site| host(site).to_string()))
+        };
+        if let Some(own) = own {
+            out.push_str(kept);
+            out.push_str(&own);
+        } else {
+            out.push_str(before);
+            out.push_str(HOSTED_NAME);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
     out
+}
+
+/// Middleware for a site that is not the hosted one: every page it serves
+/// names its own relay and its own address. The pages are written with the
+/// hosted service's, and someone following one would otherwise send their
+/// requests, and the API key with them, somewhere else.
+async fn own_addresses_in_pages(
+    State(state): State<Arc<CloudState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    let hosted = state.public_relay_url.trim().trim_end_matches('/')
+        == crate::state::DEFAULT_PUBLIC_RELAY_URL
+        && state.public_site_url.trim().trim_end_matches('/')
+            == crate::state::DEFAULT_PUBLIC_SITE_URL;
+    let is_page = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    if hosted || !is_page {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match std::str::from_utf8(&bytes) {
+        Ok(page) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            Response::from_parts(parts, rewrite_public_urls(page, &state).into())
+        }
+        Err(_) => Response::from_parts(parts, bytes.into()),
+    }
 }
 
 async fn agents_md(State(state): State<Arc<CloudState>>) -> impl IntoResponse {
@@ -534,7 +633,78 @@ async fn health(State(state): State<Arc<CloudState>>) -> (StatusCode, Json<Value
 
 #[cfg(test)]
 mod tests {
-    use super::{desktop_asset_suffix, not_found};
+    use super::{desktop_asset_suffix, not_found, with_own_addresses};
+
+    #[test]
+    fn a_page_names_this_sites_own_relay_and_address() {
+        let relay = Some("http://localhost:8080");
+        let site = Some("http://localhost:8000");
+        let own = |text: &str| with_own_addresses(text, relay, site);
+
+        assert_eq!(
+            own("curl https://api.modelrelay.io/v1/models"),
+            "curl http://localhost:8080/v1/models"
+        );
+        assert_eq!(
+            own("PROXY_URL=https://api.modelrelay.io"),
+            "PROXY_URL=http://localhost:8080"
+        );
+        // The name alone is the host alone, and a full stop after it ends
+        // the sentence, not the name.
+        assert_eq!(
+            own("<code>api.modelrelay.io</code> or api.modelrelay.io."),
+            "<code>localhost:8080</code> or localhost:8080."
+        );
+        assert_eq!(
+            own(r#"href="https://modelrelay.io/docs/api" on modelrelay.io"#),
+            r#"href="http://localhost:8000/docs/api" on localhost:8000"#
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_part_of_a_longer_one_is_left_as_written() {
+        let own = |text: &str| {
+            with_own_addresses(
+                text,
+                Some("https://relay.example"),
+                Some("https://ui.example"),
+            )
+        };
+        for text in [
+            "mailto:support@modelrelay.io",
+            "status.modelrelay.io",
+            "https://myapi.modelrelay.io/v1",
+            "modelrelay.io.example.net",
+            "modelrelay.iota",
+            "github.com/ericflo/modelrelay",
+        ] {
+            assert_eq!(own(text), text);
+        }
+    }
+
+    #[test]
+    fn an_address_that_is_the_hosted_one_is_left_as_written() {
+        let text = "https://api.modelrelay.io and https://modelrelay.io/login";
+        assert_eq!(with_own_addresses(text, None, None), text);
+        assert_eq!(
+            with_own_addresses(text, Some("https://relay.example"), None),
+            "https://relay.example and https://modelrelay.io/login"
+        );
+        assert_eq!(
+            with_own_addresses(text, None, Some("https://ui.example")),
+            "https://api.modelrelay.io and https://ui.example/login"
+        );
+        // A relay that is itself under the hosted name is not rewritten a
+        // second time for the site.
+        assert_eq!(
+            with_own_addresses(
+                text,
+                Some("https://api-staging.modelrelay.io"),
+                Some("https://staging.modelrelay.io"),
+            ),
+            "https://api-staging.modelrelay.io and https://staging.modelrelay.io/login"
+        );
+    }
 
     #[test]
     fn maps_known_platforms_to_asset_suffixes() {

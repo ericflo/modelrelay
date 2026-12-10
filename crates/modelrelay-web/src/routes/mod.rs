@@ -1,7 +1,6 @@
-use axum::response::{Html, IntoResponse};
+use axum::Router;
+use axum::response::IntoResponse;
 use axum::routing::get;
-use axum::{Json, Router};
-use serde_json::{Value, json};
 
 static FAVICON_ICO_BYTES: &[u8] = include_bytes!("../../../modelrelay-desktop/icons/icon.ico");
 static FAVICON_32_PNG_BYTES: &[u8] = include_bytes!("../../../modelrelay-desktop/icons/32x32.png");
@@ -40,8 +39,8 @@ async fn icon_512_png() -> impl IntoResponse {
 
 /// Shared favicon and brand-icon routes referenced by [`crate::templates::page_shell_full`].
 ///
-/// Generic over router state so both standalone `modelrelay-web` and
-/// `modelrelay-cloud` can merge the same routes without duplicating asset embeds.
+/// Generic over router state so the dashboard site can merge them into its own
+/// router without duplicating the asset embeds.
 pub fn icon_routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -53,63 +52,22 @@ where
         .route("/icon-512.png", get(icon_512_png))
 }
 
-/// Build the OSS admin dashboard router.
-///
-/// This provides health checks, shared icon assets, and the admin monitoring
-/// dashboard for self-hosted deployments. The commercial `modelrelay-cloud`
-/// crate adds Stripe billing, user accounts, and its own routes on top.
-pub fn router() -> Router {
-    Router::new()
-        .route("/", get(landing))
-        .route("/health", get(health))
-        .route("/dashboard", get(dashboard))
-        .route("/setup", get(setup))
-        .route("/integrate", get(integrate))
-        .merge(icon_routes())
-}
-
-async fn landing() -> Html<String> {
-    Html(crate::templates::page_shell(
-        "ModelRelay Admin",
-        "/",
-        "<div class=\"card\">\
-           <h2>Welcome to ModelRelay</h2>\
-           <p>This is the open-source admin dashboard for your ModelRelay deployment.</p>\
-           <p style=\"margin-top:12px;\"><a href=\"/dashboard\" class=\"btn\">Go to Dashboard &rarr;</a></p>\
-         </div>",
-        false,
-    ))
-}
-
-async fn health() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-    }))
-}
-
-async fn dashboard() -> Html<String> {
-    Html(crate::templates::dashboard_page())
-}
-
-async fn setup() -> Html<String> {
-    Html(crate::templates::setup_wizard_page())
-}
-
-async fn integrate() -> Html<String> {
-    Html(crate::templates::integrate_page())
-}
-
 #[cfg(test)]
 mod tests {
+    use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use tower::ServiceExt;
 
-    use super::router;
+    use super::icon_routes;
+
+    fn app() -> Router {
+        icon_routes()
+    }
 
     #[tokio::test]
-    async fn standalone_router_serves_brand_icon_and_favicons() {
-        let app = router();
+    async fn icon_routes_serve_brand_icon_and_favicons() {
+        let app = app();
 
         let cases = [
             (
@@ -168,23 +126,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_dashboard_references_served_icon_paths() {
-        let app = router();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/dashboard")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let html = String::from_utf8(bytes.to_vec()).unwrap();
+    async fn page_shell_references_served_icon_paths() {
+        let app = app();
+        let html = crate::templates::page_shell("Test", "/", "<p>body</p>", false);
 
         for path in [
             "/favicon-32.png",
@@ -194,7 +138,7 @@ mod tests {
         ] {
             assert!(
                 html.contains(path),
-                "/dashboard HTML should reference {path}"
+                "the page shell should reference {path}"
             );
             let asset_resp = app
                 .clone()
@@ -204,7 +148,7 @@ mod tests {
             assert_eq!(
                 asset_resp.status(),
                 StatusCode::OK,
-                "standalone router must serve {path} referenced by /dashboard"
+                "icon_routes must serve {path}, which the page shell references"
             );
         }
     }

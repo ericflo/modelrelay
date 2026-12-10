@@ -9,55 +9,72 @@ const DEFAULT_CLIENT_IDENTITY: &str = "127.0.0.1";
 const FAILED_AUTH_RATE_LIMIT_THRESHOLD: usize = 3;
 const FAILED_AUTH_RATE_LIMIT_WINDOW_TICKS: u64 = 5;
 
+/// An API key as the relay knows it: the account it is in, and whether it
+/// has been revoked. A key is in exactly one account.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderConfig {
-    pub worker_secret: String,
-    pub enabled: bool,
+pub struct ApiKey {
+    pub account_id: String,
+    pub revoked: bool,
 }
 
-impl ProviderConfig {
+impl ApiKey {
+    /// A key of `account_id` that a worker can join with.
     #[must_use]
-    pub fn enabled(worker_secret: impl Into<String>) -> Self {
+    pub fn active(account_id: impl Into<String>) -> Self {
         Self {
-            worker_secret: worker_secret.into(),
-            enabled: true,
+            account_id: account_id.into(),
+            revoked: false,
         }
     }
 
+    /// A key of `account_id` that has been revoked.
     #[must_use]
-    pub fn disabled(worker_secret: impl Into<String>) -> Self {
+    pub fn revoked(account_id: impl Into<String>) -> Self {
         Self {
-            worker_secret: worker_secret.into(),
-            enabled: false,
+            account_id: account_id.into(),
+            revoked: true,
         }
     }
 }
 
+/// A worker asking to join `provider`, and the API key it presents: in a
+/// header, or in the query string as workers that cannot set a header do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectRequest {
     pub provider: String,
-    pub header_secret: Option<String>,
-    pub query_secret: Option<String>,
+    pub header_key: Option<String>,
+    pub query_key: Option<String>,
     pub client_identity: String,
 }
 
 impl ConnectRequest {
     #[must_use]
-    pub fn with_header_secret(provider: impl Into<String>, secret: impl Into<String>) -> Self {
+    pub fn with_header_key(provider: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
-            header_secret: Some(secret.into()),
-            query_secret: None,
+            header_key: Some(key.into()),
+            query_key: None,
             client_identity: DEFAULT_CLIENT_IDENTITY.to_string(),
         }
     }
 
     #[must_use]
-    pub fn with_query_secret(provider: impl Into<String>, secret: impl Into<String>) -> Self {
+    pub fn with_query_key(provider: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
-            header_secret: None,
-            query_secret: Some(secret.into()),
+            header_key: None,
+            query_key: Some(key.into()),
+            client_identity: DEFAULT_CLIENT_IDENTITY.to_string(),
+        }
+    }
+
+    /// A worker that presents nothing.
+    #[must_use]
+    pub fn without_key(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            header_key: None,
+            query_key: None,
             client_identity: DEFAULT_CLIENT_IDENTITY.to_string(),
         }
     }
@@ -83,19 +100,20 @@ pub struct HandshakeFailure {
 
 #[derive(Clone, Debug, Default)]
 pub struct RegistrationHarness {
-    providers: HashMap<String, ProviderConfig>,
+    api_keys: HashMap<String, ApiKey>,
     next_worker_id: usize,
     current_tick: u64,
     failed_auth_attempts: HashMap<String, FailedAuthRateLimitState>,
 }
 
 impl RegistrationHarness {
+    /// A relay that knows `api_keys`: each raw key, and the account it is in.
     #[must_use]
-    pub fn new(providers: impl IntoIterator<Item = (impl Into<String>, ProviderConfig)>) -> Self {
+    pub fn new(api_keys: impl IntoIterator<Item = (impl Into<String>, ApiKey)>) -> Self {
         Self {
-            providers: providers
+            api_keys: api_keys
                 .into_iter()
-                .map(|(name, config)| (name.into(), config))
+                .map(|(key, api_key)| (key.into(), api_key))
                 .collect(),
             next_worker_id: 1,
             current_tick: 0,
@@ -108,19 +126,22 @@ impl RegistrationHarness {
         self.expire_failed_auth_rate_limits();
     }
 
-    /// Authenticates an incoming worker connection for a configured provider.
+    /// Authenticates an incoming worker connection by the API key it
+    /// presents. The worker serves the account that key is in, on whichever
+    /// provider it asked to join.
     ///
     /// # Errors
     ///
-    /// Returns [`HandshakeFailure`] when the provider is unknown, disabled, missing
-    /// credentials, or presents the wrong secret.
+    /// Returns [`HandshakeFailure`] when the client is rate limited, or when
+    /// it presents no API key, one the relay does not know, or one that has
+    /// been revoked.
     pub fn connect(
         &mut self,
         request: ConnectRequest,
     ) -> Result<RegistrationSession, HandshakeFailure> {
         self.expire_failed_auth_rate_limits();
 
-        let client_identity = request.client_identity.clone();
+        let client_identity = request.client_identity;
         if self.client_is_rate_limited(&client_identity) {
             return Err(HandshakeFailure {
                 code: CloseCode::PolicyViolation,
@@ -130,43 +151,31 @@ impl RegistrationHarness {
             });
         }
 
-        let provider = self
-            .providers
-            .get(&request.provider)
-            .ok_or_else(|| HandshakeFailure {
-                code: CloseCode::PolicyViolation,
-                reason: format!("unknown provider `{}`", request.provider),
-            })?;
+        let account_id = request
+            .header_key
+            .or(request.query_key)
+            .and_then(|presented_key| self.api_keys.get(&presented_key))
+            .filter(|api_key| !api_key.revoked)
+            .map(|api_key| api_key.account_id.clone());
 
-        if !provider.enabled {
-            return Err(HandshakeFailure {
-                code: CloseCode::PolicyViolation,
-                reason: format!("provider `{}` is disabled", request.provider),
-            });
-        }
-
-        let presented_secret = request
-            .header_secret
-            .or(request.query_secret)
-            .ok_or_else(|| HandshakeFailure {
-                code: CloseCode::PolicyViolation,
-                reason: "missing worker secret".to_string(),
-            })?;
-
-        if presented_secret != provider.worker_secret {
+        let Some(account_id) = account_id else {
             self.record_failed_auth(client_identity);
             return Err(HandshakeFailure {
                 code: CloseCode::PolicyViolation,
                 reason: "worker authentication failed".to_string(),
             });
-        }
+        };
 
-        self.failed_auth_attempts.remove(&request.client_identity);
+        self.failed_auth_attempts.remove(&client_identity);
 
         let worker_id = format!("worker-{}", self.next_worker_id);
         self.next_worker_id += 1;
 
-        Ok(RegistrationSession { worker_id })
+        Ok(RegistrationSession {
+            worker_id,
+            provider: request.provider,
+            account_id,
+        })
     }
 
     fn client_is_rate_limited(&self, client_identity: &str) -> bool {
@@ -210,9 +219,23 @@ struct FailedAuthRateLimitState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistrationSession {
     worker_id: String,
+    provider: String,
+    account_id: String,
 }
 
 impl RegistrationSession {
+    /// The provider the worker joined.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// The account the worker serves: the one its API key is in.
+    #[must_use]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
     /// Exchanges one worker JSON message for the next server JSON message.
     ///
     /// # Errors

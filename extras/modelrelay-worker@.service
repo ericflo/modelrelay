@@ -12,7 +12,7 @@
 #
 # Install:
 #   sudo cp modelrelay-worker@.service /etc/systemd/system/
-#   sudo cp worker.env.example /etc/modelrelay/worker-gpu0.env  # edit values
+#   sudo cp worker.env.example /etc/modelrelay/worker-gpu0.env  # set MODELRELAY_API_KEY
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now modelrelay-worker@gpu0
 

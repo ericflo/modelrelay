@@ -13,7 +13,7 @@ use modelrelay_fleet::{
 use modelrelay_server::{
     ApiKeyStore, CoreRelay, FileRoutingConfigStore, FleetHttpOptions, InMemoryApiKeyStore,
     InMemoryRoutingConfigStore, ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore,
-    RoutingConfigStore, WorkerSocketApp, WorkerSocketProviderConfig,
+    RoutingConfigStore, WorkerSocketApp,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -28,6 +28,12 @@ const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// Accepts provider-compatible inference requests and routes them to remote
 /// workers over WebSocket, where those workers speak to local model servers.
+///
+/// Everything on a relay belongs to an account. A worker joins with an API
+/// key of its account and a request carries one; the relay serves nothing
+/// to anyone without. Accounts and their keys are made on the dashboard
+/// (`modelrelay-cloud`), which runs beside the relay and shares
+/// `MODELRELAY_INTERNAL_SECRET` with it.
 #[derive(Parser, Debug)]
 #[command(name = "modelrelay-server", version)]
 #[allow(clippy::struct_excessive_bools)]
@@ -39,11 +45,6 @@ struct Args {
     /// Provider name used for worker routing and request dispatch
     #[arg(long, env = "PROVIDER_NAME", default_value = "local")]
     provider: String,
-
-    /// Secret that workers must present to authenticate.
-    /// Optional when `DATABASE_URL` is set (workers can authenticate with API keys).
-    #[arg(long, env = "WORKER_SECRET")]
-    worker_secret: Option<String>,
 
     /// Maximum number of requests that may be queued (0 = unlimited)
     #[arg(long, env = "MAX_QUEUE_LEN", default_value = "100")]
@@ -71,17 +72,18 @@ struct Args {
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]
     log_level: String,
 
-    /// Admin API token for /admin/* endpoints (if unset, admin endpoints return 403)
-    #[arg(long, env = "MODELRELAY_ADMIN_TOKEN")]
-    admin_token: Option<String>,
-
-    /// Require client API keys for /v1/* endpoints (default: false, all clients accepted)
-    #[arg(long, env = "MODELRELAY_REQUIRE_API_KEYS", default_value = "false")]
-    require_api_keys: bool,
+    /// The secret the dashboard (`modelrelay-cloud`) presents to this relay
+    /// to make API keys for its accounts and show each account its own
+    /// workers, models and settings. Set the same value on both. It is a
+    /// link between the two programs, not a login: it acts for no account,
+    /// and no worker or request is accepted with it. Without it `/admin/*`
+    /// answers nothing and no API key can be made.
+    #[arg(long, env = "MODELRELAY_INTERNAL_SECRET", hide_env_values = true)]
+    internal_secret: Option<String>,
 
     /// Comma-separated allowed CORS origins (e.g. `https://modelrelay.io,http://localhost:3000`)
-    /// or `*` for wildcard. When unset, `/v1/*` and `/health` allow browser inference requests
-    /// while `/admin/*` does not emit permissive cross-origin headers.
+    /// or `*` for wildcard, for `/v1/*` and `/health`. When unset, any origin may make
+    /// browser inference requests. `/admin/*` never allows another origin.
     #[arg(long, env = "CORS_ALLOWED_ORIGINS")]
     cors_allowed_origins: Option<String>,
 
@@ -90,26 +92,16 @@ struct Args {
     #[arg(long, env = "TRUST_PROXY_HEADERS", default_value = "false")]
     trust_proxy_headers: bool,
 
-    /// `PostgreSQL` connection URL for persistent API key storage.
-    /// If unset, keys are stored in memory (single-pod only, lost on restart).
+    /// `PostgreSQL` connection URL: where API keys, routing settings and the
+    /// GPU fleet's state are kept. If unset, keys are stored in memory and
+    /// lost on restart, which is only good for trying the relay out.
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Optional JSON file path for persisting routing group configurations in self-hosted
-    /// deployments without `DATABASE_URL`.
+    /// Optional JSON file path for persisting routing group configurations
+    /// without `DATABASE_URL`.
     #[arg(long, env = "ROUTING_CONFIG_PATH")]
     routing_config: Option<String>,
-
-    /// Existing native API key to hash-import into a rebuilt `PostgreSQL` store.
-    /// The raw key is never persisted. A matching revoked key fails startup.
-    #[arg(long, env = "MODELRELAY_BOOTSTRAP_API_KEY")]
-    bootstrap_api_key: Option<String>,
-
-    /// The account that key goes in when it is imported, `relay` for the
-    /// relay's own. With none named it is the one key of a new account.
-    /// A key that is already in the store stays in the account it is in.
-    #[arg(long, env = "MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT")]
-    bootstrap_api_key_account: Option<String>,
 
     /// The URL rented GPU instances use to reach this relay, such as
     /// `https://relay.example.com`. Virtual models rent nothing without it.
@@ -150,7 +142,7 @@ struct Args {
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() {
-    let args = Args::parse();
+    let mut args = Args::parse();
 
     if args.healthcheck {
         let exit_code = run_healthcheck(&args.listen).await;
@@ -173,12 +165,8 @@ async fn main() {
         )
         .init();
 
-    if args.worker_secret.is_none() && args.database_url.is_none() {
-        tracing::warn!(
-            "Neither WORKER_SECRET nor DATABASE_URL is configured; no workers will be able to \
-             authenticate unless API keys are created dynamically via /admin/keys"
-        );
-    }
+    let internal_secret = internal_secret(args.internal_secret.take());
+    warn_of_settings_no_longer_read();
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
 
@@ -205,19 +193,8 @@ async fn main() {
         guard.configure_provider_queue(&args.provider, default_policy);
     }
 
-    let (api_key_store, routing_config_store, database_fleet_store) = build_stores(
-        args.database_url.as_deref(),
-        args.bootstrap_api_key.as_deref(),
-        args.bootstrap_api_key_account.as_deref(),
-        args.routing_config.as_deref(),
-    )
-    .await;
-    warn_if_no_key_reaches_the_relays_own_workers(
-        api_key_store.as_ref(),
-        args.require_api_keys,
-        args.worker_secret.is_some(),
-    )
-    .await;
+    let (api_key_store, routing_config_store, database_fleet_store) =
+        build_stores(args.database_url.as_deref(), args.routing_config.as_deref()).await;
 
     let fleet = open_fleet(
         &core,
@@ -264,33 +241,26 @@ async fn main() {
         .await
         .set_max_ws_message_bytes(max_ws_message_bytes);
 
-    let mut worker_socket_app = WorkerSocketApp::new(Arc::clone(&core))
+    let worker_socket_app = WorkerSocketApp::new(Arc::clone(&core))
         .with_api_key_store(Arc::clone(&api_key_store))
         .with_auth_rate_limit_cooldown(WORKER_AUTH_RATE_LIMIT_COOLDOWN)
         .with_trust_proxy_headers(args.trust_proxy_headers)
         .with_max_ws_message_bytes(max_ws_message_bytes);
 
-    if let Some(ref secret) = args.worker_secret {
-        worker_socket_app = worker_socket_app
-            .with_provider(&args.provider, WorkerSocketProviderConfig::enabled(secret));
-    }
-
-    let (public_cors, admin_cors) = build_cors_layers(args.cors_allowed_origins.as_deref());
+    let public_cors = build_cors_layer(args.cors_allowed_origins.as_deref());
     let request_timeout =
         (args.request_timeout > 0).then(|| Duration::from_secs(args.request_timeout));
 
     let http_app = ProxyHttpApp::new(Arc::clone(&core))
         .with_models_provider(&args.provider)
         .with_worker_socket_app(worker_socket_app)
-        .with_admin_token(args.admin_token)
-        .with_require_api_keys(args.require_api_keys)
+        .with_internal_secret(internal_secret)
         .with_api_key_store(api_key_store)
         .with_routing_config_store(routing_config_store)
         .with_request_timeout(request_timeout)
         .with_max_body_bytes(max_body_bytes)
         .with_max_ws_message_bytes(max_ws_message_bytes)
         .with_public_cors(public_cors)
-        .with_admin_cors(admin_cors)
         .with_legacy_models_probe(true);
     let http_app = match &fleet {
         Some(fleet) => http_app.with_fleet(Arc::clone(fleet), fleet_options),
@@ -342,8 +312,10 @@ async fn main() {
     .expect("server error");
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_cors_layers(configured_origins: Option<&str>) -> (Option<CorsLayer>, Option<CorsLayer>) {
+/// The cross-origin rules of `/v1/*` and `/health`, which browsers call with
+/// an API key. `/admin/*` gets none: only the dashboard service calls it,
+/// from a server.
+fn build_cors_layer(configured_origins: Option<&str>) -> Option<CorsLayer> {
     // DELETE is for `/v1/virtual-models` and `/v1/fleet`, managed with an API key.
     let public_methods = AllowMethods::list([
         Method::GET,
@@ -385,29 +357,10 @@ fn build_cors_layers(configured_origins: Option<&str>) -> (Option<CorsLayer>, Op
         HeaderName::from_static("x-modelrelay-prefix-match-bytes"),
     ]);
 
-    match configured_origins.map(str::trim) {
-        Some("" | "none") => (None, None),
-        Some("*") => {
-            let public = CorsLayer::new()
-                .allow_origin(AllowOrigin::any())
-                .allow_methods(public_methods)
-                .allow_headers(public_headers)
-                .expose_headers(public_expose);
-            let admin = CorsLayer::new()
-                .allow_origin(AllowOrigin::any())
-                .allow_methods(AllowMethods::list([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::DELETE,
-                    Method::OPTIONS,
-                ]))
-                .allow_headers(AllowHeaders::list([
-                    HeaderName::from_static("authorization"),
-                    HeaderName::from_static("content-type"),
-                ]));
-            (Some(public), Some(admin))
-        }
+    let origin = match configured_origins.map(str::trim) {
+        Some("" | "none") => return None,
+        // With nothing configured, any origin may make inference requests.
+        Some("*") | None => AllowOrigin::any(),
         Some(list) => {
             let origins: Vec<HeaderValue> = list
                 .split(',')
@@ -422,38 +375,62 @@ fn build_cors_layers(configured_origins: Option<&str>) -> (Option<CorsLayer>, Op
                 })
                 .collect();
             if origins.is_empty() {
-                (None, None)
-            } else {
-                let public = CorsLayer::new()
-                    .allow_origin(AllowOrigin::list(origins.clone()))
-                    .allow_methods(public_methods)
-                    .allow_headers(public_headers)
-                    .expose_headers(public_expose);
-                let admin = CorsLayer::new()
-                    .allow_origin(AllowOrigin::list(origins))
-                    .allow_methods(AllowMethods::list([
-                        Method::GET,
-                        Method::POST,
-                        Method::PUT,
-                        Method::DELETE,
-                        Method::OPTIONS,
-                    ]))
-                    .allow_headers(AllowHeaders::list([
-                        HeaderName::from_static("authorization"),
-                        HeaderName::from_static("content-type"),
-                    ]));
-                (Some(public), Some(admin))
+                return None;
             }
+            AllowOrigin::list(origins)
         }
-        None => {
-            // Default: allow browser inference requests on /v1/* and /health,
-            // but keep /admin/* same-origin unless CORS_ALLOWED_ORIGINS is explicitly set.
-            let public = CorsLayer::new()
-                .allow_origin(AllowOrigin::any())
-                .allow_methods(public_methods)
-                .allow_headers(public_headers)
-                .expose_headers(public_expose);
-            (Some(public), None)
+    };
+    Some(
+        CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods(public_methods)
+            .allow_headers(public_headers)
+            .expose_headers(public_expose),
+    )
+}
+
+/// The secret shared with the dashboard. `MODELRELAY_ADMIN_TOKEN` is the
+/// name it had up to 0.1.15, still read so that a relay and dashboard set
+/// up before then keep talking to each other.
+fn internal_secret(configured: Option<String>) -> Option<String> {
+    let secret = configured
+        .or_else(|| std::env::var("MODELRELAY_ADMIN_TOKEN").ok())
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty());
+    if secret.is_none() {
+        tracing::warn!(
+            "MODELRELAY_INTERNAL_SECRET is not set: no dashboard can reach this relay, so no \
+             account can be given an API key and nothing will be served. Set the same value \
+             here and on modelrelay-cloud"
+        );
+    }
+    secret
+}
+
+/// Says so when a setting from before accounts is still in the
+/// environment, so that nobody thinks it does something.
+fn warn_of_settings_no_longer_read() {
+    const GONE: [(&str, &str); 4] = [
+        (
+            "WORKER_SECRET",
+            "a worker joins with an API key of its account: start it with --api-key",
+        ),
+        (
+            "MODELRELAY_REQUIRE_API_KEYS",
+            "every request needs an API key, always",
+        ),
+        (
+            "MODELRELAY_BOOTSTRAP_API_KEY",
+            "API keys are made on the dashboard, by the account they belong to",
+        ),
+        (
+            "MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT",
+            "API keys are made on the dashboard, by the account they belong to",
+        ),
+    ];
+    for (name, instead) in GONE {
+        if std::env::var_os(name).is_some() {
+            tracing::warn!(setting = name, "this setting is no longer read: {instead}");
         }
     }
 }
@@ -579,45 +556,8 @@ async fn open_fleet(
     Some(fleet)
 }
 
-/// A worker that joins with the worker secret serves the relay's own
-/// account. On a relay that asks every request for an API key, only a key
-/// that was put in that account reaches such a worker, so say so when the
-/// relay has keys and none of them is.
-///
-/// Before accounts every key reached those workers. Nothing is shared
-/// between accounts now, so this is what an upgraded relay has to be told.
-async fn warn_if_no_key_reaches_the_relays_own_workers(
-    keys: &dyn ApiKeyStore,
-    require_api_keys: bool,
-    has_worker_secret: bool,
-) {
-    if !(require_api_keys && has_worker_secret) {
-        return;
-    }
-    let Ok(keys) = keys.list_keys().await else {
-        return;
-    };
-    let live = keys.iter().filter(|key| !key.revoked).count();
-    let in_the_relays_own = keys
-        .iter()
-        .filter(|key| !key.revoked && key.account_id.is_none())
-        .count();
-    if live > 0 && in_the_relays_own == 0 {
-        tracing::warn!(
-            api_keys = live,
-            "this relay asks every request for an API key and none of its keys is in the \
-             relay's own account, so no request reaches a worker that joins with \
-             WORKER_SECRET. Put a key in that account with PUT /admin/keys/{{id}}/account \
-             {{\"account_id\": \"relay\"}}, or have each account's workers join with one of \
-             its API keys"
-        );
-    }
-}
-
 async fn build_stores(
     database_url: Option<&str>,
-    bootstrap_api_key: Option<&str>,
-    bootstrap_api_key_account: Option<&str>,
     routing_config_path: Option<&str>,
 ) -> (
     Arc<dyn ApiKeyStore>,
@@ -633,20 +573,6 @@ async fn build_stores(
                 .await
                 .expect("failed to run server migrations");
             let key_store = modelrelay_server::PostgresApiKeyStore::new(pool.clone());
-            if let Some(raw_key) = bootstrap_api_key {
-                key_store
-                    .ensure_imported_key(
-                        "recovered-bootstrap-key",
-                        raw_key,
-                        bootstrap_api_key_account,
-                    )
-                    .await
-                    .expect(
-                        "failed to import MODELRELAY_BOOTSTRAP_API_KEY: check the key and \
-                         MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT",
-                    );
-                tracing::info!("recovery API key is present in the persistent store");
-            }
             let routing_store = modelrelay_server::PostgresRoutingConfigStore::new(pool.clone());
             let fleet_store = modelrelay_server::PostgresFleetStore::new(pool);
             tracing::info!("stores: api keys + routing configs postgres-backed");
@@ -661,13 +587,9 @@ async fn build_stores(
             panic!("DATABASE_URL set but server was compiled without the `postgres` feature");
         }
         None => {
-            assert!(
-                bootstrap_api_key.is_none(),
-                "MODELRELAY_BOOTSTRAP_API_KEY requires DATABASE_URL"
-            );
             tracing::warn!(
-                "DATABASE_URL not set \u{2014} using in-memory API key store \
-                 (single-pod only, keys lost on restart)"
+                "DATABASE_URL not set \u{2014} API keys are kept in memory and lost on restart, \
+                 while the dashboard keeps its accounts: use this only to try the relay out"
             );
             let routing_store: Arc<dyn RoutingConfigStore> = match routing_config_path {
                 Some(path) if !path.trim().is_empty() => {

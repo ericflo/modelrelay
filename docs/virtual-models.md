@@ -15,7 +15,7 @@ Nothing is rented, and nothing is spent, until a request names the model.
 - [Machine and scaling](#machine-and-scaling)
 - [What a request sees](#what-a-request-sees)
 - [Spending limits and the off switch](#spending-limits-and-the-off-switch)
-- [Who can manage what](#who-can-manage-what)
+- [Accounts](#accounts)
 - [API](#api)
 - [Dashboard](#dashboard)
 - [How the fleet is kept in line](#how-the-fleet-is-kept-in-line)
@@ -24,7 +24,8 @@ Nothing is rented, and nothing is spent, until a request names the model.
 
 ## Turn it on
 
-Virtual models are part of `modelrelay-server`. Three settings matter:
+Virtual models are part of `modelrelay-server`. Each account registers and
+pays for its own. Three settings on the relay matter:
 
 | Flag | Environment | What it is for |
 |---|---|---|
@@ -32,11 +33,15 @@ Virtual models are part of `modelrelay-server`. Three settings matter:
 | `--fleet-state` | `MODELRELAY_FLEET_STATE` | A JSON file for the fleet's state (models, cloud keys, rentals) when `DATABASE_URL` is not set. With `DATABASE_URL`, the state lives in Postgres instead. |
 | `--secrets-key` | `MODELRELAY_SECRETS_KEY` | A passphrase that encrypts cloud keys at rest. Without it they are stored as given, and the relay says so at startup. Changing it makes stored keys unreadable. |
 
+With Docker Compose, set `PUBLIC_RELAY_URL` and `MODELRELAY_SECRETS_KEY` in
+`.env`; the relay there already has a database. Run by hand, the same
+settings are:
+
 ```bash
+DATABASE_URL=postgres://modelrelay:<password>@localhost:5432/modelrelay_relay \
 modelrelay-server \
-  --admin-token "$ADMIN_TOKEN" \
+  --internal-secret "$MODELRELAY_INTERNAL_SECRET" \
   --public-url https://relay.example.com \
-  --fleet-state /var/lib/modelrelay/fleet.json \
   --secrets-key "$FLEET_PASSPHRASE"
 ```
 
@@ -54,18 +59,20 @@ Two more settings choose where a rented machine gets its worker binary; see
 
 ## Five-minute tour
 
-Store a cloud key, register a model, send a request.
+Store a cloud key, register a model, send a request. All three can be done
+on the dashboard's **Virtual Models** tab. With an API key of your account
+they look like this:
 
 ```bash
 RELAY=https://relay.example.com
-AUTH="Authorization: Bearer $ADMIN_TOKEN"
+AUTH="Authorization: Bearer $MODELRELAY_API_KEY"
 
 # 1. A GPU cloud key. The relay checks it and never shows it again.
-curl -X PUT $RELAY/admin/fleet/credentials/runpod -H "$AUTH" \
+curl -X PUT $RELAY/v1/fleet/credentials/runpod -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"api_key":"rpa_..."}'
 
 # 2. A virtual model.
-curl -X POST $RELAY/admin/virtual-models -H "$AUTH" \
+curl -X POST $RELAY/v1/virtual-models -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{
     "model_id": "acme/chat",
     "type": "vllm",
@@ -74,7 +81,8 @@ curl -X POST $RELAY/admin/virtual-models -H "$AUTH" \
   }'
 
 # 3. Ask for it. The first request waits while a machine boots.
-curl $RELAY/v1/chat/completions -H 'Content-Type: application/json' -d '{
+curl $RELAY/v1/chat/completions -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{
     "model": "acme/chat",
     "messages": [{"role": "user", "content": "Hello"}]
   }'
@@ -83,12 +91,13 @@ curl $RELAY/v1/chat/completions -H 'Content-Type: application/json' -d '{
 To see what would be rented before anything is, ask for offers:
 
 ```bash
-curl -X POST $RELAY/admin/fleet/offers -H "$AUTH" \
+curl -X POST $RELAY/v1/fleet/offers -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"min_vram_gb": 24}'
 ```
 
-To try all of this without a cloud account, run the demo relay. It uses a
-pretend cloud whose machines are simulated in the same process:
+To try all of this without a cloud account, run the demo relay. It makes one
+account and prints an API key for it, and uses a pretend cloud whose machines
+are simulated in the same process:
 
 ```bash
 cargo run -p modelrelay-server --example fleet_demo
@@ -308,7 +317,7 @@ Each account has limits, enforced before anything is rented:
 | `daily_budget_usd` | none | Spend per UTC day after which nothing new is rented. |
 
 ```bash
-curl -X PUT $RELAY/admin/fleet/settings -H "$AUTH" -H 'Content-Type: application/json' \
+curl -X PUT $RELAY/v1/fleet/settings -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"enabled": true, "max_instances": 2, "max_hourly_usd": 3, "max_instance_hourly_usd": 1.5, "daily_budget_usd": 20}'
 ```
 
@@ -326,132 +335,52 @@ estimate. The cloud's bill is the final word.
 Everything on a relay belongs to exactly one account: the workers that join
 it and the models they serve, virtual models, cloud keys, limits, rented
 machines and spend. A request reaches what its own account has and nothing
-else. No model, worker or cloud key is shared between accounts.
+else. No model, worker or cloud key is shared between accounts, and the
+relay has no account of its own.
 
-**Every relay has one account of its own, named `relay`.** Its admin token
-and its worker secret act for it, and so does a request with no API key on a
-relay that asks for none. On a relay you run for yourself that is the only
-account there is: what you register, the machines you connect and the
-dashboard all work together.
+People make accounts and API keys on the dashboard. Every key of an account
+sees the same things. A worker that joins with one of those keys serves that
+account and no other.
 
-**Every API key is in an account, and the account is always named.** A key
-is made in the account its request names, and a request that names none is
-refused (`400`, `account_required`). Nothing puts a key in an account by
-default, the relay's own included:
+Each account manages its own virtual models, in either of two ways:
 
-```bash
-# A key of the relay's own account.
-curl -X POST $RELAY/admin/keys -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"name": "my-laptop", "account_id": "relay"}'
-
-# A key in another account, which exists once a key is made in it.
-curl -X POST $RELAY/admin/keys -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"name": "alice-laptop", "account_id": "alice"}'
-```
-
-An account ID is 1 to 128 characters from letters, digits and `. _ : @ -`.
-Every key of an account sees the same things. A worker that joins with one of
-those keys as its worker secret serves that account and no other. The hosted
-service makes one account for each sign-up and makes every key a user creates
-in it, so a signed-in dashboard shows that user's account and nobody else's.
-A dashboard shows one account: the relay's own page shows `relay`, and to see
-another you sign in as it.
-
-These endpoints spend money and can run arbitrary code on your cloud account,
-so they always need a credential, even on a relay that otherwise runs open.
-
-| Caller | Reaches | Acts on |
+| With | Where | Acts on |
 |---|---|---|
-| API key | `/v1/...` only | The key's account. |
-| Admin token | `/admin/...` and `/v1/...` | The relay's own account. Add `?account_id=<id>` to act on another, or `?scope=all` on the list endpoints to list every account's. |
+| A sign-in | The dashboard's **Virtual Models** tab | The signed-in account. |
+| An API key | `/v1/virtual-models` and `/v1/fleet/*` on the relay | The key's account. |
 
-On a relay that does not require API keys, a request with no key is made for
-the relay's own account, and a request that presents a key is made for that
-key's account.
+These endpoints spend money and can run arbitrary code on your cloud account.
+They answer only to an API key. A request with no key, or with one that is
+unknown or revoked, gets `401`.
 
-Every answer names the account a thing belongs to in `account_id`, the
-relay's own as `relay`.
+The dashboard reaches the same things for the signed-in account over the
+relay's `/admin/*` routes, with the secret the two programs share. That is
+an interface between the two programs, not one for people or scripts: use an
+API key on `/v1/...` instead.
 
-Only the admin moves things between accounts:
-
-| Method | Path | |
-|---|---|---|
-| `PUT` | `/admin/keys/{id}/account` | `{"account_id": "alice"}` puts a key in an account. The workers that joined with the key follow it. One that names no account is refused. |
-| `POST` | `/admin/fleet/transfer` | `{"from_account_id": "a", "to_account_id": "b"}` moves an account's virtual models, cloud keys, limits, machines and history to another. |
-| `GET` | `/admin/accounts` | Every account, with its keys and how many virtual models it has. |
-| `GET` | `/admin/workers` | Every connected worker with the account it serves. `?account_id=<id>` lists one account's. |
-| `GET` | `/admin/stats` | Waiting requests and connected workers. `?account_id=<id>` counts one account's. |
-
-A transfer joins what moves to what is there. Where both accounts have a
-model of the same name, the one saved most recently is kept. The receiving
-account keeps its own cloud keys and its own limits. Machines keep running
-and serve the account they moved to. A transfer is refused (`409`) while
-machines are alive that were rented with a cloud key the receiving account
-would not keep, because only that key can end them.
+Every answer names the account a thing belongs to in `account_id`.
 
 An account outlives its keys. When the last key of an account is revoked,
 nothing can ask for its models any more, so renting is turned off for it and
 its machines are ended; what it registered is kept, and renting stays off
-until `enabled` is set again. Revoking keys never turns off the relay's own
-account, which always has its admin token.
+until `enabled` is set again.
 
 Cloud keys are never returned by any endpoint. Listings show the last four
 characters.
 
-### Upgrading from 0.1.14 or earlier
+### Upgrading
 
-Those releases had a shared scope that answered every API key, and gave each
-API key a scope of its own. Both are gone. The upgrade moves nothing from one
-owner to another, so nothing becomes visible to anyone who could not see it
-before. Some things that every key reached are no longer reached by a key
-until you say which account the key is in.
-
-- **Each API key that existed is the one key of an account of its own**,
-  named by the key's ID. It reaches exactly what it registered (virtual
-  models, cloud keys, limits, routing settings) and the workers that joined
-  with it, as before. `GET /admin/keys` shows each key's `account_id`.
-- **The shared scope is now the relay's own account, `relay`.** The admin
-  token, the worker secret and requests with no API key reach it. No API key
-  is in it after the upgrade.
-- **A worker that joined with the relay's worker secret** used to serve
-  every key. It now serves the `relay` account only. A virtual model
-  registered with the admin token or in the relay's dashboard likewise
-  answers the `relay` account only. On a relay that runs without API keys
-  nothing changes. On one that requires API keys, **requests stop reaching
-  those workers and models until you put the keys in the `relay` account**:
-
-  ```bash
-  curl -X PUT $RELAY/admin/keys/$KEY_ID/account -H "$AUTH" \
-    -H 'Content-Type: application/json' -d '{"account_id": "relay"}'
-  ```
-
-  What the key had registered alone comes with it. The relay says so in its
-  log at start while it requires API keys, has a worker secret and has no
-  key in `relay`.
-- **To keep people apart instead**, leave their keys as they are, or put the
-  keys of one person or team in one account with the same call and another
-  ID. Each account's machines then join with one of its keys as their worker
-  secret.
-- **New keys name their account.** `POST /admin/keys` with only a `name` is
-  refused; add `"account_id"`. The relay's dashboard makes its keys in
-  `relay`.
-- **Revoking the last key of an account** turns renting off for it and keeps
-  what it registered, where before revoking a key deleted its virtual
-  models.
-- **A key imported with `MODELRELAY_BOOTSTRAP_API_KEY`** goes in the account
-  named by `MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT`, or with none named in an
-  account of its own. One that is already in the database stays in the
-  account it is in.
-- **The hosted service** puts each user's keys in the user's account as it
-  starts, bringing what each key held. Start it together with the relay.
-- In API answers `owner_scope` is now `account_id` and is always present,
-  and the admin's `?owner_key_id=` is `?account_id=`. The old parameter name
-  still works.
+A relay from 0.1.15 or earlier kept virtual models, cloud keys and limits
+before anyone had an account on a dashboard. The first account made on the
+dashboard takes them over, along with the API keys and routing settings.
+See
+[Upgrading from 0.1.15 or earlier](https://github.com/ericflo/modelrelay#upgrading-from-0115-or-earlier)
+in the README.
 
 ## API
 
-Paths are given for `/v1`. The same paths exist under `/admin` for the admin
-token.
+Every path takes an API key, as `Authorization: Bearer <key>`, and acts on
+that key's account.
 
 | Method | Path | |
 |---|---|---|
@@ -515,8 +444,9 @@ The dashboard has a **Virtual Models** tab with three views:
   (with the tail of its boot log), spend by day, cloud and model, the launch
   history, and a log of what the fleet did.
 
-In the self-hosted dashboard it talks to the relay with the admin token from
-Queue & Settings. In the hosted dashboard it is shown to administrators.
+Every account has the tab, and sees and changes only its own models, cloud
+keys, limits and machines. Where subscriptions are sold, an account has it
+while its subscription is active.
 
 ## How the fleet is kept in line
 

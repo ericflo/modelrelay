@@ -11,8 +11,8 @@ use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector};
 use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
 use modelrelay_protocol::fleet_api::CloudKind;
 use modelrelay_server::{
-    ApiKeyStore, CoreRelay, FleetHttpOptions, InMemoryApiKeyStore, ProxyHttpApp, ProxyServerCore,
-    WorkerSocketApp, WorkerSocketProviderConfig,
+    CoreRelay, FleetHttpOptions, ProxyHttpApp, ProxyServerCore, WorkerSocketApp,
+    testing::{self, ACCOUNT},
 };
 use modelrelay_worker::{WorkerDaemon, WorkerDaemonConfig};
 use serde_json::{Value, json};
@@ -20,26 +20,31 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-const ADMIN: &str = "admin-token";
+/// The secret the relay shares with the dashboard service: what `/admin/*`
+/// answers to. It acts for no account, so a call names the one it is for.
+const INTERNAL_SECRET: &str = "internal-secret";
 
 struct Relay {
     addr: SocketAddr,
     clouds: MockConnector,
     fleet: Arc<Fleet>,
     http: reqwest::Client,
+    /// An API key of [`ACCOUNT`], the account a test uses when it is not
+    /// about accounts.
+    key: String,
 }
 
 impl Relay {
     async fn start() -> Self {
-        Self::start_with(false, false).await
+        Self::start_with(false).await
     }
 
-    async fn start_with(ephemeral: bool, require_api_keys: bool) -> Self {
+    async fn start_with(ephemeral: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let core = Arc::new(Mutex::new(ProxyServerCore::new()));
         let clouds = MockConnector::new();
-        let keys = Arc::new(InMemoryApiKeyStore::new());
+        let (keys, key) = testing::account_key().await;
         let fleet = Fleet::open(
             FleetConfig {
                 public_url: Some(format!("http://{addr}")),
@@ -57,15 +62,11 @@ impl Relay {
         .expect("fleet");
         core.lock().await.set_demand_notifier(fleet.waker());
 
-        let worker_socket_app = WorkerSocketApp::new(Arc::clone(&core))
-            .with_provider("local", WorkerSocketProviderConfig::enabled("top-secret"))
-            .with_api_key_store(Arc::clone(&keys) as Arc<dyn ApiKeyStore>);
         let app = ProxyHttpApp::new(Arc::clone(&core))
             .with_models_provider("local")
-            .with_worker_socket_app(worker_socket_app)
-            .with_admin_token(Some(ADMIN.to_string()))
-            .with_api_key_store(Arc::clone(&keys) as Arc<dyn ApiKeyStore>)
-            .with_require_api_keys(require_api_keys)
+            .with_worker_socket_app(WorkerSocketApp::new(Arc::clone(&core)))
+            .with_internal_secret(Some(INTERNAL_SECRET.to_string()))
+            .with_api_key_store(keys)
             .with_request_timeout(Some(Duration::from_secs(20)))
             .with_fleet(Arc::clone(&fleet), FleetHttpOptions::default())
             .router();
@@ -79,14 +80,13 @@ impl Relay {
             clouds,
             fleet,
             http: reqwest::Client::new(),
+            key,
         }
     }
 
-    /// Makes an API key through the admin API, in `account` or, with none,
-    /// in the relay's own, which is named `relay`. Returns its ID and the
-    /// key itself.
-    async fn key(&self, name: &str, account: Option<&str>) -> (String, String) {
-        let account = account.unwrap_or("relay");
+    /// Makes an API key of the account `account` through the admin API.
+    /// Returns its ID and the key itself.
+    async fn key(&self, name: &str, account: &str) -> (String, String) {
         let body = json!({"name": name, "account_id": account});
         let (status, made) = self
             .admin(reqwest::Method::POST, "/admin/keys", Some(body))
@@ -102,7 +102,7 @@ impl Relay {
     /// Makes an API key as the upgrade leaves one from a release before
     /// accounts: the one key of an account named by the key's own ID.
     async fn key_from_before_accounts(&self, name: &str) -> (String, String) {
-        let (id, key) = self.key(name, Some("about-to-be-its-own")).await;
+        let (id, key) = self.key(name, "about-to-be-its-own").await;
         let (status, moved) = self
             .admin(
                 reqwest::Method::PUT,
@@ -141,13 +141,28 @@ impl Relay {
         format!("http://{}{path}", self.addr)
     }
 
+    /// A call as the dashboard service makes one: with the internal secret.
     async fn admin(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
     ) -> (u16, Value) {
-        self.call(method, path, Some(ADMIN), body).await
+        self.call(method, path, Some(INTERNAL_SECRET), body).await
+    }
+
+    /// A call the dashboard service makes for the account `account`: with
+    /// the internal secret, naming the account.
+    async fn admin_for(
+        &self,
+        account: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let join = if path.contains('?') { '&' } else { '?' };
+        self.admin(method, &format!("{path}{join}account_id={account}"), body)
+            .await
     }
 
     async fn call(
@@ -171,10 +186,11 @@ impl Relay {
         (status, value)
     }
 
-    /// Stores a `RunPod` key for the relay's own account and offers one machine.
+    /// Stores a `RunPod` key for [`ACCOUNT`] and offers one machine.
     async fn runpod(&self) -> MockCloud {
         let (status, saved) = self
-            .admin(
+            .admin_for(
+                ACCOUNT,
                 reqwest::Method::PUT,
                 "/admin/fleet/credentials/runpod",
                 Some(json!({"api_key": "rpa_0123456789abcdef"})),
@@ -186,15 +202,24 @@ impl Relay {
         cloud
     }
 
+    /// Registers a virtual model for [`ACCOUNT`].
     async fn register(&self, model_id: &str) {
+        self.register_for(ACCOUNT, model_id).await;
+    }
+
+    /// Registers a virtual model for the account `account`, as the
+    /// dashboard service does.
+    async fn register_for(&self, account: &str, model_id: &str) {
         let (status, body) = self
-            .admin(
+            .admin_for(
+                account,
                 reqwest::Method::POST,
                 "/admin/virtual-models",
                 Some(json!({"model_id": model_id, "type": "vllm", "source": "org/model"})),
             )
             .await;
         assert_eq!(status, 201, "{body}");
+        assert_eq!(body["account_id"], account, "{body}");
     }
 }
 
@@ -244,13 +269,13 @@ async fn spawn_backend() -> SocketAddr {
     addr
 }
 
-/// A machine of someone's own, as it joins the relay with the relay's worker
-/// secret or with an API key.
-fn own_worker(relay: &Relay, backend: SocketAddr, secret: &str, models: &[&str]) -> WorkerDaemon {
+/// A machine of someone's own, as it joins the relay with an API key of its
+/// account.
+fn own_worker(relay: &Relay, backend: SocketAddr, key: &str, models: &[&str]) -> WorkerDaemon {
     WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{}", relay.addr),
         provider: "local".to_string(),
-        worker_secret: secret.to_string(),
+        api_key: key.to_string(),
         worker_name: "own".to_string(),
         models: models.iter().map(ToString::to_string).collect(),
         max_concurrent: 4,
@@ -259,11 +284,13 @@ fn own_worker(relay: &Relay, backend: SocketAddr, secret: &str, models: &[&str])
     })
 }
 
-fn worker(relay: &Relay, backend: SocketAddr, secret: &str, models: &[&str]) -> WorkerDaemon {
+/// A rented machine's worker, as it joins the relay with its instance's
+/// join token.
+fn worker(relay: &Relay, backend: SocketAddr, token: &str, models: &[&str]) -> WorkerDaemon {
     WorkerDaemon::new(WorkerDaemonConfig {
         proxy_base_url: format!("http://{}", relay.addr),
         provider: "some-other-provider".to_string(),
-        worker_secret: secret.to_string(),
+        api_key: token.to_string(),
         worker_name: "rented".to_string(),
         models: models.iter().map(ToString::to_string).collect(),
         max_concurrent: 4,
@@ -298,7 +325,7 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
 
     // Listed before anything serves it, and nothing is rented yet.
     let (_, models) = relay
-        .call(reqwest::Method::GET, "/v1/models", None, None)
+        .call(reqwest::Method::GET, "/v1/models", Some(&relay.key), None)
         .await;
     assert_eq!(models["data"][0]["id"], "acme/chat");
     sleep(Duration::from_millis(200)).await;
@@ -306,7 +333,12 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
 
     // A probe for metadata does not start a machine.
     let (status, probe) = relay
-        .call(reqwest::Method::GET, "/props?model=acme/chat", None, None)
+        .call(
+            reqwest::Method::GET,
+            "/props?model=acme/chat",
+            Some(&relay.key),
+            None,
+        )
         .await;
     assert_eq!(status, 503, "{probe}");
     sleep(Duration::from_millis(200)).await;
@@ -315,9 +347,11 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
     // The request waits while the machine boots.
     let client = relay.http.clone();
     let url = relay.url("/v1/chat/completions");
+    let key = relay.key.clone();
     let answer = tokio::spawn(async move {
         let response = client
             .post(url)
+            .bearer_auth(key)
             .json(&json!({"model": "acme/chat", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
@@ -330,7 +364,8 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
 
     let (instance_id, token) = first_launch(&runpod).await;
     let (status, view) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::GET,
             "/admin/virtual-models/acme/chat",
             None,
@@ -340,7 +375,8 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
     assert_eq!(view["status"]["state"], "starting", "{view}");
     assert_eq!(view["status"]["queued_requests"], 1, "{view}");
 
-    // The machine fetches its script, with its token and nothing else.
+    // The machine fetches its script, with its token and nothing else: not
+    // an API key of the account it serves, and not the internal secret.
     let bootstrap = format!("/v1/fleet/bootstrap?instance={instance_id}");
     let (status, script) = relay
         .call(reqwest::Method::GET, &bootstrap, Some(&token), None)
@@ -348,7 +384,12 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
     assert_eq!(status, 200);
     let script = script.as_str().expect("a script");
     assert!(script.contains("vllm serve 'org/model' --served-model-name 'acme/chat'"));
-    for wrong in [None, Some("top-secret"), Some(ADMIN), Some("mrj_guess")] {
+    for wrong in [
+        None,
+        Some(relay.key.as_str()),
+        Some(INTERNAL_SECRET),
+        Some("mrj_guess"),
+    ] {
         let (status, _) = relay
             .call(reqwest::Method::GET, &bootstrap, wrong, None)
             .await;
@@ -371,14 +412,20 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
     assert_eq!(report.status().as_u16(), 200);
     assert_eq!(report.text().await.expect("text"), "ok");
     let (_, instances) = relay
-        .admin(reqwest::Method::GET, "/admin/fleet/instances", None)
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::GET,
+            "/admin/fleet/instances",
+            None,
+        )
         .await;
     assert_eq!(instances["data"][0]["state"], "booting", "{instances}");
+    assert_eq!(instances["data"][0]["account_id"], ACCOUNT, "{instances}");
     assert_eq!(instances["data"][0]["phase"], "loading");
     assert_eq!(instances["data"][0]["detail"], "50% of the weights");
 
     // Its worker connects with the join token. Whatever it claims to serve,
-    // it serves the instance's model.
+    // it serves the instance's model, for the account the model is in.
     let backend = spawn_backend().await;
     let daemon = tokio::spawn(worker(&relay, backend, &token, &["something-else", "*"]).run());
 
@@ -400,9 +447,11 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
         json!(["acme/chat"]),
         "{workers}"
     );
+    assert_eq!(workers["workers"][0]["account_id"], ACCOUNT, "{workers}");
     eventually("the instance is ready", || async {
         let (_, view) = relay
-            .admin(
+            .admin_for(
+                ACCOUNT,
                 reqwest::Method::GET,
                 "/admin/virtual-models/acme/chat",
                 None,
@@ -417,7 +466,7 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
         .call(
             reqwest::Method::POST,
             "/v1/chat/completions",
-            None,
+            Some(&relay.key),
             Some(json!({"model": "acme/chat", "messages": []})),
         )
         .await;
@@ -426,7 +475,8 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
 
     // Deleting the model gives the machine back and drops its worker.
     let (status, _) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::DELETE,
             "/admin/virtual-models/acme/chat",
             None,
@@ -443,11 +493,11 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
         .expect("join")
         .ok();
     let (_, spend) = relay
-        .admin(reqwest::Method::GET, "/admin/fleet/spend", None)
+        .admin_for(ACCOUNT, reqwest::Method::GET, "/admin/fleet/spend", None)
         .await;
     assert_eq!(spend["total_launches"], 1, "{spend}");
     let (_, events) = relay
-        .admin(reqwest::Method::GET, "/admin/fleet/events", None)
+        .admin_for(ACCOUNT, reqwest::Method::GET, "/admin/fleet/events", None)
         .await;
     let kinds = events["data"]
         .as_array()
@@ -489,7 +539,7 @@ async fn a_virtual_model_that_cannot_start_is_refused_at_once() {
         .call(
             reqwest::Method::POST,
             "/v1/chat/completions",
-            None,
+            Some(&relay.key),
             Some(json!({"model": "acme/chat", "messages": []})),
         )
         .await;
@@ -504,7 +554,7 @@ async fn a_virtual_model_that_cannot_start_is_refused_at_once() {
         .call(
             reqwest::Method::POST,
             "/v1/chat/completions",
-            None,
+            Some(&relay.key),
             Some(json!({"model": "acme/chat", "messages": [], "stream": true})),
         )
         .await;
@@ -514,7 +564,7 @@ async fn a_virtual_model_that_cannot_start_is_refused_at_once() {
     // A model nobody registered is an ordinary request: it queues and times
     // out as before.
     let (_, view) = relay
-        .admin(reqwest::Method::GET, "/admin/virtual-models", None)
+        .admin_for(ACCOUNT, reqwest::Method::GET, "/admin/virtual-models", None)
         .await;
     assert_eq!(view["data"][0]["status"]["state"], "blocked", "{view}");
     assert_eq!(view["fleet"]["enabled"], true);
@@ -528,9 +578,11 @@ async fn a_request_waiting_when_its_model_becomes_unstartable_is_refused() {
 
     let client = relay.http.clone();
     let url = relay.url("/v1/chat/completions");
+    let key = relay.key.clone();
     let answer = tokio::spawn(async move {
         let response = client
             .post(url)
+            .bearer_auth(key)
             .json(&json!({"model": "acme/chat", "messages": []}))
             .send()
             .await
@@ -544,7 +596,8 @@ async fn a_request_waiting_when_its_model_becomes_unstartable_is_refused() {
 
     // The owner switches the fleet off while the request waits.
     let (status, saved) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/fleet/settings",
             Some(json!({"enabled": false})),
@@ -566,10 +619,12 @@ async fn a_request_waiting_when_its_model_becomes_unstartable_is_refused() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn everything_belongs_to_one_account_and_nothing_is_shared() {
-    let relay = Relay::start_with(false, true).await;
+    let relay = Relay::start().await;
 
-    // No credentials, or a worker secret: nothing.
-    for bearer in [None, Some("top-secret"), Some("mr_not_a_key")] {
+    // No credentials, a key the relay does not know, or the secret the
+    // dashboard service holds: nothing under `/v1`, which answers to an
+    // account's API keys alone.
+    for bearer in [None, Some("mr_not_a_key"), Some(INTERNAL_SECRET)] {
         for path in [
             "/v1/virtual-models",
             "/v1/fleet/credentials",
@@ -578,17 +633,25 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
             let (status, _) = relay.call(reqwest::Method::GET, path, bearer, None).await;
             assert_eq!(status, 401, "{bearer:?} on {path}");
         }
+    }
+    // And nothing under `/admin` without that secret.
+    for bearer in [None, Some("mr_not_a_key")] {
         let (status, _) = relay
-            .call(reqwest::Method::GET, "/admin/virtual-models", bearer, None)
+            .call(
+                reqwest::Method::GET,
+                "/admin/virtual-models?account_id=acme",
+                bearer,
+                None,
+            )
             .await;
         assert_eq!(status, 403, "{bearer:?} on /admin");
     }
 
-    let (_, first) = relay.key("laptop", Some("acme")).await;
-    let (_, second) = relay.key("server", Some("acme")).await;
-    let (_, other) = relay.key("someone else", Some("globex")).await;
-    // A key made in no account belongs to the relay's own.
-    let (_, home) = relay.key("on the relay", None).await;
+    let (_, first) = relay.key("laptop", "acme").await;
+    let (_, second) = relay.key("server", "acme").await;
+    let (_, other) = relay.key("someone else", "globex").await;
+    // No account name is special: `relay` names an account like any other.
+    let (_, home) = relay.key("home", "relay").await;
 
     // What one key of an account registers and stores, the other finds.
     let (status, made) = relay
@@ -634,8 +697,7 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
         assert_eq!(relay.model_ids("/v1/models", key).await, ["acme/chat"]);
     }
 
-    // No other account finds any of it, by any road: not another named
-    // account, and not the relay's own.
+    // No other account finds any of it, by any road.
     for stranger in [&other, &home] {
         for path in [
             "/v1/virtual-models",
@@ -671,20 +733,23 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
                 .all(|slot| slot["configured"] == false),
             "{slots}"
         );
-        let (status, _) = relay
-            .call(
-                reqwest::Method::GET,
-                "/admin/virtual-models",
-                Some(stranger),
-                None,
-            )
-            .await;
-        assert_eq!(status, 403);
+        // An API key opens nothing under `/admin`, whatever account the
+        // call names.
+        for path in [
+            "/admin/virtual-models",
+            "/admin/virtual-models?account_id=acme",
+            "/admin/virtual-models?scope=all",
+        ] {
+            let (status, _) = relay
+                .call(reqwest::Method::GET, path, Some(stranger), None)
+                .await;
+            assert_eq!(status, 403, "{path}");
+        }
     }
 
-    // The relay is an account itself: its admin token and the keys that
-    // were put in no other account act for it, and it is as closed to the
-    // others as they are to each other.
+    // The account named `relay` is an account like the others: its keys
+    // act for it, the dashboard service acts for it by naming it, and it is
+    // as closed to the others as they are to each other.
     let (status, made) = relay
         .call(
             reqwest::Method::PUT,
@@ -695,10 +760,10 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
         .await;
     assert_eq!(status, 200, "{made}");
     assert_eq!(made["account_id"], "relay", "{made}");
-    relay.register("home/second").await;
+    relay.register_for("relay", "home/second").await;
     for (path, bearer) in [
         ("/v1/virtual-models", home.as_str()),
-        ("/admin/virtual-models", ADMIN),
+        ("/admin/virtual-models?account_id=relay", INTERNAL_SECRET),
     ] {
         assert_eq!(
             relay.model_ids(path, bearer).await,
@@ -722,8 +787,62 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
     }
     assert_eq!(relay.model_ids("/v1/models", &first).await, ["acme/chat"]);
 
-    // The admin acts on another account by naming it.
+    // The dashboard service acts for no account of its own: a call that
+    // names none is refused, whatever it is for.
     let spec = json!({"model_id": "acme/second", "type": "vllm", "source": "org/model"});
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/admin/virtual-models", None),
+        (
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(spec.clone()),
+        ),
+        (
+            reqwest::Method::GET,
+            "/admin/virtual-models/acme/chat",
+            None,
+        ),
+        (reqwest::Method::GET, "/admin/fleet/credentials", None),
+        (reqwest::Method::GET, "/admin/fleet/settings", None),
+        (reqwest::Method::GET, "/admin/fleet/instances", None),
+        (reqwest::Method::GET, "/admin/fleet/events", None),
+        (reqwest::Method::GET, "/admin/fleet/spend", None),
+        (
+            reqwest::Method::POST,
+            "/admin/fleet/offers",
+            Some(json!({"min_vram_gb": 16})),
+        ),
+        // What is one account's is not listed across accounts.
+        (
+            reqwest::Method::GET,
+            "/admin/fleet/credentials?scope=all",
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            "/admin/fleet/settings?scope=all",
+            None,
+        ),
+    ] {
+        let (status, refused) = relay.admin(method.clone(), path, body).await;
+        assert_eq!(status, 400, "{method} {path}: {refused}");
+        assert_eq!(
+            refused["error"]["type"], "account_required",
+            "{method} {path}: {refused}"
+        );
+    }
+    // A listing may be of every account instead.
+    for path in [
+        "/admin/virtual-models?scope=all",
+        "/admin/fleet/instances?scope=all",
+        "/admin/fleet/events?scope=all",
+        "/admin/fleet/spend?scope=all",
+    ] {
+        let (status, listed) = relay.admin(reqwest::Method::GET, path, None).await;
+        assert_eq!(status, 200, "{path}: {listed}");
+    }
+
+    // It acts for an account by naming it.
     let (status, made) = relay
         .admin(
             reqwest::Method::POST,
@@ -739,14 +858,14 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
     );
     assert_eq!(
         relay
-            .model_ids("/admin/virtual-models?scope=all", ADMIN)
+            .model_ids("/admin/virtual-models?scope=all", INTERNAL_SECRET)
             .await,
         ["acme/chat", "acme/second", "home/chat", "home/second"]
     );
     // The name the parameter had before accounts still works.
     assert_eq!(
         relay
-            .model_ids("/admin/virtual-models?owner_key_id=acme", ADMIN)
+            .model_ids("/admin/virtual-models?owner_key_id=acme", INTERNAL_SECRET)
             .await,
         ["acme/chat", "acme/second"]
     );
@@ -759,20 +878,29 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
         .await;
     assert_eq!(status, 400, "{refused}");
 
-    // The accounts, as the admin lists them: the relay's own first.
+    // The accounts, as the dashboard service lists them: every one that
+    // has a key or a virtual model, each named by a string and none ahead
+    // of the others.
     let (status, listed) = relay
         .admin(reqwest::Method::GET, "/admin/accounts", None)
         .await;
     assert_eq!(status, 200, "{listed}");
     let accounts = listed["accounts"].as_array().expect("accounts");
-    assert_eq!(accounts.len(), 3, "{listed}");
-    assert_eq!(accounts[0]["account_id"], "relay", "{listed}");
-    assert_eq!(accounts[0]["virtual_models"], 2, "{listed}");
-    assert_eq!(accounts[0]["keys"][0]["name"], "on the relay", "{listed}");
-    let acme = accounts
+    let ids = accounts
         .iter()
-        .find(|account| account["account_id"] == "acme")
-        .expect("acme");
+        .map(|account| account["account_id"].as_str().expect("an account's ID"))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["acme", "globex", "relay", ACCOUNT], "{listed}");
+    let account = |id: &str| {
+        accounts
+            .iter()
+            .find(|account| account["account_id"] == id)
+            .unwrap_or_else(|| panic!("no {id} in {listed}"))
+    };
+    assert_eq!(account("relay")["virtual_models"], 2, "{listed}");
+    assert_eq!(account("relay")["keys"][0]["name"], "home", "{listed}");
+    assert_eq!(account("globex")["virtual_models"], 0, "{listed}");
+    let acme = account("acme");
     assert_eq!(acme["virtual_models"], 2, "{listed}");
     let mut names = acme["keys"]
         .as_array()
@@ -793,8 +921,8 @@ async fn everything_belongs_to_one_account_and_nothing_is_shared() {
         .await;
     assert_eq!(status, 400, "{refused}");
 
-    // And so is a key that names no account: nothing lands in one by
-    // default, the relay's own included.
+    // And so is a key that names no account: no key lands in an account
+    // by default.
     let (status, refused) = relay
         .admin(
             reqwest::Method::POST,
@@ -825,33 +953,36 @@ async fn ask(relay: &Relay, bearer: Option<&str>, model: &str) -> u16 {
 
 #[tokio::test]
 async fn a_worker_serves_the_account_it_joined_and_no_other() {
-    let relay = Relay::start_with(false, true).await;
-    let (laptop_id, laptop) = relay.key("laptop", Some("acme")).await;
-    let (_, server) = relay.key("server", Some("acme")).await;
-    let (_, other) = relay.key("someone else", Some("globex")).await;
-    let (_, home) = relay.key("on the relay", None).await;
+    let relay = Relay::start().await;
+    let (laptop_id, laptop) = relay.key("laptop", "acme").await;
+    let (_, server) = relay.key("server", "acme").await;
+    let (_, other) = relay.key("someone else", "globex").await;
+    let (_, initech) = relay.key("workstation", "initech").await;
     let backend = spawn_backend().await;
 
-    // One machine joins with the relay's worker secret, one with a key of
-    // the account acme.
-    let relays = tokio::spawn(own_worker(&relay, backend, "top-secret", &["home-model"]).run());
+    // Two machines join, each with an API key of its own account.
+    let initechs = tokio::spawn(own_worker(&relay, backend, &initech, &["initech-model"]).run());
     let acmes = tokio::spawn(own_worker(&relay, backend, &laptop, &["acme-model"]).run());
     eventually("both workers have joined", || async {
-        let joined = relay.model_ids("/v1/models", &home).await == ["home-model"]
+        let joined = relay.model_ids("/v1/models", &initech).await == ["initech-model"]
             && relay.model_ids("/v1/models", &laptop).await == ["acme-model"];
         joined.then_some(())
     })
     .await;
 
     // Every key of acme reaches acme's worker. Nobody else does, and acme
-    // does not reach the relay's own: no worker is shared.
+    // does not reach initech's: no worker is shared.
     assert_eq!(relay.model_ids("/v1/models", &server).await, ["acme-model"]);
     assert_eq!(relay.model_ids("/v1/models", &other).await, [] as [&str; 0]);
-    assert_eq!(relay.model_ids("/v1/models", &home).await, ["home-model"]);
+    assert_eq!(
+        relay.model_ids("/v1/models", &initech).await,
+        ["initech-model"]
+    );
     assert_eq!(ask(&relay, Some(&server), "acme-model").await, 200);
-    assert_eq!(ask(&relay, Some(&home), "home-model").await, 200);
+    assert_eq!(ask(&relay, Some(&initech), "initech-model").await, 200);
 
-    // The admin sees whose each worker is, and can ask for one account's.
+    // The dashboard service sees whose each worker is, and can ask for one
+    // account's.
     let (_, all) = relay
         .admin(reqwest::Method::GET, "/admin/workers", None)
         .await;
@@ -866,8 +997,8 @@ async fn a_worker_serves_the_account_it_joined_and_no_other() {
         })
         .collect::<Vec<_>>();
     owners.sort_unstable();
-    assert_eq!(owners, ["acme", "relay"], "{all}");
-    for (account, workers) in [("acme", 1), ("globex", 0), ("relay", 1)] {
+    assert_eq!(owners, ["acme", "initech"], "{all}");
+    for (account, workers) in [("acme", 1), ("globex", 0), ("initech", 1)] {
         let (_, theirs) = relay
             .admin(
                 reqwest::Method::GET,
@@ -905,25 +1036,22 @@ async fn a_worker_serves_the_account_it_joined_and_no_other() {
         [] as [&str; 0]
     );
     assert_eq!(ask(&relay, Some(&other), "acme-model").await, 200);
-    relays.abort();
+    initechs.abort();
     acmes.abort();
 }
 
 #[tokio::test]
-async fn a_relay_that_asks_for_no_api_key_is_one_account() {
+async fn a_request_without_an_api_key_is_refused_whatever_it_asks_for() {
     let relay = Relay::start().await;
-    let (_, placed) = relay.key("in an account", Some("acme")).await;
-    let (_, home) = relay.key("on the relay", None).await;
+    let (_, placed) = relay.key("in another account", "acme").await;
     let backend = spawn_backend().await;
-    let daemon = tokio::spawn(own_worker(&relay, backend, "top-secret", &["home-model"]).run());
+    let daemon = tokio::spawn(own_worker(&relay, backend, &relay.key, &["home-model"]).run());
     relay.register("home/chat").await;
 
-    // Whoever does not say who they are is the relay's own account, as is
-    // a key that was put in no other.
     let relay = &relay;
-    let listed = |bearer: Option<String>| async move {
+    let listed = |bearer: String| async move {
         let (status, body) = relay
-            .call(reqwest::Method::GET, "/v1/models", bearer.as_deref(), None)
+            .call(reqwest::Method::GET, "/v1/models", Some(&bearer), None)
             .await;
         assert_eq!(status, 200, "{body}");
         let mut ids = body["data"]
@@ -936,18 +1064,35 @@ async fn a_relay_that_asks_for_no_api_key_is_one_account() {
         ids
     };
     eventually("the worker has joined", || async {
-        (listed(None).await == ["home-model", "home/chat"]).then_some(())
+        (listed(relay.key.clone()).await == ["home-model", "home/chat"]).then_some(())
     })
     .await;
-    assert_eq!(
-        listed(Some(home.clone())).await,
-        ["home-model", "home/chat"]
-    );
-    assert_eq!(ask(relay, None, "home-model").await, 200);
-    assert_eq!(ask(relay, Some("sk-anything"), "home-model").await, 200);
+    assert_eq!(ask(relay, Some(&relay.key), "home-model").await, 200);
 
-    // A key of another account still sees only that account's.
-    assert_eq!(listed(Some(placed)).await, [] as [&str; 0]);
+    // Whoever does not say who they are is nobody: there is no account a
+    // request without a key could be for, and a key the relay does not
+    // know is no key. The secret the dashboard service holds is not one
+    // either.
+    for (bearer, message) in [
+        (None, "API key required"),
+        (Some("sk-anything"), "Invalid API key"),
+        (Some(INTERNAL_SECRET), "Invalid API key"),
+    ] {
+        let (status, refused) = relay
+            .call(reqwest::Method::GET, "/v1/models", bearer, None)
+            .await;
+        assert_eq!(status, 401, "{bearer:?}: {refused}");
+        assert_eq!(
+            refused,
+            json!({"error": {"type": "auth_error", "message": message}}),
+            "{bearer:?}"
+        );
+        assert_eq!(ask(relay, bearer, "home-model").await, 401, "{bearer:?}");
+        assert_eq!(ask(relay, bearer, "home/chat").await, 401, "{bearer:?}");
+    }
+
+    // A key of another account sees only that account's.
+    assert_eq!(listed(placed).await, [] as [&str; 0]);
     daemon.abort();
 }
 
@@ -961,27 +1106,27 @@ async fn a_request_reaches_its_own_accounts_virtual_models_and_no_others() {
     let mut core = ProxyServerCore::new();
     let _ = core.set_on_demand_models(
         [
-            ((Some("acme".to_string()), "chat".to_string()), model(None)),
-            ((None, "home".to_string()), model(None)),
+            (("acme".to_string(), "chat".to_string()), model(None)),
+            (("relay".to_string(), "home".to_string()), model(None)),
         ]
         .into(),
     );
-    assert!(core.on_demand_admission(Some("acme"), "chat").is_some());
-    assert!(core.on_demand_admission(Some("globex"), "chat").is_none());
-    // The relay's own account is an account like the others: its models
-    // are its alone, and it reaches no other's.
-    assert!(core.on_demand_admission(None, "home").is_some());
-    assert!(core.on_demand_admission(Some("acme"), "home").is_none());
-    assert!(core.on_demand_admission(None, "chat").is_none());
+    assert!(core.on_demand_admission("acme", "chat").is_some());
+    assert!(core.on_demand_admission("globex", "chat").is_none());
+    // No account name is special. The account named `relay` is an account
+    // like the others: its models are its alone, and it reaches no other's.
+    assert!(core.on_demand_admission("relay", "home").is_some());
+    assert!(core.on_demand_admission("acme", "home").is_none());
+    assert!(core.on_demand_admission("relay", "chat").is_none());
 }
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn what_an_account_holds_can_be_handed_to_another_and_its_machines_keep_serving() {
-    let relay = Relay::start_with(false, true).await;
-    let (_, old) = relay.key("old account", Some("old")).await;
-    let (_, teammate) = relay.key("teammate", Some("team")).await;
-    let (_, stranger) = relay.key("stranger", Some("elsewhere")).await;
+    let relay = Relay::start().await;
+    let (_, old) = relay.key("old account", "old").await;
+    let (_, teammate) = relay.key("teammate", "team").await;
+    let (_, stranger) = relay.key("stranger", "elsewhere").await;
 
     // The old account stores a cloud key, sets limits and registers a
     // model, and a request boots a machine for it.
@@ -1044,7 +1189,7 @@ async fn what_an_account_holds_can_be_handed_to_another_and_its_machines_keep_se
         "not the team's yet"
     );
 
-    // Only the admin moves things between accounts.
+    // Only the dashboard service moves things between accounts.
     let transfer = json!({"from_account_id": "old", "to_account_id": "team"});
     let (status, _) = relay
         .call(
@@ -1116,13 +1261,14 @@ async fn what_an_account_holds_can_be_handed_to_another_and_its_machines_keep_se
         );
     }
 
-    // The relay's own account hands over what it holds the same way.
-    relay.register("home/chat").await;
+    // Any account hands over what it holds the same way, to one that
+    // holds things already.
+    relay.register_for("elsewhere", "home/chat").await;
     let (status, moved) = relay
         .admin(
             reqwest::Method::POST,
             "/admin/fleet/transfer",
-            Some(json!({"to_account_id": "team"})),
+            Some(json!({"from_account_id": "elsewhere", "to_account_id": "team"})),
         )
         .await;
     assert_eq!(status, 200, "{moved}");
@@ -1132,22 +1278,156 @@ async fn what_an_account_holds_can_be_handed_to_another_and_its_machines_keep_se
         ["home/chat", "own/chat"]
     );
     assert_eq!(
-        relay.model_ids("/admin/virtual-models", ADMIN).await,
+        relay
+            .model_ids(
+                "/admin/virtual-models?account_id=elsewhere",
+                INTERNAL_SECRET
+            )
+            .await,
         [] as [&str; 0]
+    );
+
+    // A transfer names the account it takes from and the one it gives to.
+    // There is no account either could mean when it is left out, so such a
+    // transfer is refused and moves nothing.
+    relay.register_for("elsewhere", "late/chat").await;
+    for unnamed in [
+        json!({"to_account_id": "team"}),
+        json!({"from_account_id": "elsewhere"}),
+        json!({"from_account_id": null, "to_account_id": "team"}),
+        json!({"from_account_id": "elsewhere", "to_account_id": null}),
+    ] {
+        let (status, refused) = relay
+            .admin(
+                reqwest::Method::POST,
+                "/admin/fleet/transfer",
+                Some(unnamed.clone()),
+            )
+            .await;
+        assert!(
+            (400..500).contains(&status),
+            "{unnamed} got {status}: {refused}"
+        );
+    }
+    assert_eq!(
+        relay.model_ids("/v1/virtual-models", &stranger).await,
+        ["late/chat"]
+    );
+    assert_eq!(
+        relay.model_ids("/v1/virtual-models", &teammate).await,
+        ["home/chat", "own/chat"]
     );
     daemon.abort();
 }
 
 #[tokio::test]
+async fn a_transfer_moves_an_accounts_virtual_models_and_routing_settings_and_leaves_it_neither() {
+    let relay = Relay::start().await;
+    let (_, old) = relay.key("old account", "old").await;
+    let (_, new) = relay.key("new account", "new").await;
+    let relay = &relay;
+    // The routing settings an account has, as its own key reads them.
+    let routing = |key: &str| {
+        let key = key.to_string();
+        async move {
+            let (status, state) = relay
+                .call(reqwest::Method::GET, "/v1/routing", Some(&key), None)
+                .await;
+            assert_eq!(status, 200, "{state}");
+            state["config"].clone()
+        }
+    };
+
+    // The old account registers a virtual model and saves routing settings
+    // of its own. The new account has neither: no model, and the built-in
+    // routing policy.
+    let built_in = routing(&new).await;
+    assert_eq!(built_in["default_policy"]["strategy"], "prefix_aware");
+    assert_eq!(routing(&old).await, built_in);
+    let (status, made) = relay
+        .call(
+            reqwest::Method::PUT,
+            "/v1/virtual-models/own/chat",
+            Some(&old),
+            Some(json!({"type": "vllm", "source": "org/model"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{made}");
+    let (status, saved) = relay
+        .call(
+            reqwest::Method::PUT,
+            "/v1/routing",
+            Some(&old),
+            Some(json!({"config": {
+                "default_policy": {"strategy": "round_robin", "prefix_ttl_secs": 60},
+                "expose_debug_headers": true,
+            }})),
+        )
+        .await;
+    assert_eq!(status, 200, "{saved}");
+    let own = routing(&old).await;
+    assert_eq!(own["default_policy"]["strategy"], "round_robin");
+    assert_eq!(own["default_policy"]["prefix_ttl_secs"], 60);
+    assert_eq!(own["expose_debug_headers"], true);
+    assert_eq!(routing(&new).await, built_in, "not the new account's yet");
+    assert_eq!(
+        relay.model_ids("/v1/virtual-models", &new).await,
+        [] as [&str; 0]
+    );
+
+    let (status, moved) = relay
+        .admin(
+            reqwest::Method::POST,
+            "/admin/fleet/transfer",
+            Some(json!({"from_account_id": "old", "to_account_id": "new"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{moved}");
+    assert_eq!(moved["models_moved"], json!(["own/chat"]));
+
+    // The new account has both, by its key and as the dashboard service
+    // sees it.
+    assert_eq!(
+        relay.model_ids("/v1/virtual-models", &new).await,
+        ["own/chat"]
+    );
+    assert_eq!(relay.model_ids("/v1/models", &new).await, ["own/chat"]);
+    assert_eq!(routing(&new).await, own);
+    let (status, named) = relay
+        .admin_for("new", reqwest::Method::GET, "/admin/routing", None)
+        .await;
+    assert_eq!(status, 200, "{named}");
+    assert_eq!(named["config"], own);
+
+    // The account they came from has neither any more: no model, and the
+    // built-in routing policy again.
+    for path in ["/v1/virtual-models", "/v1/models"] {
+        assert_eq!(relay.model_ids(path, &old).await, [] as [&str; 0], "{path}");
+    }
+    assert_eq!(
+        relay
+            .model_ids("/admin/virtual-models?account_id=old", INTERNAL_SECRET)
+            .await,
+        [] as [&str; 0]
+    );
+    assert_eq!(routing(&old).await, built_in);
+    let (status, named) = relay
+        .admin_for("old", reqwest::Method::GET, "/admin/routing", None)
+        .await;
+    assert_eq!(status, 200, "{named}");
+    assert_eq!(named["config"], built_in);
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
-    let relay = Relay::start_with(false, true).await;
+    let relay = Relay::start().await;
     let (key_id, key) = relay.key_from_before_accounts("made before accounts").await;
-    let (_, teammate) = relay.key("teammate", Some("team")).await;
+    let (_, teammate) = relay.key("teammate", "team").await;
 
     // As a release before accounts left it: a model, a cloud key and
     // limits kept under the key's own ID.
-    let legacy = Some(key_id.clone());
+    let legacy = key_id.clone();
     let spec = |id: &str| {
         serde_json::from_value(json!({"model_id": id, "type": "vllm", "source": "org/model"}))
             .expect("spec")
@@ -1181,7 +1461,7 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
     );
     for (path, bearer) in [
         ("/v1/virtual-models", teammate.as_str()),
-        ("/admin/virtual-models", ADMIN),
+        ("/admin/virtual-models?account_id=team", INTERNAL_SECRET),
     ] {
         assert_eq!(relay.model_ids(path, bearer).await, [] as [&str; 0]);
     }
@@ -1218,7 +1498,10 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
     }
     assert_eq!(
         relay
-            .model_ids(&format!("/admin/virtual-models?account_id={key_id}"), ADMIN)
+            .model_ids(
+                &format!("/admin/virtual-models?account_id={key_id}"),
+                INTERNAL_SECRET
+            )
             .await,
         [] as [&str; 0],
         "nothing is left under the key"
@@ -1235,17 +1518,17 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
     assert_eq!(status, 200, "{again}");
     assert!(again.get("moved").is_none(), "{again}");
 
-    // Back in the relay's own account, it leaves the team's things with
-    // the team.
+    // Put in another account after that, it leaves the team's things
+    // with the team.
     let (status, back) = relay
         .admin(
             reqwest::Method::PUT,
             &path,
-            Some(json!({"account_id": "relay"})),
+            Some(json!({"account_id": "elsewhere"})),
         )
         .await;
     assert_eq!(status, 200, "{back}");
-    assert_eq!(back["account_id"], "relay", "{back}");
+    assert_eq!(back["account_id"], "elsewhere", "{back}");
     assert!(back.get("moved").is_none(), "{back}");
     assert_eq!(
         relay.model_ids("/v1/virtual-models", &key).await,
@@ -1256,18 +1539,19 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
         ["own/chat"]
     );
 
-    // What was kept under a key can go to the relay's own account too.
+    // What was kept under a key goes the same way to any account, and to
+    // every key that account has already.
     let (second_id, second) = relay.key_from_before_accounts("another from before").await;
     relay
         .fleet
-        .put_model(&Some(second_id.clone()), spec("second/chat"), true)
+        .put_model(&second_id, spec("second/chat"), true)
         .await
         .expect("model");
     let (status, kept) = relay
         .admin(
             reqwest::Method::PUT,
             &format!("/admin/keys/{second_id}/account"),
-            Some(json!({"account_id": "relay"})),
+            Some(json!({"account_id": "elsewhere"})),
         )
         .await;
     assert_eq!(status, 200, "{kept}");
@@ -1275,7 +1559,10 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
     for (path, bearer) in [
         ("/v1/virtual-models", second.as_str()),
         ("/v1/virtual-models", key.as_str()),
-        ("/admin/virtual-models", ADMIN),
+        (
+            "/admin/virtual-models?account_id=elsewhere",
+            INTERNAL_SECRET,
+        ),
     ] {
         assert_eq!(relay.model_ids(path, bearer).await, ["second/chat"]);
     }
@@ -1315,10 +1602,11 @@ async fn a_key_from_before_accounts_brings_what_was_kept_under_it() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() {
-    let relay = Relay::start_with(false, true).await;
-    let (first_id, first) = relay.key("laptop", Some("acme")).await;
-    let (second_id, second) = relay.key("server", Some("acme")).await;
-    let (home_id, home) = relay.key("on the relay", None).await;
+    let relay = Relay::start().await;
+    let (first_id, first) = relay.key("laptop", "acme").await;
+    let (second_id, second) = relay.key("server", "acme").await;
+    // No account name is special: `relay` names an account like any other.
+    let (home_id, home) = relay.key("home", "relay").await;
     let (old_id, _) = relay.key_from_before_accounts("made before accounts").await;
     for (key, model) in [(&first, "acme/chat"), (&home, "home/chat")] {
         let (status, made) = relay
@@ -1334,11 +1622,7 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
     let relay = &relay;
     let limits = |account: &'static str| async move {
         relay
-            .admin(
-                reqwest::Method::GET,
-                &format!("/admin/fleet/settings{account}"),
-                None,
-            )
+            .admin_for(account, reqwest::Method::GET, "/admin/fleet/settings", None)
             .await
             .1
     };
@@ -1356,7 +1640,7 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
         relay.model_ids("/v1/virtual-models", &second).await,
         ["acme/chat"]
     );
-    assert_eq!(limits("?account_id=acme").await["enabled"], true);
+    assert_eq!(limits("acme").await["enabled"], true);
 
     // The last one: what the account registered stays, and renting is off
     // until its owner turns it back on.
@@ -1370,11 +1654,11 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
     assert_eq!(status, 204);
     assert_eq!(
         relay
-            .model_ids("/admin/virtual-models?account_id=acme", ADMIN)
+            .model_ids("/admin/virtual-models?account_id=acme", INTERNAL_SECRET)
             .await,
         ["acme/chat"]
     );
-    assert_eq!(limits("?account_id=acme").await["enabled"], false);
+    assert_eq!(limits("acme").await["enabled"], false);
     let (_, events) = relay
         .admin(
             reqwest::Method::GET,
@@ -1383,14 +1667,16 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
         )
         .await;
     assert_eq!(events["data"][0]["kind"], "renting_off", "{events}");
-    let (_, third) = relay.key("new laptop", Some("acme")).await;
+    let (_, third) = relay.key("new laptop", "acme").await;
     assert_eq!(
         relay.model_ids("/v1/virtual-models", &third).await,
         ["acme/chat"]
     );
 
-    // The relay's own account always has its admin token: revoking its
-    // last key changes nothing about it.
+    // No account is exempt. The one named `relay` has nothing but its
+    // keys to act for it either: with its last one revoked, what it
+    // registered stays and renting is off.
+    assert_eq!(limits("relay").await["enabled"], true);
     let (status, _) = relay
         .admin(
             reqwest::Method::DELETE,
@@ -1400,10 +1686,12 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
         .await;
     assert_eq!(status, 204);
     assert_eq!(
-        relay.model_ids("/admin/virtual-models", ADMIN).await,
+        relay
+            .model_ids("/admin/virtual-models?account_id=relay", INTERNAL_SECRET)
+            .await,
         ["home/chat"]
     );
-    assert_eq!(limits("").await["enabled"], true);
+    assert_eq!(limits("relay").await["enabled"], false);
 
     // A key from a release before accounts is the one key of an account
     // like any other: what it registered is kept, and renting stops.
@@ -1413,7 +1701,7 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
     .expect("spec");
     relay
         .fleet
-        .put_model(&Some(old_id.clone()), spec, true)
+        .put_model(&old_id, spec, true)
         .await
         .expect("model");
     let (status, _) = relay
@@ -1426,7 +1714,10 @@ async fn revoking_an_accounts_keys_keeps_what_it_registered_and_stops_renting() 
     assert_eq!(status, 204);
     assert_eq!(
         relay
-            .model_ids(&format!("/admin/virtual-models?account_id={old_id}"), ADMIN)
+            .model_ids(
+                &format!("/admin/virtual-models?account_id={old_id}"),
+                INTERNAL_SECRET
+            )
             .await,
         ["old/chat"]
     );
@@ -1449,7 +1740,8 @@ async fn any_server_option_reaches_the_machine_that_serves_the_model() {
     // for the option that takes one.
     let template = "{%- for m in messages %}\n{{ m['content'] }}\n{%- endfor %}";
     let (status, view) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::POST,
             "/admin/virtual-models",
             Some(json!({
@@ -1517,7 +1809,8 @@ async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
         (reqwest::Method::PUT, "/admin/virtual-models/acme/other"),
     ] {
         let (status, body) = relay
-            .admin(
+            .admin_for(
+                ACCOUNT,
                 method.clone(),
                 path,
                 Some(json!({
@@ -1532,7 +1825,8 @@ async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
             "the arguments open a ' quote and never close it"
         );
         let (status, body) = relay
-            .admin(
+            .admin_for(
+                ACCOUNT,
                 method,
                 path,
                 Some(json!({
@@ -1550,7 +1844,8 @@ async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
         );
     }
     let (status, body) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/virtual-models/acme/other",
             Some(json!({"type": "vllm", "source": "org/model", "files": {"../escape": "x"}})),
@@ -1568,7 +1863,8 @@ async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
     // An argument that would hide the server from the relay is saved, and
     // warned about.
     let (status, view) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/virtual-models/acme/other",
             Some(json!({"type": "vllm", "source": "org/model", "args": ["--port", "9000"]})),
@@ -1588,7 +1884,8 @@ async fn options_the_relay_cannot_use_are_refused_or_warned_about() {
 async fn bad_input_is_refused_with_a_reason() {
     let relay = Relay::start().await;
     let (status, body) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::POST,
             "/admin/virtual-models",
             Some(json!({"model_id": "m", "type": "vllm", "source": ""})),
@@ -1604,7 +1901,8 @@ async fn bad_input_is_refused_with_a_reason() {
 
     relay.register("m").await;
     let (status, _) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::POST,
             "/admin/virtual-models",
             Some(json!({"model_id": "m", "type": "vllm", "source": "org/model"})),
@@ -1612,7 +1910,8 @@ async fn bad_input_is_refused_with_a_reason() {
         .await;
     assert_eq!(status, 409);
     let (status, body) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/virtual-models/m",
             Some(json!({"model_id": "other", "type": "vllm", "source": "org/model"})),
@@ -1620,11 +1919,17 @@ async fn bad_input_is_refused_with_a_reason() {
         .await;
     assert_eq!(status, 400, "{body}");
     let (status, _) = relay
-        .admin(reqwest::Method::DELETE, "/admin/virtual-models/nope", None)
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::DELETE,
+            "/admin/virtual-models/nope",
+            None,
+        )
         .await;
     assert_eq!(status, 404);
     let (status, _) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/fleet/credentials/nope",
             Some(json!({"api_key": "x"})),
@@ -1634,7 +1939,8 @@ async fn bad_input_is_refused_with_a_reason() {
 
     // A key is never echoed.
     let (status, saved) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::PUT,
             "/admin/fleet/credentials/vast",
             Some(json!({"api_key": "vast_SECRETSECRET9876"})),
@@ -1643,11 +1949,17 @@ async fn bad_input_is_refused_with_a_reason() {
     assert_eq!(status, 200);
     assert!(!saved.to_string().contains("SECRETSECRET"), "{saved}");
     let (_, listed) = relay
-        .admin(reqwest::Method::GET, "/admin/fleet/credentials", None)
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::GET,
+            "/admin/fleet/credentials",
+            None,
+        )
         .await;
     assert!(!listed.to_string().contains("SECRETSECRET"), "{listed}");
     let (status, offers) = relay
-        .admin(
+        .admin_for(
+            ACCOUNT,
             reqwest::Method::POST,
             "/admin/fleet/offers",
             Some(json!({"min_vram_gb": 16})),
@@ -1658,11 +1970,11 @@ async fn bad_input_is_refused_with_a_reason() {
 
 #[tokio::test]
 async fn a_relay_without_durable_state_registers_models_and_rents_nothing() {
-    let relay = Relay::start_with(true, false).await;
+    let relay = Relay::start_with(true).await;
     let runpod = relay.runpod().await;
     relay.register("acme/chat").await;
     let (_, view) = relay
-        .admin(reqwest::Method::GET, "/admin/virtual-models", None)
+        .admin_for(ACCOUNT, reqwest::Method::GET, "/admin/virtual-models", None)
         .await;
     assert_eq!(view["fleet"]["enabled"], false, "{view}");
     assert!(
@@ -1675,7 +1987,7 @@ async fn a_relay_without_durable_state_registers_models_and_rents_nothing() {
         .call(
             reqwest::Method::POST,
             "/v1/chat/completions",
-            None,
+            Some(&relay.key),
             Some(json!({"model": "acme/chat", "messages": []})),
         )
         .await;

@@ -8,19 +8,29 @@ This document describes the internal architecture of ModelRelay: how the compone
   Black-box behavior tests and focused harnesses for registration, queueing, response streaming, cancellation, requeue, heartbeat, and graceful shutdown semantics.
 
 - `crates/modelrelay-protocol`
-  Shared Rust protocol types for the WebSocket bridge and admin API: registration, dispatch, `ProviderRouting`, streaming chunks, cancellation, heartbeats, and operational control messages.
+  Shared Rust protocol types for the WebSocket bridge and for the interface between the relay and the dashboard: registration, dispatch, `ProviderRouting`, streaming chunks, cancellation, heartbeats, and operational control messages.
 
 - `crates/modelrelay-server`
-  Central HTTP proxy. Owns the client-facing OpenAI and Anthropic compatibility layers, worker auth, provider config, worker registry, queueing, smart prefix-aware routing (`routing.rs`, `prefix.rs`, `routing_store.rs`), cancellation, failover, and graceful drain.
+  Central HTTP proxy, the relay. Owns the client-facing OpenAI and Anthropic compatibility layers, API key auth for clients and workers, provider config, worker registry, queueing, smart prefix-aware routing (`routing.rs`, `prefix.rs`, `routing_store.rs`), cancellation, failover, and graceful drain.
 
 - `crates/modelrelay-fleet`
-  Virtual model orchestration. Holds the virtual models, GPU cloud keys and rentals, and runs one loop: observe the relay's queue and each cloud's listing, decide with a pure planner what should exist, then rent, drain or end. A rented machine boots a runtime (vLLM, SGLang, llama.cpp, or a replayed Dockerfile) and a `modelrelay-worker` that dials back with a per-instance token, so everything after boot is the ordinary worker path. The server reaches it through a small `Relay` trait and exposes it under `/v1/virtual-models`, `/v1/fleet/*` and the same paths under `/admin`. See [Virtual Models](virtual-models.md).
+  Virtual model orchestration. Holds the virtual models, GPU cloud keys and rentals, and runs one loop: observe the relay's queue and each cloud's listing, decide with a pure planner what should exist, then rent, drain or end. A rented machine boots a runtime (vLLM, SGLang, llama.cpp, or a replayed Dockerfile) and a `modelrelay-worker` that dials back with a per-instance token, so everything after boot is the ordinary worker path. The server reaches it through a small `Relay` trait and exposes it to API keys under `/v1/virtual-models` and `/v1/fleet/*`, and to the dashboard under the same paths on `/admin`. See [Virtual Models](virtual-models.md).
 
 - `crates/modelrelay-worker`
-  Remote worker process. Authenticates to the server, advertises models and capacity, forwards requests to a local backend such as `llama-server`, streams chunks back, refreshes advertised models, reports live load in heartbeats, and honors cancellation plus graceful shutdown.
+  Remote worker process. Joins the server with an API key of the account it serves, advertises models and capacity, forwards requests to a local backend such as `llama-server`, streams chunks back, refreshes advertised models, reports live load in heartbeats, and honors cancellation plus graceful shutdown.
 
-- `crates/modelrelay-web` / `crates/modelrelay-cloud` / `crates/modelrelay-desktop`
-  Self-hostable admin dashboard and shared HTML templates (`modelrelay-web`), hosted control plane with accounts and billing (`modelrelay-cloud`), and the Tauri v2 desktop tray wrapper around `modelrelay-worker` (`modelrelay-desktop`).
+- `crates/modelrelay-cloud` / `crates/modelrelay-web` / `crates/modelrelay-desktop`
+  The dashboard site (`modelrelay-cloud`), which runs beside every relay: accounts, sign-in, API keys, and each account's view of its own workers, routing and virtual models. Where subscriptions are sold it also handles billing. `modelrelay-web` is a library with the HTML the dashboard shares and has no program of its own. `modelrelay-desktop` is the Tauri v2 desktop tray wrapper around `modelrelay-worker`.
+
+## Accounts and the Dashboard
+
+A deployment is two programs and Postgres: the relay (`modelrelay-server`) and the dashboard (`modelrelay-cloud`). The hosted service and a relay you run yourself are the same in this.
+
+Everything on a relay belongs to exactly one account: API keys, connected workers, the models those workers serve, routing settings, virtual models, GPU cloud keys and spending limits. A worker joins with an API key and serves that key's account. A request carries an API key and reaches only that account's workers and models. A request or worker without a valid key is refused. There is no shared scope and no account that belongs to the relay itself.
+
+People make accounts, sign in, and make API keys on the dashboard. The first account made is the administrator, who decides who else gets one. The dashboard keeps accounts and sign-ins in its own Postgres database. The relay keeps API keys, routing settings and virtual model state in a separate one.
+
+The two programs share one secret, `MODELRELAY_INTERNAL_SECRET`. With it the dashboard calls the relay's `/admin/*` routes to make and revoke keys and to show each account its own workers, models and settings, naming the account on every such call with `?account_id=`. The secret is a link between the two programs, not a login: it acts for no account, and no worker or request is accepted with it.
 
 ## Component Overview
 
@@ -55,19 +65,19 @@ This document describes the internal architecture of ModelRelay: how the compone
                     └──────────────────────────────────────────────────────────┘
 ```
 
-**HTTP Router & Prefix Hasher** (`http.rs`, `prefix.rs`) — axum-based handler for the client-facing OpenAI/Anthropic routes, admin APIs, and the worker WebSocket upgrade endpoint. Parses the model name, streaming flag, `ProviderRouting` preferences, and canonical prompt prefix checkpoints / session affinity hints (`prefix.rs`) *before* acquiring the core lock, then submits to the core and bridges the response back as either a single body or an SSE stream.
+**HTTP Router & Prefix Hasher** (`http.rs`, `prefix.rs`) — axum-based handler for the client-facing OpenAI/Anthropic routes, the dashboard's internal `/admin/*` routes, and the worker WebSocket upgrade endpoint. Checks the request's API key first and takes the account from it. Parses the model name, streaming flag, `ProviderRouting` preferences, and canonical prompt prefix checkpoints / session affinity hints (`prefix.rs`) *before* acquiring the core lock, then submits to the core and bridges the response back as either a single body or an SSE stream.
 
 **Queue Manager** (`lib.rs`) — per-provider FIFO queue with configurable max length and timeout. Requests land here when no compatible worker with capacity is immediately available. Whenever a worker finishes a request, registers, or disconnects, compatible queued requests are drained oldest-first; when `prefix_aware_queue` is enabled, the server inspects up to 8 compatible queued entries (`PREFIX_QUEUE_LOOKAHEAD`) to pull a prefix-warm match for the newly free worker, bounded by an anti-starvation cap (`QUEUE_ANTI_STARVATION_CAP`, 5 seconds or half the queue timeout) so older requests are never starved.
 
-**Smart Router & Dispatcher** (`routing.rs`, `prefix.rs`, `routing_store.rs`) — selects the best eligible worker for a request after filtering by tenant ownership, provider/model compatibility (including unified model groups and `ProviderRouting`), capacity, drain state, and optional context-window headroom (`respect_context_window`). Supports four strategies:
-- `PrefixAware` *(default)* — tracks warm prompt prefixes per `(tenant, model)` in a bounded LRU trie alongside explicit session (`x-session-affinity`, `session_id`, `x-session-id`, `prompt_cache_key`) and Responses-API (`previous_response_id`) affinity tables. Sticks sequential turns to warm idle workers, spills concurrent bursts according to `SpilloverMode` (`SpillOnBusy` default, `CostBalanced`, or `StrictSticky`), and spreads unrelated new sessions across least-recently-used workers.
+**Smart Router & Dispatcher** (`routing.rs`, `prefix.rs`, `routing_store.rs`) — selects the best eligible worker for a request after filtering by account ownership, provider/model compatibility (including unified model groups and `ProviderRouting`), capacity, drain state, and optional context-window headroom (`respect_context_window`). Supports four strategies:
+- `PrefixAware` *(default)* — tracks warm prompt prefixes per `(account, model)` in a bounded LRU trie alongside explicit session (`x-session-affinity`, `session_id`, `x-session-id`, `prompt_cache_key`) and Responses-API (`previous_response_id`) affinity tables. Sticks sequential turns to warm idle workers, spills concurrent bursts according to `SpilloverMode` (`SpillOnBusy` default, `CostBalanced`, or `StrictSticky`), and spreads unrelated new sessions across least-recently-used workers.
 - `PriorityFailover` — routes to ranked worker/provider priority tiers first and overflows to lower tiers when primary workers are busy or unavailable (optionally remaining sticky on a warm overflow worker).
 - `LeastLoaded` — picks minimum normalized load (`selection_load / max_concurrent`), preferring loaded models and fastest EWMA TTFT on ties (falling back to round-robin).
 - `RoundRobin` — deterministic round-robin across eligible healthy workers.
 
-Policies and exact model groups are persisted through the admin routing API (`routing_store.rs`, backed by PostgreSQL, a JSON file, or in-memory state), and requests can override the strategy via `ProviderRouting.sort` when `allow_client_overrides` is enabled. Workers that return backend errors incur a 30-second soft penalty so healthy peers are preferred automatically.
+Each account's policies and exact model groups are saved on the dashboard or with an API key on `/v1/routing`, and persisted by `routing_store.rs` (backed by PostgreSQL, a JSON file, or in-memory state), and requests can override the strategy via `ProviderRouting.sort` when `allow_client_overrides` is enabled. Workers that return backend errors incur a 30-second soft penalty so healthy peers are preferred automatically.
 
-**Worker Registry** (`lib.rs`) — tracks every connected worker's identity, provider, tenant owner, supported models and metadata (context window, loaded state), max concurrency, reported load, in-flight request set, and drain state. Updated by registration, heartbeat pongs, model refreshes, and disconnect events.
+**Worker Registry** (`lib.rs`) — tracks every connected worker's identity, provider, account, supported models and metadata (context window, loaded state), max concurrency, reported load, in-flight request set, and drain state. Updated by registration, heartbeat pongs, model refreshes, and disconnect events.
 
 **WebSocket Hub** (`worker_socket.rs`) — manages the authenticated WebSocket connection for each worker. Routes server-to-worker messages (request dispatch, cancel signals, pings, graceful shutdown, model refresh) and worker-to-server messages (response chunks, completions, pongs, model updates, errors).
 
@@ -229,7 +239,7 @@ The RAII `HttpRequestCancellationGuard` is the key mechanism. When the HTTP resp
                         (triggers reconnect in worker daemon)
 ```
 
-**Connecting** — WebSocket handshake in progress. The worker sends `x-worker-secret` in the upgrade request for authentication and the provider name as a query parameter.
+**Connecting** — WebSocket handshake in progress. The worker sends its API key as `Authorization: Bearer <key>` in the upgrade request and the provider name as a query parameter. An unknown or revoked key closes the socket with code 1008.
 
 **Idle** — registered and waiting for work. The worker has capacity (reported load < max concurrency) and no in-flight requests. The server may dispatch requests to it.
 

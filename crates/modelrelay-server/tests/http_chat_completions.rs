@@ -10,7 +10,7 @@ use modelrelay_protocol::{
 };
 use modelrelay_server::{
     CancelReason as ProxyCancelReason, ProviderQueuePolicy, ProxyHttpApp, ProxyServerCore,
-    RequestState, WorkerSocketApp, WorkerSocketProviderConfig,
+    RequestState, WorkerSocketApp, testing::account_key,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,21 +23,28 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-async fn spawn_server() -> SocketAddr {
+/// A relay under test: where it listens, and an API key of the one account
+/// these tests use. Its workers join with the key and its clients send it.
+struct Relay {
+    addr: SocketAddr,
+    key: String,
+}
+
+async fn spawn_server() -> Relay {
     spawn_server_with_core(Arc::new(Mutex::new(ProxyServerCore::new())), true).await
 }
 
 async fn spawn_server_with_core(
     core: Arc<Mutex<ProxyServerCore>>,
     provider_enabled: bool,
-) -> SocketAddr {
-    let worker_socket_app = WorkerSocketApp::new(core.clone())
-        .with_provider("openai", WorkerSocketProviderConfig::enabled("top-secret"))
-        .with_heartbeat(
-            tokio::time::Duration::from_millis(100),
-            tokio::time::Duration::from_millis(300),
-        );
+) -> Relay {
+    let (api_key_store, key) = account_key().await;
+    let worker_socket_app = WorkerSocketApp::new(core.clone()).with_heartbeat(
+        tokio::time::Duration::from_millis(100),
+        tokio::time::Duration::from_millis(300),
+    );
     let app = ProxyHttpApp::new(core)
+        .with_api_key_store(api_key_store)
         .with_provider_enabled(provider_enabled)
         .with_worker_socket_app(worker_socket_app)
         .router();
@@ -53,7 +60,7 @@ async fn spawn_server_with_core(
             .expect("serve proxy http app");
     });
 
-    addr
+    Relay { addr, key }
 }
 
 fn assert_service_unavailable(response: &str, message: &str) {
@@ -63,13 +70,72 @@ fn assert_service_unavailable(response: &str, message: &str) {
     assert!(response.ends_with(&format!("{message}\n")));
 }
 
-fn worker_connect_request(addr: SocketAddr, secret: &str) -> http::Request<()> {
+/// Asserts that `response` refuses a request for want of a good API key.
+fn assert_unauthorized(response: &str, message: &str) {
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .expect("split response head and body");
+    assert!(
+        head.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "expected a 401, got: {head}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("parse json response body"),
+        serde_json::json!({"error": {"type": "auth_error", "message": message}})
+    );
+}
+
+/// Asserts that the relay took nothing on for its one worker: no request
+/// was queued or handed out, and the worker hears of none.
+async fn assert_no_request_reached_a_worker(
+    core: &Arc<Mutex<ProxyServerCore>>,
+    socket: &mut TestSocket,
+) {
+    {
+        let core = core.lock().await;
+        assert_eq!(core.request_state("request-1"), None);
+        assert_eq!(core.queued_request_ids("openai"), Vec::<String>::new());
+        assert_eq!(core.worker_ids_for_provider("openai"), ["worker-1"]);
+        assert_eq!(
+            core.worker_in_flight_request_ids("worker-1"),
+            Vec::<String>::new()
+        );
+    }
+    let heard = timeout(
+        std::time::Duration::from_millis(150),
+        next_server_message(socket, "message to a worker that was asked nothing"),
+    )
+    .await;
+    assert!(
+        heard.is_err(),
+        "a refused request must not reach a worker: {heard:?}"
+    );
+}
+
+/// A worker's request to join the relay's account, with the account's API
+/// key sent as workers send it.
+fn worker_connect_request(relay: &Relay) -> http::Request<()> {
+    let mut request = format!("ws://{}/v1/worker/connect?provider=openai", relay.addr)
+        .into_client_request()
+        .expect("build websocket request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", relay.key)
+            .parse()
+            .expect("parse authorization header"),
+    );
+    request
+}
+
+/// A worker's request to join with `key` in the header that workers up to
+/// 0.1.15 send their API key in.
+fn legacy_worker_connect_request(addr: SocketAddr, key: &str) -> http::Request<()> {
     let mut request = format!("ws://{addr}/v1/worker/connect?provider=openai")
         .into_client_request()
         .expect("build websocket request");
     request.headers_mut().insert(
         "x-worker-secret",
-        secret.parse().expect("parse worker secret header"),
+        key.parse().expect("parse x-worker-secret header"),
     );
     request
 }
@@ -98,44 +164,16 @@ async fn register_test_worker(socket: &mut TestSocket) {
     };
 }
 
-async fn post_chat_completions(addr: SocketAddr, body: &str, headers: &[(&str, &str)]) -> String {
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .expect("connect to test server");
-
-    let mut request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (name, value) in headers {
-        write!(request, "{name}: {value}\r\n").expect("append http request header");
-    }
-    request.push_str("\r\n");
-    request.push_str(body);
-
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write http request");
-
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .expect("read http response");
-
-    String::from_utf8(response).expect("http response is utf8")
-}
-
-async fn open_chat_completions_request(
+/// Posts `body` to `/v1/chat/completions` with exactly `headers`, and
+/// returns the connection the response comes on.
+///
+/// The request is written out before the future is made, so the future
+/// borrows nothing and can be spawned.
+fn open_request_with_headers(
     addr: SocketAddr,
     body: &str,
     headers: &[(&str, &str)],
-) -> TcpStream {
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .expect("connect to test server");
-
+) -> impl Future<Output = TcpStream> + use<> {
     let mut request = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -146,12 +184,40 @@ async fn open_chat_completions_request(
     request.push_str("\r\n");
     request.push_str(body);
 
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write http request");
+    async move {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("connect to test server");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write http request");
+        stream
+    }
+}
 
-    stream
+/// Posts `body` as a client of the relay's account does, with its API key
+/// ahead of `headers`, and returns the connection the response comes on.
+fn open_chat_completions_request(
+    relay: &Relay,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> impl Future<Output = TcpStream> + use<> {
+    let bearer = format!("Bearer {}", relay.key);
+    let mut with_key = vec![("Authorization", bearer.as_str())];
+    with_key.extend_from_slice(headers);
+    open_request_with_headers(relay.addr, body, &with_key)
+}
+
+/// Posts `body` as a client of the relay's account does and returns the
+/// whole response.
+fn post_chat_completions(
+    relay: &Relay,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> impl Future<Output = String> + use<> {
+    let opened = open_chat_completions_request(relay, body, headers);
+    async move { read_http_response(&mut opened.await).await }
 }
 
 fn assert_chat_completion_response(response: &str, worker_backend: &str, body: &str) {
@@ -249,8 +315,8 @@ async fn assert_timeout_keeps_http_clients_pending(
     );
 }
 
-async fn connect_and_register_replacement_worker(addr: SocketAddr) -> TestSocket {
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+async fn connect_and_register_replacement_worker(relay: &Relay) -> TestSocket {
+    let (mut socket, _) = connect_async(worker_connect_request(relay))
         .await
         .expect("connect second websocket");
     register_test_worker(&mut socket).await;
@@ -260,20 +326,17 @@ async fn connect_and_register_replacement_worker(addr: SocketAddr) -> TestSocket
 
 #[tokio::test]
 async fn worker_backed_chat_completions_route_forwards_request_and_preserves_response() {
-    let addr = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"hello"}]}"#;
     let http_request = tokio::spawn(post_chat_completions(
-        addr,
+        &relay,
         body,
-        &[
-            ("Authorization", "Bearer test-token"),
-            ("X-Trace-Id", "trace-123"),
-        ],
+        &[("X-Trace-Id", "trace-123")],
     ));
 
     let ServerToWorkerMessage::Request(request) =
@@ -286,10 +349,13 @@ async fn worker_backed_chat_completions_route_forwards_request_and_preserves_res
     assert_eq!(request.endpoint_path, "/v1/chat/completions");
     assert!(!request.is_streaming);
     assert_eq!(request.body, body);
+    assert!(
+        !request.headers.contains_key("authorization"),
+        "the client's API key is the relay's to check and is never passed on to a worker"
+    );
     assert_eq!(
         request.headers,
         HeaderMap::from([
-            ("authorization".to_string(), "Bearer test-token".to_string()),
             ("content-type".to_string(), "application/json".to_string()),
             ("x-trace-id".to_string(), "trace-123".to_string()),
         ])
@@ -321,14 +387,14 @@ async fn worker_backed_chat_completions_route_forwards_request_and_preserves_res
 
 #[tokio::test]
 async fn worker_backed_chat_completions_route_preserves_upstream_http_error() {
-    let addr = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"bad request"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
 
     let ServerToWorkerMessage::Request(request) =
         next_server_message(&mut socket, "worker request").await
@@ -369,16 +435,15 @@ async fn worker_backed_chat_completions_route_preserves_upstream_http_error() {
 
 #[tokio::test]
 async fn worker_backed_chat_completions_streams_live_sse_chunks() {
-    let addr = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body =
         r#"{"model":"llama-3.1-70b","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
-    let mut http_stream =
-        open_chat_completions_request(addr, body, &[("Authorization", "Bearer test-token")]).await;
+    let mut http_stream = open_chat_completions_request(&relay, body, &[]).await;
 
     let ServerToWorkerMessage::Request(request) =
         next_server_message(&mut socket, "streaming worker request").await
@@ -443,14 +508,14 @@ async fn worker_backed_chat_completions_streams_live_sse_chunks() {
 
 #[tokio::test]
 async fn worker_backed_chat_completions_route_forwards_large_sse_chunks() {
-    let addr = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","stream":true,"messages":[{"role":"user","content":"overflow"}]}"#;
-    let mut http_stream = open_chat_completions_request(addr, body, &[]).await;
+    let mut http_stream = open_chat_completions_request(&relay, body, &[]).await;
 
     let ServerToWorkerMessage::Request(request) =
         next_server_message(&mut socket, "large streaming worker request").await
@@ -509,15 +574,14 @@ async fn worker_backed_chat_completions_route_forwards_large_sse_chunks() {
 #[tokio::test]
 async fn worker_backed_chat_completions_route_cancels_in_flight_request_when_http_client_disconnects()
  {
-    let addr = spawn_server().await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server().await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"cancel me"}]}"#;
-    let mut http_stream =
-        open_chat_completions_request(addr, body, &[("Authorization", "Bearer test-token")]).await;
+    let mut http_stream = open_chat_completions_request(&relay, body, &[]).await;
 
     let ServerToWorkerMessage::Request(request) =
         next_server_message(&mut socket, "worker request").await
@@ -544,9 +608,9 @@ async fn worker_backed_chat_completions_route_cancels_in_flight_request_when_htt
 async fn worker_backed_chat_completions_route_times_out_in_flight_request_before_redispatching_queued_work()
  {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
@@ -554,7 +618,7 @@ async fn worker_backed_chat_completions_route_times_out_in_flight_request_before
     let first_body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"time out before completion"}]}"#;
     let second_body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"stay queued until timeout clears"}]}"#;
 
-    let mut first_http_request = tokio::spawn(post_chat_completions(addr, first_body, &[]));
+    let mut first_http_request = tokio::spawn(post_chat_completions(&relay, first_body, &[]));
     let ServerToWorkerMessage::Request(first_request) =
         next_server_message(&mut socket, "first worker request").await
     else {
@@ -562,7 +626,7 @@ async fn worker_backed_chat_completions_route_times_out_in_flight_request_before
     };
     assert_eq!(first_request.body, first_body);
 
-    let mut second_http_stream = open_chat_completions_request(addr, second_body, &[]).await;
+    let mut second_http_stream = open_chat_completions_request(&relay, second_body, &[]).await;
     wait_for_request_state(&core, "request-2", RequestState::Queued).await;
 
     {
@@ -613,7 +677,7 @@ async fn worker_backed_chat_completions_route_times_out_in_flight_request_before
     }
 
     assert_worker_socket_closes(&mut socket).await;
-    let mut replacement_socket = connect_and_register_replacement_worker(addr).await;
+    let mut replacement_socket = connect_and_register_replacement_worker(&relay).await;
 
     let ServerToWorkerMessage::Request(second_request) = next_server_message(
         &mut replacement_socket,
@@ -660,10 +724,10 @@ async fn worker_backed_chat_completions_route_returns_sanitized_no_workers_error
             },
         );
     }
-    let addr = spawn_server_with_core(core, true).await;
+    let relay = spawn_server_with_core(core, true).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"hello"}]}"#;
-    let response = post_chat_completions(addr, body, &[]).await;
+    let response = post_chat_completions(&relay, body, &[]).await;
 
     assert_service_unavailable(&response, "No workers available to handle request");
     assert!(
@@ -685,10 +749,10 @@ async fn worker_backed_chat_completions_route_returns_sanitized_queue_timeout_er
             },
         );
     }
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"timeout me"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
     wait_for_request_state(&core, "request-1", RequestState::Queued).await;
 
     {
@@ -714,24 +778,24 @@ async fn worker_backed_chat_completions_route_returns_sanitized_queue_full_error
             },
         );
     }
-    let addr = spawn_server_with_core(core.clone(), true).await;
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let relay = spawn_server_with_core(core.clone(), true).await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"hello"}]}"#;
-    let first_request = tokio::spawn(open_chat_completions_request(addr, body, &[]));
+    let first_request = tokio::spawn(open_chat_completions_request(&relay, body, &[]));
     let ServerToWorkerMessage::Request(_) =
         next_server_message(&mut socket, "first worker request").await
     else {
         panic!("expected first worker request message");
     };
 
-    let second_request = tokio::spawn(open_chat_completions_request(addr, body, &[]));
+    let second_request = tokio::spawn(open_chat_completions_request(&relay, body, &[]));
     wait_for_request_state(&core, "request-2", RequestState::Queued).await;
 
-    let response = post_chat_completions(addr, body, &[]).await;
+    let response = post_chat_completions(&relay, body, &[]).await;
     assert_service_unavailable(&response, "Service temporarily at capacity, please retry");
     assert!(
         !response.contains("queue is full"),
@@ -744,10 +808,10 @@ async fn worker_backed_chat_completions_route_returns_sanitized_queue_full_error
 
 #[tokio::test]
 async fn worker_backed_chat_completions_route_returns_sanitized_provider_disabled_error() {
-    let addr = spawn_server_with_core(Arc::new(Mutex::new(ProxyServerCore::new())), false).await;
+    let relay = spawn_server_with_core(Arc::new(Mutex::new(ProxyServerCore::new())), false).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"hello"}]}"#;
-    let response = post_chat_completions(addr, body, &[]).await;
+    let response = post_chat_completions(&relay, body, &[]).await;
 
     assert_service_unavailable(&response, "Provider is currently disabled");
     assert!(
@@ -759,15 +823,15 @@ async fn worker_backed_chat_completions_route_returns_sanitized_provider_disable
 #[tokio::test]
 async fn worker_backed_chat_completions_route_returns_sanitized_provider_deleted_error() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"delete provider while in flight"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
 
     let ServerToWorkerMessage::Request(_) =
         next_server_message(&mut socket, "in-flight worker request").await
@@ -795,20 +859,25 @@ async fn worker_backed_chat_completions_route_returns_sanitized_provider_deleted
 #[tokio::test]
 async fn worker_backed_chat_completions_route_recovers_after_worker_auth_rate_limit_window_expires()
 {
-    let addr = spawn_server().await;
+    let relay = spawn_server().await;
 
+    // These workers send their key as released workers do, in `x-worker-secret`.
     for _ in 0..3 {
-        let (mut socket, _) = connect_async(worker_connect_request(addr, "wrong-secret"))
-            .await
-            .expect("connect websocket");
-        let close_frame = next_close_frame(&mut socket, "bad secret rejection").await;
+        let (mut socket, _) = connect_async(legacy_worker_connect_request(
+            relay.addr,
+            "mr_live_a-key-of-no-account",
+        ))
+        .await
+        .expect("connect websocket");
+        let close_frame = next_close_frame(&mut socket, "unknown API key rejection").await;
         assert_eq!(u16::from(close_frame.code), 1008);
         assert_eq!(close_frame.reason, "worker authentication failed");
     }
 
-    let (mut throttled_socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
-        .await
-        .expect("connect websocket");
+    let (mut throttled_socket, _) =
+        connect_async(legacy_worker_connect_request(relay.addr, &relay.key))
+            .await
+            .expect("connect websocket");
     let close_frame = next_close_frame(&mut throttled_socket, "auth rate limit rejection").await;
     assert_eq!(u16::from(close_frame.code), 1008);
     assert_eq!(
@@ -818,13 +887,13 @@ async fn worker_backed_chat_completions_route_recovers_after_worker_auth_rate_li
 
     sleep(std::time::Duration::from_millis(300)).await;
 
-    let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket, _) = connect_async(legacy_worker_connect_request(relay.addr, &relay.key))
         .await
         .expect("connect websocket");
     register_test_worker(&mut socket).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"auth cooldown expired"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
 
     let ServerToWorkerMessage::Request(request) =
         next_server_message(&mut socket, "chat completions request after auth cooldown").await
@@ -857,15 +926,15 @@ async fn worker_backed_chat_completions_route_recovers_after_worker_auth_rate_li
 #[tokio::test]
 async fn worker_backed_chat_completions_route_requeues_live_request_after_worker_disconnect() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
-    let (mut socket_one, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket_one, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect first websocket");
     register_test_worker(&mut socket_one).await;
 
     let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"finish after reconnect"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
 
     let ServerToWorkerMessage::Request(first_request) =
         next_server_message(&mut socket_one, "first worker request").await
@@ -879,7 +948,7 @@ async fn worker_backed_chat_completions_route_requeues_live_request_after_worker
         .expect("close first worker socket");
     wait_for_request_state(&core, &first_request.request_id, RequestState::Queued).await;
 
-    let (mut socket_two, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket_two, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect second websocket");
     register_test_worker(&mut socket_two).await;
@@ -934,9 +1003,9 @@ async fn worker_backed_chat_completions_route_requeues_live_request_after_worker
 async fn worker_backed_chat_completions_route_drains_in_flight_request_before_redispatching_queued_work()
  {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
-    let (mut socket_one, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket_one, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect first websocket");
     register_test_worker(&mut socket_one).await;
@@ -945,7 +1014,7 @@ async fn worker_backed_chat_completions_route_drains_in_flight_request_before_re
         r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"finish before drain"}]}"#;
     let second_body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"stay queued during drain"}]}"#;
 
-    let first_http_request = tokio::spawn(post_chat_completions(addr, first_body, &[]));
+    let first_http_request = tokio::spawn(post_chat_completions(&relay, first_body, &[]));
     let ServerToWorkerMessage::Request(first_request) =
         next_server_message(&mut socket_one, "first worker request").await
     else {
@@ -953,7 +1022,7 @@ async fn worker_backed_chat_completions_route_drains_in_flight_request_before_re
     };
     assert_eq!(first_request.body, first_body);
 
-    let mut second_http_stream = open_chat_completions_request(addr, second_body, &[]).await;
+    let mut second_http_stream = open_chat_completions_request(&relay, second_body, &[]).await;
     wait_for_request_state(&core, "request-2", RequestState::Queued).await;
     begin_graceful_shutdown(&core).await;
     assert_graceful_shutdown_signal(&mut socket_one).await;
@@ -996,7 +1065,7 @@ async fn worker_backed_chat_completions_route_drains_in_flight_request_before_re
         );
     }
 
-    let mut socket_two = connect_and_register_replacement_worker(addr).await;
+    let mut socket_two = connect_and_register_replacement_worker(&relay).await;
 
     let ServerToWorkerMessage::Request(second_request) =
         next_server_message(&mut socket_two, "queued worker request after drain").await
@@ -1026,16 +1095,16 @@ async fn worker_backed_chat_completions_route_drains_in_flight_request_before_re
 #[tokio::test]
 async fn worker_backed_chat_completions_route_returns_sanitized_requeue_exhaustion_error() {
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
-    let addr = spawn_server_with_core(core.clone(), true).await;
+    let relay = spawn_server_with_core(core.clone(), true).await;
 
-    let (mut socket_one, _) = connect_async(worker_connect_request(addr, "top-secret"))
+    let (mut socket_one, _) = connect_async(worker_connect_request(&relay))
         .await
         .expect("connect first websocket");
     register_test_worker(&mut socket_one).await;
 
     let body =
         r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"keep retrying"}]}"#;
-    let http_request = tokio::spawn(post_chat_completions(addr, body, &[]));
+    let http_request = tokio::spawn(post_chat_completions(&relay, body, &[]));
 
     let ServerToWorkerMessage::Request(first_request) =
         next_server_message(&mut socket_one, "first worker request").await
@@ -1050,7 +1119,7 @@ async fn worker_backed_chat_completions_route_returns_sanitized_requeue_exhausti
     wait_for_request_state(&core, &first_request.request_id, RequestState::Queued).await;
 
     for label in ["second", "third", "fourth"] {
-        let (mut socket, _) = connect_async(worker_connect_request(addr, "top-secret"))
+        let (mut socket, _) = connect_async(worker_connect_request(&relay))
             .await
             .unwrap_or_else(|_| panic!("connect {label} websocket"));
         register_test_worker(&mut socket).await;
@@ -1093,4 +1162,46 @@ async fn worker_backed_chat_completions_route_returns_sanitized_requeue_exhausti
         !response.to_ascii_lowercase().contains("max retries"),
         "the client boundary should not expose raw retry-limit wording"
     );
+}
+
+#[tokio::test]
+async fn worker_backed_chat_completions_route_refuses_request_without_api_key_before_reaching_a_worker()
+ {
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let relay = spawn_server_with_core(core.clone(), true).await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
+        .await
+        .expect("connect websocket");
+    register_test_worker(&mut socket).await;
+
+    let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"no key"}]}"#;
+    let mut http_stream =
+        open_request_with_headers(relay.addr, body, &[("X-Trace-Id", "trace-123")]).await;
+    let response = read_http_response(&mut http_stream).await;
+
+    assert_unauthorized(&response, "API key required");
+    assert_no_request_reached_a_worker(&core, &mut socket).await;
+}
+
+#[tokio::test]
+async fn worker_backed_chat_completions_route_refuses_request_with_unknown_api_key_before_reaching_a_worker()
+ {
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let relay = spawn_server_with_core(core.clone(), true).await;
+    let (mut socket, _) = connect_async(worker_connect_request(&relay))
+        .await
+        .expect("connect websocket");
+    register_test_worker(&mut socket).await;
+
+    let body = r#"{"model":"llama-3.1-70b","messages":[{"role":"user","content":"unknown key"}]}"#;
+    let mut http_stream = open_request_with_headers(
+        relay.addr,
+        body,
+        &[("Authorization", "Bearer mr_live_a-key-of-no-account")],
+    )
+    .await;
+    let response = read_http_response(&mut http_stream).await;
+
+    assert_unauthorized(&response, "Invalid API key");
+    assert_no_request_reached_a_worker(&core, &mut socket).await;
 }

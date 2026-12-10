@@ -22,7 +22,7 @@
 # Environment:
 #   MODELRELAY_HOME     Base directory (default: ~/.modelrelay)
 #   PROXY_URL           ModelRelay proxy URL (for 'serve', overrides config)
-#   WORKER_SECRET       ModelRelay shared secret (for 'serve', overrides config)
+#   MODELRELAY_API_KEY  API key of your account (for 'serve', overrides config)
 #   LLAMAFILE_PORT      Override default port (default: auto-assigned from 8200)
 
 set -euo pipefail
@@ -93,7 +93,7 @@ ensure_dirs() {
 }
 
 # --- Config persistence ---
-# Simple key=value file at $CONFIG_FILE. Keys use dot notation (e.g. proxy-url, worker-secret, port.MODEL).
+# Simple key=value file at $CONFIG_FILE. Keys use dot notation (e.g. proxy-url, api-key, port.MODEL).
 
 config_get() {
   local key="$1"
@@ -587,13 +587,17 @@ cmd_run() {
 }
 
 cmd_serve() {
-  [ -z "${1:-}" ] && die "Usage: $(basename "$0") serve <model> [--proxy-url URL] [--worker-secret SECRET] [--model-name NAME] [--concurrency N] [run options...]"
+  [ -z "${1:-}" ] && die "Usage: $(basename "$0") serve <model> [--proxy-url URL] [--api-key KEY] [--model-name NAME] [--concurrency N] [run options...]"
   ensure_dirs
   local slug="$1"; shift
   lookup_model "$slug"
 
   local proxy_url="${PROXY_URL:-$(config_get proxy-url)}"
-  local worker_secret="${WORKER_SECRET:-$(config_get worker-secret)}"
+  # An API key of the account this model is served for. The older names of
+  # this setting are still read.
+  local api_key="${MODELRELAY_API_KEY:-${WORKER_SECRET:-}}"
+  [ -z "$api_key" ] && api_key="$(config_get api-key)"
+  [ -z "$api_key" ] && api_key="$(config_get worker-secret)"
   local model_name="$(config_get model-name)" concurrency="${CONCURRENCY:-$(config_get concurrency)}" worker_name=""
   concurrency="${concurrency:-1}"
   local run_args=()
@@ -601,7 +605,7 @@ cmd_serve() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --proxy-url)      proxy_url="$2"; shift 2 ;;
-      --worker-secret)  worker_secret="$2"; shift 2 ;;
+      --api-key|--worker-secret) api_key="$2"; shift 2 ;;
       --model-name)     model_name="$2"; shift 2 ;;
       --concurrency)    concurrency="$2"; shift 2 ;;
       --worker-name)    worker_name="$2"; shift 2 ;;
@@ -610,13 +614,13 @@ cmd_serve() {
   done
 
   [ -z "$proxy_url" ] && die "Missing --proxy-url, PROXY_URL env var, or config.\nSet once with: $(basename "$0") config set proxy-url https://myrelay.example.com"
-  [ -z "$worker_secret" ] && die "Missing --worker-secret, WORKER_SECRET env var, or config.\nSet once with: $(basename "$0") config set worker-secret YOUR_SECRET"
+  [ -z "$api_key" ] && die "Missing --api-key, MODELRELAY_API_KEY env var, or config.\nMake a key on your dashboard's API Keys tab, then set it once with: $(basename "$0") config set api-key mr_live_..."
 
   model_name="${model_name:-$ENTRY_SLUG}"
   worker_name="${worker_name:-llamafile-$(hostname -s 2>/dev/null || echo local)-${ENTRY_SLUG}}"
 
   # Save serve args for restart
-  printf '%s\n' "$proxy_url" "$worker_secret" "$model_name" "$concurrency" "$worker_name" > "$(serve_args_file "$ENTRY_SLUG")"
+  printf '%s\n' "$proxy_url" "$api_key" "$model_name" "$concurrency" "$worker_name" > "$(serve_args_file "$ENTRY_SLUG")"
 
   # Start the llamafile
   cmd_run "$ENTRY_SLUG" "${run_args[@]}"
@@ -628,9 +632,11 @@ cmd_serve() {
   local worker_log="$LOG_DIR/${ENTRY_SLUG}-worker.log"
   info "Connecting to ModelRelay at $proxy_url..."
 
+  # The key is passed under the flag name the pinned worker release
+  # ($MODELRELAY_RELEASE) knows. Later workers take it as --api-key as well.
   "$BIN_DIR/modelrelay-worker" \
     --proxy-url "$proxy_url" \
-    --worker-secret "$worker_secret" \
+    --worker-secret "$api_key" \
     --backend-url "http://127.0.0.1:${port}" \
     --models "$model_name" \
     --worker-name "$worker_name" \
@@ -655,6 +661,7 @@ cmd_serve() {
     echo
     echo -e "  ${DIM}Or from another machine:${RESET}"
     echo -e "  curl ${proxy_url}/v1/chat/completions -H 'Content-Type: application/json' \\"
+    echo -e "    -H \"Authorization: Bearer \$MODELRELAY_API_KEY\" \\"
     echo -e "    -d '{\"model\": \"${model_name}\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello!\"}]}'"
   else
     warn "Worker exited immediately. Check: $(basename "$0") logs $ENTRY_SLUG -f"
@@ -858,10 +865,10 @@ cmd_restart() {
   local saf
   saf=$(serve_args_file "$slug")
   local was_served=false
-  local proxy_url="" worker_secret="" model_name="" concurrency="" worker_name=""
+  local proxy_url="" api_key="" model_name="" concurrency="" worker_name=""
   if [ -f "$saf" ]; then
     was_served=true
-    { read -r proxy_url; read -r worker_secret; read -r model_name; read -r concurrency; read -r worker_name; } < "$saf"
+    { read -r proxy_url; read -r api_key; read -r model_name; read -r concurrency; read -r worker_name; } < "$saf"
   fi
 
   info "Restarting $ENTRY_NAME..."
@@ -871,7 +878,7 @@ cmd_restart() {
   if $was_served; then
     cmd_serve "$slug" \
       --proxy-url "$proxy_url" \
-      --worker-secret "$worker_secret" \
+      --api-key "$api_key" \
       --model-name "$model_name" \
       --concurrency "$concurrency" \
       --worker-name "$worker_name" \
@@ -1246,7 +1253,7 @@ cmd_config() {
   local subcmd="${1:-}"
   case "$subcmd" in
     set)
-      [ -z "${2:-}" ] && die "Usage: $(basename "$0") config set <key> <value>\nKeys: proxy-url, worker-secret, model-name, concurrency, port.<model>"
+      [ -z "${2:-}" ] && die "Usage: $(basename "$0") config set <key> <value>\nKeys: proxy-url, api-key, model-name, concurrency, port.<model>"
       [ -z "${3:-}" ] && die "Usage: $(basename "$0") config set $2 <value>"
       config_set "$2" "$3"
       ok "Set $2"
@@ -1272,7 +1279,7 @@ cmd_config() {
         while IFS='=' read -r key value; do
           [ -z "$key" ] && continue
           [[ "$key" == \#* ]] && continue
-          if [ "$key" = "worker-secret" ]; then
+          if [ "$key" = "api-key" ] || [ "$key" = "worker-secret" ]; then
             echo -e "  ${CYAN}${key}${RESET} = ${DIM}(hidden)${RESET}"
           else
             echo -e "  ${CYAN}${key}${RESET} = ${value}"
@@ -1283,7 +1290,7 @@ cmd_config() {
         echo
         echo "Common keys:"
         echo "  proxy-url        ModelRelay proxy URL"
-        echo "  worker-secret    Shared secret for your proxy"
+        echo "  api-key          API key of your account, from the dashboard"
         echo "  model-name       Default model name to advertise"
         echo "  concurrency      Default max concurrent requests"
         echo "  port.<model>     Fixed port for a specific model (e.g. port.llama-3.2-3b)"
@@ -1329,7 +1336,7 @@ ${BOLD}COMMANDS${RESET}
 
   ${BOLD}Configuration${RESET}
     config                       Show saved settings
-    config set <key> <value>     Save a setting (proxy-url, worker-secret, etc.)
+    config set <key> <value>     Save a setting (proxy-url, api-key, etc.)
     config get <key>             Read a setting
     config unset <key>           Remove a setting
 
@@ -1346,7 +1353,7 @@ ${BOLD}RUN OPTIONS${RESET}
 
 ${BOLD}SERVE OPTIONS${RESET} (in addition to run options)
   --proxy-url URL            ModelRelay proxy URL
-  --worker-secret SECRET     Shared secret
+  --api-key KEY              API key of your account, from the dashboard
   --model-name NAME          Model name to advertise (default: slug)
   --concurrency N            Max concurrent requests (default: 1)
   --worker-name NAME         Worker instance name (default: auto)
@@ -1357,7 +1364,7 @@ ${BOLD}SERVE OPTIONS${RESET} (in addition to run options)
 ${BOLD}ENVIRONMENT${RESET}
   MODELRELAY_HOME            Base directory (default: ~/.modelrelay)
   PROXY_URL                  ModelRelay proxy URL (overrides config)
-  WORKER_SECRET              ModelRelay shared secret (overrides config)
+  MODELRELAY_API_KEY         API key of your account (overrides config)
   LLAMAFILE_PORT             Default port for llamafile
 
 ${BOLD}TAGS${RESET}
@@ -1380,7 +1387,7 @@ ${BOLD}EXAMPLES${RESET}
 
   # Save config once, serve forever
   $(basename "$0") config set proxy-url https://relay.example.com
-  $(basename "$0") config set worker-secret mysecret
+  $(basename "$0") config set api-key mr_live_...
   $(basename "$0") serve qwen3.5-4b
 
   # Or pass inline (flags override config)

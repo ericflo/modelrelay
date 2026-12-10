@@ -124,8 +124,9 @@ WorkerProvider(w) ==
   ELSE DefaultProvider
 
 \* Every worker belongs to exactly one tenant (an account): no worker is
-\* shared between tenants. A worker that joined with the relay's own secret
-\* belongs to the relay's own account, modeled here as DefaultTenant.
+\* shared between tenants. A worker joins with an API key and belongs to the
+\* account of that key. No account is special: DefaultTenant is only the
+\* account every worker and request is in when a scenario has one account.
 WorkerOwner(w) ==
   IF ~AllowMultiTenant THEN DefaultTenant
   ELSE IF w = "w1" /\ "t1" \in Tenants THEN "t1"
@@ -279,15 +280,15 @@ WorkerConnect(w) ==
   /\ wState[w] \in {"offline", "auth_failed"}
   /\ ~sConnected[w]
   /\ s2w[w] = <<>> /\ w2s[w] = <<>>
-  /\ \E validSecret \in (IF AllowAuthFailure THEN {TRUE, FALSE} ELSE {TRUE}) :
-       /\ wAuthed' = [wAuthed EXCEPT ![w] = validSecret]
+  /\ \E validKey \in (IF AllowAuthFailure THEN {TRUE, FALSE} ELSE {TRUE}) :
+       /\ wAuthed' = [wAuthed EXCEPT ![w] = validKey]
        /\ wGotAck' = [wGotAck EXCEPT ![w] = FALSE]
        /\ wDraining' = [wDraining EXCEPT ![w] = FALSE]
        /\ wActive' = [wActive EXCEPT ![w] = {}]
        /\ wPendingFinish' = [wPendingFinish EXCEPT ![w] = {}]
        /\ wState' = [wState EXCEPT ![w] =
                        IF RequireRegisterAckBeforeConnected THEN "connecting" ELSE "connected"]
-       /\ IF validSecret
+       /\ IF validKey
             THEN \* Server accepts auth, registers worker, sends RegisterAck, drains queue
                  LET conn2 == [sConnected EXCEPT ![w] = TRUE]
                      drain2 == [sDraining EXCEPT ![w] = FALSE]

@@ -579,9 +579,14 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
+    /// The one account these plans are made for.
+    fn acct() -> Scope {
+        "acct".to_string()
+    }
+
     fn model(id: &str) -> ModelRecord {
         ModelRecord {
-            owner: None,
+            owner: acct(),
             spec: serde_json::from_value(serde_json::json!({
                 "model_id": id,
                 "runtime": RuntimeKind::Vllm,
@@ -641,13 +646,13 @@ mod tests {
         fn new(models: Vec<ModelRecord>) -> Self {
             Self {
                 models,
-                clouds: HashMap::from([(None, vec![CloudKind::Runpod])]),
+                clouds: HashMap::from([(acct(), vec![CloudKind::Runpod])]),
                 ..Self::default()
             }
         }
 
         fn queue(mut self, id: &str, count: u32) -> Self {
-            self.queued.insert((None, id.to_string()), count);
+            self.queued.insert((acct(), id.to_string()), count);
             self
         }
 
@@ -690,7 +695,7 @@ mod tests {
         assert_eq!(
             plan.actions,
             vec![Action::Launch {
-                key: (None, "m".to_string()),
+                key: (acct(), "m".to_string()),
                 price_cap: 4.0,
             }]
         );
@@ -751,13 +756,13 @@ mod tests {
 
         let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
         fixture.settings.insert(
-            None,
+            acct(),
             FleetSettings {
                 daily_budget_usd: Some(5.0),
                 ..FleetSettings::default()
             },
         );
-        fixture.spent.insert(None, 5.01);
+        fixture.spent.insert(acct(), 5.01);
         assert_eq!(launches(&fixture.plan()), 0);
     }
 
@@ -777,7 +782,7 @@ mod tests {
         let (a, b) = (model("a"), model("b"));
         let mut fixture = Fixture::new(vec![a.clone(), b]).queue("a", 1).queue("b", 1);
         fixture.settings.insert(
-            None,
+            acct(),
             FleetSettings {
                 max_instances: 1,
                 ..FleetSettings::default()
@@ -793,7 +798,7 @@ mod tests {
         // The hourly limit leaves less room than the model would pay.
         let mut fixture = Fixture::new(vec![a.clone(), model("b")]).queue("b", 1);
         fixture.settings.insert(
-            None,
+            acct(),
             FleetSettings {
                 max_hourly_usd: 1.25,
                 ..FleetSettings::default()
@@ -802,7 +807,7 @@ mod tests {
         fixture.instances = vec![instance("x", &a, InstanceState::Ready)];
         let plan = fixture.plan();
         assert!(plan.actions.contains(&Action::Launch {
-            key: (None, "b".to_string()),
+            key: (acct(), "b".to_string()),
             price_cap: 0.75,
         }));
     }
@@ -811,7 +816,7 @@ mod tests {
     fn a_failed_launch_backs_off_and_then_blocks() {
         let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
         fixture.notes.insert(
-            (None, "m".to_string()),
+            (acct(), "m".to_string()),
             ModelNote {
                 retry_at: NOW + 60,
                 failures: 1,
@@ -826,7 +831,7 @@ mod tests {
 
         fixture
             .notes
-            .get_mut(&(None, "m".to_string()))
+            .get_mut(&(acct(), "m".to_string()))
             .expect("note")
             .blocked_until = Some(NOW + 60);
         assert_eq!(
@@ -845,7 +850,7 @@ mod tests {
         assert_eq!(plan.outlooks[0].surplus_since, Some(NOW));
 
         fixture.notes.insert(
-            (None, "m".to_string()),
+            (acct(), "m".to_string()),
             ModelNote {
                 surplus_since: Some(NOW - 600),
                 ..ModelNote::default()
@@ -868,7 +873,7 @@ mod tests {
         busy.worker = Some(worker(1));
         fixture.instances = vec![busy];
         fixture.notes.insert(
-            (None, "m".to_string()),
+            (acct(), "m".to_string()),
             ModelNote {
                 surplus_since: Some(NOW - 9999),
                 ..ModelNote::default()
@@ -892,7 +897,7 @@ mod tests {
         ];
         fixture.instances[2].last_report_at = Some(NOW);
         fixture.notes.insert(
-            (None, "m".to_string()),
+            (acct(), "m".to_string()),
             ModelNote {
                 surplus_since: Some(NOW - 600),
                 ..ModelNote::default()
@@ -936,7 +941,7 @@ mod tests {
         let reason = "the model did not fit in the GPU's memory";
         let mut fixture = Fixture::new(vec![model("m")]).queue("m", 1);
         fixture.notes.insert(
-            (None, "m".to_string()),
+            (acct(), "m".to_string()),
             ModelNote {
                 failures: 1,
                 last_error: Some(reason.to_string()),
@@ -1021,9 +1026,9 @@ mod tests {
         let models = [m];
         let instances = [booting];
         let empty_notes = HashMap::new();
-        let queued = HashMap::from([((None, "m".to_string()), 1)]);
+        let queued = HashMap::from([((acct(), "m".to_string()), 1)]);
         let settings = HashMap::new();
-        let clouds = HashMap::from([(None, vec![CloudKind::Runpod])]);
+        let clouds = HashMap::from([(acct(), vec![CloudKind::Runpod])]);
         let spent = HashMap::new();
         let plan = plan(&World {
             now: NOW,
