@@ -23,8 +23,8 @@ pub mod store;
 
 pub use api::{ApiError, Scopes};
 pub use fleet::{
-    DEFAULT_WORKER_URLS, Fleet, FleetConfig, JOIN_TOKEN_PREFIX, Relay, RelayView, Report, Route,
-    WorkerGrant,
+    DEFAULT_WORKER_URLS, Fleet, FleetConfig, JOIN_TOKEN_PREFIX, Listing, Relay, RelayView, Report,
+    Route, WorkerGrant,
 };
 pub use secrets::SecretBox;
 pub use state::{ModelKey, Scope, WorkerLoad};

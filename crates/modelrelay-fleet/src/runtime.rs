@@ -21,6 +21,9 @@ const MAX_FILES: usize = 16;
 /// The most a model's files may come to together. They travel in the boot
 /// script of every machine rented for it.
 const MAX_FILES_BYTES: usize = 512 * 1024;
+/// The most the fields a model sets for the relay's model list may come to,
+/// as JSON. They are sent with every listing.
+const MAX_METADATA_BYTES: usize = 16 * 1024;
 
 /// Default image for vLLM.
 pub const VLLM_IMAGE: &str = "vllm/vllm-openai:latest";
@@ -75,6 +78,7 @@ pub struct RuntimePlan {
 /// Returns a sentence for the owner when the spec cannot be served.
 pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
     validate_fields(spec)?;
+    validate_metadata(spec)?;
     let source = parse_source(&spec.source)?;
     let mut plan = match spec.runtime {
         RuntimeKind::Vllm => vllm(spec, &source)?,
@@ -163,6 +167,39 @@ fn relay_flag(command: &mut String, spec: &VirtualModelSpec, names: &[&str], val
     if !owner_sets(spec, names) {
         let _ = write!(command, " {} {value}", names[0]);
     }
+}
+
+/// The context length a model is configured to serve one request with, in
+/// tokens, when its configuration says: the owner's own argument for it
+/// when that is a plain number, else `context_length`.
+///
+/// `None` leaves it to the model and the machine: vLLM then serves as much
+/// as fits the GPU it lands on, and the figure is known once an instance
+/// has served.
+#[must_use]
+pub fn configured_context(spec: &VirtualModelSpec) -> Option<u32> {
+    let flags: &[&str] = match spec.runtime {
+        RuntimeKind::Vllm => &["--max-model-len"],
+        RuntimeKind::Sglang => &["--context-length"],
+        RuntimeKind::LlamaCpp => &["--ctx-size", "-c"],
+        RuntimeKind::Dockerfile => &[],
+    };
+    let Some(given) = owner_value(spec, flags) else {
+        return spec.context_length;
+    };
+    let given = given.parse::<u32>().ok().filter(|tokens| *tokens > 0)?;
+    if spec.runtime != RuntimeKind::LlamaCpp {
+        return Some(given);
+    }
+    // llama.cpp shares the figure it is given among its slots.
+    let slots = match owner_value(spec, &["--parallel", "-np"]) {
+        Some(slots) => slots.parse::<u32>().ok().filter(|slots| *slots > 0)?,
+        None => spec
+            .scaling
+            .max_concurrency
+            .unwrap_or_else(|| default_concurrency(spec.runtime)),
+    };
+    Some(given / slots.max(1)).filter(|tokens| *tokens > 0)
 }
 
 /// A short hash of everything about a spec that a running instance was
@@ -354,6 +391,28 @@ fn validate_files(spec: &VirtualModelSpec) -> Result<(), String> {
         return Err(format!(
             "the model's files come to more than {} KiB together",
             MAX_FILES_BYTES / 1024
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the fields a model sets for the relay's model list.
+fn validate_metadata(spec: &VirtualModelSpec) -> Result<(), String> {
+    for name in ["id", "object"] {
+        if spec.metadata.contains_key(name) {
+            return Err(format!(
+                "`{name}` is the relay's to set in the model list: leave it out of `metadata`"
+            ));
+        }
+    }
+    if spec.metadata.keys().any(String::is_empty) {
+        return Err("a field in `metadata` has no name".to_string());
+    }
+    let size = serde_json::to_string(&spec.metadata).map_or(usize::MAX, |json| json.len());
+    if size > MAX_METADATA_BYTES {
+        return Err(format!(
+            "`metadata` comes to more than {} KiB",
+            MAX_METADATA_BYTES / 1024
         ));
     }
     Ok(())
@@ -784,6 +843,92 @@ mod tests {
         assert!(plan(&bad).is_err());
 
         assert!(plan(&spec(RuntimeKind::Vllm, "org/model:Q4")).is_err());
+    }
+
+    #[test]
+    fn the_configured_context_is_what_the_server_is_started_with() {
+        let context = |runtime, args: &[&str], length: Option<u32>| {
+            let mut spec = with_args(runtime, "org/model", args);
+            spec.context_length = length;
+            configured_context(&spec)
+        };
+        // The setting, for every runtime: a Dockerfile's server is told it
+        // too, and the owner says what it does with it.
+        for runtime in RuntimeKind::ALL {
+            assert_eq!(context(runtime, &[], Some(32768)), Some(32768));
+            assert_eq!(context(runtime, &[], None), None, "left to the model");
+        }
+        // The owner's own argument is the one the server goes by.
+        assert_eq!(
+            context(RuntimeKind::Vllm, &["--max-model-len", "65536"], Some(8192)),
+            Some(65536)
+        );
+        assert_eq!(
+            context(RuntimeKind::Vllm, &["--max_model_len=65536"], None),
+            Some(65536)
+        );
+        assert_eq!(
+            context(RuntimeKind::Sglang, &["--context-length", "4096"], None),
+            Some(4096)
+        );
+        // An argument that is no plain number says nothing the relay can
+        // repeat: not the setting it replaces either.
+        for word in ["auto", "-1", "64k", "0"] {
+            assert_eq!(
+                context(RuntimeKind::Vllm, &["--max-model-len", word], Some(8192)),
+                None,
+                "{word}"
+            );
+        }
+        // Another runtime's argument is not this one's.
+        assert_eq!(
+            context(
+                RuntimeKind::Sglang,
+                &["--max-model-len", "65536"],
+                Some(8192)
+            ),
+            Some(8192)
+        );
+        // llama.cpp shares what it is given among its slots: four unless
+        // the model or the arguments say otherwise.
+        let llama = |args: &[&str]| context(RuntimeKind::LlamaCpp, args, None);
+        assert_eq!(llama(&["--ctx-size", "32768"]), Some(8192));
+        assert_eq!(llama(&["-c", "32768", "-np", "2"]), Some(16384));
+        assert_eq!(llama(&["-c", "32768", "--parallel", "auto"]), None);
+        assert_eq!(llama(&["-c", "0"]), None, "0 is the model's own");
+        let mut wide = with_args(RuntimeKind::LlamaCpp, "org/model", &["-c", "32768"]);
+        wide.scaling.max_concurrency = Some(8);
+        assert_eq!(configured_context(&wide), Some(4096));
+    }
+
+    #[test]
+    fn what_the_model_list_is_to_say_is_checked_and_restarts_nothing() {
+        let with = |metadata: serde_json::Value| {
+            let mut spec = spec(RuntimeKind::Vllm, "org/model");
+            spec.metadata = metadata.as_object().cloned().expect("an object");
+            spec
+        };
+        let plain = spec(RuntimeKind::Vllm, "org/model");
+        let told = with(serde_json::json!({
+            "reasoning": true,
+            "input_modalities": ["text", "image"],
+            "context_length": 100_000,
+        }));
+        plan(&told).expect("any field may be set");
+        assert_eq!(
+            fingerprint(&told),
+            fingerprint(&plain),
+            "a machine serves the same whatever the list says of it"
+        );
+        for name in ["id", "object"] {
+            let reason = plan(&with(serde_json::json!({name: "x"}))).expect_err(name);
+            assert!(reason.contains("the relay's to set"), "{reason}");
+        }
+        let reason = plan(&with(serde_json::json!({"": 1}))).expect_err("no name");
+        assert!(reason.contains("has no name"), "{reason}");
+        let reason =
+            plan(&with(serde_json::json!({"notes": "x".repeat(17 * 1024)}))).expect_err("size");
+        assert!(reason.contains("more than 16 KiB"), "{reason}");
     }
 
     #[test]

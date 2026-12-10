@@ -157,6 +157,24 @@ pub struct Route {
     pub block: Option<String>,
     /// Whether to show the model in the relay's model list.
     pub listed: bool,
+    /// What the list says of it.
+    pub listing: Listing,
+}
+
+/// What the relay's model list says of a virtual model, whether or not an
+/// instance is serving it: a client sets itself up from the list, and most
+/// often reads it while the model is cold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The fields its owner set. Listed over the same field from anywhere
+    /// else.
+    pub set: serde_json::Map<String, Value>,
+    /// What its server said of it the last time one ran as the model is
+    /// configured now. Listed while no worker serving it says for itself.
+    pub last: Option<serde_json::Map<String, Value>>,
+    /// The context length it is configured with, in tokens. Listed when
+    /// nothing above gives one.
+    pub context_length: Option<u32>,
 }
 
 /// The relay, as the fleet needs it. The server implements this over its core.
@@ -538,6 +556,7 @@ impl Inner {
                     queue_timeout_secs: model.spec.scaling.cold_start_timeout_secs,
                     block,
                     listed: model.spec.enabled,
+                    listing: model.listing(),
                 }
             })
             .collect()
@@ -1555,13 +1574,17 @@ impl Inner {
     /// Merges what the relay sees into the instance records.
     fn absorb_relay(&mut self, view: &RelayView, now: u64) {
         self.queued.clone_from(&view.queued);
+        let mut said = Vec::new();
         for instance in self.instances.values_mut() {
             if instance.state == InstanceState::Terminated {
                 continue;
             }
             instance.worker = view.workers.get(&instance.id).cloned();
-            if instance.worker.is_some() {
+            if let Some(worker) = &instance.worker {
                 instance.worker_lost_at = None;
+                if let Some(listing) = &worker.listing {
+                    said.push((instance.model_key(), &instance.fingerprint, listing));
+                }
             } else if instance.state == InstanceState::Ready {
                 instance.worker_lost_at.get_or_insert(now);
             }
@@ -1575,6 +1598,17 @@ impl Inner {
                     .or_default()
                     .last_request_at = Some(now);
             }
+        }
+        let mut learned = Vec::new();
+        for (key, fingerprint, listing) in said {
+            if let Some(model) = self.models.get_mut(&key)
+                && model.learn(fingerprint, listing, now)
+            {
+                learned.push(key);
+            }
+        }
+        for key in learned {
+            self.save_model(&key);
         }
         for (key, waiting) in &view.queued {
             if *waiting > 0 && self.models.contains_key(key) {

@@ -554,6 +554,11 @@ impl ProxyServerCore {
                     worker_id: worker_id.clone(),
                     in_flight_count: worker.in_flight_requests.len(),
                     is_draining: worker.is_draining,
+                    listing: worker
+                        .models
+                        .first()
+                        .and_then(|model| worker.model_metadata.get(model))
+                        .cloned(),
                 })
             })
             .collect()
@@ -2750,10 +2755,18 @@ impl ProxyServerCore {
             .collect::<Vec<_>>();
         on_demand.sort();
         for id in on_demand {
-            if let std::collections::hash_map::Entry::Vacant(slot) = model_metadata.entry(id) {
-                model_order.push(slot.key().clone());
-                slot.insert(None);
+            let Some(model) = self
+                .on_demand_models
+                .get(&(owner_key_id.to_string(), id.clone()))
+            else {
+                continue;
+            };
+            if !model_metadata.contains_key(&id) {
+                model_order.push(id.clone());
             }
+            // The list says the same of the model with a worker and without.
+            let live = model_metadata.remove(&id).flatten();
+            model_metadata.insert(id, Some(model.listing.entry(live)));
         }
 
         model_order
@@ -3714,6 +3727,46 @@ pub struct OnDemandModel {
     pub blocked: Option<String>,
     /// Whether the model appears in `/v1/models`.
     pub listed: bool,
+    /// What `/v1/models` says of it.
+    pub listing: OnDemandListing,
+}
+
+/// What `/v1/models` says of an on-demand model, with or without a worker
+/// serving it. A client sets itself up from the list, and most often reads
+/// it before the model has a worker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnDemandListing {
+    /// Fields the model's owner set: listed over the same field from
+    /// anywhere else.
+    pub set: serde_json::Map<String, serde_json::Value>,
+    /// What the model's server said of it when one last ran: listed while
+    /// no connected worker says for itself.
+    pub last: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The context length the model is configured with, in tokens: listed
+    /// as `context_length` when nothing above gives a context length.
+    pub context_length: Option<u32>,
+}
+
+impl OnDemandListing {
+    /// The model's entry, given what a connected worker says of it.
+    fn entry(
+        &self,
+        live: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut entry = live
+            .filter(|said| !said.is_empty())
+            .or_else(|| self.last.clone())
+            .unwrap_or_default();
+        if let Some(tokens) = self.context_length
+            && routing::extract_model_context_window(&entry).is_none()
+        {
+            entry.insert("context_length".to_string(), tokens.into());
+        }
+        for (name, value) in &self.set {
+            entry.insert(name.clone(), value.clone());
+        }
+        entry
+    }
 }
 
 /// How the relay treats a request for an on-demand model right now.
@@ -3750,6 +3803,9 @@ pub struct ManagedWorkerInfo {
     pub in_flight_count: usize,
     /// Whether it has been told to finish and stop.
     pub is_draining: bool,
+    /// What it says of the model it serves: the model's entry in its
+    /// backend's own model list, when the backend has one.
+    pub listing: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

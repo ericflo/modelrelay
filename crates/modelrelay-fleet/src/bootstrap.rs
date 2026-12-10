@@ -783,9 +783,15 @@ done
 # The worker joins with this instance's join token, which it presents where
 # any other worker presents an API key. WORKER_SECRET is the name workers up
 # to 0.1.15 read it from.
+#
+# The `*` after the model's name has the worker read the server's own model
+# list and pass on what it says of the model: its context length above all.
+# The relay's model list says the same, and keeps saying it when this
+# machine has gone. With a name alone the worker never asks. The relay holds
+# the worker to the one model whatever else the server lists.
 mr_start_worker() {
   PROXY_URL="$MR_RELAY" MODELRELAY_API_KEY="$MR_TOKEN" WORKER_SECRET="$MR_TOKEN" \
-    WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID" \
+    WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID,*" \
     BACKEND_URL="http://127.0.0.1:$MR_PORT" MAX_CONCURRENCY="$MR_CONCURRENCY" \
     "$MR_WORKER" >> "$MR_DATA/worker.log" 2>&1 &
   MR_WORKER_PID=$!
@@ -990,6 +996,32 @@ mod tests {
             .expect("write");
         let output = child.wait_with_output().expect("bash");
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// With a model's name alone a worker never asks its server what it
+    /// says of the model, and the relay's model list could not say how long
+    /// a context the model takes. The `*` has it ask.
+    #[test]
+    fn the_worker_is_started_to_read_its_servers_own_model_list() {
+        let start = STAGE2
+            .find("mr_start_worker() {")
+            .expect("the function that starts the worker");
+        let end = start + STAGE2[start..].find("\n}\n").expect("its end") + 3;
+        let printed = bash_prints(&format!(
+            "set -u\n\
+             MR_DATA=$(mktemp -d)\n\
+             MR_RELAY=https://relay.example.com MR_TOKEN=mrj_secret MR_INSTANCE=i-1\n\
+             MR_MODEL_ID='acme/chat' MR_PORT=8000 MR_CONCURRENCY=4\n\
+             fake_worker() {{ printf '%s as %s' \"$MODELS\" \"$WORKER_NAME\"; }}\n\
+             MR_WORKER=fake_worker\n\
+             {}\n\
+             mr_start_worker\n\
+             wait\n\
+             cat \"$MR_DATA/worker.log\"\n\
+             rm -rf \"$MR_DATA\"\n",
+            &STAGE2[start..end]
+        ));
+        assert_eq!(printed, "acme/chat,* as i-1");
     }
 
     /// Runs `script` in bash and returns what it printed.

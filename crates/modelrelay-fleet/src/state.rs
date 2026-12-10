@@ -37,9 +37,86 @@ pub struct ModelRecord {
     pub created_at: u64,
     /// Unix seconds when it last changed.
     pub updated_at: u64,
+    /// What its server last said of it. See [`Reported`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
 }
 
+/// What a model's server said of the model in its own model list, the last
+/// time an instance served it. The relay's model list says the same while
+/// no instance serves, so the model is described alike cold and warm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reported {
+    /// The configuration it was said under ([`crate::runtime::fingerprint`]).
+    /// Under another, it says nothing of the model.
+    pub fingerprint: String,
+    /// Unix seconds when it was taken down.
+    pub at: u64,
+    /// The fields, less those that belong to one run of the server.
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Fields of a server's model list that belong to one run of the server,
+/// or to one asking: they say nothing of the model once that run is over.
+const PASSING_FIELDS: [&str; 6] = ["id", "object", "created", "permission", "status", "state"];
+
+/// The least time between two rewrites of what a model's server says, for
+/// a server whose answer never comes out the same twice.
+const RELEARN_SECS: u64 = 300;
+
 impl ModelRecord {
+    /// Takes down what an instance's server says of the model, for the
+    /// relay's model list to say while no instance serves. Returns whether
+    /// the record changed and is to be saved.
+    ///
+    /// Only an instance started as the model is configured now is heard: one
+    /// still serving the model as it was says nothing of the model as it is.
+    pub(crate) fn learn(
+        &mut self,
+        fingerprint: &str,
+        listing: &serde_json::Map<String, serde_json::Value>,
+        now: u64,
+    ) -> bool {
+        if fingerprint != crate::runtime::fingerprint(&self.spec) {
+            return false;
+        }
+        let fields = listing
+            .iter()
+            .filter(|(name, _)| !PASSING_FIELDS.contains(&name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        if fields.is_empty() {
+            return false;
+        }
+        if let Some(known) = &self.reported
+            && known.fingerprint == fingerprint
+            && (known.fields == fields || now < known.at.saturating_add(RELEARN_SECS))
+        {
+            return false;
+        }
+        self.reported = Some(Reported {
+            fingerprint: fingerprint.to_string(),
+            at: now,
+            fields,
+        });
+        true
+    }
+
+    /// What the relay's model list says of the model.
+    #[must_use]
+    pub fn listing(&self) -> crate::fleet::Listing {
+        let fingerprint = crate::runtime::fingerprint(&self.spec);
+        crate::fleet::Listing {
+            set: self.spec.metadata.clone(),
+            last: self
+                .reported
+                .as_ref()
+                .filter(|reported| reported.fingerprint == fingerprint)
+                .map(|reported| reported.fields.clone()),
+            context_length: crate::runtime::configured_context(&self.spec),
+        }
+    }
+
     /// Its identity.
     #[must_use]
     pub fn key(&self) -> ModelKey {
@@ -119,6 +196,9 @@ pub struct WorkerLoad {
     pub in_flight: u32,
     /// Whether the relay has stopped sending it new requests.
     pub draining: bool,
+    /// What it says of the model it serves: the model's entry in its
+    /// server's own model list, when the server has one.
+    pub listing: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// One rented instance, live or historical.
@@ -406,6 +486,134 @@ mod tests {
             "created_at": 1000,
         }))
         .expect("instance")
+    }
+
+    fn model() -> ModelRecord {
+        ModelRecord {
+            owner: "acct".to_string(),
+            spec: serde_json::from_value(serde_json::json!({
+                "model_id": "acme/chat",
+                "runtime": RuntimeKind::Vllm,
+                "source": "org/model",
+            }))
+            .expect("spec"),
+            created_at: 0,
+            updated_at: 0,
+            reported: None,
+        }
+    }
+
+    fn fields(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        match value {
+            serde_json::Value::Object(fields) => fields,
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    #[test]
+    fn what_a_server_says_of_its_model_is_kept_less_what_belongs_to_one_run() {
+        let mut model = model();
+        let now = crate::runtime::fingerprint(&model.spec);
+        assert_eq!(model.listing().last, None);
+
+        let said = fields(serde_json::json!({
+            "id": "acme/chat",
+            "object": "model",
+            "created": 1_765_000_000,
+            "owned_by": "vllm",
+            "root": "org/model",
+            "max_model_len": 98304,
+            "permission": [{"id": "modelperm-1", "created": 1_765_000_000}],
+            "status": {"value": "loaded"},
+            "state": "loaded",
+        }));
+        assert!(model.learn(&now, &said, 1000), "new: to be saved");
+        let kept = fields(serde_json::json!({
+            "owned_by": "vllm",
+            "root": "org/model",
+            "max_model_len": 98304,
+        }));
+        assert_eq!(model.listing().last, Some(kept.clone()));
+
+        // vLLM stamps its list with the time and a new ID on every asking:
+        // none of that is a change, and nothing is written for it.
+        let mut again = said.clone();
+        again.insert("created".to_string(), 1_765_000_030.into());
+        again.insert("permission".to_string(), serde_json::json!([{"id": "x"}]));
+        assert!(!model.learn(&now, &again, 1030));
+        assert_eq!(model.reported.as_ref().map(|said| said.at), Some(1000));
+
+        // A server that says nothing lasting teaches nothing, and what was
+        // known stays.
+        assert!(!model.learn(&now, &fields(serde_json::json!({"id": "acme/chat"})), 2000));
+        assert_eq!(model.listing().last, Some(kept));
+    }
+
+    #[test]
+    fn a_server_whose_answer_keeps_changing_is_written_down_now_and_then() {
+        let mut model = model();
+        let now = crate::runtime::fingerprint(&model.spec);
+        let said = |load: u32| fields(serde_json::json!({"max_model_len": 4096, "load": load}));
+        assert!(model.learn(&now, &said(1), 1000));
+        assert!(!model.learn(&now, &said(2), 1005));
+        assert!(!model.learn(&now, &said(3), 1000 + RELEARN_SECS - 1));
+        assert!(model.learn(&now, &said(4), 1000 + RELEARN_SECS));
+        assert_eq!(model.listing().last, Some(said(4)));
+    }
+
+    #[test]
+    fn what_a_server_said_speaks_only_for_the_configuration_it_ran_under() {
+        let mut model = model();
+        let was = crate::runtime::fingerprint(&model.spec);
+        let said = fields(serde_json::json!({"max_model_len": 196_608}));
+        assert!(model.learn(&was, &said, 1000));
+
+        // The owner doubles the context. The machine still serving the
+        // model as it was is not heard on the model as it is.
+        model.spec.context_length = Some(393_216);
+        let listing = model.listing();
+        assert_eq!(listing.last, None);
+        assert_eq!(listing.context_length, Some(393_216));
+        assert!(!model.learn(&was, &said, 5000));
+        assert_eq!(model.listing().last, None);
+
+        // Its replacement is, at once.
+        let now = crate::runtime::fingerprint(&model.spec);
+        let says = fields(serde_json::json!({"max_model_len": 393_216}));
+        assert!(model.learn(&now, &says, 5001));
+        assert_eq!(model.listing().last, Some(says.clone()));
+
+        // The old machine, still serving beside it, does not talk over it.
+        assert!(!model.learn(&was, &said, 9000));
+        assert_eq!(model.listing().last, Some(says));
+
+        // A change that restarts nothing leaves what was said standing:
+        // what the owner sets for the list is given beside it.
+        model.spec.scaling.idle_timeout_secs = 60;
+        model.spec.metadata = fields(serde_json::json!({"reasoning": true}));
+        let listing = model.listing();
+        assert_eq!(
+            listing.last,
+            Some(fields(serde_json::json!({"max_model_len": 393_216})))
+        );
+        assert_eq!(listing.set, fields(serde_json::json!({"reasoning": true})));
+    }
+
+    #[test]
+    fn a_model_stored_before_anything_was_kept_of_its_server_still_loads() {
+        let stored = serde_json::json!({
+            "owner": "acct",
+            "spec": {"model_id": "m", "runtime": "vllm", "source": "org/model"},
+            "created_at": 1,
+            "updated_at": 2,
+        });
+        let model: ModelRecord = serde_json::from_value(stored).expect("record");
+        assert_eq!(model.reported, None);
+        assert!(model.spec.metadata.is_empty());
+        // And is written back with neither, for a relay of before to read.
+        let written = serde_json::to_value(&model).expect("json");
+        assert_eq!(written.get("reported"), None, "{written}");
+        assert_eq!(written["spec"].get("metadata"), None, "{written}");
     }
 
     #[test]

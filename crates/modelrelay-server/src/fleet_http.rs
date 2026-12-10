@@ -42,7 +42,7 @@ use tokio::sync::Mutex;
 
 use crate::api_keys::{BAD_ACCOUNT_ID, named_account};
 use crate::http::{HttpState, check_admin_auth, extract_client_api_key};
-use crate::{OnDemandModel, ProxyServerCore};
+use crate::{OnDemandListing, OnDemandModel, ProxyServerCore};
 
 /// The longest list of instances or events one call returns.
 const MAX_LIST: usize = 1000;
@@ -79,6 +79,7 @@ impl Relay for CoreRelay {
                             worker_id: worker.worker_id,
                             in_flight: u32::try_from(worker.in_flight_count).unwrap_or(u32::MAX),
                             draining: worker.is_draining,
+                            listing: worker.listing,
                         },
                     )
                 })
@@ -96,6 +97,11 @@ impl Relay for CoreRelay {
                         queue_timeout: Duration::from_secs(route.queue_timeout_secs),
                         blocked: route.block,
                         listed: route.listed,
+                        listing: OnDemandListing {
+                            set: route.listing.set,
+                            last: route.listing.last,
+                            context_length: route.listing.context_length,
+                        },
                     },
                 )
             })

@@ -46,8 +46,20 @@ impl TestRelay {
                     worker_id: format!("worker-{instance_id}"),
                     in_flight,
                     draining: false,
+                    listing: None,
                 },
             );
+    }
+
+    /// What the worker of `instance_id` says of its model from now on.
+    fn says(&self, instance_id: &str, listing: &serde_json::Value) {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workers
+            .get_mut(instance_id)
+            .expect("a connected worker")
+            .listing = listing.as_object().cloned();
     }
 
     fn route(&self, model: &str) -> Route {
@@ -1375,6 +1387,157 @@ async fn state_survives_a_restart() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A client reads the relay's model list to set itself up, most often while
+/// the model has no machine. The list is told what the model's configuration
+/// says, and what its server said when one last ran.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn what_a_machine_says_of_its_model_is_kept_for_the_model_list() {
+    let path = std::env::temp_dir().join(format!(
+        "modelrelay-fleet-listing-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let clock = Arc::new(AtomicU64::new(START));
+    let said = serde_json::json!({
+        "id": "m",
+        "object": "model",
+        "created": 1_765_000_000,
+        "owned_by": "vllm",
+        "max_model_len": 98304,
+    });
+    let kept = serde_json::json!({"owned_by": "vllm", "max_model_len": 98304})
+        .as_object()
+        .cloned();
+    {
+        let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+        let h = Harness::with_store(store, Arc::clone(&clock)).await;
+        let runpod = h.key(CloudKind::Runpod).await;
+        runpod.set_offers(vec![runpod.offer("gpu", "RTX 4090", 24, 0.40)]);
+
+        // Before anything has served it, the list has only what the
+        // configuration says: here nothing, the context being the model's own.
+        h.model("m").await;
+        let listing = h.relay.route("m").listing;
+        assert_eq!(listing.context_length, None);
+        assert_eq!(listing.last, None);
+        assert!(listing.set.is_empty());
+
+        // A machine serves it, and its server says how much it can take.
+        let instance = serving(&h, &runpod, "m").await;
+        h.relay.says(&instance.id, &said);
+        h.fleet.tick().await;
+        assert_eq!(h.relay.route("m").listing.last, kept);
+        // Written down there and then, not at the model's next change.
+        let stored = std::fs::read_to_string(&path).expect("file");
+        assert!(stored.contains("max_model_len"), "{stored}");
+        assert!(!stored.contains("1765000000"), "less the passing fields");
+
+        // The owner says the rest, and shortens the idle time. Neither is a
+        // change to what a machine runs: the one serving serves on, and what
+        // it said stands.
+        let mut told = spec("m");
+        told.scaling.idle_timeout_secs = 60;
+        told.metadata = serde_json::json!({"reasoning": true})
+            .as_object()
+            .cloned()
+            .expect("fields");
+        h.fleet
+            .put_model(&home(), told, false)
+            .await
+            .expect("saved");
+        assert_eq!(
+            h.relay.route("m").listing.last,
+            kept,
+            "kept through the save itself, before the machine says it again"
+        );
+        h.fleet.tick().await;
+        assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+        assert_eq!(runpod.launches().len(), 1, "nothing is rented for it");
+        let listing = h.relay.route("m").listing;
+        assert_eq!(listing.last, kept);
+        assert_eq!(listing.set["reasoning"], true);
+    }
+
+    // A new process, and no machine: the list still has it.
+    let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+    let h = Harness::with_store(store, clock).await;
+    let listing = h.relay.route("m").listing;
+    assert_eq!(listing.last, kept);
+    assert_eq!(listing.set["reasoning"], true);
+
+    // And keeps it through a save that changes nothing a machine runs, with
+    // no machine there to say it again.
+    let mut retold = spec("m");
+    retold.scaling.idle_timeout_secs = 120;
+    retold.metadata = serde_json::json!({"reasoning": false})
+        .as_object()
+        .cloned()
+        .expect("fields");
+    h.fleet
+        .put_model(&home(), retold, false)
+        .await
+        .expect("saved");
+    let listing = h.relay.route("m").listing;
+    assert_eq!(listing.last, kept);
+    assert_eq!(listing.set["reasoning"], false);
+
+    // The owner sets a context length: another configuration, of which the
+    // old machine said nothing. The list says what is configured.
+    let mut sized = spec("m");
+    sized.context_length = Some(32768);
+    h.fleet
+        .put_model(&home(), sized, false)
+        .await
+        .expect("saved");
+    let listing = h.relay.route("m").listing;
+    assert_eq!(listing.context_length, Some(32768));
+    assert_eq!(listing.last, None);
+    assert!(listing.set.is_empty(), "a field taken away is gone");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The machine still serving a changed model serves it as it was. What it
+/// says of itself is true of it and not of the model as configured.
+#[tokio::test]
+async fn a_machine_serving_a_model_as_it_was_is_not_heard_on_the_model_as_it_is() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("gpu", "RTX 4090", 24, 0.40)]);
+    let mut first = spec("m");
+    first.context_length = Some(196_608);
+    h.fleet
+        .put_model(&home(), first, true)
+        .await
+        .expect("model");
+    let old = serving(&h, &runpod, "m").await;
+    h.relay.says(
+        &old.id,
+        &serde_json::json!({"owned_by": "vllm", "max_model_len": 196_608}),
+    );
+    h.fleet.tick().await;
+    assert!(h.relay.route("m").listing.last.is_some());
+
+    let mut doubled = spec("m");
+    doubled.context_length = Some(393_216);
+    h.fleet
+        .put_model(&home(), doubled, false)
+        .await
+        .expect("saved");
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let old = h
+        .instances()
+        .await
+        .into_iter()
+        .find(|instance| instance.id == old.id)
+        .expect("the old machine");
+    assert_eq!(old.state, InstanceState::Ready, "it serves on");
+    let listing = h.relay.route("m").listing;
+    assert_eq!(listing.context_length, Some(393_216));
+    assert_eq!(listing.last, None, "{listing:?}");
+}
+
 #[tokio::test]
 async fn credentials_are_stored_sealed_and_shown_redacted() {
     let h = Harness::new().await;
@@ -1883,6 +2046,19 @@ async fn bad_specs_are_refused_with_a_reason() {
         .expect("0 means never");
     // A model stored before the setting existed has the default.
     assert_eq!(spec("old").scaling.hedge_after_secs, 420);
+
+    // What the model list says of a model: anything but its name.
+    let mut renamed = spec("m");
+    renamed.metadata = serde_json::json!({"id": "another"})
+        .as_object()
+        .cloned()
+        .expect("fields");
+    match h.fleet.put_model(&home(), renamed, false).await {
+        Err(ApiError::BadRequest(reason)) => {
+            assert!(reason.contains("the relay's to set"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }
 
 #[tokio::test]

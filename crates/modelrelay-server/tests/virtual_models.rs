@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{Json, Router, routing::post};
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector};
 use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
 use modelrelay_protocol::fleet_api::CloudKind;
@@ -267,6 +270,51 @@ async fn spawn_backend() -> SocketAddr {
         axum::serve(listener, app).await.expect("serve backend");
     });
     addr
+}
+
+/// A model server that also has a model list of its own, as vLLM and the
+/// others do, with `entry` in it.
+async fn spawn_listing_backend(entry: Value) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let entry = entry.clone();
+                async move { Json(json!({"object": "list", "data": [entry]})) }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve backend");
+    });
+    addr
+}
+
+/// The entry for `model` in the relay's model list, as `key` is shown it.
+async fn listed_as(relay: &Relay, key: &str, model: &str) -> Value {
+    let (status, models) = relay
+        .call(reqwest::Method::GET, "/v1/models", Some(key), None)
+        .await;
+    assert_eq!(status, 200, "{models}");
+    models["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|entry| entry["id"] == model)
+        .cloned()
+        .unwrap_or_else(|| panic!("{model} is not in the list: {models}"))
 }
 
 /// A machine of someone's own, as it joins the relay with an API key of its
@@ -1096,12 +1144,307 @@ async fn a_request_without_an_api_key_is_refused_whatever_it_asks_for() {
     daemon.abort();
 }
 
+/// A client sets itself up from the model list, and most often reads it
+/// while the model has no machine: the list has to say then what it says
+/// when one serves.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn the_model_list_says_what_a_virtual_model_is_with_a_machine_and_without() {
+    let relay = Relay::start().await;
+    let runpod = relay.runpod().await;
+
+    // A model whose configuration gives its context length is listed with
+    // it before anything is rented, along with what its owner says of it.
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(json!({
+                "model_id": "sized",
+                "type": "vllm",
+                "source": "org/model",
+                "context_length": 32768,
+                "metadata": {"reasoning": true, "input_modalities": ["text", "image"]},
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        body["metadata"],
+        json!({"reasoning": true, "input_modalities": ["text", "image"]})
+    );
+    assert_eq!(
+        listed_as(&relay, &relay.key, "sized").await,
+        json!({
+            "id": "sized",
+            "object": "model",
+            "owned_by": "worker-proxy",
+            "context_length": 32768,
+            "reasoning": true,
+            "input_modalities": ["text", "image"],
+        })
+    );
+
+    // One left to find its own has nothing to say until a machine serves.
+    relay.register("auto").await;
+    assert_eq!(
+        listed_as(&relay, &relay.key, "auto").await,
+        json!({"id": "auto", "object": "model", "owned_by": "worker-proxy"})
+    );
+    assert_eq!(runpod.launches().len(), 0, "reading the list rents nothing");
+
+    let answer = {
+        let (client, url, key) = (
+            relay.http.clone(),
+            relay.url("/v1/chat/completions"),
+            relay.key.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .bearer_auth(key)
+                .json(&json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .expect("response")
+                .status()
+                .as_u16()
+        })
+    };
+    let (_, token) = first_launch(&runpod).await;
+    let backend = spawn_listing_backend(json!({
+        "id": "auto",
+        "object": "model",
+        "created": 1_765_000_000,
+        "owned_by": "vllm",
+        "root": "org/model",
+        "max_model_len": 98304,
+        "permission": [{"id": "modelperm-1", "created": 1_765_000_000}],
+    }))
+    .await;
+    // As the boot script starts it: by the model's name, and asking the
+    // server for its own list.
+    let daemon = tokio::spawn(
+        worker(&relay, backend, &token, &["auto", "*"])
+            .with_wildcard_discovery(true)
+            .run(),
+    );
+    let status = timeout(Duration::from_secs(30), answer)
+        .await
+        .expect("the waiting request is answered")
+        .expect("join");
+    assert_eq!(status, 200);
+
+    // While a machine serves, the list says what its server says.
+    let warm = eventually("the list says what the server says", || async {
+        let entry = listed_as(&relay, &relay.key, "auto").await;
+        (entry["max_model_len"] == 98304).then_some(entry)
+    })
+    .await;
+    assert_eq!(warm["owned_by"], "vllm", "{warm}");
+    assert_eq!(warm["created"], 1_765_000_000, "{warm}");
+
+    // And it goes on saying so when the machine has gone, less what belonged
+    // to that one run of the server.
+    relay.fleet.tick().await;
+    daemon.abort();
+    let cold = eventually("the worker has gone", || async {
+        let entry = listed_as(&relay, &relay.key, "auto").await;
+        entry.get("created").is_none().then_some(entry)
+    })
+    .await;
+    assert_eq!(
+        cold,
+        json!({
+            "id": "auto",
+            "object": "model",
+            "owned_by": "vllm",
+            "root": "org/model",
+            "max_model_len": 98304,
+        })
+    );
+
+    // What a server said speaks only for the configuration it ran under.
+    // Changed, the model is listed by what its configuration says now.
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/virtual-models/auto",
+            Some(json!({"type": "vllm", "source": "org/model", "context_length": 16384})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        listed_as(&relay, &relay.key, "auto").await,
+        json!({
+            "id": "auto",
+            "object": "model",
+            "owned_by": "worker-proxy",
+            "context_length": 16384,
+        })
+    );
+}
+
+/// What each source says of a model, and which is believed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_worker_serving_a_virtual_model_is_believed_over_what_was_last_said_of_it() {
+    use modelrelay_protocol::RegisterMessage;
+    use modelrelay_server::{OnDemandListing, OnDemandModel};
+
+    let fields = |value: Value| value.as_object().cloned().expect("an object");
+    let model = |listing: OnDemandListing| OnDemandModel {
+        queue_timeout: Duration::from_secs(60),
+        blocked: None,
+        listed: true,
+        listing,
+    };
+    let mut core = ProxyServerCore::new();
+    let _ = core.set_on_demand_models(
+        [
+            (
+                // Changed from 196,608 to 393,216 while a machine serves it
+                // as it was.
+                ("acme".to_string(), "changed".to_string()),
+                model(OnDemandListing {
+                    context_length: Some(393_216),
+                    ..OnDemandListing::default()
+                }),
+            ),
+            (
+                // Its server's own list gives no context length.
+                ("acme".to_string(), "quiet".to_string()),
+                model(OnDemandListing {
+                    context_length: Some(8192),
+                    last: Some(fields(json!({"owned_by": "old"}))),
+                    ..OnDemandListing::default()
+                }),
+            ),
+            (
+                // Its owner says what a client is to go by.
+                ("acme".to_string(), "told".to_string()),
+                model(OnDemandListing {
+                    set: fields(json!({"context_length": 100_000, "reasoning": true})),
+                    last: Some(fields(json!({"owned_by": "vllm", "max_model_len": 98304}))),
+                    context_length: None,
+                }),
+            ),
+        ]
+        .into(),
+    );
+    let entry = |core: &ProxyServerCore, model: &str| {
+        core.provider_model_entries_for_owner("local", "acme")
+            .into_iter()
+            .find(|entry| entry["id"] == model)
+            .map_or_else(|| panic!("{model} is not listed"), Value::Object)
+    };
+    assert_eq!(entry(&core, "changed")["context_length"], 393_216);
+    assert_eq!(
+        entry(&core, "quiet"),
+        json!({"id": "quiet", "object": "model", "owned_by": "old", "context_length": 8192})
+    );
+    assert_eq!(
+        entry(&core, "told"),
+        json!({
+            "id": "told",
+            "object": "model",
+            "owned_by": "vllm",
+            "max_model_len": 98304,
+            "context_length": 100_000,
+            "reasoning": true,
+        })
+    );
+
+    let serve = |core: &mut ProxyServerCore, instance: &str, model: &str, says: Value| {
+        let _ = core.register_managed_worker(
+            "local",
+            RegisterMessage {
+                worker_name: instance.to_string(),
+                models: vec![model.to_string()],
+                max_concurrent: 4,
+                protocol_version: None,
+                current_load: None,
+                endpoint_prefixes: vec![],
+                model_metadata: [(model.to_string(), fields(says))].into(),
+                max_ws_message_bytes: None,
+            },
+            "acme".to_string(),
+            instance,
+            model,
+        );
+    };
+    serve(
+        &mut core,
+        "i-1",
+        "changed",
+        json!({"owned_by": "vllm", "max_model_len": 196_608}),
+    );
+    serve(
+        &mut core,
+        "i-2",
+        "quiet",
+        json!({"owned_by": "llamacpp", "meta": {"n_ctx_train": 131_072}}),
+    );
+    serve(
+        &mut core,
+        "i-3",
+        "told",
+        json!({"owned_by": "vllm", "max_model_len": 65536, "context_length": 65536}),
+    );
+
+    // What serves now is the model as it was: the list says what a request
+    // sent now would meet.
+    assert_eq!(
+        entry(&core, "changed"),
+        json!({"id": "changed", "object": "model", "owned_by": "vllm", "max_model_len": 196_608})
+    );
+    // The configured length fills in for a server that gives none.
+    assert_eq!(
+        entry(&core, "quiet"),
+        json!({
+            "id": "quiet",
+            "object": "model",
+            "owned_by": "llamacpp",
+            "meta": {"n_ctx_train": 131_072},
+            "context_length": 8192,
+        })
+    );
+    // The owner's word is over the worker's too.
+    assert_eq!(
+        entry(&core, "told"),
+        json!({
+            "id": "told",
+            "object": "model",
+            "owned_by": "vllm",
+            "max_model_len": 65536,
+            "context_length": 100_000,
+            "reasoning": true,
+        })
+    );
+
+    // The fleet is shown what each worker says, to keep for later.
+    let said = core
+        .managed_workers()
+        .into_iter()
+        .map(|worker| (worker.instance_id, worker.listing.map(Value::Object)))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        said["i-1"],
+        Some(json!({"owned_by": "vllm", "max_model_len": 196_608}))
+    );
+    // Nobody else's account is shown any of it.
+    assert_eq!(core.provider_model_entries_for_owner("local", "globex"), []);
+}
+
 #[tokio::test]
 async fn a_request_reaches_its_own_accounts_virtual_models_and_no_others() {
     let model = |blocked: Option<&str>| modelrelay_server::OnDemandModel {
         queue_timeout: Duration::from_secs(60),
         blocked: blocked.map(str::to_string),
         listed: true,
+        listing: modelrelay_server::OnDemandListing::default(),
     };
     let mut core = ProxyServerCore::new();
     let _ = core.set_on_demand_models(

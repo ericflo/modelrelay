@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A virtual model can say what the model list is to say of it. `metadata` on a model takes any fields, as a JSON object, and each is put in the model's entry in `/v1/models` as given, over the same field from anywhere else: `"reasoning": true`, `"input_modalities": ["text", "image"]`, a `max_output_tokens`. It is for what a server does not say of itself and a client such as Pi needs to know before it sends anything. Changing it restarts nothing. The dashboard's model form has it under Advanced, as "Model list fields".
+
 ### Changed
 
 - A virtual model that is changed while it serves is no longer taken down for the length of a cold start. Changing anything a machine is started with (the source, the server options, the context length, the concurrency) used to end the serving machine at once and start another from nothing. Now the serving machine serves on as it was; at the next request its replacement is rented beside it, and when that one serves, the old one finishes its requests and is ended. A change no machine can start with leaves the old machine serving, where it used to leave the model with nothing. Both machines are paid for during the change-over and count against the account's limits; where those leave no room for a second machine like it, the old one is ended first, as before. The instance list marks a machine that serves the model as it was `outdated`, and the dashboard says so beside it. To stop serving the model as it was at once, disable the model and enable it again.
@@ -17,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `/v1/models` says how long a context a virtual model takes, with a machine up or without. A virtual model with no machine was listed by its name and nothing else, so a client reading the list had no context length to go by and used its own default: every virtual model showed as 128k in a client that assumes 131,072, whether it was configured for 32,768 or 393,216. A model is now listed with the context length it is configured with (`context_length`, or the server's own option for it in `args`) from the moment it is registered, and once a machine has served it, with everything its server said of it (`max_model_len`, `owned_by` and the rest), which the relay keeps and goes on listing after the machine has gone. What was kept is dropped when the model's configuration changes. Kept across a restart of the relay.
+- A rented machine's worker tells the relay what its server says of the model. It was started with the model's name alone, and a worker given a name never asks its server for its model list, so the relay learned a warm model's context length only when a client happened to ask for the list while the machine was up and had a free slot. The worker now reads the server's list when it joins and every thirty seconds after.
 - Quadro RTX cards are left out under the name Vast.ai gives them. A "Q RTX 8000" was rented as a 48 GB card like any other; it is of the RTX 20 series' generation, and a model quantized for newer cards downloaded for seventeen minutes and then would not load on it. Naming it in `gpu_models` still rents it.
 - A model whose source is a directory at a URL downloads six of its files at a time, where it took them one after another. A host gives one connection only so much, and the weights are most of what a cold start waits for: 19.5 GB in six parts took more than fifteen minutes of a twenty-three minute start.
 - A machine whose image has no `curl` no longer sits for fifteen minutes when the first attempt to install it fails, as it does when the container's network is not up yet. The install is tried again every fifteen seconds until it works.

@@ -419,6 +419,13 @@ pub struct VirtualModelSpec {
     /// Context length to configure, in tokens. Unset uses the model's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
+    /// Fields to put in the model's entry in the relay's model list
+    /// (`GET /v1/models`), each as given, for what a client cannot learn
+    /// from the server itself: that the model reasons, that it takes
+    /// images. A field set here is listed over the same field from anywhere
+    /// else. Changing them restarts nothing.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub metadata: serde_json::Map<String, serde_json::Value>,
     /// What a machine must have.
     #[serde(default)]
     pub constraints: ResourceConstraints,

@@ -193,6 +193,7 @@ Optional fields for any type:
 | `args`, `env`, `files` | Options for the server itself; see [Server options](#server-options). |
 | `port`, `health_path` | Where the server listens and what answers when it is ready. |
 | `context_length` | Passed to the runtime as its context limit. Left unset with the default vLLM image, vLLM serves the longest context that fits in the GPU's memory (`--max-model-len auto`) instead of refusing to start when the model's whole context does not fit. |
+| `metadata` | Fields for the model's entry in `/v1/models`, as a JSON object; see [What the model list says](#what-the-model-list-says). Changing them restarts nothing. |
 | `enabled` | `false` takes the model out of service; see [the off switch](#spending-limits-and-the-off-switch). |
 
 A Hugging Face token stored as the `huggingface` credential is given to
@@ -304,10 +305,65 @@ off, three failed launches in a row, or a fault in the model's own settings
 Two things do not start a machine:
 
 - **Listing models.** `/v1/models` lists enabled virtual models whether or
-  not anything is running.
+  not anything is running, and says the same of each either way; see
+  [What the model list says](#what-the-model-list-says).
 - **Metadata probes.** `/props`, `/api/show`, `/api/v1/models` and
   `/api/v0/models` for a cold model answer `503`. Tools that poll these in
   the background would otherwise keep a GPU rented.
+
+### What the model list says
+
+A client sets itself up from `/v1/models`: how long a context it may send,
+whether the model reasons, whether it takes images. Pi reads it through the
+[hosted provider file](pi-setup.md), and most clients read it when they
+start, which is most often while the model has no machine. So a virtual
+model's entry says the same cold as warm. It is put together from three
+things, the later over the earlier:
+
+1. **What its server says.** A rented machine's worker reads the server's
+   own model list and passes on the model's entry: from vLLM `max_model_len`
+   and `owned_by`, from llama.cpp `meta`. The relay lists it while the
+   machine serves, and goes on listing what was last said once the machine
+   has gone, less what belonged to that one run (`created`, `permission`,
+   `status`, `state`). What a server said counts only for the configuration
+   it ran under: change the source, the server options or the context
+   length and it is dropped until a machine has served the model as it is
+   now. A machine still serving the model [as it was](#how-the-fleet-is-kept-in-line)
+   is listed by what it says, since that is what a request sent now meets.
+2. **The context length the model is configured with**, as `context_length`,
+   when nothing above gives one: the `context_length` setting, or the
+   server's own option for it in `args` (`--max-model-len`,
+   `--context-length`, or llama.cpp's `--ctx-size` divided among its slots)
+   when that is a plain number. This is all a model has to say before its
+   first machine. A model left to find its own context has none to list
+   until a machine has served it, and a client then falls back on its own
+   guess: set `context_length` to have it listed from the start.
+3. **`metadata`.** Whatever the model's owner sets, each field as given, over
+   the same field from anywhere else. It is for what no server says of
+   itself:
+
+   ```json
+   "metadata": {
+     "reasoning": true,
+     "input_modalities": ["text", "image"],
+     "max_output_tokens": 16384
+   }
+   ```
+
+   Any field may be set but `id` and `object`, up to 16 KiB in all. The relay
+   does not read them: they are for the client, and which ones a client goes
+   by is the client's to say. [Pi's](pi-setup.md) are listed in its guide.
+
+```bash
+curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELAY_API_KEY"
+```
+
+```json
+{"object": "list", "data": [
+  {"id": "acme/chat", "object": "model", "owned_by": "vllm",
+   "root": "Qwen/Qwen3-8B", "max_model_len": 32768, "reasoning": true}
+]}
+```
 
 ## Spending limits and the off switch
 

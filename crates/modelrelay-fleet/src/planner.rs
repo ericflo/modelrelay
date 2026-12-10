@@ -842,6 +842,7 @@ mod tests {
             .expect("spec"),
             created_at: 0,
             updated_at: 0,
+            reported: None,
         }
     }
 
@@ -875,6 +876,7 @@ mod tests {
             worker_id: "worker-1".to_string(),
             in_flight,
             draining: false,
+            listing: None,
         }
     }
 

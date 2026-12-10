@@ -986,8 +986,10 @@ const FLEET_JS: &str = r#"
     advGrid.appendChild(field('Context length', input('mr-fl-f-ctx', m.context_length, { type: 'number', min: 1, placeholder: 'model default' }), 'Empty: the model default. vLLM then serves as much of it as fits the GPU.'));
     advGrid.appendChild(field('Port', input('mr-fl-f-port', m.port, { type: 'number', min: 1, placeholder: 'default' })));
     advGrid.appendChild(field('Health path', input('mr-fl-f-health', m.health_path, { mono: true, placeholder: 'default' })));
+    var listed = m.metadata && Object.keys(m.metadata).length ? JSON.stringify(m.metadata, null, 2) : '';
+    advGrid.appendChild(field('Model list fields', textarea('mr-fl-f-meta', listed, '{"reasoning": true, "input_modalities": ["text", "image"]}', true), 'A JSON object of fields for this model\'s entry in /v1/models, for what its server cannot say for itself: that it reasons, that it takes images. Clients such as Pi set themselves up from the list. The context length is listed already. Changing these restarts nothing.', true));
     adv.appendChild(advGrid);
-    if (m.image || m.context_length || m.port || m.health_path) adv.open = true;
+    if (m.image || m.context_length || m.port || m.health_path || listed) adv.open = true;
     body.appendChild(adv);
 
     var foot = clear($('mr-fl-modal-foot'));
@@ -1058,6 +1060,15 @@ const FLEET_JS: &str = r#"
     if (port !== null) spec.port = port;
     var health = $('mr-fl-f-health').value.trim();
     if (health) spec.health_path = health;
+    var listed = $('mr-fl-f-meta').value.trim();
+    if (listed) {
+      var fields;
+      try { fields = JSON.parse(listed); } catch (e) { throw new Error('The model list fields are not JSON: ' + e.message); }
+      if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+        throw new Error('The model list fields must be a JSON object, such as {"reasoning": true}.');
+      }
+      if (Object.keys(fields).length) spec.metadata = fields;
+    }
     // Sent as typed; the relay splits it into words and says so if a quote
     // is left open.
     var args = $('mr-fl-f-args').value;

@@ -405,6 +405,9 @@ impl Fleet {
                     owner: owner.clone(),
                     created_at: existing.map_or(now, |model| model.created_at),
                     updated_at: now,
+                    // Kept through a change: it speaks only for the
+                    // configuration it was said under.
+                    reported: existing.and_then(|model| model.reported.clone()),
                     spec,
                 };
                 let message = format!(

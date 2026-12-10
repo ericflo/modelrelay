@@ -7,6 +7,7 @@ ModelRelay preserves your local server's full `/v1/models` metadata end-to-end, 
 - **Live models** via `GET https://api.modelrelay.io/v1/models` whenever you swap models on your GPU workers.
 - **Context windows & output limits** (`context_length`, `context_window`, `max_model_len` for **vLLM**, `meta.n_ctx` & `/props` runtime `n_ctx` for **llama.cpp**, `loaded_instances[].config.context_length` / `loaded_context_length` for **LM Studio**, `num_ctx` / `model_info.*.context_length` for **Ollama**, plus `max_output_tokens` / `max_completion_tokens`).
 - **Thinking levels & reasoning efforts** (`reasoning_efforts`, `supported_reasoning_efforts`, `thinkingLevelMap`, `reasoning`, `capabilities.reasoning`, **llama.cpp** `/props` `chat_template`, **vLLM** `enable_thinking` / `gpt-oss` / `DeepSeek-V3.1`, **LM Studio** `/api/v1/models` `capabilities.reasoning`, and **Ollama** `/api/show` `thinking`) plus vision modalities — with **zero `models.json` config required**.
+- **Virtual models, cold or warm.** A [virtual model](virtual-models.md#what-the-model-list-says) is listed with its context length and with what its server last said of it whether or not a machine is up, so Pi sets it up the same either way. For what no server says of itself, set `metadata` on the model: `"reasoning": true`, `"input_modalities": ["text", "image"]`.
 - **Clean credential storage** in `~/.pi/agent/auth.json` (or interactively via `/login modelrelay`, or via a secret manager `!command`).
 
 ## 1. Install Pi
