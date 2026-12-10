@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15] — 2026-12-09
+
 ### Changed
 
 - **Breaking.** Everything a relay holds belongs to exactly one account, and nothing is shared between accounts. A request reaches the workers, the models they serve, the virtual models, the cloud keys and the routing groups of its own account and of no other. There is no shared scope, and an API key is no longer a scope by itself: keys of one account see the same things. See [Accounts](docs/virtual-models.md#accounts), which has a section on upgrading
@@ -458,7 +460,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/ericflo/modelrelay/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/ericflo/modelrelay/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/ericflo/modelrelay/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/ericflo/modelrelay/compare/v0.1.11...v0.1.12
