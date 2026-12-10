@@ -1349,7 +1349,7 @@ const FLEET_JS: &str = r#"
       if (live) {
         st.appendChild(el('span', INSTANCE_BADGE[i.state] || 'badge', i.state));
         var sub = [i.phase, i.detail].filter(Boolean).join(': ');
-        if (i.state === 'ready') sub = i.in_flight + ' in flight';
+        if (i.state === 'ready') sub = i.in_flight + ' in flight' + (i.outdated ? ' · the model as it was, until its replacement serves' : '');
         if (sub) st.appendChild(el('span', 'mr-fl-cell-sub', sub));
       } else {
         st.appendChild(el('span', i.failed ? 'badge badge-cancel' : 'badge', i.failed ? 'Failed' : 'Ended'));

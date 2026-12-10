@@ -238,7 +238,9 @@ the dashboard.
 A server that refuses its command line (an option it does not know, a parser
 it does not have) stops the model. It becomes `blocked` with the server's own
 message, and nothing more is rented for it until it is saved again. Changing
-`args`, `env` or `files` replaces the instances that are running.
+`args`, `env` or `files` replaces the instances that are running: each
+serves on as it was started until its replacement serves (see
+[How the fleet is kept in line](#how-the-fleet-is-kept-in-line)).
 
 ## Machine and scaling
 
@@ -265,7 +267,7 @@ started badly the last time it was rented is passed over (see
 | Field | Default | Meaning |
 |---|---|---|
 | `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
-| `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here; it is counted against the account's limits. |
+| `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits. |
 | `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Requests one machine is sent at once. One more machine is wanted for each multiple of this. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
 | `cold_start_timeout_secs` | 900 | How long a request waits for a machine to boot. |
@@ -518,13 +520,29 @@ What follows from that:
   a directory at a URL has six of its files fetched at once. A host gives
   one connection only so much, and the weights are most of what a cold start
   waits for.
+- **A changed model is served as it was until its replacement serves.**
+  A machine is started with the model's source, type, image, server options,
+  context length, GPU count and concurrency. When any of these changes, a
+  machine that is still starting is ended, because it would come up as the
+  model was. A machine that is serving serves on. At the next request its
+  replacement is rented beside it, and when that one serves, the old one
+  takes no new requests, finishes those it has, and is ended. Requests are
+  answered throughout, by the model as it was until then; the instance list
+  marks that machine `outdated`. For that time both machines are paid for.
+  Where the account's limits leave no room for a second machine like it, the
+  old one is ended first and the model waits for the new one. A change no
+  machine can start with (see the next point) leaves the old machine
+  serving, and the model shows the fault. To stop serving the model as it
+  was at once, disable the model and enable it again.
 - **A fault in the model's settings stops the renting.** When the model
   server exits, the relay reads the end of its log. A repository that needs
   `--trust-remote-code`, a gated or missing Hugging Face repository, a model
   or a context too large for the GPU's memory, and a full disk are
   recognised: the model
   is `blocked` with what to change, and nothing more is rented for it until
-  it is saved again, because another machine would fail the same way. Any
+  it is saved again, because another machine would fail the same way. (A
+  machine started before the change that brought the fault goes on serving,
+  and the model is then not blocked.) Any
   other exit is reported with the exception that caused it, or failing that
   the last line the server printed.
 - **A cloud that keeps failing a model is tried last.** When two rentals in a

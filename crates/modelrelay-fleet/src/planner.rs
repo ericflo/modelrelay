@@ -123,6 +123,10 @@ pub enum Action {
         /// The instance it is rented beside, when that one is slow to start:
         /// it goes on another host, and whichever serves first is kept.
         hedge_for: Option<String>,
+        /// The instance it takes over from, when that one serves a
+        /// configuration the model no longer has: that one serves on until
+        /// this one does.
+        replaces: Option<String>,
     },
 }
 
@@ -284,12 +288,15 @@ fn judge(
     }
 
     let stale = model.is_some_and(|model| fingerprint(&model.spec) != instance.fingerprint);
-    let unwanted = match model {
+    // A model that is gone or switched off has nothing to serve.
+    let gone = match model {
         None => Some("the virtual model was deleted"),
         Some(model) if !model.spec.enabled => Some("the virtual model was disabled"),
-        Some(_) if stale => Some("the virtual model's configuration changed"),
         Some(_) => None,
     };
+    // One still starting for a configuration the model no longer has would
+    // come up wrong.
+    let unwanted = gone.or_else(|| stale.then_some(CONFIGURATION_CHANGED));
 
     match instance.state {
         InstanceState::Provisioning => {
@@ -325,7 +332,10 @@ fn judge(
                 }
                 return None;
             }
-            if let Some(reason) = unwanted {
+            // One that serves a configuration the model no longer has is
+            // not judged here: the scaling rules keep it serving until one
+            // with the current configuration does.
+            if let Some(reason) = gone {
                 return Some(Action::Drain {
                     instance_id: id(),
                     reason: reason.to_string(),
@@ -348,6 +358,27 @@ fn judge(
         _ => {}
     }
     None
+}
+
+/// Why an instance of a configuration the model no longer has is ended.
+const CONFIGURATION_CHANGED: &str = "the virtual model's configuration changed";
+
+/// Why the account's limits leave no room for one more instance that may
+/// cost `floor` dollars an hour, given what the account `usage` already
+/// runs: how many instances, and their dollars an hour together.
+fn no_room(
+    settings: &FleetSettings,
+    per_instance: f64,
+    usage: (u32, f64),
+    floor: f64,
+) -> Option<String> {
+    if usage.0 >= settings.max_instances {
+        Some("the scope's instance limit is reached".to_string())
+    } else if per_instance.min(settings.max_hourly_usd - usage.1) < floor.max(0.01) {
+        Some("the scope's hourly spending limit is reached".to_string())
+    } else {
+        None
+    }
 }
 
 /// The two instances rented for one place, when both are still on their way:
@@ -464,10 +495,6 @@ fn scale<'a>(
             });
         }
     }
-    let have = u32::try_from(capacity.len()).unwrap_or(u32::MAX);
-    // A pair still racing is one place, not a surplus of one.
-    let racing = u32::from(ready == 0 && pair(&capacity).is_some());
-
     let usable = world.clouds.get(&model.owner).is_some_and(|clouds| {
         clouds.iter().any(|cloud| {
             spec.constraints.clouds.is_empty() || spec.constraints.clouds.contains(cloud)
@@ -478,7 +505,65 @@ fn scale<'a>(
         .constraints
         .max_hourly_usd
         .unwrap_or(settings.max_instance_hourly_usd);
-    let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+
+    // An instance that serves a configuration the model no longer has
+    // serves on until one with the current configuration does. Ending it at
+    // the change would leave the model with nothing for a whole start, and
+    // with nothing at all when the change is one no machine can start with.
+    let print = fingerprint(spec);
+    let old = |instance: &InstanceRecord| {
+        instance.state == InstanceState::Ready && instance.fingerprint != print
+    };
+    let busy = |instance: &InstanceRecord| {
+        instance
+            .worker
+            .as_ref()
+            .map_or(0, |worker| worker.in_flight)
+    };
+    // Those of an old configuration, the least busy first.
+    let mut outgoing = capacity
+        .iter()
+        .filter(|instance| old(instance))
+        .copied()
+        .collect::<Vec<_>>();
+    outgoing.sort_by_key(|instance| (busy(instance), instance.created_at));
+    let current_ready = count(
+        capacity
+            .iter()
+            .filter(|instance| {
+                !old(instance)
+                    && instance.state == InstanceState::Ready
+                    && instance.worker.is_some()
+            })
+            .count(),
+    );
+    // As each of the new serves, one of the old is let go.
+    if off.is_none() && current_ready > 0 {
+        let keep = desired.saturating_sub(current_ready) as usize;
+        let spare = outgoing.len().saturating_sub(keep);
+        for instance in outgoing.drain(..spare) {
+            capacity.retain(|other| other.id != instance.id);
+            usage.0 = usage.0.saturating_sub(1);
+            usage.1 -= instance.hourly_usd;
+            out.actions.push(Action::Drain {
+                instance_id: instance.id.clone(),
+                reason: CONFIGURATION_CHANGED.to_string(),
+            });
+        }
+    }
+
+    let mut have = count(capacity.len());
+    let leaving = count(outgoing.len());
+    // Instances of the current configuration, serving or on their way.
+    let current = have - leaving;
+    // A pair still racing is one place, not a surplus of one.
+    let racing = u32::from(ready == 0 && pair(&capacity).is_some());
+    // Of the old, as many are still wanted as the new cannot yet stand in
+    // for; of the new, as many as are asked for.
+    let standing_in = leaving.min(desired.saturating_sub(current_ready));
+    let wanted = current.min(desired) + standing_in;
+
     let over_budget = settings.daily_budget_usd.is_some_and(|budget| {
         world.spent_today.get(&model.owner).copied().unwrap_or(0.0) >= budget
     });
@@ -505,31 +590,59 @@ fn scale<'a>(
     } else {
         None
     };
-    let limit = if usage.0 >= settings.max_instances {
-        Some("the scope's instance limit is reached".to_string())
-    } else if price_cap < 0.01 {
-        Some("the scope's hourly spending limit is reached".to_string())
-    } else {
-        None
-    };
-    let barred = hard.or(limit);
 
     let mut block = off.map(str::to_string);
     let mut surplus_since = None;
-    if have < desired {
+    if current < desired {
+        // The account's limits leave no room for a machine beside the one
+        // it would take over from, and would with that one gone: it goes
+        // first, and the model is without until the new one serves.
+        if hard.is_none()
+            && !pause
+            && now >= note.retry_at
+            && let Some(first) = outgoing.first().copied()
+            && no_room(settings, per_instance, *usage, first.hourly_usd).is_some()
+            && no_room(
+                settings,
+                per_instance,
+                (usage.0.saturating_sub(1), usage.1 - first.hourly_usd),
+                0.0,
+            )
+            .is_none()
+        {
+            outgoing.remove(0);
+            capacity.retain(|other| other.id != first.id);
+            usage.0 = usage.0.saturating_sub(1);
+            usage.1 -= first.hourly_usd;
+            have -= 1;
+            out.actions.push(Action::Drain {
+                instance_id: first.id.clone(),
+                reason: CONFIGURATION_CHANGED.to_string(),
+            });
+        }
+        let barred = hard
+            .clone()
+            .or_else(|| no_room(settings, per_instance, *usage, 0.0));
         if let Some(reason) = barred {
-            // With nothing on the way, waiting in the queue would be for nothing.
+            // With nothing serving and nothing on the way, waiting in the
+            // queue would be for nothing.
             if have == 0 {
                 block = Some(reason);
             }
         } else if pause {
             // An instance of this model failed this very tick.
         } else if now >= note.retry_at {
+            let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
             usage.0 += 1;
             out.actions.push(Action::Launch {
                 key: key.clone(),
                 price_cap,
                 hedge_for: None,
+                // Each of the new still on its way is there for one of
+                // the old; this one is for the next of them, if any is left.
+                replaces: outgoing
+                    .get((current - current_ready.min(current)) as usize)
+                    .map(|instance| instance.id.clone()),
             });
         } else if have == 0 && note.blocked_until.is_some_and(|until| now < until) {
             block = Some(
@@ -568,19 +681,22 @@ fn scale<'a>(
             && queued > 0
             && racing == 0
             && stalled
-            && barred.is_none()
+            && hard.is_none()
+            && no_room(settings, per_instance, *usage, 0.0).is_none()
             && !pause
             && now >= note.retry_at
             && let Some(slow) = slowest
         {
+            let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
             usage.0 += 1;
             out.actions.push(Action::Launch {
                 key: key.clone(),
                 price_cap,
                 hedge_for: Some(slow.id.clone()),
+                replaces: None,
             });
         }
-    } else if have > desired + racing {
+    } else if have > wanted + racing {
         let since = note.surplus_since.unwrap_or(now);
         if off.is_some() || now.saturating_sub(since) >= spec.scaling.idle_timeout_secs {
             // Those that have not called home go first, then the others not
@@ -591,10 +707,7 @@ fn scale<'a>(
                     (
                         instance.state == InstanceState::Ready,
                         instance.contact_at.is_some(),
-                        instance
-                            .worker
-                            .as_ref()
-                            .map_or(0, |worker| worker.in_flight),
+                        busy(instance),
                     )
                 };
                 rank(a)
@@ -602,14 +715,30 @@ fn scale<'a>(
                     .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
                     .then_with(|| b.created_at.cmp(&a.created_at))
             });
-            let mut surplus = (have - desired - racing) as usize;
+            // Of an old configuration, those the new need no standing in
+            // for; of the current one, those beyond what is asked for. One
+            // on its way to take over from an old one is no surplus.
+            let spare_old = (leaving - standing_in) as usize;
+            let spare_current = (current - current.min(desired)).saturating_sub(racing) as usize;
+            let mut spare = capacity
+                .iter()
+                .filter(|instance| old(instance))
+                .take(spare_old)
+                .chain(
+                    capacity
+                        .iter()
+                        .filter(|instance| !old(instance))
+                        .take(spare_current),
+                )
+                .copied()
+                .collect::<Vec<_>>();
             // A model with nothing serving keeps the instance it is furthest
             // along with until that one serves. Starting is most of what a
             // cold model costs its caller, and one given up on is started
             // again from nothing at the next request. The time limits on
             // starting still hold, and so does the idle time once it serves.
             if off.is_none() && ready == 0 {
-                surplus = surplus.min(capacity.len().saturating_sub(1));
+                spare.truncate(capacity.len().saturating_sub(1));
             }
             // One that has only just begun to serve has its idle time from
             // then: whoever waited for it and gave up is likely to ask again,
@@ -621,18 +750,10 @@ fn scale<'a>(
                         now.saturating_sub(ready_at) < spec.scaling.idle_timeout_secs
                     })
             };
-            if capacity
-                .iter()
-                .take(surplus)
-                .any(|instance| fresh(instance))
-            {
+            if spare.iter().any(|instance| fresh(instance)) {
                 surplus_since = Some(since);
             }
-            for instance in capacity
-                .iter()
-                .take(surplus)
-                .filter(|instance| !fresh(instance))
-            {
+            for instance in spare.iter().filter(|instance| !fresh(instance)) {
                 out.actions.push(if instance.state == InstanceState::Ready {
                     Action::Drain {
                         instance_id: instance.id.clone(),
@@ -825,6 +946,7 @@ mod tests {
                 key: (acct(), "m".to_string()),
                 price_cap: 4.0,
                 hedge_for: None,
+                replaces: None,
             }]
         );
     }
@@ -938,6 +1060,7 @@ mod tests {
             key: (acct(), "b".to_string()),
             price_cap: 0.75,
             hedge_for: None,
+            replaces: None,
         }));
     }
 
@@ -1119,6 +1242,7 @@ mod tests {
                 key: (acct(), "m".to_string()),
                 price_cap: 4.0,
                 hedge_for: Some("slow".to_string()),
+                replaces: None,
             }]
         );
 
@@ -1526,39 +1650,375 @@ mod tests {
         ));
     }
 
+    /// The same model with another source: a configuration its instances
+    /// were not started with.
+    fn changed(model: &ModelRecord) -> ModelRecord {
+        let mut changed = model.clone();
+        changed.spec.source = "org/model@v2".to_string();
+        changed
+    }
+
+    fn drains(plan: &Plan) -> Vec<(String, String)> {
+        plan.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Drain {
+                    instance_id,
+                    reason,
+                } => Some((instance_id.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn replaced(plan: &Plan) -> Vec<Option<String>> {
+        plan.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Launch { replaces, .. } => Some(replaces.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const CHANGED: &str = "the virtual model's configuration changed";
+
     #[test]
-    fn changing_or_removing_a_model_replaces_its_instances() {
+    fn a_changed_model_keeps_what_serves_until_its_replacement_does() {
         let m = model("m");
         let ready = instance("ready", &m, InstanceState::Ready);
         let mut booting = instance("booting", &m, InstanceState::Booting);
         booting.last_report_at = Some(NOW);
 
-        let mut changed = m.clone();
-        changed.spec.source = "org/model@v2".to_string();
-        let mut fixture = Fixture::new(vec![changed]).queue("m", 1);
+        // The model changes while one instance serves and another starts.
+        // The one starting would come up as the model was: it is ended. The
+        // one serving serves on, and its replacement is rented.
+        let now = changed(&m);
+        let mut fixture = Fixture::new(vec![now.clone()]).queue("m", 1);
         fixture.instances = vec![ready.clone(), booting.clone()];
         let plan = fixture.plan();
-        assert!(plan.actions.contains(&Action::Drain {
-            instance_id: "ready".to_string(),
-            reason: "the virtual model's configuration changed".to_string(),
-        }));
-        assert!(plan.actions.contains(&Action::End {
-            instance_id: "booting".to_string(),
-            reason: "the virtual model's configuration changed".to_string(),
-            failed: false,
-            hold: false,
-        }));
         assert_eq!(
-            launches(&plan),
-            1,
-            "a replacement starts under the new spec"
+            plan.actions,
+            vec![
+                Action::End {
+                    instance_id: "booting".to_string(),
+                    reason: CHANGED.to_string(),
+                    failed: false,
+                    hold: false,
+                },
+                Action::Launch {
+                    key: (acct(), "m".to_string()),
+                    price_cap: 4.0,
+                    hedge_for: None,
+                    replaces: Some("ready".to_string()),
+                },
+            ]
+        );
+        let status = &plan.outlooks[0].status;
+        assert_eq!(status.state, VirtualModelState::Ready);
+        assert_eq!(status.instances_ready, 1);
+        assert_eq!(plan.outlooks[0].block, None);
+
+        // While the replacement starts, nothing more is rented and the old
+        // one is left alone, however long the model has had "too many".
+        let mut coming = instance("new", &now, InstanceState::Booting);
+        coming.last_report_at = Some(NOW);
+        fixture.instances = vec![ready.clone(), coming.clone()];
+        assert_eq!(
+            fixture.plan().outlooks[0].surplus_since,
+            None,
+            "the two are not one too many: the idle clock does not start"
+        );
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 100_000),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].status.instances_ready, 1);
+        assert_eq!(plan.outlooks[0].status.instances_starting, 1);
+
+        // The replacement serves: the old one is let go at once.
+        coming.state = InstanceState::Ready;
+        coming.worker = Some(worker(0));
+        coming.ready_at = Some(NOW);
+        fixture.instances = vec![ready.clone(), coming];
+        let plan = fixture.plan();
+        assert_eq!(
+            plan.actions,
+            vec![Action::Drain {
+                instance_id: "ready".to_string(),
+                reason: CHANGED.to_string(),
+            }]
         );
 
+        // A model that is removed has nothing to serve: all of it goes now.
         let mut fixture = Fixture::new(vec![]);
         fixture.instances = vec![ready, booting];
         let plan = fixture.plan();
         assert_eq!(plan.actions.len(), 2);
+        assert_eq!(drains(&plan).len(), 1);
         assert_eq!(plan.outlooks, Vec::<Outlook>::new());
+    }
+
+    #[test]
+    fn an_old_instance_nobody_is_asking_of_is_not_replaced_and_goes_when_idle() {
+        let m = model("m");
+        let now = changed(&m);
+        let mut fixture = Fixture::new(vec![now]);
+        fixture.instances = vec![instance("old", &m, InstanceState::Ready)];
+
+        // Nothing waits and nothing runs: no machine is rented for nobody.
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].surplus_since, Some(NOW));
+
+        // A request it is serving is reason enough.
+        fixture.instances[0].worker = Some(worker(1));
+        let plan = fixture.plan();
+        assert_eq!(replaced(&plan), vec![Some("old".to_string())]);
+        assert_eq!(drains(&plan), vec![]);
+
+        // Idle for the idle timeout, it goes as any idle instance does.
+        fixture.instances[0].worker = Some(worker(0));
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 600),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(drains(&plan), vec![("old".to_string(), "idle".to_string())]);
+        assert_eq!(launches(&plan), 0);
+    }
+
+    #[test]
+    fn a_model_gone_idle_ends_the_replacement_and_then_the_old_instance() {
+        let m = model("m");
+        let now = changed(&m);
+        let mut fixture = Fixture::new(vec![now.clone()]);
+        let mut coming = instance("new", &now, InstanceState::Booting);
+        coming.last_report_at = Some(NOW);
+        fixture.instances = vec![instance("old", &m, InstanceState::Ready), coming];
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 600),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(
+            plan.actions,
+            vec![
+                Action::Drain {
+                    instance_id: "old".to_string(),
+                    reason: "idle".to_string(),
+                },
+                Action::End {
+                    instance_id: "new".to_string(),
+                    reason: "no longer needed".to_string(),
+                    failed: false,
+                    hold: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn with_no_room_beside_it_the_old_instance_goes_first() {
+        let m = model("m");
+        let now = changed(&m);
+        let mut old = instance("old", &m, InstanceState::Ready);
+        old.worker = Some(worker(1));
+        let limits = |max_instances: u32, max_hourly_usd: f64| FleetSettings {
+            max_instances,
+            max_hourly_usd,
+            ..FleetSettings::default()
+        };
+        let key = (acct(), "m".to_string());
+
+        // One instance is all the account allows: the old one makes room,
+        // and the new is rented in the same breath.
+        let mut fixture = Fixture::new(vec![now.clone()]);
+        fixture.instances = vec![old.clone()];
+        fixture.settings.insert(acct(), limits(1, 10.0));
+        let plan = fixture.plan();
+        assert_eq!(
+            plan.actions,
+            vec![
+                Action::Drain {
+                    instance_id: "old".to_string(),
+                    reason: CHANGED.to_string(),
+                },
+                Action::Launch {
+                    key: key.clone(),
+                    price_cap: 4.0,
+                    hedge_for: None,
+                    replaces: None,
+                },
+            ]
+        );
+
+        // The hourly limit leaves 30 cents beside a machine that costs 50:
+        // no room for another like it.
+        fixture.settings.insert(acct(), limits(8, 0.8));
+        let plan = fixture.plan();
+        assert_eq!(
+            drains(&plan),
+            vec![("old".to_string(), CHANGED.to_string())]
+        );
+        assert_eq!(
+            plan.actions.last(),
+            Some(&Action::Launch {
+                key: key.clone(),
+                price_cap: 0.8,
+                hedge_for: None,
+                replaces: None,
+            })
+        );
+
+        // With 70 cents left there is room, and the old one serves on.
+        fixture.settings.insert(acct(), limits(8, 1.2));
+        let plan = fixture.plan();
+        assert_eq!(
+            plan.actions,
+            vec![Action::Launch {
+                key: key.clone(),
+                price_cap: 0.7,
+                hedge_for: None,
+                replaces: Some("old".to_string()),
+            }]
+        );
+
+        // Room is not made for a rental that is not due: the last try
+        // failed, and the next is a while off.
+        fixture.settings.insert(acct(), limits(1, 10.0));
+        fixture.notes.insert(
+            key,
+            ModelNote {
+                retry_at: NOW + 60,
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].block, None);
+        fixture.notes.clear();
+
+        // Nor when its going would make none: another model's instance
+        // already fills the account.
+        let other = model("n");
+        fixture.models.push(other.clone());
+        fixture
+            .instances
+            .push(instance("theirs", &other, InstanceState::Ready));
+        fixture.instances[1].worker = Some(worker(1));
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+    }
+
+    #[test]
+    fn a_change_no_machine_can_start_with_leaves_the_old_instance_serving() {
+        let m = model("m");
+        let now = changed(&m);
+        let mut old = instance("old", &m, InstanceState::Ready);
+        old.worker = Some(worker(2));
+        let mut fixture = Fixture::new(vec![now]).queue("m", 3);
+        fixture.instances = vec![old];
+        // Its replacement failed in a way only the owner can put right.
+        let fault = "the model did not fit in the GPU's memory";
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                failures: 1,
+                last_error: Some(fault.to_string()),
+                hold: Some(fault.to_string()),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        let outlook = &plan.outlooks[0];
+        assert_eq!(outlook.block, None, "requests are still served");
+        assert_eq!(outlook.status.state, VirtualModelState::Ready);
+        assert_eq!(outlook.status.last_error.as_deref(), Some(fault));
+
+        // And when the account has room for one instance only: making room
+        // would be for a machine that cannot be rented.
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].block, None);
+
+        // The same when nothing can be rented at all.
+        fixture.notes.clear();
+        fixture.halt = Some("the relay has no public URL");
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].block, None);
+    }
+
+    #[test]
+    fn the_old_are_let_go_one_for_one_as_the_new_serve() {
+        let mut m = model("m");
+        m.spec.scaling.max_instances = 3;
+        m.spec.scaling.max_concurrency = Some(4);
+        let now = changed(&m);
+        let old = |id: &str, in_flight: u32| {
+            let mut record = instance(id, &m, InstanceState::Ready);
+            record.worker = Some(worker(in_flight));
+            record
+        };
+        let mut first = instance("new-1", &now, InstanceState::Ready);
+        first.worker = Some(worker(0));
+        let mut second = instance("new-2", &now, InstanceState::Booting);
+        second.last_report_at = Some(NOW);
+
+        // Three of the old carry nine requests between them: three machines'
+        // worth. One of the new serves and one is on its way.
+        let mut fixture = Fixture::new(vec![now]);
+        fixture.instances = vec![old("a", 4), old("b", 1), old("c", 4), first, second];
+        let plan = fixture.plan();
+        // One of the old goes for the one that serves: the least busy.
+        assert_eq!(drains(&plan), vec![("b".to_string(), CHANGED.to_string())]);
+        // A third of the new is rented, for the old one no new one is yet
+        // on its way for.
+        assert_eq!(replaced(&plan).len(), 1);
+        assert!(
+            matches!(replaced(&plan)[0].as_deref(), Some("a" | "c")),
+            "{:?}",
+            replaced(&plan)
+        );
+    }
+
+    #[test]
+    fn more_demand_while_a_model_is_being_replaced_is_met_with_the_new() {
+        let mut m = model("m");
+        m.spec.scaling.max_instances = 2;
+        m.spec.scaling.max_concurrency = Some(4);
+        let now = changed(&m);
+        let mut old = instance("old", &m, InstanceState::Ready);
+        old.worker = Some(worker(4));
+        let mut coming = instance("new", &now, InstanceState::Booting);
+        coming.last_report_at = Some(NOW);
+        let mut fixture = Fixture::new(vec![now]).queue("m", 4);
+        fixture.instances = vec![old, coming];
+        let plan = fixture.plan();
+        // Eight requests want two machines. One of the new is on its way
+        // for the old one; the second is rented for the demand.
+        assert_eq!(replaced(&plan), vec![None]);
+        assert_eq!(drains(&plan), vec![]);
     }
 
     #[test]

@@ -965,7 +965,17 @@ impl Fleet {
             data: live
                 .into_iter()
                 .chain(history.into_iter().take(ended))
-                .map(|instance| instance.view(now))
+                .map(|instance| {
+                    let mut view = instance.view(now);
+                    view.outdated = instance.state == InstanceState::Ready
+                        && inner
+                            .models
+                            .get(&instance.model_key())
+                            .is_some_and(|model| {
+                                runtime::fingerprint(&model.spec) != instance.fingerprint
+                            });
+                    view
+                })
                 .collect(),
         }
     }

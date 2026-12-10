@@ -898,7 +898,8 @@ impl Fleet {
                 key,
                 price_cap,
                 hedge_for,
-            } => self.launch(key, price_cap, hedge_for).await,
+                replaces,
+            } => self.launch(key, price_cap, hedge_for, replaces).await,
         }
     }
 
@@ -1059,8 +1060,16 @@ impl Fleet {
     ///
     /// With `hedge_for` it is rented beside an instance that is slow to
     /// start: on another host, and on another cloud if one has a machine.
+    /// With `replaces` it takes over from an instance that serves a
+    /// configuration the model no longer has.
     #[allow(clippy::too_many_lines)]
-    async fn launch(&self, key: ModelKey, price_cap: f64, hedge_for: Option<String>) {
+    async fn launch(
+        &self,
+        key: ModelKey,
+        price_cap: f64,
+        hedge_for: Option<String>,
+        replaces: Option<String>,
+    ) {
         let now = self.now();
         let Some(public_url) = self.config.public_url.clone() else {
             return;
@@ -1271,6 +1280,7 @@ impl Fleet {
                 failed: false,
                 model_fault: false,
                 hedge_for: hedge_for.clone(),
+                replaces: replaces.clone(),
                 last_report_at: None,
                 log_tail: None,
                 remote: None,
@@ -1816,11 +1826,15 @@ impl Inner {
                 offer.hourly_usd,
                 instance.model_id,
                 instance.id,
-                instance.hedge_for.as_deref().map_or_else(String::new, |slow| {
-                    format!(
+                match (&instance.hedge_for, &instance.replaces) {
+                    (Some(slow), _) => format!(
                         ", beside instance {slow}, which has not called home; whichever serves first is kept"
-                    )
-                }),
+                    ),
+                    (None, Some(old)) => format!(
+                        ", to take over from instance {old}, which serves the model as it was until this one serves"
+                    ),
+                    (None, None) => String::new(),
+                },
             ),
         );
         self.save_instance(id);

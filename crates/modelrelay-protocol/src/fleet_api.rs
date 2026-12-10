@@ -767,6 +767,10 @@ pub struct InstanceView {
     pub worker_id: Option<String>,
     /// Requests it is serving now.
     pub in_flight: u32,
+    /// True when it serves the model as it was before the model's last
+    /// change. It serves on until an instance of the model as it is now does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
     /// The last lines of its boot log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_tail: Option<String>,

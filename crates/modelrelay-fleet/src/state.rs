@@ -217,6 +217,10 @@ pub struct InstanceRecord {
     /// to start. Whichever of the two serves first is kept.
     #[serde(default)]
     pub hedge_for: Option<String>,
+    /// The instance this one takes over from, when that one serves a
+    /// configuration the model no longer has.
+    #[serde(default)]
+    pub replaces: Option<String>,
 
     /// Unix seconds of its last report.
     #[serde(skip)]
@@ -313,6 +317,7 @@ impl InstanceRecord {
             failed: self.failed,
             worker_id: self.worker.as_ref().map(|worker| worker.worker_id.clone()),
             in_flight: self.worker.as_ref().map_or(0, |worker| worker.in_flight),
+            outdated: false,
             log_tail: self.log_tail.clone(),
         }
     }

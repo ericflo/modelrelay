@@ -868,6 +868,194 @@ async fn a_model_keeps_the_machine_it_is_starting_when_its_caller_gives_up() {
     assert_eq!(h.only_instance().await.state, InstanceState::Draining);
 }
 
+/// Brings a model's first machine up to serving, and returns it.
+async fn serving(h: &Harness, cloud: &MockCloud, model: &str) -> InstanceView {
+    h.relay.queue(model, 1);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+    let token = token_of(cloud, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.relay.connect(&instance.id, 1);
+    h.relay.queue(model, 0);
+    h.advance(120);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+    assert_eq!(instance.state, InstanceState::Ready);
+    instance
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_changed_model_is_served_as_it_was_until_its_replacement_serves() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("gpu", "RTX 4090", 24, 0.40)]);
+    h.model("m").await;
+    let old = serving(&h, &runpod, "m").await;
+
+    // The owner raises the model's concurrency while it serves a request.
+    let mut changed = spec("m");
+    changed.scaling.max_concurrency = Some(12);
+    h.fleet
+        .put_model(&home(), changed, false)
+        .await
+        .expect("update");
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+
+    // The machine that serves is not touched, and requests are not refused.
+    // Its replacement is rented beside it.
+    assert_eq!(*h.relay.drained.lock().expect("lock"), Vec::<String>::new());
+    assert_eq!(h.relay.route("m").block, None);
+    let all = h.instances().await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    let state_of = |all: &[InstanceView], id: &str| {
+        all.iter()
+            .find(|instance| instance.id == id)
+            .map(|instance| instance.state)
+            .expect("instance")
+    };
+    assert_eq!(state_of(&all, &old.id), InstanceState::Ready);
+    let new = all
+        .iter()
+        .find(|instance| instance.id != old.id)
+        .expect("replacement")
+        .clone();
+    assert_eq!(new.state, InstanceState::Provisioning);
+    // The API says which of the two serves the model as it was.
+    let outdated = all
+        .iter()
+        .filter(|instance| instance.outdated)
+        .map(|instance| instance.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(outdated, vec![old.id.clone()]);
+    assert_eq!(
+        events_of(&h, "rented").await.last().map(String::as_str),
+        Some(
+            format!(
+                "rented RTX 4090 on RunPod at $0.400/h for m (instance {}), to take over from \
+                 instance {}, which serves the model as it was until this one serves",
+                new.id, old.id
+            )
+            .as_str()
+        )
+    );
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
+    assert_eq!(model.status.state, VirtualModelState::Ready);
+    assert_eq!(model.status.instances_ready, 1);
+    assert_eq!(model.status.instances_starting, 1);
+
+    // However long the replacement takes, the old one serves and nothing
+    // more is rented.
+    h.advance(900);
+    let token = token_of(&runpod, 1);
+    let script = h.fleet.bootstrap(&token).await.expect("stage 2");
+    assert!(
+        script.contains("MR_CONCURRENCY=12"),
+        "the replacement starts as the model is now"
+    );
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 2);
+    assert_eq!(*h.relay.drained.lock().expect("lock"), Vec::<String>::new());
+    assert_eq!(
+        state_of(&h.instances().await, &old.id),
+        InstanceState::Ready
+    );
+
+    // The replacement serves. The old one takes no new requests, finishes
+    // the one it has, and is ended.
+    h.relay.connect(&new.id, 0);
+    h.advance(30);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(*h.relay.drained.lock().expect("lock"), vec![old.id.clone()]);
+    let all = h.instances().await;
+    assert_eq!(state_of(&all, &new.id), InstanceState::Ready);
+    assert_eq!(state_of(&all, &old.id), InstanceState::Draining);
+    assert!(all.iter().all(|instance| !instance.outdated));
+    h.relay.connect(&old.id, 0);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let all = h.instances().await;
+    let ended = all
+        .iter()
+        .find(|instance| instance.id == old.id)
+        .expect("old");
+    assert!(
+        matches!(
+            ended.state,
+            InstanceState::Terminating | InstanceState::Terminated
+        ),
+        "{:?}",
+        ended.state
+    );
+    assert!(!ended.failed);
+    assert_eq!(
+        ended.end_reason.as_deref(),
+        Some("the virtual model's configuration changed")
+    );
+    assert_eq!(runpod.ended().len(), 1);
+    assert_eq!(runpod.launches().len(), 2, "one replacement, no more");
+}
+
+#[tokio::test]
+async fn a_change_that_cannot_start_does_not_take_down_what_serves() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("gpu", "RTX 4090", 24, 0.40)]);
+    h.model("m").await;
+    let old = serving(&h, &runpod, "m").await;
+
+    // The owner asks for a context the GPU has no room for.
+    let mut changed = spec("m");
+    changed.context_length = Some(1_000_000);
+    h.fleet
+        .put_model(&home(), changed, false)
+        .await
+        .expect("update");
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 2);
+
+    // The replacement downloads the weights and its server will not start.
+    let token = token_of(&runpod, 1);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    let failed = Report {
+        phase: "failed".to_string(),
+        detail: "the model server exited before it was ready".to_string(),
+        log: "ValueError: To serve at least one request with the models's max seq len \
+              (1000000), (30.52 GiB KV cache is needed, which is larger than the available KV \
+              cache memory (0.89 GiB). Based on the available memory, the estimated maximum \
+              model length is 29152."
+            .to_string(),
+        ..Report::default()
+    };
+    h.fleet.report(&token, failed).await;
+    h.fleet.tick().await;
+    h.advance(3600);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+
+    // Nothing more is rented for a fault only the owner can put right, and
+    // the machine that was serving still is.
+    assert_eq!(runpod.launches().len(), 2);
+    assert_eq!(*h.relay.drained.lock().expect("lock"), Vec::<String>::new());
+    assert_eq!(h.relay.route("m").block, None);
+    let all = h.instances().await;
+    assert_eq!(
+        all.iter()
+            .find(|instance| instance.id == old.id)
+            .expect("old")
+            .state,
+        InstanceState::Ready
+    );
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
+    assert_eq!(model.status.state, VirtualModelState::Ready);
+    let said = model.status.last_error.unwrap_or_default();
+    assert!(said.contains("does not fit in the GPU memory"), "{said}");
+}
+
 #[tokio::test]
 async fn a_failure_of_the_models_own_making_rents_nothing_more_until_it_changes() {
     let h = Harness::new().await;
