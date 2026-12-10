@@ -489,12 +489,14 @@ fn scale<'a>(
     } else if have > desired {
         let since = note.surplus_since.unwrap_or(now);
         if off.is_some() || now.saturating_sub(since) >= spec.scaling.idle_timeout_secs {
-            // Those not yet serving go first, newest first; then the least
-            // busy; then the most expensive.
+            // Those that have not called home go first, then the others not
+            // yet serving, newest first; then the least busy; then the most
+            // expensive.
             capacity.sort_by(|a, b| {
                 let rank = |instance: &InstanceRecord| {
                     (
                         instance.state == InstanceState::Ready,
+                        instance.contact_at.is_some(),
                         instance
                             .worker
                             .as_ref()
@@ -506,7 +508,37 @@ fn scale<'a>(
                     .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
                     .then_with(|| b.created_at.cmp(&a.created_at))
             });
-            for instance in capacity.iter().take((have - desired) as usize) {
+            let mut surplus = (have - desired) as usize;
+            // A model with nothing serving keeps the instance it is furthest
+            // along with until that one serves. Starting is most of what a
+            // cold model costs its caller, and one given up on is started
+            // again from nothing at the next request. The time limits on
+            // starting still hold, and so does the idle time once it serves.
+            if off.is_none() && ready == 0 {
+                surplus = surplus.min(capacity.len().saturating_sub(1));
+            }
+            // One that has only just begun to serve has its idle time from
+            // then: whoever waited for it and gave up is likely to ask again,
+            // and it should be there when they do.
+            let fresh = |instance: &InstanceRecord| {
+                off.is_none()
+                    && instance.state == InstanceState::Ready
+                    && instance.ready_at.is_some_and(|ready_at| {
+                        now.saturating_sub(ready_at) < spec.scaling.idle_timeout_secs
+                    })
+            };
+            if capacity
+                .iter()
+                .take(surplus)
+                .any(|instance| fresh(instance))
+            {
+                surplus_since = Some(since);
+            }
+            for instance in capacity
+                .iter()
+                .take(surplus)
+                .filter(|instance| !fresh(instance))
+            {
                 out.actions.push(if instance.state == InstanceState::Ready {
                     Action::Drain {
                         instance_id: instance.id.clone(),
@@ -608,16 +640,17 @@ mod tests {
             "name": format!("mr-test-{id}"),
             "token_hash": "h",
             "state": state,
-            "created_at": NOW - 100,
+            "created_at": if state == InstanceState::Ready { NOW - 3700 } else { NOW - 100 },
             "cloud": "runpod",
             "cloud_instance_id": format!("pod-{id}"),
-            "rented_at": NOW - 90,
+            "rented_at": if state == InstanceState::Ready { NOW - 3690 } else { NOW - 90 },
             "hourly_usd": 0.5,
         }))
         .expect("instance");
         if state == InstanceState::Ready {
             record.worker = Some(worker(0));
-            record.ready_at = Some(NOW - 10);
+            record.contact_at = Some(NOW - 3500);
+            record.ready_at = Some(NOW - 3000);
         }
         record
     }
@@ -856,6 +889,96 @@ mod tests {
                 ..ModelNote::default()
             },
         );
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::Drain {
+                instance_id: "a".to_string(),
+                reason: "idle".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_model_with_nothing_serving_keeps_the_instance_it_is_furthest_along_with() {
+        let m = model("m");
+        let idle_for_long = |fixture: &mut Fixture| {
+            fixture.notes.insert(
+                (acct(), "m".to_string()),
+                ModelNote {
+                    surplus_since: Some(NOW - 600),
+                    ..ModelNote::default()
+                },
+            );
+        };
+
+        // Whoever asked has given up, and the only instance is still
+        // starting: it goes on starting.
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        fixture.instances = vec![instance("pulling", &m, InstanceState::Provisioning)];
+        idle_for_long(&mut fixture);
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].status.state, VirtualModelState::Starting);
+
+        // Of two, the one that has called home is the one kept.
+        let mut booting = instance("booting", &m, InstanceState::Booting);
+        booting.contact_at = Some(NOW - 60);
+        booting.last_report_at = Some(NOW);
+        fixture.instances = vec![
+            booting,
+            instance("pulling", &m, InstanceState::Provisioning),
+        ];
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::End {
+                instance_id: "pulling".to_string(),
+                reason: "no longer needed".to_string(),
+                failed: false,
+                hold: false,
+            }]
+        );
+
+        // A model that was switched off keeps nothing.
+        let mut off = m.clone();
+        off.spec.enabled = false;
+        let mut fixture = Fixture::new(vec![off.clone()]);
+        fixture.instances = vec![instance("pulling", &off, InstanceState::Provisioning)];
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::End {
+                instance_id: "pulling".to_string(),
+                reason: "the virtual model was disabled".to_string(),
+                failed: false,
+                hold: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_instance_that_has_only_just_begun_to_serve_has_its_idle_time_from_then() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        // Nothing has waited for ten minutes, and the instance began to
+        // serve ten seconds ago.
+        let mut fresh = instance("a", &m, InstanceState::Ready);
+        fresh.ready_at = Some(NOW - 10);
+        fixture.instances = vec![fresh];
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 600),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(
+            plan.outlooks[0].surplus_since,
+            Some(NOW - 600),
+            "the wait is not started again: it ends with the idle time"
+        );
+
+        fixture.instances[0].ready_at = Some(NOW - 600);
         assert_eq!(
             fixture.plan().actions,
             vec![Action::Drain {

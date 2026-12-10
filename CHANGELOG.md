@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A host that starts a virtual model's machine badly is remembered, for longer each time. It is not rented again for an hour after a failed start, six hours after a second in a row, a day after a third and three days after any more, counted over a week and until a machine on it serves again. A machine let go before it ever called home, ten minutes or more after it was rented, counts the same: its host was too slow to pull the image. This is read from the relay's stored history of machines, so a restart no longer forgets it, and the cheapest host listed is no longer rented again and again while it keeps failing. The history shows each as `host_set_aside`, and the offers preview leaves such hosts out.
+- A machine that is starting is seen through. When whoever asked gave up and nobody asked again within the idle timeout, the machine was ended while it was still starting, and the next request started another from nothing. A model with nothing serving now keeps the machine it is furthest along with until that one serves, and a machine has its idle timeout from when it began to serve.
+- Mining cards (Nvidia's CMP line, such as the CMP 170HX) are no longer rented unless `gpu_models` names one. Vast.ai lists them with whatever memory the host has fitted, cheaper than any real card that size.
+
 ### Fixed
 
 - A relay that is told to stop is gone within seconds. It used to wait, with no limit, for every open request to finish, and a request waiting in a queue for a virtual model that was still starting could hold it for minutes. Where the new relay only starts once the old one has gone, as with one replica in Kubernetes or a restarted service, nobody was served for that long. On `SIGTERM` the relay now answers every queued request `503` with `Retry-After: 10` and `The relay is restarting, retry shortly`, answers new requests and workers that ask to join the same way, gives its workers 15 seconds to finish what they have, and exits no more than 5 seconds after that whatever is still connected.

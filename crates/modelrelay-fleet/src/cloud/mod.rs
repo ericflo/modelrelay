@@ -419,6 +419,14 @@ pub const fn caps_of(cloud: CloudKind) -> CloudCaps {
     }
 }
 
+/// Whether an offer on the cloud is one physical machine, so that what
+/// happened on it last time says what will happen next time. `RunPod` and
+/// Salad rent a kind of machine, and the next one may be any of that kind.
+#[must_use]
+pub const fn rents_hosts(cloud: CloudKind) -> bool {
+    matches!(cloud, CloudKind::Vast | CloudKind::Lium | CloudKind::Clore)
+}
+
 /// A fresh ed25519 public key in OpenSSH form. Lium and Clore want one at
 /// rental. The fleet never logs in to an instance, so the private half is
 /// thrown away and nobody can.

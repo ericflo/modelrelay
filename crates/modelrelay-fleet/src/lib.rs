@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod diagnose;
 pub mod dockerfile;
 pub mod fleet;
+pub mod hosts;
 pub mod planner;
 pub mod runtime;
 pub mod secrets;

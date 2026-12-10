@@ -209,6 +209,10 @@ pub struct InstanceRecord {
     /// True when it ended without doing its job.
     #[serde(default)]
     pub failed: bool,
+    /// True when it failed in a way another machine would too: the fault is
+    /// the model's, and says nothing against the host.
+    #[serde(default)]
+    pub model_fault: bool,
 
     /// Unix seconds of its last report.
     #[serde(skip)]

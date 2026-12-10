@@ -8,10 +8,12 @@ use super::{Need, Offer};
 const BLOCKED_REGIONS: [&str; 9] = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"];
 
 /// Cards that are too old, too small, or not what they claim, unless the
-/// owner asks for them by name.
-const UNFIT_GPU_WORDS: [&str; 15] = [
+/// owner asks for them by name. `CMP` is Nvidia's line of mining cards (the
+/// CMP 170HX and its kin): listed with whatever memory a host has fitted,
+/// and built to do nothing but hash.
+const UNFIT_GPU_WORDS: [&str; 16] = [
     "GTX", "TITAN", "QUADRO", "LAPTOP", "MOBILE", "MIG", "P100", "V100", "K80", "M60", "P40",
-    "P104", "RADEON", "AMD", "INTEL",
+    "P104", "RADEON", "AMD", "INTEL", "CMP",
 ];
 
 /// Why an offer cannot be used, or `None` when it can.
@@ -195,6 +197,16 @@ mod tests {
         assert_eq!(
             unfit_reason(&offer(CloudKind::Vast, "T4", 16, 0.1), &low, &[]),
             Some("unfit GPU")
+        );
+        // A mining card, listed with 64 GB and cheaper than any real card
+        // that size.
+        let mut large = need();
+        large.min_vram_gb = 48;
+        let miner = offer(CloudKind::Vast, "CMP 170HX", 64, 0.42);
+        assert_eq!(unfit_reason(&miner, &large, &[]), Some("unfit GPU"));
+        assert_eq!(
+            unfit_reason(&miner, &large, &["CMP 170HX".to_string()]),
+            None
         );
         // "T4" must not catch cards that merely contain it.
         assert_eq!(

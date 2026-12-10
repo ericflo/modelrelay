@@ -23,9 +23,10 @@ use crate::bootstrap::{self, BootSpec};
 use crate::cloud::rank::rank;
 use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
-    caps_of,
+    caps_of, rents_hosts,
 };
 use crate::diagnose::LOG_TAIL_CHARS;
+use crate::hosts;
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
 use crate::runtime::{self, fingerprint};
 use crate::secrets::{SecretBox, random_hex, sha256_hex};
@@ -48,8 +49,6 @@ const MAX_HISTORY: usize = 3000;
 const RENT_ATTEMPTS: usize = 5;
 /// How long an offer that was just taken by someone else is skipped.
 const OFFER_COOLDOWN_SECS: u64 = 600;
-/// How long a host whose instance failed is skipped.
-const BAD_HOST_COOLDOWN_SECS: u64 = 3600;
 /// Rentals in a row that a cloud may fail to start for a model before the
 /// cloud is set aside for it.
 const CLOUD_STRIKES: u32 = 2;
@@ -419,6 +418,64 @@ impl Inner {
         if note.failures >= 3 {
             note.blocked_until = Some(now + backoff);
         }
+    }
+
+    /// The hosts nothing is rented from at `now`, for how they started the
+    /// last time. See [`hosts::track`].
+    pub(crate) fn hosts_set_aside(&self, now: u64) -> Vec<String> {
+        hosts::track(self.instances.values(), now)
+            .into_iter()
+            .filter(|(_, record)| record.set_aside(now))
+            .map(|(host, _)| host)
+            .collect()
+    }
+
+    /// Says so when the end of an instance sets its host aside: the instance
+    /// failed there, or was let go before it ever called home after long
+    /// enough to have. The record itself is read off the stored instances
+    /// ([`hosts::track`]), so it outlives this process.
+    fn note_host(&mut self, instance: &InstanceRecord, now: u64) {
+        let Some(host) = instance.offer_key.as_deref() else {
+            return;
+        };
+        let struck =
+            (instance.failed && !instance.model_fault) || hosts::was_slow_to_start(instance);
+        if !struck || instance.rented_at.is_none() {
+            return;
+        }
+        let Some(record) = hosts::track(self.instances.values(), now).remove(host) else {
+            return;
+        };
+        let Some(until) = record.set_aside_until.filter(|until| *until > now) else {
+            return;
+        };
+        let cloud = instance.cloud.map_or("the cloud", CloudKind::title);
+        let what = if instance.cloud.is_some_and(rents_hosts) {
+            "the host"
+        } else {
+            "this kind of machine"
+        };
+        let why = if instance.contact_at.is_none() {
+            "never called home"
+        } else {
+            "failed"
+        };
+        let count = match record.strikes {
+            0 | 1 => String::new(),
+            strikes => format!(", its {} bad start in a row", hosts::ordinal(strikes)),
+        };
+        self.event(
+            now,
+            &instance.owner,
+            "host_set_aside",
+            None,
+            Some(instance),
+            format!(
+                "instance {} {why}{count}: {what} on {cloud} is not rented again for {}",
+                instance.id,
+                hosts::span(until - now),
+            ),
+        );
     }
 
     /// Counts a rental that ended before its instance ever called home
@@ -856,21 +913,18 @@ impl Fleet {
                 instance.state = InstanceState::Terminating;
                 instance.ending_at = Some(now);
                 instance.failed = failed;
+                // A failure of the model's own making says nothing against
+                // the host it happened on.
+                instance.model_fault = failed && hold;
                 if failed || instance.end_reason.is_none() {
                     instance.end_reason = Some(reason.to_string());
                 }
                 let instance = instance.clone();
                 if failed {
                     inner.note_failure(&instance.model_key(), reason, now, hold);
-                    // A failure of the model's own making says nothing
-                    // against the host it happened on.
-                    if !hold && let Some(host) = &instance.offer_key {
-                        inner
-                            .offer_cooldowns
-                            .insert(host.clone(), now + BAD_HOST_COOLDOWN_SECS);
-                    }
                     inner.strike(&instance, now);
                 }
+                inner.note_host(&instance, now);
                 let kind = if failed { "failed" } else { "ending" };
                 inner.event(
                     now,
@@ -1029,7 +1083,14 @@ impl Fleet {
                     .filter(|cloud| !inner.list_failed_at.contains_key(&(key.0.clone(), *cloud)))
                     .collect::<Vec<_>>();
                 inner.offer_cooldowns.retain(|_, until| *until > now);
-                let cooling = inner.offer_cooldowns.keys().cloned().collect::<Vec<_>>();
+                // Offers someone else just took, and hosts that started
+                // badly for the fleet before.
+                let cooling = inner
+                    .offer_cooldowns
+                    .keys()
+                    .cloned()
+                    .chain(inner.hosts_set_aside(now))
+                    .collect::<Vec<_>>();
                 let aside = clouds
                     .iter()
                     .copied()
@@ -1172,6 +1233,7 @@ impl Fleet {
                 ended_at: None,
                 end_reason: None,
                 failed: false,
+                model_fault: false,
                 last_report_at: None,
                 log_tail: None,
                 remote: None,

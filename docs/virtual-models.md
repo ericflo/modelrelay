@@ -248,7 +248,7 @@ message, and nothing more is rented for it until it is saved again. Changing
 |---|---|---|
 | `gpu_count` | 1 | GPUs in the machine. |
 | `min_vram_gb` | 24 | VRAM per GPU. |
-| `gpu_models` | any | Only these GPUs, such as `["RTX 4090", "A6000"]`. |
+| `gpu_models` | any | Only these GPUs, such as `["RTX 4090", "A6000"]`. Without it, cards that are too old or are not what their listing suggests are left out: GTX, Titan and Quadro cards, the RTX 20 series, small Tesla cards, and mining cards (CMP). Naming one here rents it anyway. |
 | `min_cpu_cores` | 4 | CPU cores. |
 | `min_ram_gb` | 16 | System memory. |
 | `disk_gb` | 80 | Disk. Model weights are downloaded onto it. |
@@ -256,7 +256,9 @@ message, and nothing more is rented for it until it is saved again. Changing
 | `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
 
 The relay asks every cloud with a working key, and takes the cheapest machine
-that fits. If that one turns out to be gone, it tries the next.
+that fits. If that one turns out to be gone, it tries the next. A host that
+started badly the last time it was rented is passed over (see
+[How the fleet is kept in line](#how-the-fleet-is-kept-in-line)).
 
 `scaling` says how many and for how long.
 
@@ -479,8 +481,22 @@ What follows from that:
 - **Failures back off.** A machine that never calls home, stops reporting, or
   whose model server exits is ended and replaced after a pause that doubles
   from 30 seconds to 10 minutes. After three in a row the model is `blocked`
-  for the length of the pause, so requests are refused instead of queued. The
-  host that failed is avoided for an hour.
+  for the length of the pause, so requests are refused instead of queued.
+- **A host that starts badly is remembered.** The host of a machine that
+  failed is not rented again for an hour. A second bad start in a row costs
+  it six hours, a third a day, and any more three days each, counted over a
+  week and until a machine on it serves again. A machine that is let go
+  before it ever called home, ten minutes or more after it was rented, counts
+  the same: its host was too slow to pull the image, and would be again. This
+  is read from the relay's stored history of machines, so a restart does not
+  forget it. RunPod and Salad rent a kind of machine, not a named host, and
+  there the kind is passed over for an hour each time. The history shows each
+  as `host_set_aside`.
+- **A machine that is starting is seen through.** When whoever asked gives up
+  and nobody asks again, a model with nothing serving keeps the machine it is
+  furthest along with until that one serves, and for the idle timeout after.
+  Starting is most of what a cold model costs, and a machine given up on is
+  started again from nothing at the next request.
 - **A fault in the model's settings stops the renting.** When the model
   server exits, the relay reads the end of its log. A repository that needs
   `--trust-remote-code`, a gated or missing Hugging Face repository, a model

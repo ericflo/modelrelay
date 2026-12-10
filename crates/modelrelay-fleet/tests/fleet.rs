@@ -500,6 +500,204 @@ async fn a_failed_boot_is_ended_and_replaced_after_a_pause() {
     assert_eq!(launches[1].0.id, "b", "the host that failed is avoided");
 }
 
+/// The messages of the events of one kind, oldest first.
+async fn events_of(h: &Harness, kind: &str) -> Vec<String> {
+    let mut events = h.fleet.events(&Scopes::All, 500).await.data;
+    events.sort_by_key(|event| event.id);
+    events
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .map(|event| event.message)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_host_that_started_badly_is_remembered_across_a_restart_and_for_longer_each_time() {
+    let path = std::env::temp_dir().join(format!(
+        "modelrelay-fleet-hosts-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let clock = Arc::new(AtomicU64::new(START));
+    let offers = |vast: &MockCloud| {
+        vast.set_offers(vec![
+            vast.offer("slow", "RTX A6000", 48, 0.42),
+            vast.offer("sound", "RTX A6000", 48, 0.59),
+        ]);
+    };
+
+    // The cheapest host never gets as far as calling home.
+    {
+        let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+        let h = Harness::with_store(store, Arc::clone(&clock)).await;
+        let vast = h.key(CloudKind::Vast).await;
+        offers(&vast);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        h.fleet.tick().await;
+        assert_eq!(
+            vast.launches()[0].0.id,
+            "slow",
+            "the cheapest is tried first"
+        );
+        h.advance(1201);
+        h.fleet.tick().await;
+        assert!(h.only_instance().await.failed);
+        assert_eq!(
+            events_of(&h, "host_set_aside").await,
+            vec![format!(
+                "instance {} never called home: the host on Vast.ai is not rented again for 1 hour",
+                h.only_instance().await.id
+            )]
+        );
+    }
+
+    // A new process, as after a deploy, minutes later: the host is still
+    // the cheapest listed, and is passed over.
+    let rent_again = |wait: u64| {
+        let path = path.clone();
+        let clock = Arc::clone(&clock);
+        async move {
+            let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+            let h = Harness::with_store(store, clock).await;
+            let vast = h.clouds.cloud(CloudKind::Vast);
+            offers(&vast);
+            h.advance(wait);
+            h.relay.queue("m", 1);
+            h.fleet.tick().await;
+            h.fleet.tick().await;
+            let launched = vast.launches().remove(0).0.id;
+            (h, vast, launched)
+        }
+    };
+    let (h, _, launched) = rent_again(120).await;
+    assert_eq!(launched, "sound", "the host that failed is remembered");
+    // That one is ended by hand, to leave the model with nothing.
+    let id = h
+        .instances()
+        .await
+        .into_iter()
+        .find(|instance| instance.state == InstanceState::Provisioning)
+        .expect("instance")
+        .id;
+    h.fleet.end_instance(&Scopes::All, &id).await.expect("end");
+    h.relay.queue("m", 0);
+    h.fleet.tick().await;
+    drop(h);
+
+    // An hour on it is tried again, and is as slow as before: the second
+    // time in a row costs it six hours, not one.
+    let (h, vast, launched) = rent_again(3600).await;
+    assert_eq!(
+        launched, "slow",
+        "after its hour the host gets another chance"
+    );
+    h.advance(1201);
+    h.fleet.tick().await;
+    let asides = events_of(&h, "host_set_aside").await;
+    assert!(
+        asides.last().is_some_and(|message| message.ends_with(
+            "never called home, its 2nd bad start in a row: the host on Vast.ai is not rented again for 6 hours"
+        )),
+        "{asides:?}"
+    );
+    h.advance(2 * 3600);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches().last().expect("launch").0.id,
+        "sound",
+        "two hours on it is still set aside"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_instance_let_go_before_it_called_home_counts_against_its_host_when_it_had_long_enough()
+{
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![
+        vast.offer("slow", "RTX A6000", 48, 0.42),
+        vast.offer("sound", "RTX A6000", 48, 0.59),
+    ]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches()[0].0.id, "slow");
+
+    // A quarter of an hour in it is still pulling its image, and its owner
+    // ends it. That is no failure, and it says the same about the host.
+    h.advance(900);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+    assert_eq!(instance.state, InstanceState::Provisioning);
+    h.fleet
+        .end_instance(&Scopes::All, &instance.id)
+        .await
+        .expect("end");
+    assert_eq!(
+        events_of(&h, "host_set_aside").await,
+        vec![format!(
+            "instance {} never called home: the host on Vast.ai is not rented again for 1 hour",
+            instance.id
+        )]
+    );
+    assert!(!h.only_instance().await.failed);
+
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches().last().expect("launch").0.id,
+        "sound",
+        "the next machine is another host"
+    );
+}
+
+#[tokio::test]
+async fn a_model_keeps_the_machine_it_is_starting_when_its_caller_gives_up() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+
+    // The request that asked for it gives up, and for longer than the idle
+    // timeout nobody asks again.
+    h.relay.queue("m", 0);
+    h.fleet.tick().await;
+    h.advance(700);
+    h.fleet.tick().await;
+    assert_eq!(
+        h.only_instance().await.state,
+        InstanceState::Provisioning,
+        "the machine goes on starting"
+    );
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+
+    // It serves, and is there for the caller who asks again.
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.relay.connect(&instance.id, 0);
+    h.advance(200);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+    h.advance(550);
+    h.fleet.tick().await;
+    assert_eq!(
+        h.only_instance().await.state,
+        InstanceState::Ready,
+        "it has the idle timeout from when it began to serve"
+    );
+
+    // Nobody does, and it goes when any idle machine would.
+    h.advance(100);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Draining);
+}
+
 #[tokio::test]
 async fn a_failure_of_the_models_own_making_rents_nothing_more_until_it_changes() {
     let h = Harness::new().await;

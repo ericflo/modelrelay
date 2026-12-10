@@ -1092,7 +1092,11 @@ impl Fleet {
                 Err(reason) => skipped.push(SkippedCloud { cloud, reason }),
             }
         }
-        let ranked = rank(offers, &need, &constraints.gpu_models, &|_| false);
+        // What would be rented: hosts set aside for a bad start are left out.
+        let aside = self.state.lock().await.hosts_set_aside(self.now());
+        let ranked = rank(offers, &need, &constraints.gpu_models, &|offer| {
+            aside.contains(&offer.cooldown_key())
+        });
         OffersResponse {
             data: ranked
                 .into_iter()
