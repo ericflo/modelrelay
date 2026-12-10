@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,6 @@ use tracing_subscriber::EnvFilter;
 
 const CANCELLED_REQUEST_REAP_GRACE: Duration = Duration::from_secs(5);
 const WORKER_AUTH_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15);
-const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Remote LLM worker proxy server.
 ///
@@ -303,11 +301,13 @@ async fn main() {
         "modelrelay-server starting"
     );
 
-    axum::serve(
+    modelrelay_server::shutdown::serve_until(
         listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        router,
+        Arc::clone(&core),
+        told_to_stop(),
+        modelrelay_server::shutdown::Timing::default(),
     )
-    .with_graceful_shutdown(shutdown_signal(Arc::clone(&core)))
     .await
     .expect("server error");
 }
@@ -662,7 +662,9 @@ fn spawn_maintenance_loop(core: Arc<Mutex<ProxyServerCore>>) {
     });
 }
 
-async fn shutdown_signal(core: Arc<Mutex<ProxyServerCore>>) {
+/// Resolves when the process is told to stop: Ctrl+C, or `SIGTERM` on Unix.
+/// What the relay does then is [`modelrelay_server::shutdown`].
+async fn told_to_stop() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -684,29 +686,4 @@ async fn shutdown_signal(core: Arc<Mutex<ProxyServerCore>>) {
         () = ctrl_c => {},
         () = sigterm => {},
     }
-
-    tracing::info!("shutdown signal received; draining connected workers");
-    {
-        let mut guard = core.lock().await;
-        let _ = guard.begin_graceful_shutdown(
-            Some("server shutting down"),
-            GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
-        );
-    }
-
-    let deadline = Instant::now() + GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(1);
-    while Instant::now() < deadline {
-        let remaining = {
-            let mut guard = core.lock().await;
-            let _ = guard.expire_graceful_shutdown(Instant::now());
-            guard.connected_worker_count()
-        };
-        if remaining == 0 {
-            tracing::info!("all workers drained cleanly");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    tracing::warn!("graceful shutdown drain deadline reached; exiting");
 }

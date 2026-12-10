@@ -222,6 +222,41 @@ drain starts.  It exits once its in-flight requests have finished.
 
 ---
 
+## Restarting the Relay
+
+Send the relay `SIGTERM` (`systemctl restart`, `docker stop`, a Kubernetes
+rollout) and it is gone within seconds, so that the relay taking its place
+can start:
+
+1. **Requests waiting in a queue are answered `503` with `Retry-After: 10`**
+   and the text `The relay is restarting, retry shortly`. So is every request
+   that arrives from then on, and every worker that asks to join. A queued
+   request is waiting for a worker, for minutes when its virtual model is
+   still starting, and a relay that is stopping will have none to give it.
+
+2. **Connected workers get 15 seconds** to finish the requests they have and
+   leave. A request still unfinished then fails as it does when its worker is
+   lost. Workers rejoin by themselves once a relay answers again.
+
+3. **Connections still open get 5 more seconds**, and then the relay exits.
+
+With no request in flight that is about a second, and never more than about
+21. The relay logs `told to stop: queued requests are told to retry` with the
+number it answered, then `all workers drained cleanly`.
+
+A client should treat the `503` as it treats any `Retry-After`: wait and send
+the request again. On a relay that keeps its fleet records in Postgres or in
+a file, a virtual model that was starting keeps starting: the new relay finds
+the machine in those records, and the retry waits for it like the first
+request did.
+
+Where a new relay only starts once the old one has gone (one replica with a
+`Recreate` rollout, or a restarted service), that is the whole of the time
+nobody is served, plus the new relay's start. A termination grace period
+longer than half a minute is never used.
+
+---
+
 ## Scaling Workers
 
 ### Adding a worker

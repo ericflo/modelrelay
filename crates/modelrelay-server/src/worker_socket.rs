@@ -288,6 +288,12 @@ async fn worker_connect_handler(
     Query(query): Query<WorkerConnectQuery>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
+    // A relay that is stopping has asked its workers to leave. One that came
+    // straight back would be given nothing and keep the relay from going.
+    if state.core.lock().await.is_stopping() {
+        return crate::shutdown::retry_shortly();
+    }
+
     let client_identity = resolve_client_identity(&state, peer_addr, &headers);
     let max_ws_message_bytes = state.effective_max_ws_message_bytes();
     let ws = ws

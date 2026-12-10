@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A relay that is told to stop is gone within seconds. It used to wait, with no limit, for every open request to finish, and a request waiting in a queue for a virtual model that was still starting could hold it for minutes. Where the new relay only starts once the old one has gone, as with one replica in Kubernetes or a restarted service, nobody was served for that long. On `SIGTERM` the relay now answers every queued request `503` with `Retry-After: 10` and `The relay is restarting, retry shortly`, answers new requests and workers that ask to join the same way, gives its workers 15 seconds to finish what they have, and exits no more than 5 seconds after that whatever is still connected.
+
 ## [0.1.17] — 2026-12-09
 
 ### Fixed

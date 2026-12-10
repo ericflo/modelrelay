@@ -6,6 +6,7 @@ pub mod http;
 pub mod prefix;
 pub mod routing;
 pub mod routing_store;
+pub mod shutdown;
 #[doc(hidden)]
 pub mod testing;
 pub mod worker_socket;
@@ -79,6 +80,8 @@ pub struct ProxyServerCore {
     demand_notifier: Option<Arc<Notify>>,
     /// Set only for the duration of [`Self::register_managed_worker`].
     pending_managed_instance: Option<String>,
+    /// The relay has been told to stop: see [`Self::stop_queueing`].
+    stopping: bool,
 }
 
 impl ProxyServerCore {
@@ -997,6 +1000,16 @@ impl ProxyServerCore {
             |base| base.saturating_add(request_id.len()),
         );
         self.next_request_id += 1;
+
+        // A relay that is stopping takes no request, whether it would have
+        // waited or a worker could have had it: a worker that took it would
+        // be cut off within seconds.
+        if self.stopping {
+            return SubmissionOutcome::Rejected(RequestFailure {
+                request_id,
+                reason: RequestFailureReason::ServerShuttingDown,
+            });
+        }
 
         let server_max_ws = self.max_ws_message_bytes();
         if encoded_ws_bytes > server_max_ws {
@@ -2061,6 +2074,48 @@ impl ProxyServerCore {
         reaped
     }
 
+    /// The relay has been told to stop. From here on it takes no request and
+    /// nothing waits in a queue: every request waiting now is answered, and
+    /// so is any that arrives later, with
+    /// [`RequestFailureReason::ServerShuttingDown`]. Requests workers already
+    /// have are theirs to finish.
+    ///
+    /// A queued request is waiting for a worker, and for a model that is
+    /// still starting that can be many minutes. This relay will have none to
+    /// give it. Whoever sent it should ask again, of the relay that takes
+    /// this one's place, and that one cannot start until this one has gone.
+    ///
+    /// Returns the requests answered. Calling it again answers whatever has
+    /// come to wait since, which is only what a leaving worker gave back.
+    pub fn stop_queueing(&mut self) -> Vec<RequestFailure> {
+        self.stopping = true;
+        self.answer_queued_requests(RequestFailureReason::ServerShuttingDown)
+    }
+
+    /// Whether the relay has been told to stop: see [`Self::stop_queueing`].
+    #[must_use]
+    pub const fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Empties every queue, answering each request in it with `reason`.
+    fn answer_queued_requests(&mut self, reason: RequestFailureReason) -> Vec<RequestFailure> {
+        let mut failures = Vec::new();
+        for (_, queue) in std::mem::take(&mut self.provider_queues) {
+            for request in queue {
+                self.active_requests.remove(&request.request_id);
+                failures.push(RequestFailure {
+                    request_id: request.request_id,
+                    reason,
+                });
+            }
+        }
+        for failure in &failures {
+            self.fail_pending_http_response(&failure.request_id, reason);
+        }
+        failures
+    }
+
     #[must_use]
     pub fn expire_queue_timeouts(&mut self, now: Instant) -> Vec<RequestFailure> {
         let mut failures = Vec::new();
@@ -2377,6 +2432,10 @@ impl ProxyServerCore {
         // Immediately dispatch requeued work to any surviving idle workers.
         if !requeued_request_ids.is_empty() {
             self.dispatch_all_available();
+        }
+        // A relay that is stopping keeps nothing waiting, this included.
+        if self.stopping {
+            let _ = self.answer_queued_requests(RequestFailureReason::ServerShuttingDown);
         }
 
         Some(WorkerDisconnectOutcome {
@@ -3839,6 +3898,10 @@ pub enum RequestFailureReason {
     ProviderDisabled,
     ProviderDeleted,
     GracefulShutdownTimedOut,
+    /// The relay was told to stop while the request waited in a queue, or
+    /// before it could. Asking again shortly reaches the relay that takes
+    /// this one's place.
+    ServerShuttingDown,
     WorkerDisconnectedMidStream,
     /// The request's on-demand model cannot be started, and nothing serves it.
     ModelUnavailable,

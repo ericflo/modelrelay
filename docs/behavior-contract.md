@@ -45,7 +45,7 @@ This document captures the externally observable behavior contract for ModelRela
   The server sends JSON `ping`; workers reply with JSON `pong` carrying current load. This heartbeat updates `last_heartbeat` and live load accounting. Workers may also send `models_update` when their local model catalog changes. Stale worker DB records are cleaned periodically, and failed auth rate-limit entries expire automatically.
 
 - Graceful shutdown and drain semantics:
-  The server can send `graceful_shutdown` to tell workers to stop accepting new work, finish current requests, and disconnect before a timeout. Provider deletion drains queued requests with an explicit provider-deleted error and closes connected workers.
+  The server can send `graceful_shutdown` to tell workers to stop accepting new work, finish current requests, and disconnect before a timeout. Provider deletion drains queued requests with an explicit provider-deleted error and closes connected workers. A relay told to stop (`SIGTERM`) answers every queued request, and every request and worker that arrives afterwards, with `503` and `Retry-After`, gives its workers 15 seconds to finish and leave, and exits no more than 5 seconds after that whatever is still connected.
 
 - OpenAI-style and Anthropic-style compatibility:
   The central server is meant to accept ordinary client traffic, not a custom client. Katamari parses model and stream flags from OpenAI-style request bodies, provides a special `/v1/models` compatibility endpoint, and preserves SSE behavior expected by OpenAI-compatible tooling. The extracted Rust project should also preserve Anthropic-style compatibility at the central HTTP boundary even if the internal worker protocol stays provider-neutral.

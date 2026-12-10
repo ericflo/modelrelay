@@ -2143,6 +2143,7 @@ const fn failure_reason_message(reason: RequestFailureReason) -> &'static str {
         RequestFailureReason::GracefulShutdownTimedOut => {
             "Service temporarily unavailable while workers shut down"
         }
+        RequestFailureReason::ServerShuttingDown => crate::shutdown::RETRY_MESSAGE,
         RequestFailureReason::RequestAlreadyCanceled => "Request was canceled",
         RequestFailureReason::WorkerDisconnectedMidStream => "Worker disconnected mid-stream",
         RequestFailureReason::ModelUnavailable => "The model could not be started",
@@ -2249,7 +2250,7 @@ fn availability_failure_response(reason: RequestFailureReason) -> Response {
     };
     let message = failure_reason_message(reason);
 
-    (
+    let mut response = (
         status,
         [
             (
@@ -2263,7 +2264,14 @@ fn availability_failure_response(reason: RequestFailureReason) -> Response {
         ],
         format!("{message}\n"),
     )
-        .into_response()
+        .into_response();
+    if reason == RequestFailureReason::ServerShuttingDown {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from(crate::shutdown::RETRY_AFTER_SECS),
+        );
+    }
+    response
 }
 
 struct HttpRequestCancellationGuard {
