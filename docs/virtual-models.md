@@ -370,6 +370,14 @@ These are the states the [API](#api) gives for a model, seen from the side of
 whoever asks: a model held back while a machine still serves it is `ready`.
 Only the relay sets the field, and only virtual models have it.
 
+A worker of your own serves a virtual model too, when it lists the model: by
+name among the models it advertises, or in its server's own model list. The
+model is then `ready` while that worker is connected, and its requests go to
+the worker. A worker that takes any model (`*`) and lists nothing by the
+model's name is not given the model's requests and does not make it `ready`:
+it has every other name, as it did, and the virtual model starts its own
+machine.
+
 ```bash
 curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELAY_API_KEY"
 ```

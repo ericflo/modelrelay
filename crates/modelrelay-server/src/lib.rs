@@ -280,6 +280,7 @@ impl ProxyServerCore {
         logical_model: &str,
         pool_targets: Option<&[ModelGroupTarget]>,
     ) -> Vec<LiveModelWorkerInfo> {
+        let on_demand = self.on_demand_key(owner_key_id, logical_model).is_some();
         let mut out = Vec::new();
         for worker_id in &self.worker_order {
             let Some(worker) = self.workers.get(worker_id) else {
@@ -289,7 +290,7 @@ impl ProxyServerCore {
                 continue;
             }
             let Some(native_model) =
-                resolve_worker_native_model(worker, logical_model, pool_targets)
+                resolve_worker_native_model(worker, logical_model, pool_targets, on_demand)
             else {
                 continue;
             };
@@ -523,12 +524,11 @@ impl ProxyServerCore {
     }
 
     /// Whether a connected worker would take a request from `owner_key_id`
-    /// for `model` now.
+    /// for the on-demand model `model` now. A worker has an on-demand model
+    /// only by listing it: see [`WorkerState::lists`].
     fn serves(&self, owner_key_id: &str, model: &str) -> bool {
         self.workers.values().any(|worker| {
-            !worker.is_draining
-                && worker.visible_to_owner(owner_key_id)
-                && resolve_worker_native_model(worker, model, None).is_some()
+            !worker.is_draining && worker.visible_to_owner(owner_key_id) && worker.lists(model)
         })
     }
 
@@ -2727,7 +2727,7 @@ impl ProxyServerCore {
                     continue;
                 }
                 if let Some(native) =
-                    resolve_worker_native_model(worker, pool_id, Some(&group.targets))
+                    resolve_worker_native_model(worker, pool_id, Some(&group.targets), false)
                 {
                     matched_any = true;
                     if inherited_meta.is_none() {
@@ -3436,8 +3436,13 @@ impl ProxyServerCore {
         let (worker_name, target_model) = if let Some(worker) = self.workers.get_mut(worker_id) {
             worker.in_flight_requests.push(request.request_id.clone());
             worker.reported_load = worker.reported_load.saturating_add(1);
-            let resolved = resolve_worker_native_model(worker, &request.model, targets)
-                .unwrap_or_else(|| request.model.clone());
+            let resolved = resolve_worker_native_model(
+                worker,
+                &request.model,
+                targets,
+                request.is_on_demand(),
+            )
+            .unwrap_or_else(|| request.model.clone());
             (worker.worker_name.clone(), resolved)
         } else {
             (worker_id.to_string(), request.model.clone())
@@ -3519,7 +3524,13 @@ impl ProxyServerCore {
             && self.workers.values().any(|worker| {
                 !worker.is_draining
                     && worker.visible_to_owner(request.owner_key_id.as_str())
-                    && resolve_worker_native_model(worker, &request.model, targets).is_some()
+                    && resolve_worker_native_model(
+                        worker,
+                        &request.model,
+                        targets,
+                        request.is_on_demand(),
+                    )
+                    .is_some()
                     && !worker.supports_endpoint(&request.transport.endpoint_path)
             })
     }
@@ -3628,10 +3639,17 @@ fn pick_round_robin_worker(
 
 /// Resolve which native model ID on `worker` satisfies `requested_model`,
 /// checking exact model match, wildcard `"*"`, and optional `UnifiedPool` targets.
+///
+/// `on_demand` says the request is for one of its account's on-demand models.
+/// Such a model is the account's own account of what the name is and of what
+/// serves it, so a worker has it only by listing it ([`WorkerState::lists`]):
+/// one that takes any model has said nothing of this one, and handing it the
+/// request would keep the model's own machine from ever being started.
 fn resolve_worker_native_model(
     worker: &WorkerState,
     requested_model: &str,
     pool_targets: Option<&[ModelGroupTarget]>,
+    on_demand: bool,
 ) -> Option<String> {
     if let Some(targets) = pool_targets {
         for target in targets {
@@ -3649,14 +3667,15 @@ fn resolve_worker_native_model(
             }
         }
     }
-    if worker
-        .models
-        .iter()
-        .any(|supported| supported == "*" || supported == requested_model)
-    {
-        return Some(requested_model.to_string());
-    }
-    None
+    let has = if on_demand {
+        worker.lists(requested_model)
+    } else {
+        worker
+            .models
+            .iter()
+            .any(|supported| supported == "*" || supported == requested_model)
+    };
+    has.then(|| requested_model.to_string())
 }
 
 fn worker_matches_request_with_target(
@@ -3683,7 +3702,8 @@ fn worker_matches_request_ignoring_size(
     if !worker.visible_to_owner(request.owner_key_id.as_str()) {
         return None;
     }
-    let native_model = resolve_worker_native_model(worker, &request.model, pool_targets)?;
+    let native_model =
+        resolve_worker_native_model(worker, &request.model, pool_targets, request.is_on_demand())?;
     if !worker.supports_endpoint(&request.transport.endpoint_path) {
         return None;
     }
@@ -4049,6 +4069,14 @@ impl WorkerState {
         self.owner_key_id == request_owner
     }
 
+    /// Whether the worker has said it has `model`: by name among the models it
+    /// advertises, or in what its server's own model list holds. A worker
+    /// that only takes any model (`*`) has said nothing of this one.
+    fn lists(&self, model: &str) -> bool {
+        self.models.iter().any(|supported| supported == model)
+            || self.model_metadata.contains_key(model)
+    }
+
     /// Returns true if this worker can handle requests to the given endpoint path.
     /// An empty prefixes list means the worker accepts any endpoint (legacy behavior).
     fn supports_endpoint(&self, path: &str) -> bool {
@@ -4087,7 +4115,8 @@ struct RequestRecord {
     routing_hints: RequestRoutingHints,
     requeue_count: usize,
     /// Overrides the provider's queue timeout. Set for on-demand models,
-    /// whose requests wait for a worker to boot.
+    /// whose requests wait for a worker to boot, and for no others: it is
+    /// kept in step with the set of on-demand models while the request waits.
     queue_timeout: Option<Duration>,
 }
 
@@ -4101,6 +4130,11 @@ struct RequestTransport {
 }
 
 impl RequestRecord {
+    /// Whether the request is for one of its account's on-demand models.
+    fn is_on_demand(&self) -> bool {
+        self.queue_timeout.is_some()
+    }
+
     fn to_worker_request_for_model(&self, target_model: &str) -> RequestMessage {
         if target_model == self.model {
             return RequestMessage {

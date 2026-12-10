@@ -253,16 +253,22 @@ async fn first_launch(cloud: &MockCloud) -> (String, String) {
 
 /// A model server that answers chat completions.
 async fn spawn_backend() -> SocketAddr {
+    spawn_backend_saying("hello from the GPU").await
+}
+
+/// A model server that answers chat completions with `content`, to tell
+/// which server a request reached.
+async fn spawn_backend_saying(content: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|Json(body): Json<Value>| async move {
+        post(move |Json(body): Json<Value>| async move {
             Json(json!({
                 "id": "chatcmpl-1",
                 "object": "chat.completion",
                 "model": body["model"],
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello from the GPU"}}],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
             }))
         }),
     );
@@ -1450,6 +1456,380 @@ async fn the_model_list_says_what_asking_for_a_virtual_model_would_meet() {
         served["virtual_model"],
         json!({"state": "blocked", "reason": "the fleet is switched off"})
     );
+}
+
+/// A worker that takes any model (`*`) has said nothing of a virtual model.
+/// The model has a machine of its own to start, so the worker has it only by
+/// listing it: handing it the request would keep that machine from starting,
+/// and counting it would call every virtual model of the account ready.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_worker_that_takes_any_model_has_a_virtual_model_only_by_listing_it() {
+    use modelrelay_protocol::{ModelsUpdateMessage, RegisterMessage};
+    use modelrelay_server::{
+        DispatchAssignment, OnDemandListing, OnDemandModel, QueuedAssignment, RequestFailureReason,
+        RequestState, SubmissionOutcome,
+    };
+
+    fn virtual_models(
+        models: &[(&str, Option<&str>)],
+    ) -> std::collections::HashMap<(String, String), OnDemandModel> {
+        models
+            .iter()
+            .map(|(id, blocked)| {
+                (
+                    ("acme".to_string(), (*id).to_string()),
+                    OnDemandModel {
+                        queue_timeout: Duration::from_secs(60),
+                        blocked: blocked.map(str::to_string),
+                        listed: true,
+                        starting: false,
+                        listing: OnDemandListing::default(),
+                    },
+                )
+            })
+            .collect()
+    }
+    fn joining(name: &str, models: &[&str], max_concurrent: u32) -> RegisterMessage {
+        RegisterMessage {
+            worker_name: name.to_string(),
+            models: models.iter().map(ToString::to_string).collect(),
+            max_concurrent,
+            protocol_version: None,
+            current_load: None,
+            endpoint_prefixes: vec![],
+            model_metadata: std::collections::BTreeMap::new(),
+            max_ws_message_bytes: None,
+        }
+    }
+    fn ask(core: &mut ProxyServerCore, model: &str) -> SubmissionOutcome {
+        core.submit_transport_request_for_owner(
+            "local",
+            model,
+            "/v1/chat/completions",
+            "POST",
+            false,
+            json!({"model": model, "messages": []}).to_string(),
+            std::collections::BTreeMap::new(),
+            None,
+            "acme".to_string(),
+        )
+    }
+    fn state(core: &ProxyServerCore, model: &str) -> Value {
+        core.provider_model_entries_for_owner("local", "acme")
+            .into_iter()
+            .find(|entry| entry["id"] == model)
+            .unwrap_or_else(|| panic!("{model} is not listed"))["virtual_model"]
+            .clone()
+    }
+    fn serving(core: &ProxyServerCore, model: &str) -> Vec<String> {
+        core.routing_state_snapshot("local", "acme")
+            .live_models
+            .into_iter()
+            .find(|live| live.model_id == model)
+            .map(|live| {
+                live.workers
+                    .into_iter()
+                    .map(|worker| worker.worker_name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn waiting(core: &ProxyServerCore) -> Vec<(String, usize)> {
+        let mut waiting = core
+            .on_demand_queue_depths()
+            .into_iter()
+            .map(|((_, model), depth)| (model, depth))
+            .collect::<Vec<_>>();
+        waiting.sort();
+        waiting
+    }
+    let dispatched = |request: &str, worker: &str| {
+        SubmissionOutcome::Dispatched(DispatchAssignment {
+            request_id: request.to_string(),
+            worker_id: worker.to_string(),
+        })
+    };
+    let taking_any = |load: u32| ModelsUpdateMessage {
+        models: vec!["*".to_string()],
+        current_load: load,
+        model_metadata: std::collections::BTreeMap::new(),
+    };
+
+    let mut core = ProxyServerCore::new();
+    let _ = core.set_on_demand_models(virtual_models(&[
+        ("virtual", None),
+        ("stuck", Some("no cloud key is stored")),
+        ("mine", None),
+        ("named", None),
+    ]));
+    let own = core
+        .register_worker_for_owner("local", joining("own", &["*"], 4), "acme".to_string())
+        .worker_id;
+
+    // Nothing serves a virtual model for the worker's taking any model: not
+    // in the list, and not for a request, which is refused at once where the
+    // model cannot be started.
+    assert_eq!(state(&core, "virtual"), json!({"state": "cold"}));
+    assert_eq!(
+        state(&core, "stuck"),
+        json!({"state": "blocked", "reason": "no cloud key is stored"})
+    );
+    let admission = core
+        .on_demand_admission("acme", "virtual")
+        .expect("virtual");
+    assert!(!admission.served, "{admission:?}");
+    assert_eq!(
+        core.on_demand_admission("acme", "stuck")
+            .expect("virtual")
+            .refusal(),
+        Some("no cloud key is stored")
+    );
+
+    // A request for the model waits for the model's own machine, where the
+    // fleet sees it waiting...
+    assert_eq!(
+        ask(&mut core, "virtual"),
+        SubmissionOutcome::Queued(QueuedAssignment {
+            request_id: "request-1".to_string(),
+            queue_len: 1,
+        })
+    );
+    assert_eq!(waiting(&core), [("virtual".to_string(), 1)]);
+    // ...while the worker takes whatever else is asked for, as it did, and a
+    // slot of its coming free does not get it the waiting request.
+    assert_eq!(
+        ask(&mut core, "anything-else"),
+        dispatched("request-2", &own)
+    );
+    assert_eq!(core.finish_request(&own, "request-2"), None);
+    assert_eq!(core.update_worker_models(&own, taking_any(0)), []);
+    assert_eq!(core.request_state("request-1"), Some(RequestState::Queued));
+
+    // The model's machine joins and has the request.
+    let machine = core
+        .register_managed_worker(
+            "local",
+            joining("i-1", &["virtual", "*"], 4),
+            "acme".to_string(),
+            "i-1",
+            "virtual",
+        )
+        .worker_id;
+    assert_eq!(
+        core.request_state("request-1"),
+        Some(RequestState::InFlight {
+            worker_id: machine.clone(),
+            cancellation: None,
+        })
+    );
+    assert_eq!(waiting(&core), []);
+    assert_eq!(state(&core, "virtual"), json!({"state": "ready"}));
+    // The dashboard's account of who serves the model says the same.
+    assert_eq!(serving(&core, "virtual"), ["i-1"]);
+    // A machine is held to the model it was rented for, whatever it says it
+    // takes: it does not serve the account's other virtual models.
+    assert_eq!(state(&core, "mine"), json!({"state": "cold"}));
+
+    // A worker has a virtual model by listing it. Its server's own model
+    // list holds the model:
+    core.apply_probed_worker_metadata(
+        &own,
+        [(
+            "mine".to_string(),
+            json!({"id": "mine"})
+                .as_object()
+                .cloned()
+                .expect("an entry"),
+        )]
+        .into(),
+    );
+    assert_eq!(state(&core, "mine"), json!({"state": "ready"}));
+    assert_eq!(ask(&mut core, "mine"), dispatched("request-3", &own));
+    assert_eq!(state(&core, "named"), json!({"state": "cold"}));
+    // ...or the worker names it among the models it advertises.
+    let _ = core.update_worker_models(
+        &own,
+        ModelsUpdateMessage {
+            models: vec!["*".to_string(), "named".to_string()],
+            ..taking_any(1)
+        },
+    );
+    assert_eq!(state(&core, "named"), json!({"state": "ready"}));
+    assert_eq!(serving(&core, "named"), ["own"]);
+    assert_eq!(ask(&mut core, "named"), dispatched("request-4", &own));
+    assert!(
+        core.on_demand_admission("acme", "named")
+            .expect("virtual")
+            .served
+    );
+
+    // A request waiting on a busy worker follows what its model becomes. The
+    // name is made a virtual model: the worker, free again, leaves it for the
+    // model's machine.
+    let mut core = ProxyServerCore::new();
+    let own = core
+        .register_worker_for_owner("local", joining("own", &["*"], 1), "acme".to_string())
+        .worker_id;
+    assert_eq!(ask(&mut core, "later"), dispatched("request-1", &own));
+    assert!(matches!(
+        ask(&mut core, "later"),
+        SubmissionOutcome::Queued(_)
+    ));
+    assert_eq!(waiting(&core), []);
+    let _ = core.set_on_demand_models(virtual_models(&[("later", None)]));
+    assert_eq!(core.finish_request(&own, "request-1"), None);
+    assert_eq!(core.request_state("request-2"), Some(RequestState::Queued));
+    assert_eq!(waiting(&core), [("later".to_string(), 1)]);
+    // The virtual model is deleted: the name is any other again, and the
+    // worker has the request at its next chance.
+    let _ = core.set_on_demand_models(virtual_models(&[]));
+    assert_eq!(
+        core.update_worker_models(&own, taking_any(0)),
+        [DispatchAssignment {
+            request_id: "request-2".to_string(),
+            worker_id: own.clone(),
+        }]
+    );
+
+    // A worker that takes any model at some paths and not at the one asked
+    // for has other names refused at once, as a path their worker lacks. It
+    // is not the virtual model's worker: that request waits for the machine.
+    let mut core = ProxyServerCore::new();
+    let _ = core.set_on_demand_models(virtual_models(&[("virtual", None)]));
+    let _ = core.register_worker_for_owner(
+        "local",
+        RegisterMessage {
+            endpoint_prefixes: vec!["/v1/embeddings".to_string()],
+            ..joining("embedder", &["*"], 4)
+        },
+        "acme".to_string(),
+    );
+    assert!(matches!(
+        ask(&mut core, "anything-else"),
+        SubmissionOutcome::Rejected(refused)
+            if refused.reason == RequestFailureReason::EndpointNotSupported
+    ));
+    assert!(matches!(
+        ask(&mut core, "virtual"),
+        SubmissionOutcome::Queued(_)
+    ));
+    assert_eq!(waiting(&core), [("virtual".to_string(), 1)]);
+}
+
+/// The same through the relay's own surface, as an account had it: its own
+/// machine joined saying it takes any model, and every virtual model of the
+/// account was called ready with no machine up.
+#[tokio::test]
+async fn a_virtual_model_starts_its_machine_though_a_worker_takes_any_model() {
+    async fn said(relay: &Relay, model: &str) -> (u16, String) {
+        let (status, body) = relay
+            .call(
+                reqwest::Method::POST,
+                "/v1/chat/completions",
+                Some(&relay.key),
+                Some(json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})),
+            )
+            .await;
+        let content = body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (status, content)
+    }
+
+    let relay = Relay::start().await;
+    let runpod = relay.runpod().await;
+    relay.register("acme/chat").await;
+
+    // The account's own machine takes any model. A worker that has read its
+    // server's model list names the models; one that could not reach its
+    // server, or one from before workers read the list, says `*` and no more.
+    let laptop = spawn_backend_saying("hello from the laptop").await;
+    let own = tokio::spawn(
+        own_worker(&relay, laptop, &relay.key, &["*"])
+            .with_wildcard_discovery(false)
+            .run(),
+    );
+    eventually("the worker has joined", || async {
+        let (_, all) = relay
+            .admin(reqwest::Method::GET, "/admin/workers", None)
+            .await;
+        (all["workers"].as_array().map(Vec::len) == Some(1)).then_some(())
+    })
+    .await;
+
+    // The model is not ready for that, and the worker has whatever else is
+    // asked for, with nothing rented.
+    assert_eq!(
+        state_of(&relay, &relay.key, "acme/chat").await,
+        json!({"state": "cold"})
+    );
+    assert_eq!(
+        said(&relay, "anything-else").await,
+        (200, "hello from the laptop".to_string())
+    );
+    assert_eq!(runpod.launches().len(), 0);
+
+    // A request for the model starts the model's machine...
+    let asking = {
+        let (client, url, key) = (
+            relay.http.clone(),
+            relay.url("/v1/chat/completions"),
+            relay.key.clone(),
+        );
+        tokio::spawn(async move {
+            let response = client
+                .post(url)
+                .bearer_auth(key)
+                .json(
+                    &json!({"model": "acme/chat", "messages": [{"role": "user", "content": "hi"}]}),
+                )
+                .send()
+                .await
+                .expect("response");
+            let status = response.status().as_u16();
+            let body = response.json::<Value>().await.expect("json");
+            (status, body["choices"][0]["message"]["content"].clone())
+        })
+    };
+    let (instance_id, token) = first_launch(&runpod).await;
+    eventually("the list says a machine is on its way", || async {
+        (state_of(&relay, &relay.key, "acme/chat").await == json!({"state": "starting"}))
+            .then_some(())
+    })
+    .await;
+
+    // ...which joins and answers it.
+    let (status, _) = relay
+        .call(
+            reqwest::Method::GET,
+            &format!("/v1/fleet/bootstrap?instance={instance_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    let gpu = spawn_backend().await;
+    let machine = tokio::spawn(worker(&relay, gpu, &token, &["acme/chat"]).run());
+    let answer = timeout(Duration::from_secs(30), asking)
+        .await
+        .expect("an answer in time")
+        .expect("the request");
+    assert_eq!(answer, (200, json!("hello from the GPU")));
+    assert_eq!(
+        state_of(&relay, &relay.key, "acme/chat").await,
+        json!({"state": "ready"})
+    );
+    assert_eq!(runpod.launches().len(), 1);
+
+    // The worker still has the rest.
+    assert_eq!(
+        said(&relay, "anything-else").await,
+        (200, "hello from the laptop".to_string())
+    );
+    machine.abort();
+    own.abort();
 }
 
 /// What each source says of a model, and which is believed.
