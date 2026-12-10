@@ -118,6 +118,8 @@ async fn main() {
         )),
     });
 
+    keep_keys_in_their_accounts(Arc::clone(&state));
+
     let mut app = Router::new()
         .merge(routes::router(state))
         // Mount the OSS admin dashboard under /admin so self-hoster monitoring
@@ -142,6 +144,33 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
+}
+
+/// Each user's API keys belong to that user's account on the relay. Keys
+/// made before the relay had accounts are put there now. The relay may
+/// still be starting, so this keeps trying until it has answered for every
+/// key.
+fn keep_keys_in_their_accounts(state: Arc<CloudState>) {
+    tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(2);
+        loop {
+            match routes::reconcile_key_accounts(&state).await {
+                Ok(placed) => {
+                    tracing::info!(placed, "API keys are in their users' accounts on the relay");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error,
+                        retry_in_secs = wait.as_secs(),
+                        "could not put every API key in its user's account on the relay"
+                    );
+                }
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_mins(5));
+        }
+    });
 }
 
 async fn shutdown_signal() {

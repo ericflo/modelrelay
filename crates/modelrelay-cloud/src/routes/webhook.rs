@@ -142,12 +142,23 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-/// Call `POST {admin_url}/admin/keys` to provision a new API key.
+/// The relay account of a user. Every API key a user holds is made in it,
+/// so everything the relay keeps for an account (workers, routing, virtual
+/// models, cloud keys, spend) is the user's whichever key they use, and
+/// nobody else's.
+#[must_use]
+pub fn account_id(user_id: uuid::Uuid) -> String {
+    user_id.to_string()
+}
+
+/// Call `POST {admin_url}/admin/keys` to provision a new API key in the
+/// account `account_id`.
 pub async fn provision_api_key(
     client: &reqwest::Client,
     admin_url: &str,
     admin_token: &str,
     name: &str,
+    account_id: &str,
 ) -> Result<(String, String), String> {
     use modelrelay_protocol::admin_api::{CreateKeyRequest, CreateKeyResponse};
 
@@ -157,6 +168,7 @@ pub async fn provision_api_key(
         .bearer_auth(admin_token)
         .json(&CreateKeyRequest {
             name: name.to_string(),
+            account_id: account_id.to_string(),
         })
         .send()
         .await
@@ -174,6 +186,115 @@ pub async fn provision_api_key(
         .map_err(|e| format!("admin API response parse error: {e}"))?;
 
     Ok((response.metadata.id, response.secret))
+}
+
+/// Call `PUT {admin_url}/admin/keys/{key_id}/account` to put an API key in
+/// an account. A key the relay no longer has is `Ok(false)`.
+pub async fn set_key_account(
+    client: &reqwest::Client,
+    admin_url: &str,
+    admin_token: &str,
+    key_id: &str,
+    account_id: &str,
+) -> Result<bool, String> {
+    use modelrelay_protocol::admin_api::SetKeyAccountRequest;
+
+    let url = format!(
+        "{}/admin/keys/{}/account",
+        admin_url.trim_end_matches('/'),
+        key_id
+    );
+    let resp = client
+        .put(&url)
+        .bearer_auth(admin_token)
+        .json(&SetKeyAccountRequest {
+            account_id: account_id.to_string(),
+        })
+        .send()
+        .await
+        .map_err(|e| format!("admin API request error: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("admin API returned {status}: {body}"));
+    }
+    Ok(true)
+}
+
+/// Whether the relay at `admin_url` keeps accounts. One from a release
+/// before accounts answers `404` to every question about a key's account,
+/// which reads the same as "no such key", so it is asked something only a
+/// relay with accounts answers.
+///
+/// # Errors
+///
+/// Returns why not: the relay could not be reached, or is too old.
+pub async fn relay_keeps_accounts(
+    client: &reqwest::Client,
+    admin_url: &str,
+    admin_token: &str,
+) -> Result<(), String> {
+    let url = format!("{}/admin/accounts", admin_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .map_err(|e| format!("admin API request error: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the relay does not keep accounts yet: GET /admin/accounts returned {}",
+            resp.status()
+        ))
+    }
+}
+
+/// Puts every API key that has not been revoked in its user's account on
+/// the relay. Keys made before the relay had accounts were each an account
+/// of their own; this is what gathers a user's keys, and what each held,
+/// into one. Putting a key where it already is changes nothing, so this
+/// runs at every start.
+///
+/// # Errors
+///
+/// Returns a description of the first failure. Keys already put in their
+/// account stay there, and the next run takes up the rest.
+pub async fn reconcile_key_accounts(state: &CloudState) -> Result<usize, String> {
+    let (Some(pool), Some(admin_url), Some(admin_token)) =
+        (&state.db, &state.admin_url, &state.admin_token)
+    else {
+        return Ok(0);
+    };
+    // The relay this starts beside may still be the one being replaced.
+    relay_keeps_accounts(&state.http_client, admin_url, admin_token).await?;
+    let keys: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, key_id FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("api key query error: {e}"))?;
+    let mut placed = 0;
+    for (user_id, key_id) in keys {
+        if set_key_account(
+            &state.http_client,
+            admin_url,
+            admin_token,
+            &key_id,
+            &account_id(user_id),
+        )
+        .await?
+        {
+            placed += 1;
+        } else {
+            tracing::warn!(key_id = %key_id, "the relay does not have an API key the database lists as active");
+        }
+    }
+    Ok(placed)
 }
 
 /// Call `DELETE {admin_url}/admin/keys/{key_id}` to revoke an API key.
@@ -261,8 +382,14 @@ async fn handle_checkout_completed(
     if let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) {
         let key_name = format!("user-{email}");
         // Propagate errors so Stripe receives HTTP 500 and retries provisioning.
-        let (key_id, raw_key) =
-            provision_api_key(&state.http_client, admin_url, admin_token, &key_name).await?;
+        let (key_id, raw_key) = provision_api_key(
+            &state.http_client,
+            admin_url,
+            admin_token,
+            &key_name,
+            &account_id(user_id),
+        )
+        .await?;
 
         let db_write: Result<(), String> = async {
             sqlx::query(
@@ -434,6 +561,58 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(signed.as_bytes());
         hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// A relay that answers `GET /admin/accounts` when `with_accounts`, and
+    /// has a key route either way, as releases before accounts did.
+    async fn pretend_relay(with_accounts: bool) -> String {
+        use axum::routing::{delete, get};
+        let mut app = axum::Router::new().route(
+            "/admin/keys/{id}",
+            delete(|| async { axum::http::StatusCode::NO_CONTENT }),
+        );
+        if with_accounts {
+            app = app.route(
+                "/admin/accounts",
+                get(|| async { axum::Json(serde_json::json!({"accounts": []})) }),
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_relay_from_before_accounts_is_not_taken_for_one_that_lost_its_keys() {
+        let client = reqwest::Client::new();
+
+        // The relay being replaced answers 404 for a key's account, which is
+        // also what a relay with accounts answers for a key it does not
+        // have. Asked first whether it keeps accounts, it says no, and the
+        // caller tries again later.
+        let old = pretend_relay(false).await;
+        let refused = relay_keeps_accounts(&client, &old, "token").await;
+        assert!(
+            refused.as_ref().is_err_and(|why| why.contains("404")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            set_key_account(&client, &old, "token", "some-key", "some-account").await,
+            Ok(false),
+            "which is why the key call alone cannot tell"
+        );
+
+        let new = pretend_relay(true).await;
+        assert_eq!(relay_keeps_accounts(&client, &new, "token").await, Ok(()));
+
+        // A relay that is not there at all is an error too.
+        let nobody = "http://127.0.0.1:9";
+        assert!(
+            relay_keeps_accounts(&client, nobody, "token")
+                .await
+                .is_err()
+        );
     }
 
     #[test]

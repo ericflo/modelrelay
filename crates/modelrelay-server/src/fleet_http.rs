@@ -6,9 +6,17 @@
 //! under both `/v1` and `/admin`; and the three endpoints a rented instance
 //! calls with its join token.
 //!
+//! Everything here belongs to one account: virtual models, cloud keys,
+//! limits, instances and spend. Every API key of an account reaches the
+//! same ones, and no account reaches another's. Nothing is shared.
+//!
+//! The relay is an account itself. Its admin token acts for it, as its
+//! worker secret and every API key that was put in no other account do.
+//!
 //! Managing the fleet spends money on someone's cloud account, so unlike
-//! `/v1/routing` these endpoints are never open: a caller presents the admin
-//! token, or an API key and acts on that key's own scope.
+//! `/v1/routing` these endpoints are never open: a caller presents an API
+//! key and acts on that key's account, or the admin token and acts on the
+//! relay's own account, or on the one it names with `?account_id=`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,12 +35,14 @@ use modelrelay_fleet::{
     ApiError, Fleet, Relay, RelayView, Report, Route, Scope, Scopes, WorkerLoad,
 };
 use modelrelay_protocol::fleet_api::{
-    CredentialInput, CredentialProvider, FleetSettings, ResourceConstraints, VirtualModelSpec,
+    CredentialInput, CredentialProvider, FleetSettings, FleetTransferRequest, ResourceConstraints,
+    VirtualModelSpec,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::api_keys::{BAD_ACCOUNT_ID, named_account};
 use crate::http::{HttpState, check_admin_auth, extract_client_api_key};
 use crate::{OnDemandModel, ProxyServerCore};
 
@@ -149,7 +159,9 @@ pub(crate) fn routers(
         .route("/v1/fleet/report", post(report_handler))
         .route("/v1/fleet/worker", get(worker_binary_handler))
         .with_state(state(false));
-    let admin = management("/admin").with_state(state(true));
+    let admin = management("/admin")
+        .route("/admin/fleet/transfer", post(transfer_handler))
+        .with_state(state(true));
     (public, admin)
 }
 
@@ -186,21 +198,23 @@ fn management(prefix: &str) -> Router<FleetState> {
         .route(&at("/fleet/offers"), post(offers_handler))
 }
 
-/// Which scope a call acts on. The admin names one, or the shared scope by
-/// naming none; an API key always acts on its own.
+/// Which account a call acts on. An API key always acts on its own; the
+/// admin names one.
 #[derive(Debug, Default, Deserialize)]
 struct ScopeQuery {
-    #[serde(default)]
-    owner_key_id: Option<String>,
-    /// `all`, for the admin, to list across every scope.
+    /// The account, for the admin. `owner_key_id` is the name this had
+    /// before accounts.
+    #[serde(default, alias = "owner_key_id")]
+    account_id: Option<String>,
+    /// `all`, for the admin, to list across every account.
     #[serde(default)]
     scope: Option<String>,
 }
 
 struct Access {
-    /// The scope writes go to.
+    /// The account writes go to. `None` is the relay's own.
     owner: Scope,
-    /// The scopes reads cover.
+    /// The accounts reads cover.
     scopes: Scopes,
 }
 
@@ -231,12 +245,19 @@ impl FleetState {
         query: &ScopeQuery,
     ) -> Result<Access, Box<Response>> {
         if check_admin_auth(&self.http, headers).is_ok() {
-            let owner = query
-                .owner_key_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|owner| !owner.is_empty())
-                .map(ToOwned::to_owned);
+            let owner = match query.account_id.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(named) => match named_account(named) {
+                    Ok(account_id) => account_id,
+                    Err(_) => {
+                        return Err(Box::new(error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            BAD_ACCOUNT_ID,
+                        )));
+                    }
+                },
+            };
             let scopes = if owner.is_none() && query.scope.as_deref() == Some("all") {
                 Scopes::All
             } else {
@@ -255,9 +276,9 @@ impl FleetState {
             )));
         };
         match self.http.api_key_store.validate_key(token).await {
-            Ok(Some(key_id)) => Ok(Access {
-                owner: Some(key_id.clone()),
-                scopes: Scopes::One(Some(key_id)),
+            Ok(Some(key)) => Ok(Access {
+                owner: key.account_id.clone(),
+                scopes: Scopes::One(key.account_id),
             }),
             Ok(None) => Err(Box::new(error_response(
                 StatusCode::UNAUTHORIZED,
@@ -488,10 +509,50 @@ async fn put_settings_handler(
     }
 }
 
+/// `POST /admin/fleet/transfer` moves everything the fleet holds for one
+/// account to another. Either may be the relay's own, named `relay` or
+/// left out. The instances that move keep running, and their workers serve
+/// the account they moved to.
+async fn transfer_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Json(request): Json<FleetTransferRequest>,
+) -> Response {
+    if check_admin_auth(&state.http, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let named = |account_id: Option<&str>| account_id.map_or(Ok(None), named_account);
+    let (Ok(from), Ok(to)) = (
+        named(request.from_account_id.as_deref()),
+        named(request.to_account_id.as_deref()),
+    ) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request", BAD_ACCOUNT_ID);
+    };
+    if from == to {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "the two accounts are the same",
+        );
+    }
+    match state.fleet.transfer(&from, &to).await {
+        Ok(report) => {
+            state
+                .http
+                .core
+                .lock()
+                .await
+                .adopt_managed_workers(&report.instances_moved, to.as_deref());
+            Json(report).into_response()
+        }
+        Err(error) => api_error(error),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ListQuery {
-    #[serde(default)]
-    owner_key_id: Option<String>,
+    #[serde(default, alias = "owner_key_id")]
+    account_id: Option<String>,
     #[serde(default)]
     scope: Option<String>,
     /// Whether instances that have ended are listed too.
@@ -504,7 +565,7 @@ struct ListQuery {
 impl ListQuery {
     fn scope(&self) -> ScopeQuery {
         ScopeQuery {
-            owner_key_id: self.owner_key_id.clone(),
+            account_id: self.account_id.clone(),
             scope: self.scope.clone(),
         }
     }

@@ -116,7 +116,6 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
             api_base: FLEET_PROXY_BASE.to_string(),
             csrf_token: Some(csrf_token.clone()),
             use_oss_admin_auth: false,
-            all_scopes: true,
         });
         let routing_panel = render_routing_panel(&RoutingPanelConfig {
             get_url: "/dashboard/routing".to_string(),
@@ -180,6 +179,15 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
         };
 
         let has_stripe_customer = user.stripe_customer_id.is_some();
+        // An account's own virtual models, for an account with a key to
+        // ask for them with.
+        let fleet_panel = api_key_display.as_ref().map(|_| {
+            render_fleet_panel(&FleetPanelConfig {
+                api_base: FLEET_PROXY_BASE.to_string(),
+                csrf_token: Some(csrf_token.clone()),
+                use_oss_admin_auth: false,
+            })
+        });
         let routing_panel = api_key_display.as_ref().map(|_| {
             render_routing_panel(&RoutingPanelConfig {
                 get_url: "/dashboard/routing".to_string(),
@@ -199,14 +207,19 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
             api_key_display.as_deref(),
             &csrf_field,
             routing_panel.as_ref().map_or("", |p| p.html.as_str()),
+            fleet_panel.as_ref().map_or("", |p| p.html.as_str()),
         );
-        let extra_css = routing_panel.as_ref().map_or_else(
-            || dashboard_css().to_string(),
-            |p| format!("{}\n{}", dashboard_css(), p.css),
+        let extra_css = format!(
+            "{}\n{}\n{}",
+            dashboard_css(),
+            routing_panel.as_ref().map_or("", |p| p.css.as_str()),
+            fleet_panel.as_ref().map_or("", |p| p.css.as_str()),
         );
-        let extra_js = routing_panel.as_ref().map_or_else(
-            || dashboard_shared_js().to_string(),
-            |p| format!("{}\n{}", p.js, dashboard_shared_js()),
+        let extra_js = format!(
+            "{}\n{}\n{}",
+            routing_panel.as_ref().map_or("", |p| p.js.as_str()),
+            fleet_panel.as_ref().map_or("", |p| p.js.as_str()),
+            dashboard_shared_js()
         );
         Html(wrap_dashboard_shell(&html, &extra_css, &extra_js)).into_response()
     }
@@ -327,14 +340,7 @@ pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
 
-    let Some(ref admin_url) = state.admin_url else {
-        return error_page(
-            "/dashboard/keys/generate",
-            "Admin API not configured. Cannot generate API keys at this time.",
-        )
-        .into_response();
-    };
-    let Some(ref admin_token) = state.admin_token else {
+    let (Some(admin_url), Some(admin_token)) = (&state.admin_url, &state.admin_token) else {
         return error_page(
             "/dashboard/keys/generate",
             "Admin API not configured. Cannot generate API keys at this time.",
@@ -361,8 +367,14 @@ pub async fn keys_generate(session: Session, State(state): State<Arc<CloudState>
     let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let key_name = format!("admin-{email}-{ts}");
 
-    match super::webhook::provision_api_key(&state.http_client, admin_url, admin_token, &key_name)
-        .await
+    match super::webhook::provision_api_key(
+        &state.http_client,
+        admin_url,
+        admin_token,
+        &key_name,
+        &super::webhook::account_id(user_id),
+    )
+    .await
     {
         Ok((key_id, raw_key)) => {
             if let Err(e) = sqlx::query(
@@ -496,6 +508,21 @@ async fn user_is_admin(state: &CloudState, user_id: uuid::Uuid) -> bool {
         == Some(true)
 }
 
+/// Whether a user holds an API key that has not been revoked. Without one
+/// nothing can ask for the account's models.
+async fn user_has_api_key(state: &CloudState, user_id: uuid::Uuid) -> bool {
+    let Some(ref pool) = state.db else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL)",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 // ─── GET /dashboard/workers ─────────────────────────────────────────────────
 
 pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> Response {
@@ -527,7 +554,12 @@ pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> 
             .into_response();
     };
 
-    let url = format!("{}/admin/workers", admin_url.trim_end_matches('/'));
+    // The signed-in account's own machines, like everything else here.
+    let url = format!(
+        "{}/admin/workers?account_id={}",
+        admin_url.trim_end_matches('/'),
+        percent_encode_query_value(&super::webhook::account_id(user_id))
+    );
     match state
         .http_client
         .get(&url)
@@ -572,7 +604,13 @@ pub async fn stats(session: Session, State(state): State<Arc<CloudState>>) -> Re
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(empty_stats())).into_response();
     };
 
-    let url = format!("{}/admin/stats", admin_url.trim_end_matches('/'));
+    // Counts for the signed-in account: nobody is shown how busy anyone
+    // else's machines are.
+    let url = format!(
+        "{}/admin/stats?account_id={}",
+        admin_url.trim_end_matches('/'),
+        percent_encode_query_value(&super::webhook::account_id(user_id))
+    );
     match state
         .http_client
         .get(&url)
@@ -651,8 +689,11 @@ async fn resolve_dashboard_routing_scope(
     state: &CloudState,
     user_id: uuid::Uuid,
 ) -> Result<Option<String>, (StatusCode, Json<RoutingErrorPayload>)> {
+    // An administrator signed in here is a user like any other, with an
+    // account of their own. The relay's own account is its operator's, with
+    // the relay's admin token.
     if user_is_admin(state, user_id).await {
-        return Ok(None);
+        return Ok(Some(super::webhook::account_id(user_id)));
     }
     let Some(ref pool) = state.db else {
         return Err((
@@ -662,37 +703,38 @@ async fn resolve_dashboard_routing_scope(
             }),
         ));
     };
-    let key_id: Option<String> = sqlx::query_scalar(
-        "SELECT key_id FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL \
-         ORDER BY created_at DESC LIMIT 1",
+    let has_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL)",
     )
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
-    .ok()
-    .flatten();
-
-    key_id.map(Some).ok_or_else(|| {
-        (
+    .unwrap_or(false);
+    if !has_key {
+        return Err((
             StatusCode::FORBIDDEN,
             Json(RoutingErrorPayload {
                 error: "an active API key is required to manage smart routing".to_string(),
             }),
-        )
-    })
+        ));
+    }
+    // Routing is kept by account, so it is the same through every key.
+    Ok(Some(super::webhook::account_id(user_id)))
 }
 
-fn build_server_routing_url(admin_url: &str, owner_key_id: Option<&str>) -> String {
+fn build_server_routing_url(admin_url: &str, account_id: Option<&str>) -> String {
     let base = format!("{}/admin/routing", admin_url.trim_end_matches('/'));
-    match owner_key_id {
-        Some(key_id) => format!("{base}?owner_key_id={}", percent_encode_query_value(key_id)),
+    match account_id {
+        Some(account_id) => format!(
+            "{base}?account_id={}",
+            percent_encode_query_value(account_id)
+        ),
         None => base,
     }
 }
 
 /// `GET /dashboard/routing` — typed proxy to the relay server's unified
-/// routing state endpoint, scoped to the signed-in user's API key (or global
-/// scope for administrators).
+/// routing state endpoint, for the signed-in user's own account.
 pub async fn routing_get(session: Session, State(state): State<Arc<CloudState>>) -> Response {
     let user_id = match require_user(&session).await {
         Ok(id) => id,
@@ -877,7 +919,22 @@ async fn load_cloud_config(
 const FLEET_PROXY_BASE: &str = "/dashboard/fleet";
 
 /// Query parameters of the relay's fleet API that the dashboard may pass on.
-const FLEET_QUERY_KEYS: [&str; 4] = ["scope", "owner_key_id", "include_ended", "limit"];
+/// Which account a call acts on is never one of them: the proxy names the
+/// signed-in user's own.
+const FLEET_QUERY_KEYS: [&str; 2] = ["include_ended", "limit"];
+
+/// The parts of the relay's fleet API an account reaches through the
+/// dashboard, by the path's first segments. What moves things between
+/// accounts (`fleet/transfer`) is the relay operator's alone.
+const FLEET_PATHS: [&str; 7] = [
+    "virtual-models",
+    "fleet/credentials",
+    "fleet/settings",
+    "fleet/instances",
+    "fleet/events",
+    "fleet/spend",
+    "fleet/offers",
+];
 
 /// How long the relay may take. Checking a key or listing offers asks the
 /// GPU clouds, which answer slowly.
@@ -891,12 +948,21 @@ fn fleet_error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-/// The relay URL for one fleet API call, or `None` when the path is not part
-/// of the fleet API. Only `virtual-models` and `fleet` are reachable, so the
-/// proxy cannot be pointed at the rest of the relay's admin API.
-fn build_server_fleet_url(admin_url: &str, path: &str, query: Option<&str>) -> Option<String> {
-    let mut segments = path.split('/');
-    if !matches!(segments.next(), Some("virtual-models" | "fleet")) {
+/// The relay URL for one fleet API call made for `account_id`, or `None`
+/// when the path is not part of the fleet API an account may use. The proxy
+/// cannot be pointed at the rest of the relay's admin API, and the account
+/// is the one given here whatever the caller's query says.
+fn build_server_fleet_url(
+    admin_url: &str,
+    path: &str,
+    query: Option<&str>,
+    account_id: &str,
+) -> Option<String> {
+    let allowed = FLEET_PATHS.iter().any(|allowed| {
+        path.strip_prefix(allowed)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if !allowed {
         return None;
     }
     let mut url = format!("{}/admin", admin_url.trim_end_matches('/'));
@@ -907,7 +973,7 @@ fn build_server_fleet_url(admin_url: &str, path: &str, query: Option<&str>) -> O
         url.push('/');
         url.push_str(&percent_encode_query_value(segment));
     }
-    let kept: Vec<&str> = query
+    let mut kept: Vec<String> = query
         .unwrap_or("")
         .split('&')
         .filter(|pair| {
@@ -917,20 +983,24 @@ fn build_server_fleet_url(admin_url: &str, path: &str, query: Option<&str>) -> O
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'%')
                 })
         })
+        .map(ToOwned::to_owned)
         .collect();
-    if !kept.is_empty() {
-        url.push('?');
-        url.push_str(&kept.join("&"));
-    }
+    kept.push(format!(
+        "account_id={}",
+        percent_encode_query_value(account_id)
+    ));
+    url.push('?');
+    url.push_str(&kept.join("&"));
     Some(url)
 }
 
 /// `GET|POST|PUT|DELETE /dashboard/fleet/{*path}` — proxy to the relay's
-/// virtual model and fleet API for administrators.
+/// virtual model and fleet API, for the signed-in user's own account.
 ///
-/// Virtual models rent machines with the GPU cloud keys stored on the relay,
-/// so only administrators reach this, and every write needs the session's
-/// CSRF token (the CSRF middleware covers `POST` only).
+/// Virtual models rent machines with the GPU cloud keys an account stored on
+/// the relay, so every call acts on the account of whoever is signed in and
+/// on no other, and every write needs the session's CSRF token (the CSRF
+/// middleware covers `POST` only).
 pub async fn fleet_proxy(
     session: Session,
     State(state): State<Arc<CloudState>>,
@@ -948,10 +1018,10 @@ pub async fn fleet_proxy(
     let Some(user_id) = user_id else {
         return fleet_error(StatusCode::UNAUTHORIZED, "Sign in again to continue.");
     };
-    if !user_is_admin(&state, user_id).await {
+    if !user_has_api_key(&state, user_id).await {
         return fleet_error(
             StatusCode::FORBIDDEN,
-            "Virtual models are managed by administrators.",
+            "An active API key is needed to manage virtual models.",
         );
     }
     if method != Method::GET {
@@ -972,7 +1042,8 @@ pub async fn fleet_proxy(
             "The relay's admin API is not configured.",
         );
     };
-    let Some(url) = build_server_fleet_url(admin_url, &path, query.as_deref()) else {
+    let account_id = super::webhook::account_id(user_id);
+    let Some(url) = build_server_fleet_url(admin_url, &path, query.as_deref(), &account_id) else {
         return fleet_error(StatusCode::NOT_FOUND, "No such fleet endpoint.");
     };
 
@@ -2303,6 +2374,8 @@ fn admin_dashboard_html(
 }
 
 #[allow(clippy::too_many_lines)]
+// One argument per part of the page, each from a different query.
+#[allow(clippy::too_many_arguments)]
 fn subscriber_dashboard_html(
     email: &str,
     relay_url: &str,
@@ -2311,10 +2384,18 @@ fn subscriber_dashboard_html(
     api_key: Option<&str>,
     csrf_field: &str,
     routing_panel_html: &str,
+    fleet_panel_html: &str,
 ) -> String {
     let email_escaped = html_escape(email);
     let relay_escaped = html_escape(relay_url);
     let mut out = String::new();
+    let fleet_tab = if fleet_panel_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="virtual-models">{ICON_CLOUD}<span>Virtual Models</span></button>"#
+        )
+    };
 
     let sub_pill = sub.map_or("<span class=\"badge\">No Plan</span>", |s| {
         status_badge(&s.status)
@@ -2390,6 +2471,7 @@ fn subscriber_dashboard_html(
                 <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="keys">
                   {ICON_KEY}<span>API Key &amp; Billing</span><span class="dash-tab-badge">{key_badge}</span>
                 </button>
+                {fleet_tab}
                 <button type="button" class="dash-tab js-dash-tab" role="tab" aria-selected="false" data-dash-tab="connect">
                   {ICON_TERMINAL}<span>Quick Connect</span>
                 </button>
@@ -2570,7 +2652,16 @@ fn subscriber_dashboard_html(
       </div></div>"#
     );
 
-    // ── Tab 3: Quick Connect & Diagnostics ──
+    // ── Tab 3: Virtual Models ──
+    if !fleet_panel_html.is_empty() {
+        out.push_str(
+            r#"<div class="dash-panel" data-tab-panel="virtual-models" role="tabpanel" hidden>"#,
+        );
+        out.push_str(fleet_panel_html);
+        out.push_str("</div>");
+    }
+
+    // ── Tab 4: Quick Connect & Diagnostics ──
     out.push_str(r#"<div class="dash-panel" data-tab-panel="connect" role="tabpanel" hidden>"#);
     out.push_str(&render_quick_connect_panel(relay_url, api_key));
     out.push_str("</div>");
@@ -2674,6 +2765,7 @@ mod tests {
             Some("mr_live_1234567890abcdef"),
             "",
             &panel.html,
+            "",
         );
         for html in [&admin_html, &sub_html] {
             assert!(html.contains("Smart Multi-Worker Routing"));
@@ -2683,98 +2775,126 @@ mod tests {
     }
 
     #[test]
-    fn admin_dashboard_mounts_the_virtual_models_panel_and_subscribers_do_not() {
+    fn the_virtual_models_panel_is_mounted_for_whoever_has_a_key_to_use_it_with() {
         let panel = render_fleet_panel(&FleetPanelConfig {
             api_base: FLEET_PROXY_BASE.to_string(),
             csrf_token: Some("tok-test".to_string()),
             use_oss_admin_auth: false,
-            all_scopes: true,
         });
-        let admin_html = admin_dashboard_html(
-            "admin@example.com",
-            "https://api.modelrelay.io",
-            &[],
-            "",
-            "",
-            &panel.html,
-        );
-        assert!(admin_html.contains(r#"data-dash-tab="virtual-models""#));
-        assert!(admin_html.contains(r#"data-tab-panel="virtual-models""#));
-        assert!(admin_html.contains("mr-fl-section"));
+        let admin = |fleet: &str| {
+            admin_dashboard_html(
+                "admin@example.com",
+                "https://api.modelrelay.io",
+                &[],
+                "",
+                "",
+                fleet,
+            )
+        };
+        let subscriber = |fleet: &str| {
+            subscriber_dashboard_html(
+                "user@example.com",
+                "https://api.modelrelay.io",
+                None,
+                false,
+                Some("mr_live_1234567890abcdef"),
+                "",
+                "",
+                fleet,
+            )
+        };
+        for html in [admin(&panel.html), subscriber(&panel.html)] {
+            assert!(html.contains(r#"data-dash-tab="virtual-models""#));
+            assert!(html.contains(r#"data-tab-panel="virtual-models""#));
+            assert!(html.contains("mr-fl-section"));
+        }
         assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
-
-        let without = admin_dashboard_html(
-            "admin@example.com",
-            "https://api.modelrelay.io",
-            &[],
-            "",
-            "",
-            "",
-        );
-        assert!(!without.contains("virtual-models"));
-
-        let sub_html = subscriber_dashboard_html(
-            "user@example.com",
-            "https://api.modelrelay.io",
-            None,
-            false,
-            Some("mr_live_1234567890abcdef"),
-            "",
-            "",
-        );
-        assert!(!sub_html.contains("virtual-models"));
-        assert!(!sub_html.contains("mr-fl-section"));
+        for html in [admin(""), subscriber("")] {
+            assert!(!html.contains("virtual-models"));
+            assert!(!html.contains("mr-fl-section"));
+        }
     }
 
     #[test]
-    fn fleet_proxy_reaches_only_the_fleet_api() {
+    fn the_fleet_proxy_acts_on_the_signed_in_account_and_on_nothing_else() {
         let base = "http://127.0.0.1:8080/";
+        let me = "0b0e7d0c-0000-4000-8000-00000000000a";
+        let url = |path: &str, query: Option<&str>| build_server_fleet_url(base, path, query, me);
         assert_eq!(
-            build_server_fleet_url(base, "virtual-models", None).as_deref(),
-            Some("http://127.0.0.1:8080/admin/virtual-models")
+            url("virtual-models", None).as_deref(),
+            Some(
+                "http://127.0.0.1:8080/admin/virtual-models?account_id=0b0e7d0c-0000-4000-8000-00000000000a"
+            )
         );
         assert_eq!(
-            build_server_fleet_url(base, "virtual-models/acme/chat v3", Some("")).as_deref(),
-            Some("http://127.0.0.1:8080/admin/virtual-models/acme/chat%20v3")
+            url("virtual-models/acme/chat v3", Some("")).as_deref(),
+            Some(
+                "http://127.0.0.1:8080/admin/virtual-models/acme/chat%20v3?account_id=0b0e7d0c-0000-4000-8000-00000000000a"
+            )
         );
+        // Whatever the page asks for, the account is the one signed in:
+        // another account's ID, the old name for it, and "every account"
+        // are all dropped.
         assert_eq!(
-            build_server_fleet_url(
-                base,
+            url(
                 "fleet/instances",
-                Some("include_ended=true&limit=300&scope=all&evil=1&owner_key_id=a b")
+                Some(
+                    "include_ended=true&account_id=someone-else&limit=300&scope=all&evil=1&owner_key_id=a b"
+                )
             )
             .as_deref(),
             Some(
-                "http://127.0.0.1:8080/admin/fleet/instances?include_ended=true&limit=300&scope=all"
+                "http://127.0.0.1:8080/admin/fleet/instances?include_ended=true&limit=300&account_id=0b0e7d0c-0000-4000-8000-00000000000a"
             )
         );
         for path in [
+            "fleet/credentials",
+            "fleet/credentials/runpod/verify",
+            "fleet/settings",
+            "fleet/instances/abc",
+            "fleet/events",
+            "fleet/spend",
+            "fleet/offers",
+        ] {
+            assert!(url(path, None).is_some(), "{path}");
+        }
+        // Moving things between accounts is the relay operator's, and the
+        // rest of the admin API is out of reach.
+        for path in [
+            "fleet/transfer",
+            "fleet",
+            "fleet/settingsx",
+            "accounts",
             "keys",
+            "keys/abc/account",
             "routing",
             "",
             "fleet/../keys",
+            "fleet/credentials/../transfer",
             "virtual-models/../../v1/models",
             "fleet//instances",
             "fleetx/instances",
         ] {
-            assert_eq!(build_server_fleet_url(base, path, None), None, "{path}");
+            assert_eq!(url(path, None), None, "{path}");
         }
         // A model ID cannot smuggle a query string or a fragment upstream.
         assert_eq!(
-            build_server_fleet_url(base, "virtual-models/a?scope=all#x", None).as_deref(),
-            Some("http://127.0.0.1:8080/admin/virtual-models/a%3Fscope%3Dall%23x")
+            url("virtual-models/a?account_id=other#x", None).as_deref(),
+            Some(
+                "http://127.0.0.1:8080/admin/virtual-models/a%3Faccount_id%3Dother%23x?account_id=0b0e7d0c-0000-4000-8000-00000000000a"
+            )
         );
     }
 
     #[test]
-    fn build_server_routing_url_encodes_owner_scope() {
+    fn build_server_routing_url_names_the_account() {
         assert_eq!(
             build_server_routing_url("http://127.0.0.1:8080/", None),
             "http://127.0.0.1:8080/admin/routing"
         );
         assert_eq!(
-            build_server_routing_url("http://127.0.0.1:8080", Some("key_abc+123")),
-            "http://127.0.0.1:8080/admin/routing?owner_key_id=key_abc%2B123"
+            build_server_routing_url("http://127.0.0.1:8080", Some("acct_abc+123")),
+            "http://127.0.0.1:8080/admin/routing?account_id=acct_abc%2B123"
         );
     }
 

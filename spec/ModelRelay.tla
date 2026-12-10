@@ -123,11 +123,14 @@ WorkerProvider(w) ==
   IF AllowCrossProvider /\ w = "w2" /\ "p2" \in Providers THEN "p2"
   ELSE DefaultProvider
 
+\* Every worker belongs to exactly one tenant (an account): no worker is
+\* shared between tenants. A worker that joined with the relay's own secret
+\* belongs to the relay's own account, modeled here as DefaultTenant.
 WorkerOwner(w) ==
-  IF ~AllowMultiTenant THEN "shared"
+  IF ~AllowMultiTenant THEN DefaultTenant
   ELSE IF w = "w1" /\ "t1" \in Tenants THEN "t1"
   ELSE IF w = "w2" /\ "t2" \in Tenants THEN "t2"
-  ELSE "shared"
+  ELSE DefaultTenant
 
 SeqElems(s) == {s[i] : i \in 1..Len(s)}
 
@@ -141,7 +144,6 @@ SelectionLoad(inflightMap, rloadMap, w) ==
 
 TenantAllowed(w, owner) ==
   \/ ~EnforceTenantIsolation
-  \/ WorkerOwner(w) = "shared"
   \/ WorkerOwner(w) = owner
 
 RoutingAllowedStrict(w, onlyP, ignoreP) ==
@@ -1032,7 +1034,7 @@ LegalWorkerForReq(w, r) ==
   /\ sConnected[w]
   /\ ~sDraining[w]
   /\ SelectionLoad(sInFlight, sReportedLoad, w) < MaxConcurrent
-  /\ (WorkerOwner(w) = "shared" \/ WorkerOwner(w) = rOwner[r])
+  /\ WorkerOwner(w) = rOwner[r]
   /\ RoutingMatchesForReq(w, r)
 
 WorkConserving ==
@@ -1053,7 +1055,7 @@ TenantIsolated ==
   \A r \in ReqIds :
     rState[r] = "in_flight" =>
       LET w == rWorker[r] IN
-        w \in Workers /\ (WorkerOwner(w) = "shared" \/ WorkerOwner(w) = rOwner[r])
+        w \in Workers /\ WorkerOwner(w) = rOwner[r]
 
 \* 10. F-19: ProviderRouting (ignore & only/allow_fallbacks) holds for every
 \*     in-flight request, whether dispatched immediately or from the queue.

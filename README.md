@@ -369,8 +369,10 @@ ModelRelay includes built-in admin endpoints for monitoring and an embedded web 
 | GET | `/admin/workers` | Admin token | List connected workers with models, load, and capabilities |
 | GET | `/admin/stats` | Admin token | Request counts, queue depth per provider |
 | GET | `/admin/keys` | Admin token | List client API key metadata (no secrets) |
-| POST | `/admin/keys` | Admin token | Create a new client API key — returns the secret once |
+| POST | `/admin/keys` | Admin token | Create a new client API key in the account it names — returns the secret once |
 | DELETE | `/admin/keys/{id}` | Admin token | Revoke a client API key |
+| PUT | `/admin/keys/{id}/account` | Admin token | Put a client API key in an account |
+| GET | `/admin/accounts` | Admin token | List the accounts with their keys |
 | * | `/admin/virtual-models`, `/admin/fleet/*` | Admin token | Virtual models, GPU cloud keys, spending limits, rented machines and spend — see [Virtual models](docs/virtual-models.md) |
 
 ### Admin Authentication
@@ -396,10 +398,11 @@ When `MODELRELAY_REQUIRE_API_KEYS` is set to `true`, clients must include a vali
 # Start the server with API key auth enabled
 modelrelay-server --worker-secret mysecret --admin-token my-admin-secret --require-api-keys true
 
-# Create a client API key (the secret is returned only once)
+# Create a client API key (the secret is returned only once). Every key
+# names its account; "relay" is the relay's own, see Accounts below.
 curl -X POST -H "Authorization: Bearer my-admin-secret" \
   -H "Content-Type: application/json" \
-  -d '{"name": "my-app"}' \
+  -d '{"name": "my-app", "account_id": "relay"}' \
   http://localhost:8080/admin/keys
 
 # Use the key for inference
@@ -414,6 +417,34 @@ curl -X DELETE -H "Authorization: Bearer my-admin-secret" \
 ```
 
 When `MODELRELAY_REQUIRE_API_KEYS` is `false` (the default), inference endpoints accept requests without any authentication.
+
+### Accounts
+
+Everything a relay holds belongs to exactly one account: the workers that join it and the models they serve, routing settings, virtual models and cloud keys. A request reaches its own account's and nothing else. Nothing is shared between accounts.
+
+Every relay has one account of its own, named `relay`. Its admin token and its worker secret act for it, and so does a request with no API key on a relay that asks for none. On a relay you run for yourself that is the only account there is, and everything works together.
+
+Every API key is in an account, and the account is always named when the key is made: `POST /admin/keys` with no `account_id` is refused. Name `relay` for a key of the relay's own account, or any other ID to keep someone apart. A worker serves the account of the secret it joins with: the relay's own with `WORKER_SECRET`, or another account with one of that account's API keys as its worker secret.
+
+```bash
+# A key in the account "alice". Every key made in it sees the same workers and models,
+# and no key outside it does.
+curl -X POST -H "Authorization: Bearer my-admin-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "alice-laptop", "account_id": "alice"}' \
+  http://localhost:8080/admin/keys
+
+# Alice's machine joins her account by using her key as its worker secret.
+modelrelay-worker --proxy-url http://localhost:8080 --worker-secret mr_live_... --backend-url http://127.0.0.1:8000
+
+# Move an existing key into another account.
+curl -X PUT -H "Authorization: Bearer my-admin-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"account_id": "alice"}' \
+  http://localhost:8080/admin/keys/{key-id}/account
+```
+
+See [Accounts](docs/virtual-models.md#accounts) for moving things between accounts, and [Upgrading from 0.1.14 or earlier](docs/virtual-models.md#upgrading-from-0114-or-earlier) for what changed: API keys no longer reach workers that joined with `WORKER_SECRET` until they are put in the `relay` account.
 
 ### Web Dashboard & Setup Wizard
 

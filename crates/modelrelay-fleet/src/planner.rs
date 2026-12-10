@@ -69,11 +69,11 @@ pub struct World<'a> {
     pub notes: &'a HashMap<ModelKey, ModelNote>,
     /// Requests waiting in the relay's queue for each model.
     pub queued: &'a HashMap<ModelKey, u32>,
-    /// Each scope's limits. A scope without an entry has the defaults.
+    /// Each account's limits. An account without an entry has the defaults.
     pub settings: &'a HashMap<Scope, FleetSettings>,
-    /// The clouds each scope has a usable key for.
+    /// The clouds each account has a usable key for.
     pub clouds: &'a HashMap<Scope, Vec<CloudKind>>,
-    /// Dollars each scope has spent since midnight UTC.
+    /// Dollars each account has spent since midnight UTC.
     pub spent_today: &'a HashMap<Scope, f64>,
 }
 
@@ -399,12 +399,12 @@ fn scale<'a>(
         .max_concurrency
         .unwrap_or_else(|| default_concurrency(spec.runtime))
         .max(1);
-    // Switched off, by the model's own switch or the scope's: nothing new is
-    // rented, requests are refused, and what runs is wound down at once.
+    // Switched off, by the model's own switch or the account's: nothing new
+    // is rented, requests are refused, and what runs is wound down at once.
     let off = if !spec.enabled {
         Some("this virtual model is disabled")
     } else if !settings.enabled {
-        Some("the fleet is turned off for this scope")
+        Some("renting is turned off for this account")
     } else {
         None
     };

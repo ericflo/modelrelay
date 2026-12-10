@@ -91,7 +91,7 @@ async fn create_key_deserializes_into_shared_type() {
         "POST",
         "/admin/keys",
         &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
-        Some(r#"{"name": "contract-test-key"}"#),
+        Some(r#"{"name": "contract-test-key", "account_id": "contract-account"}"#),
     )
     .await;
 
@@ -101,6 +101,10 @@ async fn create_key_deserializes_into_shared_type() {
         .expect("deserialize server response into shared CreateKeyResponse");
 
     assert_eq!(response.metadata.name, "contract-test-key");
+    assert_eq!(
+        response.metadata.account_id.as_deref(),
+        Some("contract-account")
+    );
     assert!(!response.metadata.id.is_empty(), "id must be non-empty");
     assert!(
         response.secret.starts_with("mr_live_"),
@@ -123,7 +127,9 @@ async fn list_keys_deserializes_into_shared_type() {
             "POST",
             "/admin/keys",
             &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
-            Some(&format!(r#"{{"name": "{name}"}}"#)),
+            Some(&format!(
+                r#"{{"name": "{name}", "account_id": "contract-account"}}"#
+            )),
         )
         .await;
         assert_eq!(status, 201);
@@ -171,7 +177,7 @@ async fn full_key_lifecycle_via_shared_types() {
         "POST",
         "/admin/keys",
         &[("Authorization", &auth)],
-        Some(r#"{"name": "lifecycle-key"}"#),
+        Some(r#"{"name": "lifecycle-key", "account_id": "contract-account"}"#),
     )
     .await;
     assert_eq!(status, 201);

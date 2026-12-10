@@ -275,7 +275,7 @@ pub struct ResourceConstraints {
     #[serde(default = "default_disk_gb")]
     pub disk_gb: u32,
     /// Highest all-in price to pay for one instance, in dollars an hour.
-    /// Unset falls back to the scope's `max_instance_hourly_usd`.
+    /// Unset falls back to the account's `max_instance_hourly_usd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hourly_usd: Option<f64>,
     /// Clouds this model may rent from. Empty means every cloud with a key.
@@ -455,15 +455,20 @@ pub struct VirtualModelStatus {
     pub last_request_at: Option<u64>,
 }
 
-/// A registered virtual model with its scope and live status.
+/// A registered virtual model with its account and live status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VirtualModelView {
     /// The registration.
     #[serde(flatten)]
     pub spec: VirtualModelSpec,
-    /// The API key ID that owns it, or `None` for the shared (admin) scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_scope: Option<String>,
+    /// The account it belongs to, by its ID. `None` here is the relay's
+    /// own account, written `relay`.
+    #[serde(
+        default,
+        alias = "owner_scope",
+        with = "crate::admin_api::account_json"
+    )]
+    pub account_id: Option<String>,
     /// Unix seconds when it was first registered.
     pub created_at: u64,
     /// Unix seconds when it was last changed.
@@ -482,7 +487,7 @@ pub struct VirtualModelView {
 /// Response body for listing virtual models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VirtualModelsResponse {
-    /// The models in the requested scope.
+    /// The account's models.
     pub data: Vec<VirtualModelView>,
     /// Whether the fleet can rent, and if not, why.
     pub fleet: FleetHealth,
@@ -590,13 +595,13 @@ const fn default_max_instance_hourly_usd() -> f64 {
     4.0
 }
 
-/// Spending limits for one scope. The fleet refuses to rent past them.
+/// Spending limits for one account. The fleet refuses to rent past them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FleetSettings {
-    /// Master switch. When off, nothing new is rented in this scope.
+    /// Master switch. When off, nothing new is rented for the account.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Most instances alive at once across all models in the scope.
+    /// Most instances alive at once across all the account's models.
     #[serde(default = "default_fleet_max_instances")]
     pub max_instances: u32,
     /// Highest combined hourly rate of all live instances, in dollars.
@@ -606,7 +611,7 @@ pub struct FleetSettings {
     /// that do not set their own.
     #[serde(default = "default_max_instance_hourly_usd")]
     pub max_instance_hourly_usd: f64,
-    /// Dollars the scope may spend in one UTC day. Unset means no daily cap.
+    /// Dollars the account may spend in one UTC day. Unset means no daily cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_budget_usd: Option<f64>,
 }
@@ -686,9 +691,13 @@ impl fmt::Display for InstanceState {
 pub struct InstanceView {
     /// The fleet's own ID for it.
     pub id: String,
-    /// The scope that pays for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_scope: Option<String>,
+    /// The account that pays for it.
+    #[serde(
+        default,
+        alias = "owner_scope",
+        with = "crate::admin_api::account_json"
+    )]
+    pub account_id: Option<String>,
     /// The virtual model it serves.
     pub model_id: String,
     /// The runtime it runs.
@@ -766,9 +775,13 @@ pub struct FleetEventView {
     pub id: u64,
     /// Unix seconds when it happened.
     pub at: u64,
-    /// The scope it belongs to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_scope: Option<String>,
+    /// The account it belongs to.
+    #[serde(
+        default,
+        alias = "owner_scope",
+        with = "crate::admin_api::account_json"
+    )]
+    pub account_id: Option<String>,
     /// What happened, such as `"instance_rented"` or `"launch_failed"`.
     pub kind: String,
     /// The virtual model involved.
@@ -789,6 +802,52 @@ pub struct FleetEventView {
 pub struct FleetEventsResponse {
     /// Events, newest first.
     pub data: Vec<FleetEventView>,
+}
+
+/// Request body for `POST /admin/fleet/transfer`: moves everything the fleet
+/// holds for one account to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetTransferRequest {
+    /// The account to move from. Left out or `relay`, the relay's own
+    /// account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account_id: Option<String>,
+    /// The account to move to. Left out or `relay`, the relay's own
+    /// account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account_id: Option<String>,
+}
+
+/// What a transfer moved, and what it left because the account it moved to
+/// already had its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetTransferReport {
+    /// Virtual models that moved.
+    pub models_moved: Vec<String>,
+    /// Virtual models both accounts had, where the one that moved was saved
+    /// more recently and replaced the other.
+    pub models_replaced: Vec<String>,
+    /// Virtual models both accounts had, where the one already there was
+    /// saved more recently and was kept.
+    pub models_kept: Vec<String>,
+    /// Cloud keys that moved.
+    pub credentials_moved: Vec<CredentialProvider>,
+    /// Cloud keys that did not move, because the account already had one
+    /// for the same provider.
+    pub credentials_kept: Vec<CredentialProvider>,
+    /// Whether the spending limits moved. They do not when the account had
+    /// saved its own.
+    pub settings_moved: bool,
+    /// Rented instances that moved with their models and kept running.
+    pub instances_moved: Vec<String>,
+}
+
+impl FleetTransferReport {
+    /// Whether nothing moved and nothing was left.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Spend grouped under one key (a cloud, a model, or a day).

@@ -209,6 +209,7 @@ pub fn dashboard_page() -> String {
     .oss-key-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .oss-key-top strong { font-size: 0.87rem; color: var(--text-strong); font-family: var(--font-mono); overflow-wrap: anywhere; }
     .oss-key-sub { font-size: 0.76rem; color: var(--text-muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .key-create-note { font-size: 0.8rem; color: var(--text-muted); margin: 8px 0 12px; line-height: 1.5; }
 
     .secret-box {
       margin-bottom: 14px; padding: 14px 76px 14px 16px; background: var(--bg-code);
@@ -378,7 +379,7 @@ pub fn dashboard_page() -> String {
       for (const k of keys) {
         const status = k.revoked ? '<span class="badge badge-cancel">Revoked</span>' : '<span class="badge badge-active">Active</span>';
         const revokeBtn = k.revoked ? '' : '<button type="button" class="btn btn-sm btn-danger js-revoke-key" data-key-id="' + escHtml(k.id) + '" data-key-name="' + escHtml(k.name) + '">Revoke</button>';
-        html += '<div class="oss-key-item"><div class="oss-key-meta"><div class="oss-key-top"><strong>' + escHtml(k.name) + '</strong><code>' + escHtml(k.prefix) + '\u2026</code>' + status + '</div><div class="oss-key-sub"><span>Created ' + fmtTs(k.created_at) + '</span><span>Last used ' + fmtTs(k.last_used_at) + '</span></div></div>' + revokeBtn + '</div>';
+        html += '<div class="oss-key-item"><div class="oss-key-meta"><div class="oss-key-top"><strong>' + escHtml(k.name) + '</strong><code>' + escHtml(k.prefix) + '\u2026</code>' + status + '</div><div class="oss-key-sub"><span>Account <code>' + escHtml(k.account_id || 'relay') + '</code></span><span>Created ' + fmtTs(k.created_at) + '</span><span>Last used ' + fmtTs(k.last_used_at) + '</span></div></div>' + revokeBtn + '</div>';
       }
       el.innerHTML = html + '</div>';
       el.querySelectorAll('.js-revoke-key').forEach(btn => btn.addEventListener('click', () => window.__revokeKey(btn.dataset.keyId, btn.dataset.keyName)));
@@ -392,7 +393,8 @@ pub fn dashboard_page() -> String {
     const name = nameInput.value.trim();
     if (!name) { nameInput.focus(); return; }
     try {
-      const r = await fetch(baseUrl() + '/admin/keys', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ name }) });
+      // This page is the relay's own account, so its keys are made there.
+      const r = await fetch(baseUrl() + '/admin/keys', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ name, account_id: 'relay' }) });
       if (!r.ok) throw new Error(r.status);
       const d = await r.json();
       nameInput.value = '';
@@ -449,7 +451,6 @@ pub fn dashboard_page() -> String {
         api_base: String::new(),
         csrf_token: None,
         use_oss_admin_auth: true,
-        all_scopes: true,
     });
     let routing_panel = render_routing_panel(&RoutingPanelConfig {
         get_url: String::new(),
@@ -528,6 +529,7 @@ pub fn dashboard_page() -> String {
               <input id="new-key-name" type="text" placeholder="Key name (e.g. pi-laptop)">
               <button type="button" class="btn btn-sm" onclick="window.__createKey()">Create Key</button>
             </div>
+            <p class="key-create-note">A key made here is in the relay&rsquo;s own account, <code>relay</code>: it reaches the machines that joined with the worker secret and everything this page shows. Keys in any other account reach only that account&rsquo;s machines and models, and are made with <code>POST /admin/keys</code>.</p>
             <div id="new-key-secret"></div>
             <div id="keys-body"><div class="empty-state">Loading&hellip;</div></div>
           </div>
@@ -599,5 +601,13 @@ mod tests {
         assert!(html.contains("mr-fl-section"));
         assert!(html.contains("__mrFleetPanelConfig"));
         assert!(html.contains("__mrPollFleet"));
+    }
+
+    #[test]
+    fn oss_dashboard_makes_its_keys_in_the_relays_own_account_by_name() {
+        let html = dashboard_page();
+        // Every key names its account; one that names none is refused.
+        assert!(html.contains("JSON.stringify({ name, account_id: 'relay' })"));
+        assert!(!html.contains("JSON.stringify({ name })"));
     }
 }

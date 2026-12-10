@@ -17,10 +17,12 @@ fn sample_metadata() -> ApiKeyMetadata {
         created_at: 1_700_000_000,
         last_used_at: Some(1_700_001_000),
         revoked: false,
+        account_id: Some("acct-1".to_string()),
     }
 }
 
-/// `CreateKeyRequest` must serialize to `{"name":"..."}`.
+/// `CreateKeyRequest` must serialize to `{"name":"...","account_id":"..."}`:
+/// every key names the account it is made in.
 ///
 /// # Panics
 ///
@@ -29,10 +31,14 @@ fn sample_metadata() -> ApiKeyMetadata {
 pub fn test_create_key_request_serialization() -> bool {
     let req = CreateKeyRequest {
         name: "my-key".to_string(),
+        account_id: "acct-1".to_string(),
     };
     let json = serde_json::to_string(&req).expect("serialize CreateKeyRequest");
-    let expected = r#"{"name":"my-key"}"#;
+    let expected = r#"{"name":"my-key","account_id":"acct-1"}"#;
     assert_eq!(json, expected, "CreateKeyRequest wire format changed");
+
+    // A request with no account is not one.
+    assert!(serde_json::from_str::<CreateKeyRequest>(r#"{"name":"my-key"}"#).is_err());
     true
 }
 
@@ -51,6 +57,7 @@ pub fn test_create_key_response_deserialization() -> bool {
         "created_at": 1700000000,
         "last_used_at": 1700001000,
         "revoked": false,
+        "account_id": "acct-1",
         "secret": "mr_live_abcdefghijklmnopqrstuvwxyz123456"
     }"#;
 
@@ -63,6 +70,7 @@ pub fn test_create_key_response_deserialization() -> bool {
     assert_eq!(resp.metadata.created_at, 1_700_000_000);
     assert_eq!(resp.metadata.last_used_at, Some(1_700_001_000));
     assert!(!resp.metadata.revoked);
+    assert_eq!(resp.metadata.account_id.as_deref(), Some("acct-1"));
     assert_eq!(resp.secret, "mr_live_abcdefghijklmnopqrstuvwxyz123456");
     true
 }
@@ -84,6 +92,8 @@ pub fn test_admin_keys_response_roundtrip() -> bool {
                 created_at: 1_699_000_000,
                 last_used_at: None,
                 revoked: true,
+                // The relay's own account, written `relay`.
+                account_id: None,
             },
         ],
     };

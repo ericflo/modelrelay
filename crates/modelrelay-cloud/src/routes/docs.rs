@@ -573,7 +573,7 @@ max_concurrency = 4</code></pre>
     <thead><tr><th>Env Var</th><th>Default</th><th>Description</th></tr></thead>
     <tbody>
       <tr><td><code>PROXY_URL</code></td><td><code>http://127.0.0.1:8080</code></td><td>Relay server URL (<code>https://api.modelrelay.io</code> for hosted).</td></tr>
-      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>API key (hosted) or shared worker secret (self-hosted).</td></tr>
+      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>API key (hosted) or the relay's worker secret (self-hosted). The machine serves the account the secret belongs to.</td></tr>
       <tr><td><code>BACKEND_URL</code></td><td><code>http://127.0.0.1:8000</code></td><td>Local OpenAI/Anthropic-compatible inference backend.</td></tr>
       <tr><td><code>WORKER_NAME</code></td><td><code>worker</code></td><td>Friendly label displayed in dashboards and logs.</td></tr>
       <tr><td><code>MODELS</code></td><td><code>*</code></td><td>Comma-separated model IDs, or <code>*</code> for automatic backend <code>/v1/models</code> discovery.</td></tr>
@@ -606,13 +606,13 @@ const DOC_SELF_HOST: &str = r#"
 </div>
 
 <h2>Create a Client API Key</h2>
-<p>When <code>MODELRELAY_REQUIRE_API_KEYS=true</code>, create keys via the Admin API (or the built-in web UI):</p>
+<p>When <code>MODELRELAY_REQUIRE_API_KEYS=true</code>, create keys via the Admin API (or the built-in web UI). Every key names the account it belongs to: <code>relay</code> is the relay&rsquo;s own account, the one that machines joined with <code>WORKER_SECRET</code> serve. A key in any other account reaches only the machines that joined with one of that account&rsquo;s keys.</p>
 <div class="code-shell">
   <div class="code-shell-header"><span>POST /admin/keys</span><button type="button" class="copy-btn" data-copy-target="doc-sh-key">Copy</button></div>
   <pre><code id="doc-sh-key">curl -s -X POST http://localhost:8080/admin/keys \
   -H "Authorization: Bearer change-me-admin-token" \
   -H "Content-Type: application/json" \
-  -d '{"name": "pi-laptop"}'</code></pre>
+  -d '{"name": "pi-laptop", "account_id": "relay"}'</code></pre>
 </div>
 
 <h2>Server Configuration Reference</h2>
@@ -621,7 +621,7 @@ const DOC_SELF_HOST: &str = r#"
     <thead><tr><th>Env Var</th><th>Default</th><th>Description</th></tr></thead>
     <tbody>
       <tr><td><code>LISTEN_ADDR</code></td><td><code>127.0.0.1:8080</code></td><td>HTTP bind address.</td></tr>
-      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>Shared secret authenticating worker WebSocket handshakes.</td></tr>
+      <tr><td><code>WORKER_SECRET</code></td><td><em>required</em></td><td>Secret authenticating worker WebSocket handshakes. A machine that joins with it serves the relay&rsquo;s own account, <code>relay</code>.</td></tr>
       <tr><td><code>MODELRELAY_ADMIN_TOKEN</code></td><td><em>none</em></td><td>Bearer token enabling <code>/admin/workers</code>, <code>/admin/stats</code>, and <code>/admin/keys</code>.</td></tr>
       <tr><td><code>MODELRELAY_REQUIRE_API_KEYS</code></td><td><code>false</code></td><td>Require valid Bearer / <code>x-api-key</code> tokens on all <code>/v1/*</code> requests.</td></tr>
       <tr><td><code>MAX_QUEUE_LEN</code></td><td><code>100</code></td><td>Maximum queued requests before returning <code>503</code>.</td></tr>

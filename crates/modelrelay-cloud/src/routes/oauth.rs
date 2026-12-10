@@ -658,21 +658,26 @@ pub async fn authorize_post(
         let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
         let slug = slugify_label(&validated.key_label);
         let key_name = format!("oauth-{slug}-{ts}");
-        let (key_id, raw_key) =
-            match webhook::provision_api_key(&state.http_client, admin_url, admin_token, &key_name)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::error!("oauth key provision error: {e}");
-                    return oauth_error_page(
-                        StatusCode::BAD_GATEWAY,
-                        "Key Provisioning Failed",
-                        "Could not reach the relay server to create an API key. Please try again.",
-                        true,
-                    );
-                }
-            };
+        let (key_id, raw_key) = match webhook::provision_api_key(
+            &state.http_client,
+            admin_url,
+            admin_token,
+            &key_name,
+            &webhook::account_id(user_id),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!("oauth key provision error: {e}");
+                return oauth_error_page(
+                    StatusCode::BAD_GATEWAY,
+                    "Key Provisioning Failed",
+                    "Could not reach the relay server to create an API key. Please try again.",
+                    true,
+                );
+            }
+        };
 
         match sqlx::query_scalar::<_, uuid::Uuid>(
             "INSERT INTO api_keys (user_id, key_id, raw_key, name) VALUES ($1, $2, $3, $4) RETURNING id",
@@ -1111,7 +1116,7 @@ fn render_consent_html(
                       <input type="radio" name="selected_key_id" value="new">
                       <span>
                         <span class="oauth-key-name">Create a new dedicated API key</span>
-                        <span class="oauth-key-meta">Revocable separately; routes to shared workers or workers using this key</span>
+                        <span class="oauth-key-meta">Revocable separately; reaches the machines and models of your account</span>
                       </span>
                     </label>"#,
                 );

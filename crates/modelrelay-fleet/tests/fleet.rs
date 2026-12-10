@@ -907,7 +907,7 @@ async fn a_key_cannot_be_deleted_while_its_instances_live() {
 }
 
 #[tokio::test]
-async fn scopes_are_kept_apart() {
+async fn accounts_are_kept_apart() {
     let h = Harness::new().await;
     let tenant = Some("tenant-1".to_string());
     let runpod = h.key(CloudKind::Runpod).await;
@@ -924,7 +924,7 @@ async fn scopes_are_kept_apart() {
     assert_eq!(h.fleet.list_models(&Scopes::One(None)).await.data.len(), 0);
     assert_eq!(h.fleet.list_models(&Scopes::All).await.data.len(), 1);
 
-    // The tenant has no key of its own, and the shared key is not lent.
+    // The account has no cloud key of its own, and another's is not lent.
     h.relay
         .view
         .lock()
@@ -935,6 +935,312 @@ async fn scopes_are_kept_apart() {
     assert_eq!(runpod.launches().len(), 0);
     let view = h.fleet.get_model(&tenant, "mine").await.expect("model");
     assert_eq!(view.status.state, VirtualModelState::Blocked);
+}
+
+fn spec_from(id: &str, source: &str) -> VirtualModelSpec {
+    serde_json::from_value(serde_json::json!({
+        "model_id": id,
+        "type": "vllm",
+        "source": source,
+    }))
+    .expect("spec")
+}
+
+fn cloud_key(secret: &str) -> CredentialInput {
+    CredentialInput {
+        api_key: Some(secret.to_string()),
+        organization: None,
+        project: None,
+        enabled: true,
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn what_an_account_takes_over_joins_what_it_had_and_is_still_there_after_a_restart() {
+    let path = std::env::temp_dir().join(format!(
+        "modelrelay-fleet-transfer-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let clock = Arc::new(AtomicU64::new(START));
+    let key = Some("key-1".to_string());
+    let account = Some("acct".to_string());
+    let sources = |models: &[modelrelay_protocol::fleet_api::VirtualModelView]| {
+        let mut found = models
+            .iter()
+            .map(|model| (model.spec.model_id.clone(), model.spec.source.clone()))
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    };
+    {
+        let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+        let h = Harness::with_store(store, Arc::clone(&clock)).await;
+        let put = |owner: &Option<String>, id: &'static str, source: &'static str| {
+            let (fleet, owner) = (Arc::clone(&h.fleet), owner.clone());
+            async move {
+                fleet
+                    .put_model(&owner, spec_from(id, source), false)
+                    .await
+                    .expect("model");
+            }
+        };
+
+        // The key holds a model of its own, one it saved before the
+        // account saved the same, and one it saved after.
+        put(&key, "mine", "org/key").await;
+        put(&key, "older", "org/key").await;
+        put(&account, "newer", "org/account").await;
+        put(&account, "theirs", "org/account").await;
+        h.advance(100);
+        put(&account, "older", "org/account").await;
+        put(&key, "newer", "org/key").await;
+
+        // It holds two cloud keys, one for a cloud the account has its own
+        // key for, and limits where the account has saved none.
+        for (owner, provider, secret) in [
+            (&key, CredentialProvider::Runpod, "runpod-key-0123456789"),
+            (&key, CredentialProvider::Vast, "vast-key-of-the-key-01"),
+            (&account, CredentialProvider::Vast, "vast-key-of-the-acct-1"),
+        ] {
+            h.fleet
+                .put_credential(owner, provider, cloud_key(secret))
+                .await
+                .expect("credential");
+        }
+        let limits = FleetSettings {
+            max_instances: 3,
+            ..FleetSettings::default()
+        };
+        h.fleet.put_settings(&key, limits).await.expect("settings");
+
+        let moved = h.fleet.transfer(&key, &account).await.expect("transfer");
+        assert_eq!(moved.models_moved, ["mine"]);
+        assert_eq!(moved.models_replaced, ["newer"]);
+        assert_eq!(moved.models_kept, ["older"]);
+        assert_eq!(moved.credentials_moved, [CredentialProvider::Runpod]);
+        assert_eq!(moved.credentials_kept, [CredentialProvider::Vast]);
+        assert!(moved.settings_moved);
+        assert_eq!(moved.instances_moved, [] as [String; 0]);
+
+        // Doing it again finds nothing to move.
+        let again = h.fleet.transfer(&key, &account).await.expect("transfer");
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    // A new process finds the account holding all of it, and the key nothing.
+    let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+    let h = Harness::with_store(store, clock).await;
+    let theirs = h
+        .fleet
+        .list_models(&Scopes::One(account.clone()))
+        .await
+        .data;
+    assert_eq!(
+        sources(&theirs),
+        [
+            ("mine".to_string(), "org/key".to_string()),
+            ("newer".to_string(), "org/key".to_string()),
+            ("older".to_string(), "org/account".to_string()),
+            ("theirs".to_string(), "org/account".to_string()),
+        ]
+    );
+    assert!(
+        theirs
+            .iter()
+            .all(|model| model.account_id.as_deref() == Some("acct"))
+    );
+    assert_eq!(
+        h.fleet.list_models(&Scopes::One(key.clone())).await.data,
+        []
+    );
+    assert_eq!(h.fleet.list_models(&Scopes::All).await.data.len(), 4);
+    let configured = |slots: modelrelay_protocol::fleet_api::CredentialsResponse| {
+        slots
+            .data
+            .into_iter()
+            .filter(|slot| slot.configured)
+            .map(|slot| (slot.provider, slot.key_hint.unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        configured(h.fleet.list_credentials(&account).await),
+        [
+            (CredentialProvider::Runpod, "…6789".to_string()),
+            (CredentialProvider::Vast, "…ct-1".to_string()),
+        ],
+        "the account keeps its own Vast key"
+    );
+    assert_eq!(configured(h.fleet.list_credentials(&key).await), []);
+    assert_eq!(h.fleet.settings(&account).await.max_instances, 3);
+    assert_eq!(
+        h.fleet.settings(&key).await,
+        FleetSettings::default(),
+        "the key's limits went with it"
+    );
+    let history = h.fleet.events(&Scopes::One(account), 100).await.data;
+    assert_eq!(history[0].kind, "account_took_over");
+    assert!(
+        history
+            .iter()
+            .any(|event| event.kind == "model_registered"
+                && event.model_id.as_deref() == Some("mine")),
+        "the key's history is the account's now: {history:?}"
+    );
+    assert_eq!(h.fleet.events(&Scopes::One(key), 100).await.data, []);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_instance_follows_its_model_to_the_account_unless_its_key_would_be_left_behind() {
+    let h = Harness::new().await;
+    let key = Some("key-1".to_string());
+    let account = Some("acct".to_string());
+    h.fleet
+        .put_credential(
+            &key,
+            CredentialProvider::Runpod,
+            cloud_key("runpod-key-0123456789"),
+        )
+        .await
+        .expect("credential");
+    let runpod = h.clouds.cloud(CloudKind::Runpod);
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.fleet
+        .put_model(&key, spec("m"), true)
+        .await
+        .expect("model");
+    h.relay
+        .view
+        .lock()
+        .expect("lock")
+        .queued
+        .insert((key.clone(), "m".to_string()), 1);
+    h.fleet.tick().await;
+    let rented = h.only_instance().await;
+    assert_eq!(rented.account_id, key);
+
+    // The account has another RunPod key. The machine was rented with the
+    // key's, and could not be ended without it: nothing moves.
+    h.fleet
+        .put_credential(
+            &account,
+            CredentialProvider::Runpod,
+            cloud_key("another-runpod-key-01"),
+        )
+        .await
+        .expect("credential");
+    assert!(matches!(
+        h.fleet.transfer(&key, &account).await,
+        Err(ApiError::Conflict(_))
+    ));
+    assert_eq!(
+        h.fleet
+            .list_models(&Scopes::One(key.clone()))
+            .await
+            .data
+            .len(),
+        1
+    );
+    assert_eq!(h.only_instance().await.account_id, key);
+
+    // With the same key on both sides the machine moves and keeps running.
+    h.fleet
+        .put_credential(
+            &account,
+            CredentialProvider::Runpod,
+            cloud_key("runpod-key-0123456789"),
+        )
+        .await
+        .expect("credential");
+    let moved = h.fleet.transfer(&key, &account).await.expect("transfer");
+    assert_eq!(moved.models_moved, ["m"]);
+    assert_eq!(moved.credentials_kept, [CredentialProvider::Runpod]);
+    assert_eq!(moved.instances_moved, std::slice::from_ref(&rented.id));
+    h.relay.view.lock().expect("lock").queued.clear();
+    h.relay
+        .view
+        .lock()
+        .expect("lock")
+        .queued
+        .insert((account.clone(), "m".to_string()), 1);
+    h.advance(5);
+    h.fleet.tick().await;
+    let instance = h.only_instance().await;
+    assert_eq!(instance.id, rented.id);
+    assert_eq!(instance.account_id, account);
+    assert_ne!(instance.state, InstanceState::Terminated);
+    assert_eq!(runpod.launches().len(), 1, "nothing more is rented");
+    assert!(h.relay.drained.lock().expect("lock").is_empty());
+
+    // An account that was closed takes nothing over.
+    let gone = Some("gone".to_string());
+    h.fleet
+        .put_model(&gone, spec("old"), true)
+        .await
+        .expect("model");
+    assert_eq!(h.fleet.retire_scope(&gone).await, 1);
+    assert!(matches!(
+        h.fleet.transfer(&account, &gone).await,
+        Err(ApiError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn the_relays_own_account_is_an_account_like_any_other() {
+    let h = Harness::new().await;
+    let own: Option<String> = None;
+    let account = Some("acct".to_string());
+    h.fleet
+        .put_credential(
+            &own,
+            CredentialProvider::Runpod,
+            cloud_key("runpod-key-0123456789"),
+        )
+        .await
+        .expect("credential");
+    let runpod = h.clouds.cloud(CloudKind::Runpod);
+    runpod.set_offers(vec![runpod.offer("a", "RTX 4090", 24, 0.5)]);
+    h.fleet
+        .put_model(&own, spec("m"), true)
+        .await
+        .expect("model");
+
+    // Its models are its own: another account asking for one of the same
+    // name gets nothing rented, and it rents for its own requests.
+    h.relay
+        .view
+        .lock()
+        .expect("lock")
+        .queued
+        .insert((account.clone(), "m".to_string()), 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 0);
+    h.relay.view.lock().expect("lock").queued.clear();
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    let rented = h.only_instance().await;
+    assert_eq!(rented.account_id, None);
+
+    // It hands what it holds to an account, and can take it back.
+    let moved = h.fleet.transfer(&own, &account).await.expect("transfer");
+    assert_eq!(moved.models_moved, ["m"]);
+    assert_eq!(moved.credentials_moved, [CredentialProvider::Runpod]);
+    assert_eq!(moved.instances_moved, std::slice::from_ref(&rented.id));
+    assert_eq!(h.fleet.list_models(&Scopes::One(None)).await.data, []);
+    assert_eq!(h.only_instance().await.account_id, account);
+
+    let back = h.fleet.transfer(&account, &own).await.expect("transfer");
+    assert_eq!(back.models_moved, ["m"]);
+    assert_eq!(back.instances_moved, std::slice::from_ref(&rented.id));
+    assert_eq!(h.only_instance().await.account_id, None);
+    assert_eq!(
+        h.fleet.list_models(&Scopes::One(account)).await.data.len(),
+        0
+    );
+    assert_eq!(runpod.launches().len(), 1, "nothing more was rented");
 }
 
 #[tokio::test]
@@ -989,7 +1295,7 @@ async fn an_instance_that_should_not_run_is_told_to_end_itself() {
 }
 
 #[tokio::test]
-async fn retiring_a_scope_ends_its_instances_and_then_forgets_its_keys() {
+async fn closing_an_account_ends_its_instances_and_then_forgets_its_keys() {
     let h = Harness::new().await;
     let tenant = Some("key-1".to_string());
     h.fleet

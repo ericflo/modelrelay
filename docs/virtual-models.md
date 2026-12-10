@@ -243,7 +243,7 @@ message, and nothing more is rented for it until it is saved again. Changing
 | `min_cpu_cores` | 4 | CPU cores. |
 | `min_ram_gb` | 16 | System memory. |
 | `disk_gb` | 80 | Disk. Model weights are downloaded onto it. |
-| `max_hourly_usd` | scope limit | The most this model's machine may cost per hour. |
+| `max_hourly_usd` | account limit | The most this model's machine may cost per hour. |
 | `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
 
 The relay asks every cloud with a working key, and takes the cheapest machine
@@ -297,12 +297,12 @@ Two things do not start a machine:
 
 ## Spending limits and the off switch
 
-Each scope has limits, enforced before anything is rented:
+Each account has limits, enforced before anything is rented:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | The off switch. |
-| `max_instances` | 8 | Machines at once, across all the scope's models. |
+| `max_instances` | 8 | Machines at once, across all the account's models. |
 | `max_hourly_usd` | 10 | Total hourly price of everything rented. |
 | `max_instance_hourly_usd` | 4 | The most any one machine may cost per hour. |
 | `daily_budget_usd` | none | Spend per UTC day after which nothing new is rented. |
@@ -312,7 +312,7 @@ curl -X PUT $RELAY/admin/fleet/settings -H "$AUTH" -H 'Content-Type: application
   -d '{"enabled": true, "max_instances": 2, "max_hourly_usd": 3, "max_instance_hourly_usd": 1.5, "daily_budget_usd": 20}'
 ```
 
-Setting `enabled` to `false`, on the scope or on one model, is a kill switch
+Setting `enabled` to `false`, on the account or on one model, is a kill switch
 and not a pause: nothing new is rented, requests for the affected models are
 refused, and machines already running are ended right away rather than after
 their idle timeout.
@@ -321,28 +321,132 @@ The costs the relay reports are each machine's hourly price for the time it
 was rented, plus any fixed fee the cloud charges per rental. They are an
 estimate. The cloud's bill is the final word.
 
-## Who can manage what
+## Accounts
+
+Everything on a relay belongs to exactly one account: the workers that join
+it and the models they serve, virtual models, cloud keys, limits, rented
+machines and spend. A request reaches what its own account has and nothing
+else. No model, worker or cloud key is shared between accounts.
+
+**Every relay has one account of its own, named `relay`.** Its admin token
+and its worker secret act for it, and so does a request with no API key on a
+relay that asks for none. On a relay you run for yourself that is the only
+account there is: what you register, the machines you connect and the
+dashboard all work together.
+
+**Every API key is in an account, and the account is always named.** A key
+is made in the account its request names, and a request that names none is
+refused (`400`, `account_required`). Nothing puts a key in an account by
+default, the relay's own included:
+
+```bash
+# A key of the relay's own account.
+curl -X POST $RELAY/admin/keys -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name": "my-laptop", "account_id": "relay"}'
+
+# A key in another account, which exists once a key is made in it.
+curl -X POST $RELAY/admin/keys -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name": "alice-laptop", "account_id": "alice"}'
+```
+
+An account ID is 1 to 128 characters from letters, digits and `. _ : @ -`.
+Every key of an account sees the same things. A worker that joins with one of
+those keys as its worker secret serves that account and no other. The hosted
+service makes one account for each sign-up and makes every key a user creates
+in it, so a signed-in dashboard shows that user's account and nobody else's.
+A dashboard shows one account: the relay's own page shows `relay`, and to see
+another you sign in as it.
 
 These endpoints spend money and can run arbitrary code on your cloud account,
 so they always need a credential, even on a relay that otherwise runs open.
 
-| Caller | Reaches | Scope |
+| Caller | Reaches | Acts on |
 |---|---|---|
-| Admin token | `/admin/...` and `/v1/...` | The shared scope. Add `?owner_key_id=<id>` to act for one API key, or `?scope=all` on the list endpoints to see every scope. |
-| API key | `/v1/...` only | Its own scope. |
+| API key | `/v1/...` only | The key's account. |
+| Admin token | `/admin/...` and `/v1/...` | The relay's own account. Add `?account_id=<id>` to act on another, or `?scope=all` on the list endpoints to list every account's. |
 
-A scope has its own models, cloud keys, limits and spend. A model in the
-shared scope answers anyone who may use the relay. A model registered with an
-API key answers only requests made with that key, is listed in `/v1/models`
-only for that key, and rents with the cloud keys stored under that key. When
-both scopes have a model of the same name, a key gets its own.
+On a relay that does not require API keys, a request with no key is made for
+the relay's own account, and a request that presents a key is made for that
+key's account.
 
-Revoking an API key retires its scope: its virtual models are removed, its
-machines are ended, and its cloud keys and limits are deleted once nothing
-rented with them is still alive.
+Every answer names the account a thing belongs to in `account_id`, the
+relay's own as `relay`.
+
+Only the admin moves things between accounts:
+
+| Method | Path | |
+|---|---|---|
+| `PUT` | `/admin/keys/{id}/account` | `{"account_id": "alice"}` puts a key in an account. The workers that joined with the key follow it. One that names no account is refused. |
+| `POST` | `/admin/fleet/transfer` | `{"from_account_id": "a", "to_account_id": "b"}` moves an account's virtual models, cloud keys, limits, machines and history to another. |
+| `GET` | `/admin/accounts` | Every account, with its keys and how many virtual models it has. |
+| `GET` | `/admin/workers` | Every connected worker with the account it serves. `?account_id=<id>` lists one account's. |
+| `GET` | `/admin/stats` | Waiting requests and connected workers. `?account_id=<id>` counts one account's. |
+
+A transfer joins what moves to what is there. Where both accounts have a
+model of the same name, the one saved most recently is kept. The receiving
+account keeps its own cloud keys and its own limits. Machines keep running
+and serve the account they moved to. A transfer is refused (`409`) while
+machines are alive that were rented with a cloud key the receiving account
+would not keep, because only that key can end them.
+
+An account outlives its keys. When the last key of an account is revoked,
+nothing can ask for its models any more, so renting is turned off for it and
+its machines are ended; what it registered is kept, and renting stays off
+until `enabled` is set again. Revoking keys never turns off the relay's own
+account, which always has its admin token.
 
 Cloud keys are never returned by any endpoint. Listings show the last four
 characters.
+
+### Upgrading from 0.1.14 or earlier
+
+Those releases had a shared scope that answered every API key, and gave each
+API key a scope of its own. Both are gone. The upgrade moves nothing from one
+owner to another, so nothing becomes visible to anyone who could not see it
+before. Some things that every key reached are no longer reached by a key
+until you say which account the key is in.
+
+- **Each API key that existed is the one key of an account of its own**,
+  named by the key's ID. It reaches exactly what it registered (virtual
+  models, cloud keys, limits, routing settings) and the workers that joined
+  with it, as before. `GET /admin/keys` shows each key's `account_id`.
+- **The shared scope is now the relay's own account, `relay`.** The admin
+  token, the worker secret and requests with no API key reach it. No API key
+  is in it after the upgrade.
+- **A worker that joined with the relay's worker secret** used to serve
+  every key. It now serves the `relay` account only. A virtual model
+  registered with the admin token or in the relay's dashboard likewise
+  answers the `relay` account only. On a relay that runs without API keys
+  nothing changes. On one that requires API keys, **requests stop reaching
+  those workers and models until you put the keys in the `relay` account**:
+
+  ```bash
+  curl -X PUT $RELAY/admin/keys/$KEY_ID/account -H "$AUTH" \
+    -H 'Content-Type: application/json' -d '{"account_id": "relay"}'
+  ```
+
+  What the key had registered alone comes with it. The relay says so in its
+  log at start while it requires API keys, has a worker secret and has no
+  key in `relay`.
+- **To keep people apart instead**, leave their keys as they are, or put the
+  keys of one person or team in one account with the same call and another
+  ID. Each account's machines then join with one of its keys as their worker
+  secret.
+- **New keys name their account.** `POST /admin/keys` with only a `name` is
+  refused; add `"account_id"`. The relay's dashboard makes its keys in
+  `relay`.
+- **Revoking the last key of an account** turns renting off for it and keeps
+  what it registered, where before revoking a key deleted its virtual
+  models.
+- **A key imported with `MODELRELAY_BOOTSTRAP_API_KEY`** goes in the account
+  named by `MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT`, or with none named in an
+  account of its own. One that is already in the database stays in the
+  account it is in.
+- **The hosted service** puts each user's keys in the user's account as it
+  starts, bringing what each key held. Start it together with the relay.
+- In API answers `owner_scope` is now `account_id` and is always present,
+  and the admin's `?owner_key_id=` is `?account_id=`. The old parameter name
+  still works.
 
 ## API
 
@@ -360,7 +464,7 @@ token.
 | `PUT` | `/v1/fleet/credentials/{provider}` | Store a key: `{"api_key": "...", "enabled": true}`. SaladCloud also takes `organization` and `project`. |
 | `POST` | `/v1/fleet/credentials/{provider}/verify` | Check the stored key against the cloud. |
 | `DELETE` | `/v1/fleet/credentials/{provider}` | Remove it. `409` while a machine rented with it is alive. |
-| `GET` `PUT` | `/v1/fleet/settings` | The scope's limits and off switch. |
+| `GET` `PUT` | `/v1/fleet/settings` | The account's limits and off switch. |
 | `GET` | `/v1/fleet/instances` | Machines rented now. `?include_ended=true&limit=N` adds history. |
 | `DELETE` | `/v1/fleet/instances/{id}` | End one machine now. Answers `202`. |
 | `GET` | `/v1/fleet/events` | What the fleet did and why, newest last. `?limit=N`. |

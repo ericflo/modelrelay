@@ -26,6 +26,8 @@ mod pricing;
 mod updater;
 mod webhook;
 
+pub use webhook::reconcile_key_accounts;
+
 /// Non-failing extractor for `tower_sessions::Session` on session-exempt public routes.
 ///
 /// Allows public pages (`/`, `/downloads`, `/docs`, `/integrate`, `/setup`, `/terms`, `/privacy`)

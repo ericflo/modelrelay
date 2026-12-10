@@ -732,8 +732,15 @@ async fn tenant_isolation_x_api_key_auth_header_stripping_and_health_privacy() {
     let backend_b = spawn_backend("tenant-b", Arc::clone(&seen_auth_headers)).await;
 
     let store: Arc<dyn ApiKeyStore> = Arc::new(InMemoryApiKeyStore::new());
-    let (_, secret_a) = store.create_key("tenant-a".to_string()).await.unwrap();
-    let (_, secret_b) = store.create_key("tenant-b".to_string()).await.unwrap();
+    // Two accounts. Each one's worker joins with that account's key.
+    let (_, secret_a) = store
+        .create_key_in("tenant-a".to_string(), Some("acct-a".to_string()))
+        .await
+        .unwrap();
+    let (_, secret_b) = store
+        .create_key_in("tenant-b".to_string(), Some("acct-b".to_string()))
+        .await
+        .unwrap();
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     core.lock()

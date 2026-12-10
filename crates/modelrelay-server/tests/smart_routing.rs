@@ -593,27 +593,27 @@ fn priority_failover_prefers_primary_and_overflows_when_busy() {
 #[test]
 fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
     let mut core = ProxyServerCore::new();
-    // Shared fleet workers visible to both tenants.
-    let w1 = core
-        .register_worker(
+    // Each account has its own workers. No worker serves two accounts, so
+    // one account's warm prefixes can never steer, or be read from, another
+    // account's request.
+    let mut join = |name: &str, account: &str| {
+        core.register_worker_for_owner(
             "local",
-            register_worker_msg("fleet-1", &["qwen3"], 4, ModelMetadataMap::new()),
+            register_worker_msg(name, &["qwen3"], 4, ModelMetadataMap::new()),
+            Some(account.to_string()),
         )
-        .worker_id;
-    let w2 = core
-        .register_worker(
-            "local",
-            register_worker_msg("fleet-2", &["qwen3"], 4, ModelMetadataMap::new()),
-        )
-        .worker_id;
+        .worker_id
+    };
+    let a1 = join("a-1", "tenant-a");
+    let _a2 = join("a-2", "tenant-a");
+    let b1 = join("b-1", "tenant-b");
+    let b2 = join("b-2", "tenant-b");
 
     let secret_prompt = chat_body(
         "qwen3",
         &json!([{"role": "user", "content": "Confidential Tenant A document. ".repeat(40)}]),
     );
-
-    // Tenant A warms fleet-1.
-    let d_a = match core.submit_transport_request_for_owner(
+    let mut ask = |account: &str| match core.submit_transport_request_for_owner(
         "local",
         "qwen3",
         "/v1/chat/completions",
@@ -622,36 +622,68 @@ fn multi_tenant_prefix_isolation_prevents_cross_tenant_leakage() {
         secret_prompt.clone(),
         HeaderMap::new(),
         None,
-        Some("tenant-a".to_string()),
+        Some(account.to_string()),
     ) {
-        SubmissionOutcome::Dispatched(d) => d,
+        SubmissionOutcome::Dispatched(d) => {
+            let (reason, matched) = core
+                .last_route_decision()
+                .map(|decision| (decision.reason, decision.matched_prefix_bytes))
+                .expect("decision recorded");
+            core.finish_request(&d.worker_id, &d.request_id);
+            (d.worker_id, reason, matched)
+        }
         other => panic!("expected Dispatched, got {other:?}"),
     };
-    assert_eq!(d_a.worker_id, w1);
-    core.finish_request(&w1, &d_a.request_id);
 
-    // Tenant B sends the EXACT SAME prompt: must NOT see Tenant A's prefix cache!
-    let d_b = match core.submit_transport_request_for_owner(
-        "local",
-        "qwen3",
-        "/v1/chat/completions",
-        "POST",
-        false,
-        secret_prompt,
-        HeaderMap::new(),
-        None,
-        Some("tenant-b".to_string()),
-    ) {
-        SubmissionOutcome::Dispatched(d) => d,
-        other => panic!("expected Dispatched, got {other:?}"),
-    };
-    assert_eq!(
-        d_b.worker_id, w2,
-        "Tenant B should cold-spread to w2, not hit Tenant A's trie"
+    // Tenant A warms one of its own workers.
+    let (worker, _, _) = ask("tenant-a");
+    assert_eq!(worker, a1);
+
+    // Tenant B sends the EXACT SAME prompt: it goes to a worker of its own
+    // and finds nothing warm.
+    let (worker, reason, matched) = ask("tenant-b");
+    assert!(
+        [&b1, &b2].contains(&&worker),
+        "tenant B was sent to {worker}"
     );
-    let decision = core.last_route_decision().expect("decision recorded");
-    assert_eq!(decision.reason, RouteReason::ColdSpread);
-    assert_eq!(decision.matched_prefix_bytes, 0);
+    assert_eq!(reason, RouteReason::ColdSpread);
+    assert_eq!(matched, 0);
+
+    // Tenant A's own next turn still finds its warm worker.
+    let (worker, reason, _) = ask("tenant-a");
+    assert_eq!(worker, a1);
+    assert_eq!(reason, RouteReason::PrefixHit);
+
+    // An account with no worker of its own is served by nobody's.
+    assert!(!matches!(
+        core.submit_transport_request_for_owner(
+            "local",
+            "qwen3",
+            "/v1/chat/completions",
+            "POST",
+            false,
+            secret_prompt.clone(),
+            HeaderMap::new(),
+            None,
+            Some("tenant-c".to_string()),
+        ),
+        SubmissionOutcome::Dispatched(_)
+    ));
+    // Nor is the relay's own account served by theirs.
+    assert!(!matches!(
+        core.submit_transport_request_for_owner(
+            "local",
+            "qwen3",
+            "/v1/chat/completions",
+            "POST",
+            false,
+            secret_prompt,
+            HeaderMap::new(),
+            None,
+            None,
+        ),
+        SubmissionOutcome::Dispatched(_)
+    ));
 }
 
 #[test]

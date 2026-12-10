@@ -221,13 +221,25 @@ struct WorkerConnectQuery {
 enum AuthOutcome {
     Authenticated {
         provider: String,
+        /// The account the worker serves. `None` is the relay's own.
         owner_key_id: Option<String>,
+        /// The API key that was presented, when one was.
+        joined_key_id: Option<String>,
         /// Set when a fleet instance's join token was presented.
         managed: Option<ManagedWorker>,
     },
     Rejected {
         reason: &'static str,
     },
+}
+
+/// Whose a joining worker is.
+struct WorkerOwner {
+    /// The account it serves. `None` is the relay's own.
+    account_id: Option<String>,
+    /// The API key it joined with, when it joined with one. The worker
+    /// follows that key if the key is put in another account.
+    joined_key_id: Option<String>,
 }
 
 /// What a fleet worker is bound to: its instance and that instance's model.
@@ -310,9 +322,14 @@ async fn worker_connect_handler(
         AuthOutcome::Authenticated {
             provider,
             owner_key_id,
+            joined_key_id,
             managed,
         } => ws.on_upgrade(move |socket| async move {
-            handle_authenticated_socket(socket, state, provider, owner_key_id, managed).await;
+            let owner = WorkerOwner {
+                account_id: owner_key_id,
+                joined_key_id,
+            };
+            handle_authenticated_socket(socket, state, provider, owner, managed).await;
         }),
         AuthOutcome::Rejected { reason } => {
             tracing::warn!(
@@ -362,6 +379,7 @@ async fn authenticate_connection(
             return AuthOutcome::Authenticated {
                 provider: provider.clone(),
                 owner_key_id: grant.owner,
+                joined_key_id: None,
                 managed: Some(ManagedWorker {
                     instance_id: grant.instance_id,
                     model: grant.model_id,
@@ -376,7 +394,9 @@ async fn authenticate_connection(
 
     let provider = query.provider.as_deref().unwrap_or("local");
 
-    // 1. Try static provider match (self-hosted / shared fleet mode)
+    // 1. The relay's own worker secret. The worker serves the relay's own
+    // account: requests made with no API key, where the relay does not
+    // require one, or with a key that was put in no other account.
     if let Some(config) = state.providers.get(provider)
         && config.enabled
     {
@@ -389,20 +409,22 @@ async fn authenticate_connection(
             return AuthOutcome::Authenticated {
                 provider: provider.to_string(),
                 owner_key_id: None,
+                joined_key_id: None,
                 managed: None,
             };
         }
     }
 
-    // 2. Try API key store (per-user auth for hosted multi-tenant mode).
-    // The validated key_id scopes this worker to the presenting tenant.
+    // 2. An API key. The worker serves the account of the key it presents,
+    // so every key of that account reaches it and no other account does.
     if let Some(ref store) = state.api_key_store {
         match store.validate_key(&presented_secret).await {
-            Ok(Some(key_id)) => {
+            Ok(Some(key)) => {
                 clear_failed_auth(state, client_identity).await;
                 return AuthOutcome::Authenticated {
                     provider: provider.to_string(),
-                    owner_key_id: Some(key_id),
+                    owner_key_id: key.account_id,
+                    joined_key_id: Some(key.key_id),
                     managed: None,
                 };
             }
@@ -497,7 +519,7 @@ async fn handle_authenticated_socket(
     mut socket: WebSocket,
     state: WorkerSocketState,
     provider: String,
-    owner_key_id: Option<String>,
+    owner: WorkerOwner,
     managed: Option<ManagedWorker>,
 ) {
     let fleet = managed
@@ -505,7 +527,7 @@ async fn handle_authenticated_socket(
         .and(state.fleet.as_ref())
         .map(|(fleet, _)| Arc::clone(fleet));
     let Ok((worker_id, payload, notify)) =
-        register_authenticated_worker(&mut socket, &state, provider, owner_key_id, managed).await
+        register_authenticated_worker(&mut socket, &state, provider, owner, managed).await
     else {
         tracing::warn!("worker registration failed or timed out");
         close_socket(
@@ -718,7 +740,7 @@ async fn register_authenticated_worker(
     socket: &mut WebSocket,
     state: &WorkerSocketState,
     provider: String,
-    owner_key_id: Option<String>,
+    owner: WorkerOwner,
     managed: Option<ManagedWorker>,
 ) -> Result<(String, String, Arc<Notify>), ()> {
     let deadline = tokio::time::Instant::now() + REGISTRATION_TIMEOUT;
@@ -750,12 +772,15 @@ async fn register_authenticated_worker(
             Some(managed) => core.register_managed_worker(
                 provider,
                 register,
-                owner_key_id,
+                owner.account_id,
                 &managed.instance_id,
                 &managed.model,
             ),
-            None => core.register_worker_for_owner(provider, register, owner_key_id),
+            None => core.register_worker_for_owner(provider, register, owner.account_id),
         };
+        if let Some(key_id) = &owner.joined_key_id {
+            core.set_worker_join_key(&registered.worker_id, key_id);
+        }
         core.register_worker_notifier(&registered.worker_id, Arc::clone(&notify));
         registered
     };

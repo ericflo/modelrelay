@@ -422,7 +422,7 @@ impl Inner {
     }
 }
 
-fn event_key(id: u64) -> String {
+pub(crate) fn event_key(id: u64) -> String {
     format!("{id:020}")
 }
 

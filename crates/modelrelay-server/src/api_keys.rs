@@ -8,7 +8,7 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-pub use modelrelay_protocol::admin_api::ApiKeyMetadata;
+pub use modelrelay_protocol::admin_api::{ApiKeyMetadata, RELAY_ACCOUNT};
 
 pub const API_KEY_PREFIX: &str = "mr_live_";
 pub const API_KEY_RANDOM_LEN: usize = 32;
@@ -36,6 +36,62 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The longest an account ID may be.
+pub const MAX_ACCOUNT_ID_LEN: usize = 128;
+
+/// A key that checked out: which key it is, and the account it acts for.
+///
+/// The account is what the relay keeps things by: workers and the models
+/// they serve, routing, virtual models, cloud keys and spend each belong to
+/// one account, and only that account's keys reach them. Nothing is shared
+/// between accounts.
+///
+/// Every key is in exactly one account, and it is always one that was
+/// named: nothing puts a key in an account by default.
+///
+/// A relay has one account of its own from the start, named
+/// [`RELAY_ACCOUNT`] and `None` here. Its admin token and its worker secret
+/// act for it, and so does a request with no API key on a relay that asks
+/// for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidKey {
+    /// The key's ID.
+    pub key_id: String,
+    /// The account it belongs to, or `None` for the relay's own.
+    pub account_id: Option<String>,
+}
+
+/// What was given as an account ID cannot be one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAccountId;
+
+/// What every refusal of an account ID says.
+pub const BAD_ACCOUNT_ID: &str =
+    "an account ID is 1 to 128 characters from letters, digits and . _ : @ -";
+
+/// The account a caller named, as the relay keeps it: `None` for the
+/// relay's own, which is named [`RELAY_ACCOUNT`].
+///
+/// # Errors
+///
+/// [`BadAccountId`] when what was named cannot be an account ID.
+pub fn named_account(named: &str) -> Result<Option<String>, BadAccountId> {
+    let id = clean_account_id(named).ok_or(BadAccountId)?;
+    Ok((id != RELAY_ACCOUNT).then_some(id))
+}
+
+/// An account ID as it is stored: trimmed, or `None` when it cannot be one.
+/// An ID is 1 to 128 characters from letters, digits and `._:@-`.
+fn clean_account_id(account_id: &str) -> Option<String> {
+    let id = account_id.trim();
+    let fits = !id.is_empty()
+        && id.len() <= MAX_ACCOUNT_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'));
+    fits.then(|| id.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Trait
 // ---------------------------------------------------------------------------
@@ -43,12 +99,27 @@ impl std::error::Error for StoreError {}
 /// Abstraction over API key storage so the HTTP layer is backend-agnostic.
 #[async_trait::async_trait]
 pub trait ApiKeyStore: Send + Sync + 'static {
-    /// Create a new API key. Returns (metadata, `raw_secret`). The raw secret is
+    /// Create a new API key in an account: `account_id`, or with `None` the
+    /// relay's own. Returns (metadata, `raw_secret`). The raw secret is
     /// returned exactly once and never stored.
-    async fn create_key(&self, name: String) -> Result<(ApiKeyMetadata, String), StoreError>;
+    async fn create_key_in(
+        &self,
+        name: String,
+        account_id: Option<String>,
+    ) -> Result<(ApiKeyMetadata, String), StoreError>;
 
-    /// Validate a raw API key. Returns the key id if valid and not revoked.
-    async fn validate_key(&self, raw_key: &str) -> Result<Option<String>, StoreError>;
+    /// Validate a raw API key. Returns the key and its account if the key is
+    /// valid and not revoked.
+    async fn validate_key(&self, raw_key: &str) -> Result<Option<ValidKey>, StoreError>;
+
+    /// Put a key in an account, or in the relay's own with `None`. Returns
+    /// the key as it is afterwards, or `None` when no key that has not been
+    /// revoked has that ID.
+    async fn set_account(
+        &self,
+        id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<ApiKeyMetadata>, StoreError>;
 
     /// Revoke a key by id. Returns true if the key existed and was revoked.
     async fn revoke_key(&self, id: &str) -> Result<bool, StoreError>;
@@ -101,7 +172,11 @@ impl InMemoryApiKeyStore {
 
 #[async_trait::async_trait]
 impl ApiKeyStore for InMemoryApiKeyStore {
-    async fn create_key(&self, name: String) -> Result<(ApiKeyMetadata, String), StoreError> {
+    async fn create_key_in(
+        &self,
+        name: String,
+        account_id: Option<String>,
+    ) -> Result<(ApiKeyMetadata, String), StoreError> {
         let raw_secret = generate_api_key();
         let hash = sha256_hash(raw_secret.as_bytes());
         let id = uuid::Uuid::new_v4().to_string();
@@ -118,6 +193,7 @@ impl ApiKeyStore for InMemoryApiKeyStore {
             created_at: now,
             last_used_at: None,
             revoked: false,
+            account_id,
         };
 
         let stored = StoredApiKey {
@@ -133,7 +209,7 @@ impl ApiKeyStore for InMemoryApiKeyStore {
         Ok((metadata, raw_secret))
     }
 
-    async fn validate_key(&self, raw_key: &str) -> Result<Option<String>, StoreError> {
+    async fn validate_key(&self, raw_key: &str) -> Result<Option<ValidKey>, StoreError> {
         let hash = sha256_hash(raw_key.as_bytes());
         let store = self.inner.read().await;
 
@@ -148,9 +224,28 @@ impl ApiKeyStore for InMemoryApiKeyStore {
         }
         if subtle::ConstantTimeEq::ct_eq(&stored.hash[..], &hash[..]).into() {
             stored.last_used_at.store(now_epoch(), Ordering::Relaxed);
-            return Ok(Some(stored.metadata.id.clone()));
+            return Ok(Some(ValidKey {
+                key_id: stored.metadata.id.clone(),
+                account_id: stored.metadata.account_id.clone(),
+            }));
         }
         Ok(None)
+    }
+
+    async fn set_account(
+        &self,
+        id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<ApiKeyMetadata>, StoreError> {
+        let mut store = self.inner.write().await;
+        Ok(store
+            .keys
+            .get_mut(id)
+            .filter(|stored| !stored.metadata.revoked)
+            .map(|stored| {
+                stored.metadata.account_id = account_id.map(ToOwned::to_owned);
+                stored.snapshot_metadata()
+            }))
     }
 
     async fn revoke_key(&self, id: &str) -> Result<bool, StoreError> {
@@ -195,8 +290,8 @@ mod postgres_store {
     use tokio::sync::RwLock;
 
     use super::{
-        API_KEY_PREFIX, ApiKeyMetadata, ApiKeyStore, StoreError, generate_api_key, sha256_hash,
-        valid_api_key,
+        API_KEY_PREFIX, ApiKeyMetadata, ApiKeyStore, BadAccountId, StoreError, ValidKey,
+        generate_api_key, named_account, sha256_hash, valid_api_key,
     };
 
     const VALIDATION_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -208,7 +303,7 @@ mod postgres_store {
 
     #[derive(Clone)]
     struct CachedValidation {
-        key_id: String,
+        key: ValidKey,
         expires_at: Instant,
     }
 
@@ -221,11 +316,13 @@ mod postgres_store {
         created_at: chrono::DateTime<chrono::Utc>,
         last_used_at: Option<chrono::DateTime<chrono::Utc>>,
         revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+        account_id: Option<String>,
     }
 
     impl From<KeyRow> for ApiKeyMetadata {
         fn from(row: KeyRow) -> Self {
             Self {
+                account_id: row.account_id,
                 id: row.id.to_string(),
                 name: row.name,
                 prefix: row.prefix,
@@ -259,20 +356,33 @@ mod postgres_store {
         /// remain valid after rebuilding the server database.
         ///
         /// The operation is idempotent. A previously revoked matching key is
-        /// never resurrected.
+        /// never resurrected, and a key that is already there stays in the
+        /// account it is in.
+        ///
+        /// A key that is imported goes in the account named by `account`.
+        /// With none named it is the one key of a new account, named by the
+        /// key's own ID: it reaches nothing until it is put in an account
+        /// that has something.
         ///
         /// # Errors
         ///
-        /// Returns [`StoreError::BadKey`] when `raw_key` is malformed and a
-        /// storage error when the import cannot be read or committed.
+        /// Returns [`StoreError::BadKey`] when `raw_key` is malformed or
+        /// `account` cannot be an account ID, and a storage error when the
+        /// import cannot be read or committed.
         pub async fn ensure_imported_key(
             &self,
             name: &str,
             raw_key: &str,
+            account: Option<&str>,
         ) -> Result<ApiKeyMetadata, StoreError> {
             if !valid_api_key(raw_key) {
                 return Err(StoreError::BadKey);
             }
+            let id = uuid::Uuid::new_v4();
+            let account_id = match account {
+                Some(named) => named_account(named).map_err(|BadAccountId| StoreError::BadKey)?,
+                None => Some(id.to_string()),
+            };
 
             let hash = sha256_hash(raw_key.as_bytes());
             let prefix: String = raw_key.chars().take(8 + API_KEY_PREFIX.len()).collect();
@@ -292,7 +402,7 @@ mod postgres_store {
                 .map_err(|error| StoreError::Internal(error.to_string()))?;
 
             let existing = sqlx::query_as::<_, KeyRow>(
-                "SELECT id, name, prefix, created_at, last_used_at, revoked_at \
+                "SELECT id, name, prefix, created_at, last_used_at, revoked_at, account_id \
                  FROM server_api_keys WHERE hash = $1 \
                  ORDER BY (revoked_at IS NULL) DESC, created_at DESC LIMIT 1",
             )
@@ -315,14 +425,15 @@ mod postgres_store {
             }
 
             let row = sqlx::query_as::<_, KeyRow>(
-                "INSERT INTO server_api_keys (id, name, prefix, hash) \
-                 VALUES ($1, $2, $3, $4) \
-                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at",
+                "INSERT INTO server_api_keys (id, name, prefix, hash, account_id) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at, account_id",
             )
-            .bind(uuid::Uuid::new_v4())
+            .bind(id)
             .bind(name)
             .bind(prefix)
             .bind(&hash[..])
+            .bind(account_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(|error| StoreError::Internal(error.to_string()))?;
@@ -337,21 +448,26 @@ mod postgres_store {
 
     #[async_trait::async_trait]
     impl ApiKeyStore for PostgresApiKeyStore {
-        async fn create_key(&self, name: String) -> Result<(ApiKeyMetadata, String), StoreError> {
+        async fn create_key_in(
+            &self,
+            name: String,
+            account_id: Option<String>,
+        ) -> Result<(ApiKeyMetadata, String), StoreError> {
             let raw_secret = generate_api_key();
             let hash = sha256_hash(raw_secret.as_bytes());
             let id = uuid::Uuid::new_v4();
             let prefix: String = raw_secret.chars().take(8 + API_KEY_PREFIX.len()).collect();
 
             let row = sqlx::query_as::<_, KeyRow>(
-                "INSERT INTO server_api_keys (id, name, prefix, hash) \
-                 VALUES ($1, $2, $3, $4) \
-                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at",
+                "INSERT INTO server_api_keys (id, name, prefix, hash, account_id) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at, account_id",
             )
             .bind(id)
             .bind(&name)
             .bind(&prefix)
             .bind(&hash[..])
+            .bind(account_id)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -359,7 +475,7 @@ mod postgres_store {
             Ok((ApiKeyMetadata::from(row), raw_secret))
         }
 
-        async fn validate_key(&self, raw_key: &str) -> Result<Option<String>, StoreError> {
+        async fn validate_key(&self, raw_key: &str) -> Result<Option<ValidKey>, StoreError> {
             let hash = sha256_hash(raw_key.as_bytes());
             let now = Instant::now();
 
@@ -368,14 +484,18 @@ mod postgres_store {
                 if let Some(entry) = cache.get(&hash)
                     && entry.expires_at > now
                 {
-                    return Ok(Some(entry.key_id.clone()));
+                    return Ok(Some(entry.key.clone()));
                 }
             }
 
             // Read-only lookup avoids serializing concurrent inference requests
             // behind a Postgres row-level UPDATE lock on the same key row.
-            let row: Option<(uuid::Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-                "SELECT id, last_used_at FROM server_api_keys \
+            let row: Option<(
+                uuid::Uuid,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT id, last_used_at, account_id FROM server_api_keys \
                  WHERE hash = $1 AND revoked_at IS NULL \
                  LIMIT 1",
             )
@@ -384,10 +504,13 @@ mod postgres_store {
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-            let Some((id, last_used_at)) = row else {
+            let Some((id, last_used_at, account_id)) = row else {
                 return Ok(None);
             };
-            let key_id = id.to_string();
+            let key = ValidKey {
+                account_id,
+                key_id: id.to_string(),
+            };
 
             {
                 let mut cache = self.validation_cache.write().await;
@@ -400,7 +523,7 @@ mod postgres_store {
                 cache.insert(
                     hash,
                     CachedValidation {
-                        key_id: key_id.clone(),
+                        key: key.clone(),
                         expires_at: now + VALIDATION_CACHE_TTL,
                     },
                 );
@@ -426,7 +549,32 @@ mod postgres_store {
                 });
             }
 
-            Ok(Some(key_id))
+            Ok(Some(key))
+        }
+
+        async fn set_account(
+            &self,
+            id: &str,
+            account_id: Option<&str>,
+        ) -> Result<Option<ApiKeyMetadata>, StoreError> {
+            let uuid: uuid::Uuid = id.parse().map_err(|_| StoreError::BadId)?;
+            let row = sqlx::query_as::<_, KeyRow>(
+                "UPDATE server_api_keys SET account_id = $2 \
+                 WHERE id = $1 AND revoked_at IS NULL \
+                 RETURNING id, name, prefix, created_at, last_used_at, revoked_at, account_id",
+            )
+            .bind(uuid)
+            .bind(account_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            // A request already checked against the old account must not
+            // act for it again.
+            self.validation_cache
+                .write()
+                .await
+                .retain(|_, entry| entry.key.key_id != id);
+            Ok(row.map(Into::into))
         }
 
         async fn revoke_key(&self, id: &str) -> Result<bool, StoreError> {
@@ -443,7 +591,7 @@ mod postgres_store {
 
             if result.rows_affected() > 0 {
                 let mut cache = self.validation_cache.write().await;
-                cache.retain(|_, entry| entry.key_id != id);
+                cache.retain(|_, entry| entry.key.key_id != id);
                 Ok(true)
             } else {
                 Ok(false)
@@ -452,7 +600,7 @@ mod postgres_store {
 
         async fn list_keys(&self) -> Result<Vec<ApiKeyMetadata>, StoreError> {
             let rows = sqlx::query_as::<_, KeyRow>(
-                "SELECT id, name, prefix, created_at, last_used_at, revoked_at \
+                "SELECT id, name, prefix, created_at, last_used_at, revoked_at, account_id \
                  FROM server_api_keys ORDER BY created_at DESC",
             )
             .fetch_all(&self.pool)

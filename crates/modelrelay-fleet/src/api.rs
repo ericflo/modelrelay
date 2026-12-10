@@ -6,31 +6,31 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialInput, CredentialProvider, CredentialView,
-    CredentialsResponse, FleetEventsResponse, FleetHealth, FleetSettings, InstanceState,
-    InstancesResponse, OfferView, OffersResponse, ResourceConstraints, SkippedCloud, SpendSummary,
-    VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
+    CredentialsResponse, FleetEventsResponse, FleetHealth, FleetSettings, FleetTransferReport,
+    InstanceState, InstancesResponse, OfferView, OffersResponse, ResourceConstraints, SkippedCloud,
+    SpendSummary, VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
     VirtualModelsResponse,
 };
 
 use crate::cloud::rank::rank;
 use crate::cloud::{Need, caps_of};
-use crate::fleet::{Fleet, Inner, RETIRED_PREFIX, Write};
+use crate::fleet::{Fleet, Inner, RETIRED_PREFIX, Write, event_key};
 use crate::runtime;
 use crate::spend::summarize;
 use crate::state::{CredentialRecord, EventRecord, InstanceRecord, ModelRecord, Scope, scoped_key};
 use crate::store::RecordKind;
 
-/// Most virtual models one scope may register.
+/// Most virtual models one account may register.
 const MAX_MODELS_PER_SCOPE: usize = 500;
 /// Offers shown in a preview.
 const MAX_PREVIEW_OFFERS: usize = 30;
 
-/// Which scopes a read covers.
+/// Which accounts a read covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scopes {
-    /// One scope: a tenant's own, or the shared scope.
+    /// One account.
     One(Scope),
-    /// Every scope. For the admin.
+    /// Every account. For the admin.
     All,
 }
 
@@ -175,19 +175,156 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
     };
     if inner.usable_clouds(&record.owner).is_empty() {
         warnings.push(
-            "No GPU cloud key is stored for this scope yet, so nothing can be rented for it."
+            "No GPU cloud key is stored for this account yet, so nothing can be rented for it."
                 .to_string(),
         );
     }
     VirtualModelView {
         spec: record.spec.clone(),
-        owner_scope: record.owner.clone(),
+        account_id: record.owner.clone(),
         created_at: record.created_at,
         updated_at: record.updated_at,
         status,
         warnings,
         command,
     }
+}
+
+/// The provider whose key a transfer from `from` to `to` would leave
+/// behind while instances rented with it are alive. A machine is ended with
+/// the key that rented it, so that key has to be the one the account keeps.
+fn key_left_behind(
+    inner: &Inner,
+    secrets: &crate::secrets::SecretBox,
+    from: &Scope,
+    to: &Scope,
+) -> Option<CredentialProvider> {
+    CredentialProvider::ALL.into_iter().find(|provider| {
+        let (Some(moving), Some(staying), Some(cloud)) = (
+            inner.credentials.get(&(from.clone(), *provider)),
+            inner.credentials.get(&(to.clone(), *provider)),
+            provider.cloud(),
+        ) else {
+            return false;
+        };
+        let rented = inner
+            .live()
+            .any(|instance| instance.owner == *from && instance.cloud == Some(cloud));
+        let same = matches!(
+            (secrets.open(&moving.secret), secrets.open(&staying.secret)),
+            (Ok(moving), Ok(staying)) if moving == staying
+        );
+        rented && !same
+    })
+}
+
+/// Moves `from`'s virtual models to `to`. Where both have one of the same
+/// name, the one saved most recently is kept.
+fn move_models(inner: &mut Inner, from: &Scope, to: &Scope, report: &mut FleetTransferReport) {
+    let models = inner
+        .models
+        .keys()
+        .filter(|(holder, _)| holder == from)
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in models {
+        let Some(mut record) = inner.models.remove(&key) else {
+            continue;
+        };
+        inner
+            .pending
+            .push(Write::Delete(RecordKind::Model, scoped_key(from, &key.1)));
+        let theirs = (to.clone(), key.1.clone());
+        for stale in [&key, &theirs] {
+            inner.notes.remove(stale);
+            inner.outlooks.remove(stale);
+            inner.queued.remove(stale);
+            inner.cloud_strikes.retain(|(model, _), _| model != stale);
+        }
+        match inner.models.get(&theirs) {
+            Some(existing) if existing.updated_at >= record.updated_at => {
+                report.models_kept.push(key.1);
+                continue;
+            }
+            Some(_) => report.models_replaced.push(key.1),
+            None => report.models_moved.push(key.1),
+        }
+        record.owner.clone_from(to);
+        inner.models.insert(theirs.clone(), record);
+        inner.save_model(&theirs);
+    }
+}
+
+/// Moves `from`'s cloud keys to `to`, which keeps its own where it has one
+/// for the same provider.
+fn move_credentials(inner: &mut Inner, from: &Scope, to: &Scope, report: &mut FleetTransferReport) {
+    for provider in CredentialProvider::ALL {
+        let Some(mut record) = inner.credentials.remove(&(from.clone(), provider)) else {
+            continue;
+        };
+        inner.pending.push(Write::Delete(
+            RecordKind::Credential,
+            scoped_key(from, provider.as_str()),
+        ));
+        let theirs = (to.clone(), provider);
+        if inner.credentials.contains_key(&theirs) {
+            report.credentials_kept.push(provider);
+            continue;
+        }
+        record.owner.clone_from(to);
+        inner.credentials.insert(theirs.clone(), record);
+        inner.save_credential(&theirs);
+        report.credentials_moved.push(provider);
+    }
+}
+
+/// Moves `from`'s limits to `to`, unless `to` has saved its own.
+fn move_settings(inner: &mut Inner, from: &Scope, to: &Scope, report: &mut FleetTransferReport) {
+    let Some(settings) = inner.settings.remove(from) else {
+        return;
+    };
+    inner
+        .pending
+        .push(Write::Delete(RecordKind::Settings, scoped_key(from, "")));
+    if !inner.settings.contains_key(to) {
+        inner.settings.insert(to.clone(), settings);
+        inner.save_settings(to);
+        report.settings_moved = true;
+    }
+}
+
+/// Makes `from`'s instances and history `to`'s. The instances keep running.
+fn move_instances_and_history(
+    inner: &mut Inner,
+    from: &Scope,
+    to: &Scope,
+    report: &mut FleetTransferReport,
+) {
+    let instances = inner
+        .instances
+        .values()
+        .filter(|instance| instance.owner == *from)
+        .map(|instance| instance.id.clone())
+        .collect::<Vec<_>>();
+    for id in instances {
+        if let Some(instance) = inner.instances.get_mut(&id) {
+            instance.owner.clone_from(to);
+            if instance.state != InstanceState::Terminated {
+                report.instances_moved.push(id.clone());
+            }
+        }
+        inner.save_instance(&id);
+    }
+    let mut history = Vec::new();
+    for event in &mut inner.events {
+        if event.owner == *from {
+            event.owner.clone_from(to);
+            if let Ok(value) = serde_json::to_value(&*event) {
+                history.push(Write::Put(RecordKind::Event, event_key(event.id), value));
+            }
+        }
+    }
+    inner.pending.extend(history);
 }
 
 impl Fleet {
@@ -260,7 +397,7 @@ impl Fleet {
                     .count();
                 if existing.is_none() && mine >= MAX_MODELS_PER_SCOPE {
                     return Err(ApiError::BadRequest(format!(
-                        "a scope may register at most {MAX_MODELS_PER_SCOPE} virtual models"
+                        "an account may register at most {MAX_MODELS_PER_SCOPE} virtual models"
                     )));
                 }
                 let created = existing.is_none();
@@ -332,10 +469,10 @@ impl Fleet {
         Ok(())
     }
 
-    /// Closes a scope for good, as when its API key is revoked. Its virtual
-    /// models are removed, which ends its instances; its cloud keys and
-    /// limits are deleted once nothing rented with them is alive. The shared
-    /// scope cannot be retired. Returns how many models were removed.
+    /// Closes an account for good, as when an API key that was an account
+    /// of its own is revoked. Its virtual models are removed, which ends its
+    /// instances; its cloud keys and limits are deleted once nothing rented
+    /// with them is alive. Returns how many models were removed.
     pub async fn retire_scope(&self, owner: &Scope) -> usize {
         let Some(name) = owner.clone() else {
             return 0;
@@ -378,7 +515,7 @@ impl Fleet {
                     None,
                     None,
                     format!(
-                        "the scope was closed: {} virtual model(s) removed, its instances are being ended",
+                        "the account was closed: {} virtual model(s) removed, its instances are being ended",
                         keys.len()
                     ),
                 );
@@ -390,7 +527,143 @@ impl Fleet {
         removed
     }
 
-    /// Every credential slot of a scope, stored or not. Secrets are never returned.
+    /// Turns renting off for an account, as when its last API key is
+    /// revoked: with no key nothing can ask for its models, so nothing
+    /// should stay rented for them. What the account registered and stored
+    /// is kept, and renting stays off until its owner turns it back on.
+    /// Returns whether anything changed.
+    pub async fn switch_off(&self, owner: &Scope, why: &str) -> bool {
+        let now = self.now();
+        let changed = self
+            .with(|inner| {
+                let holds_anything = inner.models.keys().any(|(holder, _)| holder == owner)
+                    || inner.live().any(|instance| instance.owner == *owner);
+                let mut settings = inner.settings_for(owner);
+                if !holds_anything || !settings.enabled {
+                    return false;
+                }
+                settings.enabled = false;
+                inner.settings.insert(owner.clone(), settings);
+                inner.save_settings(owner);
+                inner.event(
+                    now,
+                    owner,
+                    "renting_off",
+                    None,
+                    None,
+                    format!("renting was turned off: {why}"),
+                );
+                true
+            })
+            .await;
+        if changed {
+            self.wake();
+        }
+        changed
+    }
+
+    /// How many virtual models each account has registered.
+    pub async fn model_counts(&self) -> std::collections::BTreeMap<Scope, usize> {
+        let inner = self.state.lock().await;
+        let mut counts = std::collections::BTreeMap::new();
+        for (owner, _) in inner.models.keys() {
+            *counts.entry(owner.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Moves everything the fleet holds for the account `from` to the
+    /// account `to`: virtual models, cloud keys, limits, instances and
+    /// history. Either may be the relay's own account, `None`.
+    ///
+    /// Where both hold the same thing, a virtual model is kept as it was
+    /// saved most recently, and the account keeps its own cloud keys and
+    /// its own limits. Instances keep running and serve the account.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Conflict`] when either account was closed, or
+    /// when instances are alive that were rented with a cloud key the
+    /// account would not keep: without that key the fleet could not end
+    /// them.
+    pub async fn transfer(
+        &self,
+        from: &Scope,
+        to: &Scope,
+    ) -> Result<FleetTransferReport, ApiError> {
+        if from == to {
+            return Ok(FleetTransferReport::default());
+        }
+        let to_scope = to.clone();
+        let now = self.now();
+        let report = self
+            .with(|inner| {
+                if let Some(to) = to
+                    && inner.retired.contains(to)
+                {
+                    return Err(ApiError::Conflict(format!(
+                        "the account {to} was closed and cannot take anything over"
+                    )));
+                }
+                if from
+                    .as_ref()
+                    .is_some_and(|from| inner.retired.contains(from))
+                {
+                    return Err(ApiError::Conflict(
+                        "that account was closed, and what it held is being removed".to_string(),
+                    ));
+                }
+                if let Some(provider) = key_left_behind(inner, &self.secrets, from, &to_scope) {
+                    return Err(ApiError::Conflict(format!(
+                        "instances rented with the {title} key that would be left behind are \
+                         still alive, and the account has a different {title} key: end them \
+                         first",
+                        title = provider.title()
+                    )));
+                }
+
+                let mut report = FleetTransferReport::default();
+                move_models(inner, from, &to_scope, &mut report);
+                move_credentials(inner, from, &to_scope, &mut report);
+                move_settings(inner, from, &to_scope, &mut report);
+                move_instances_and_history(inner, from, &to_scope, &mut report);
+                inner
+                    .cloud_cooldowns
+                    .retain(|(holder, _), _| holder != from);
+                inner.listed_at.retain(|(holder, _), _| holder != from);
+                inner.list_failed_at.retain(|(holder, _), _| holder != from);
+
+                if !report.is_empty() {
+                    let count = report.models_moved.len() + report.models_replaced.len();
+                    inner.event(
+                        now,
+                        &to_scope,
+                        "account_took_over",
+                        None,
+                        None,
+                        format!(
+                            "took over what {} held: {count} virtual model(s), {} cloud key(s), \
+                             {} running instance(s)",
+                            from.as_ref().map_or_else(
+                                || "the relay's own account".to_string(),
+                                |from| format!("the account {from}")
+                            ),
+                            report.credentials_moved.len(),
+                            report.instances_moved.len()
+                        ),
+                    );
+                }
+                Ok(report)
+            })
+            .await?;
+        if !report.is_empty() {
+            self.publish().await;
+            self.wake();
+        }
+        Ok(report)
+    }
+
+    /// Every credential slot of an account, stored or not. Secrets are never returned.
     pub async fn list_credentials(&self, owner: &Scope) -> CredentialsResponse {
         let inner = self.state.lock().await;
         CredentialsResponse {
@@ -612,12 +885,12 @@ impl Fleet {
         }
     }
 
-    /// A scope's spending limits.
+    /// An account's spending limits.
     pub async fn settings(&self, owner: &Scope) -> FleetSettings {
         self.state.lock().await.settings_for(owner)
     }
 
-    /// Changes a scope's spending limits.
+    /// Changes an account's spending limits.
     ///
     /// # Errors
     ///

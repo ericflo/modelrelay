@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking.** Everything a relay holds belongs to exactly one account, and nothing is shared between accounts. A request reaches the workers, the models they serve, the virtual models, the cloud keys and the routing groups of its own account and of no other. There is no shared scope, and an API key is no longer a scope by itself: keys of one account see the same things. See [Accounts](docs/virtual-models.md#accounts), which has a section on upgrading
+- **Breaking.** Every API key is in an account that was named for it. `POST /admin/keys` needs an `account_id` and refuses a request without one (`400`, `account_required`); nothing puts a key in an account by default. Scripts that create keys have to add it
+- Every relay has one account of its own, named `relay`. Its admin token and its worker secret act for it, and so does a request with no API key on a relay that asks for none, so a relay run for one person without API keys works as before with nothing to set up. An API key is in it only when it is made or put there by name
+- **Breaking.** A worker serves the account of the secret it joined with and no other. One that joins with the relay's worker secret serves the `relay` account, where before it served every API key. One that joins with an API key serves that key's account. **On a relay that requires API keys, requests stop reaching workers that joined with `WORKER_SECRET` until the keys are put in the `relay` account** with `PUT /admin/keys/{id}/account`; the relay says so in its log at start
+- **Breaking.** A virtual model registered with the admin token answers the `relay` account, where before it answered every API key. `POST /admin/fleet/transfer` moves an account's virtual models, cloud keys, limits and machines to another
+- **Breaking.** Model groups and per-model routing overrides apply to the account that saved them. An account that has saved no routing settings still starts from the relay's default policy
+- Upgrading moves nothing between owners. Each API key that existed becomes the one key of an account named by the key's ID, and reaches what it registered and the workers that joined with it, as before
+- The hosted dashboard shows the Virtual Models tab to every signed-in user with an API key, for that user's own account. Each user is one account on the relay: every key a user creates is made in it, and keys made before this release are put there when the service starts, with what each held. Routing settings are kept per account, not per key. An administrator signed in to the hosted dashboard sees their own account like any other user: its machines, routing and virtual models
+- The relay's own dashboard makes its API keys in the `relay` account and shows each key's account
+- In API answers `owner_scope` is now `account_id`, and every answer has it, with `relay` for the relay's own account. The admin's `?owner_key_id=` is now `?account_id=`; the old name still works
+- When the last API key of an account is revoked, renting is turned off for the account and what it registered is kept, where before revoking a key deleted its virtual models
+- On a relay that does not require API keys, a request that presents an API key is made for that key's account
+
+### Added
+
+- `PUT /admin/keys/{id}/account` puts an existing key in an account, bringing along what the key held alone; the workers that joined with the key follow it. `GET /admin/accounts` lists the accounts with their keys
+- `GET /admin/workers` reports the account each worker serves, and with `?account_id=` lists one account's. `GET /admin/stats?account_id=` counts one account's waiting requests and workers
+- `--bootstrap-api-key-account` (`MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT`) names the account a key imported with `MODELRELAY_BOOTSTRAP_API_KEY` goes in
+
+### Removed
+
+- The shared scope, and `?scope=all` in the dashboard's Virtual Models panel, which shows one account
+
 ## [0.1.14] — 2026-12-09
 
 ### Added

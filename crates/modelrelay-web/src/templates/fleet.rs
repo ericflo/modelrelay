@@ -22,11 +22,12 @@ pub struct FleetPanelConfig {
     /// Optional CSRF token sent as `X-CSRF-Token` on every write.
     pub csrf_token: Option<String>,
     /// When `true`, read `mr_admin_token` and `mr_server_url` from
-    /// `localStorage` and call `<serverUrl || origin>/admin`.
+    /// `localStorage` and call `<serverUrl || origin>/admin`. The admin
+    /// token acts for the relay's own account, so that is what the panel
+    /// shows. Otherwise whatever answers at `api_base` decides the account,
+    /// as the hosted dashboard does with the signed-in one. Either way the
+    /// panel shows one account: to see another, sign in as it.
     pub use_oss_admin_auth: bool,
-    /// When `true`, instances, history, spend and events cover every scope
-    /// on the relay, not only the caller's own.
-    pub all_scopes: bool,
 }
 
 /// Rendered CSS, HTML, and JavaScript fragments for embedding the panel.
@@ -586,7 +587,6 @@ const FLEET_JS: &str = r#"
     try { return (localStorage.getItem('mr_admin_token') || '').trim(); } catch (_) { return ''; }
   }
   function needsToken() { return !!cfg.useOssAdminAuth && !ossAdminToken(); }
-  function allScopes(path) { return cfg.allScopes ? path + (path.indexOf('?') < 0 ? '?' : '&') + 'scope=all' : path; }
   function modelPath(id) {
     return '/virtual-models/' + String(id).split('/').map(encodeURIComponent).join('/');
   }
@@ -694,7 +694,6 @@ const FLEET_JS: &str = r#"
       id.appendChild(el('span', 'badge badge-cyan', label(RUNTIMES, m.runtime)));
       var st = (m.status && m.status.state) || 'cold';
       id.appendChild(el('span', STATE_BADGE[st] || 'badge', st.charAt(0).toUpperCase() + st.slice(1)));
-      if (m.owner_scope) id.appendChild(el('span', 'badge', 'scope ' + m.owner_scope.slice(0, 8)));
       top.appendChild(id);
       var actions = el('div', 'mr-fl-item-actions');
       actions.appendChild(button('Edit', null, function() { openModelForm(m); }));
@@ -715,7 +714,7 @@ const FLEET_JS: &str = r#"
       (m.warnings || []).forEach(function(w) { item.appendChild(el('div', 'mr-fl-line warn', w)); });
       if (m.command) {
         // The list is redrawn as it refreshes; an opened command stays open.
-        var key = (m.owner_scope || '') + ' ' + m.model_id;
+        var key = (m.account_id || '') + ' ' + m.model_id;
         var cmd = el('details', 'mr-fl-cmd');
         cmd.open = !!state.openCommands[key];
         cmd.addEventListener('toggle', function() { state.openCommands[key] = cmd.open; });
@@ -755,7 +754,7 @@ const FLEET_JS: &str = r#"
   function specOf(m) {
     var spec = {};
     Object.keys(m).forEach(function(k) {
-      if (['status', 'warnings', 'command', 'owner_scope', 'created_at', 'updated_at'].indexOf(k) < 0) spec[k] = m[k];
+      if (['status', 'warnings', 'command', 'account_id', 'owner_scope', 'created_at', 'updated_at'].indexOf(k) < 0) spec[k] = m[k];
     });
     return JSON.parse(JSON.stringify(spec));
   }
@@ -967,7 +966,7 @@ const FLEET_JS: &str = r#"
     hw.grid.appendChild(field('CPU cores', input('mr-fl-f-cpu', c.min_cpu_cores === undefined ? 4 : c.min_cpu_cores, { type: 'number', min: 0 })));
     hw.grid.appendChild(field('RAM (GB)', input('mr-fl-f-ram', c.min_ram_gb === undefined ? 16 : c.min_ram_gb, { type: 'number', min: 0 })));
     hw.grid.appendChild(field('Disk (GB)', input('mr-fl-f-disk', c.disk_gb === undefined ? 80 : c.disk_gb, { type: 'number', min: 1 })));
-    hw.grid.appendChild(field('Max price ($/h)', input('mr-fl-f-price', c.max_hourly_usd, { type: 'number', min: 0, step: '0.01', placeholder: 'scope limit' })));
+    hw.grid.appendChild(field('Max price ($/h)', input('mr-fl-f-price', c.max_hourly_usd, { type: 'number', min: 0, step: '0.01', placeholder: 'account limit' })));
     hw.grid.appendChild(field('GPU models', input('mr-fl-f-gpu-models', (c.gpu_models || []).join(', '), { placeholder: 'any — or RTX 4090, A6000' }), 'Leave empty to take any GPU with enough VRAM.', true));
     var cloudChecks = el('div', 'mr-fl-checks');
     CLOUDS.forEach(function(cl) {
@@ -1260,7 +1259,7 @@ const FLEET_JS: &str = r#"
         showToast('Fill in the three limits with numbers.', true);
         return;
       }
-      if (!on.checked && s.enabled && !confirm('Turn renting off? Every machine rented for this scope is ended and requests for virtual models are refused.')) return;
+      if (!on.checked && s.enabled && !confirm('Turn renting off? Every machine rented for this account is ended and requests for its virtual models are refused.')) return;
       act(function() { return api('PUT', '/fleet/settings', next); }, 'Saved the spending limits.');
     }));
     box.appendChild(foot);
@@ -1333,8 +1332,7 @@ const FLEET_JS: &str = r#"
     [
       ['Instance', i.id], ['Name', i.name], ['Cloud ID', i.cloud_instance_id], ['Region', i.region],
       ['Worker', i.worker_id], ['Requested', clock(i.created_at)], ['Ready', i.ready_at ? clock(i.ready_at) : null],
-      ['Ended', i.ended_at ? clock(i.ended_at) + (i.end_reason ? ' — ' + i.end_reason : '') : null],
-      ['Scope', i.owner_scope]
+      ['Ended', i.ended_at ? clock(i.ended_at) + (i.end_reason ? ' — ' + i.end_reason : '') : null]
     ].forEach(function(row) {
       if (!row[1]) return;
       dl.appendChild(el('dt', null, row[0]));
@@ -1401,7 +1399,7 @@ const FLEET_JS: &str = r#"
         end.style.color = 'var(--danger-fg)';
         end.addEventListener('click', function() {
           if (!confirm('End this ' + i.model_id + ' instance now? Requests it is serving are sent elsewhere or fail.')) return;
-          act(function() { return api('DELETE', allScopes('/fleet/instances/' + encodeURIComponent(i.id))); }, 'Ending the instance.');
+          act(function() { return api('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); }, 'Ending the instance.');
         });
         actions.appendChild(end);
       }
@@ -1589,9 +1587,9 @@ const FLEET_JS: &str = r#"
   }
   async function loadFleet() {
     var got = await Promise.all([
-      api('GET', allScopes('/fleet/instances?include_ended=true&limit=300')),
-      api('GET', allScopes('/fleet/spend')),
-      api('GET', allScopes('/fleet/events?limit=120'))
+      api('GET', '/fleet/instances?include_ended=true&limit=300'),
+      api('GET', '/fleet/spend'),
+      api('GET', '/fleet/events?limit=120')
     ]);
     state.instances = (got[0] && got[0].data) || [];
     state.spend = got[1];
@@ -1652,7 +1650,6 @@ mod tests {
             api_base: "/dashboard/fleet".to_string(),
             csrf_token: Some("tok</script><script>alert(1)".to_string()),
             use_oss_admin_auth: false,
-            all_scopes: true,
         }
     }
 
@@ -1670,7 +1667,20 @@ mod tests {
             assert!(panel.html.contains(needle), "missing {needle}");
         }
         assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
-        assert!(panel.js.contains(r#""allScopes":true"#));
+        assert!(!panel.js.contains("allScopes"));
+        // One account, and never a choice of which: the admin token is the
+        // relay's own account, and a signed-in user is their own.
+        for gone in [
+            "scope=all",
+            "account_id=",
+            "/accounts",
+            "<select id=\"mr-fl-account\"",
+        ] {
+            assert!(
+                !FLEET_JS.contains(gone) && !FLEET_HTML.contains(gone),
+                "{gone}"
+            );
+        }
         assert!(panel.js.contains(r#""useOssAdminAuth":false"#));
         assert!(panel.css.contains(".mr-fl-surface"));
     }

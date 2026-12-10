@@ -194,12 +194,18 @@ pub trait RoutingConfigStore: Send + Sync + 'static {
         &self,
     ) -> Result<HashMap<Option<String>, TenantRoutingConfig>, RoutingStoreError>;
 
-    /// Persist the updated routing configuration for one owner scope (`None` = global).
+    /// Persist the updated routing configuration for one account (`None` =
+    /// the relay's own).
     async fn save_config(
         &self,
         owner_key_id: Option<&str>,
         config: &TenantRoutingConfig,
     ) -> Result<(), RoutingStoreError>;
+
+    /// Forget the routing configuration stored under `owner_key_id`, as
+    /// when what a release before accounts kept under an API key's own ID
+    /// has moved to the key's account.
+    async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +242,14 @@ impl RoutingConfigStore for InMemoryRoutingConfigStore {
             .write()
             .await
             .insert(owner_key_id.map(ToOwned::to_owned), config.clone());
+        Ok(())
+    }
+
+    async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError> {
+        self.inner
+            .write()
+            .await
+            .remove(&Some(owner_key_id.to_string()));
         Ok(())
     }
 }
@@ -295,7 +309,26 @@ impl RoutingConfigStore for FileRoutingConfigStore {
         let _guard = self.write_lock.lock().await;
         let mut all = self.load_all().await?;
         all.insert(owner_key_id.map(ToOwned::to_owned), config.clone());
+        self.write_all(all).await
+    }
 
+    async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError> {
+        let _guard = self.write_lock.lock().await;
+        let mut all = self.load_all().await?;
+        if all.remove(&Some(owner_key_id.to_string())).is_none() {
+            return Ok(());
+        }
+        self.write_all(all).await
+    }
+}
+
+impl FileRoutingConfigStore {
+    /// Replaces the file with `all`, through a temporary file so a reader
+    /// never sees half of it.
+    async fn write_all(
+        &self,
+        all: HashMap<Option<String>, TenantRoutingConfig>,
+    ) -> Result<(), RoutingStoreError> {
         let disk_map: std::collections::BTreeMap<String, TenantRoutingConfig> = all
             .into_iter()
             .map(|(k, v)| (k.unwrap_or_default(), v))
@@ -395,6 +428,15 @@ mod postgres_routing_store {
             .execute(&self.pool)
             .await
             .map_err(|e| RoutingStoreError::Internal(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn delete_config(&self, owner_key_id: &str) -> Result<(), RoutingStoreError> {
+            sqlx::query("DELETE FROM server_routing_configs WHERE owner_scope = $1")
+                .bind(owner_key_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| RoutingStoreError::Internal(e.to_string()))?;
             Ok(())
         }
     }

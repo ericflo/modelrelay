@@ -1816,7 +1816,10 @@ async fn worker_daemon_forwards_streaming_openai_responses_request_through_live_
 #[tokio::test]
 async fn worker_daemon_authenticates_with_api_key_instead_of_static_secret() {
     let store = Arc::new(modelrelay_server::InMemoryApiKeyStore::new());
-    let (_meta, raw_key) = store.create_key("test-key".to_string()).await.unwrap();
+    let (_meta, raw_key) = store
+        .create_key_in("test-key".to_string(), None)
+        .await
+        .unwrap();
 
     let (proxy_addr, _core) =
         spawn_proxy_server_with_api_key_store("openai", store as Arc<dyn ApiKeyStore>).await;

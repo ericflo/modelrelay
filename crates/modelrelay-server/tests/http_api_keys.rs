@@ -120,7 +120,7 @@ async fn admin_create_key_returns_secret_once() {
         "POST",
         "/admin/keys",
         &[("Authorization", "Bearer admin-secret")],
-        Some(r#"{"name": "test-key"}"#),
+        Some(r#"{"name": "test-key", "account_id": "acct-1"}"#),
     )
     .await;
 
@@ -137,6 +137,40 @@ async fn admin_create_key_returns_secret_once() {
         "secret should start with mr_live_ prefix"
     );
     assert!(!json["revoked"].as_bool().unwrap());
+    assert_eq!(json["account_id"], "acct-1");
+}
+
+#[tokio::test]
+async fn admin_create_key_refuses_a_key_with_no_account() {
+    let store = new_store();
+    let server = spawn_server(false, Arc::clone(&store)).await;
+
+    let (status, body) = http_request(
+        server.addr,
+        "POST",
+        "/admin/keys",
+        &[("Authorization", "Bearer admin-secret")],
+        Some(r#"{"name": "test-key"}"#),
+    )
+    .await;
+
+    assert_eq!(status, 400, "{body}");
+    let json: Value = serde_json::from_str(&body).expect("parse refusal");
+    assert_eq!(json["error"]["type"], "account_required");
+    assert_eq!(store.list_keys().await.unwrap().len(), 0, "no key was made");
+
+    // The relay's own account is named like any other.
+    let (status, body) = http_request(
+        server.addr,
+        "POST",
+        "/admin/keys",
+        &[("Authorization", "Bearer admin-secret")],
+        Some(r#"{"name": "test-key", "account_id": "relay"}"#),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let json: Value = serde_json::from_str(&body).expect("parse create key response");
+    assert_eq!(json["account_id"], "relay");
 }
 
 #[tokio::test]
@@ -149,7 +183,7 @@ async fn admin_create_key_requires_admin_auth() {
         "POST",
         "/admin/keys",
         &[],
-        Some(r#"{"name": "test-key"}"#),
+        Some(r#"{"name": "test-key", "account_id": "acct-1"}"#),
     )
     .await;
 
@@ -159,8 +193,14 @@ async fn admin_create_key_requires_admin_auth() {
 #[tokio::test]
 async fn admin_list_keys_returns_metadata_without_secrets() {
     let store = new_store();
-    store.create_key("key-one".to_string()).await.unwrap();
-    store.create_key("key-two".to_string()).await.unwrap();
+    store
+        .create_key_in("key-one".to_string(), Some("acct-1".to_string()))
+        .await
+        .unwrap();
+    store
+        .create_key_in("key-two".to_string(), Some("acct-1".to_string()))
+        .await
+        .unwrap();
 
     let server = spawn_server(false, store).await;
 
@@ -192,7 +232,10 @@ async fn admin_list_keys_returns_metadata_without_secrets() {
 #[tokio::test]
 async fn admin_revoke_key_marks_key_as_revoked() {
     let store = new_store();
-    let (metadata, _) = store.create_key("to-revoke".to_string()).await.unwrap();
+    let (metadata, _) = store
+        .create_key_in("to-revoke".to_string(), Some("acct-1".to_string()))
+        .await
+        .unwrap();
 
     let server = spawn_server(false, store).await;
 
@@ -286,7 +329,10 @@ async fn v1_route_returns_401_with_invalid_bearer_when_api_keys_required() {
 #[tokio::test]
 async fn v1_route_accepts_valid_api_key_when_required() {
     let store = new_store();
-    let (_, secret) = store.create_key("valid-key".to_string()).await.unwrap();
+    let (_, secret) = store
+        .create_key_in("valid-key".to_string(), Some("acct-1".to_string()))
+        .await
+        .unwrap();
 
     let server = spawn_server(true, store).await;
 
@@ -309,7 +355,10 @@ async fn v1_route_accepts_valid_api_key_when_required() {
 #[tokio::test]
 async fn revoked_key_returns_401_on_v1_routes() {
     let store = new_store();
-    let (metadata, secret) = store.create_key("will-revoke".to_string()).await.unwrap();
+    let (metadata, secret) = store
+        .create_key_in("will-revoke".to_string(), Some("acct-1".to_string()))
+        .await
+        .unwrap();
     store.revoke_key(&metadata.id).await.unwrap();
 
     let server = spawn_server(true, store).await;

@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud::RentalState;
 
-/// Who owns a record: `None` is the shared scope an admin manages, `Some` is
-/// one API key's own.
+/// Who owns a record: an account, by its ID. `None` is a relay that runs
+/// without API keys, which has no accounts and is its operator's alone. On a
+/// relay that requires API keys nothing is rented for `None`, and what an
+/// earlier release left there waits to be moved to an account.
 pub type Scope = Option<String>;
 
-/// A virtual model's identity: its scope and its model ID.
+/// A virtual model's identity: its account and its model ID.
 pub type ModelKey = (Scope, String);
 
-/// The store key for a record that belongs to a scope.
+/// The store key for a record that belongs to an account.
 #[must_use]
 pub fn scoped_key(owner: &Scope, id: &str) -> String {
     serde_json::json!([owner, id]).to_string()
@@ -24,7 +26,7 @@ pub fn scoped_key(owner: &Scope, id: &str) -> String {
 /// A registered virtual model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRecord {
-    /// The scope it belongs to.
+    /// The account it belongs to.
     pub owner: Scope,
     /// What was registered.
     pub spec: VirtualModelSpec,
@@ -45,9 +47,9 @@ impl ModelRecord {
 /// A stored credential. The secret is sealed.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialRecord {
-    /// The scope it belongs to.
+    /// The account it belongs to.
     pub owner: Scope,
-    /// Which account it is for.
+    /// Which provider it is for.
     pub provider: CredentialProvider,
     /// The secret, as [`crate::secrets::SecretBox::seal`] returned it.
     pub secret: String,
@@ -79,10 +81,10 @@ impl std::fmt::Debug for CredentialRecord {
     }
 }
 
-/// A scope's spending limits, as stored.
+/// An account's spending limits, as stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsRecord {
-    /// The scope they apply to.
+    /// The account they apply to.
     pub owner: Scope,
     /// The limits.
     pub settings: FleetSettings,
@@ -116,7 +118,7 @@ pub struct WorkerLoad {
 pub struct InstanceRecord {
     /// The fleet's ID for it.
     pub id: String,
-    /// The scope that pays for it.
+    /// The account that pays for it.
     pub owner: Scope,
     /// The virtual model it serves.
     pub model_id: String,
@@ -264,7 +266,7 @@ impl InstanceRecord {
     pub fn view(&self, now: u64) -> InstanceView {
         InstanceView {
             id: self.id.clone(),
-            owner_scope: self.owner.clone(),
+            account_id: self.owner.clone(),
             model_id: self.model_id.clone(),
             runtime: self.runtime,
             cloud: self.cloud,
@@ -300,7 +302,7 @@ pub struct EventRecord {
     pub id: u64,
     /// Unix seconds.
     pub at: u64,
-    /// The scope it concerns.
+    /// The account it concerns.
     #[serde(default)]
     pub owner: Scope,
     /// A short machine-readable name, such as `"rented"`.
@@ -325,7 +327,7 @@ impl EventRecord {
         FleetEventView {
             id: self.id,
             at: self.at,
-            owner_scope: self.owner.clone(),
+            account_id: self.owner.clone(),
             kind: self.kind.clone(),
             model_id: self.model_id.clone(),
             instance_id: self.instance_id.clone(),

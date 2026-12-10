@@ -105,6 +105,12 @@ struct Args {
     #[arg(long, env = "MODELRELAY_BOOTSTRAP_API_KEY")]
     bootstrap_api_key: Option<String>,
 
+    /// The account that key goes in when it is imported, `relay` for the
+    /// relay's own. With none named it is the one key of a new account.
+    /// A key that is already in the store stays in the account it is in.
+    #[arg(long, env = "MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT")]
+    bootstrap_api_key_account: Option<String>,
+
     /// The URL rented GPU instances use to reach this relay, such as
     /// `https://relay.example.com`. Virtual models rent nothing without it.
     #[arg(long, env = "MODELRELAY_PUBLIC_URL")]
@@ -202,7 +208,14 @@ async fn main() {
     let (api_key_store, routing_config_store, database_fleet_store) = build_stores(
         args.database_url.as_deref(),
         args.bootstrap_api_key.as_deref(),
+        args.bootstrap_api_key_account.as_deref(),
         args.routing_config.as_deref(),
+    )
+    .await;
+    warn_if_no_key_reaches_the_relays_own_workers(
+        api_key_store.as_ref(),
+        args.require_api_keys,
+        args.worker_secret.is_some(),
     )
     .await;
 
@@ -566,9 +579,45 @@ async fn open_fleet(
     Some(fleet)
 }
 
+/// A worker that joins with the worker secret serves the relay's own
+/// account. On a relay that asks every request for an API key, only a key
+/// that was put in that account reaches such a worker, so say so when the
+/// relay has keys and none of them is.
+///
+/// Before accounts every key reached those workers. Nothing is shared
+/// between accounts now, so this is what an upgraded relay has to be told.
+async fn warn_if_no_key_reaches_the_relays_own_workers(
+    keys: &dyn ApiKeyStore,
+    require_api_keys: bool,
+    has_worker_secret: bool,
+) {
+    if !(require_api_keys && has_worker_secret) {
+        return;
+    }
+    let Ok(keys) = keys.list_keys().await else {
+        return;
+    };
+    let live = keys.iter().filter(|key| !key.revoked).count();
+    let in_the_relays_own = keys
+        .iter()
+        .filter(|key| !key.revoked && key.account_id.is_none())
+        .count();
+    if live > 0 && in_the_relays_own == 0 {
+        tracing::warn!(
+            api_keys = live,
+            "this relay asks every request for an API key and none of its keys is in the \
+             relay's own account, so no request reaches a worker that joins with \
+             WORKER_SECRET. Put a key in that account with PUT /admin/keys/{{id}}/account \
+             {{\"account_id\": \"relay\"}}, or have each account's workers join with one of \
+             its API keys"
+        );
+    }
+}
+
 async fn build_stores(
     database_url: Option<&str>,
     bootstrap_api_key: Option<&str>,
+    bootstrap_api_key_account: Option<&str>,
     routing_config_path: Option<&str>,
 ) -> (
     Arc<dyn ApiKeyStore>,
@@ -586,9 +635,16 @@ async fn build_stores(
             let key_store = modelrelay_server::PostgresApiKeyStore::new(pool.clone());
             if let Some(raw_key) = bootstrap_api_key {
                 key_store
-                    .ensure_imported_key("recovered-bootstrap-key", raw_key)
+                    .ensure_imported_key(
+                        "recovered-bootstrap-key",
+                        raw_key,
+                        bootstrap_api_key_account,
+                    )
                     .await
-                    .expect("failed to import MODELRELAY_BOOTSTRAP_API_KEY");
+                    .expect(
+                        "failed to import MODELRELAY_BOOTSTRAP_API_KEY: check the key and \
+                         MODELRELAY_BOOTSTRAP_API_KEY_ACCOUNT",
+                    );
                 tracing::info!("recovery API key is present in the persistent store");
             }
             let routing_store = modelrelay_server::PostgresRoutingConfigStore::new(pool.clone());

@@ -94,11 +94,13 @@ as a Bearer token on inference requests.
 ```bash
 TOKEN="my-admin-secret"
 
-# Create a new API key (the secret is returned only at creation time)
+# Create a new API key (the secret is returned only at creation time).
+# Every key names its account: "relay" is the relay's own, the one that
+# workers joined with WORKER_SECRET serve. See "Accounts" in the README.
 curl -s -X POST \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name": "production-app"}' \
+  -d '{"name": "production-app", "account_id": "relay"}' \
   http://proxy:8080/admin/keys | jq .
 
 # Revoke a key by ID
@@ -140,6 +142,14 @@ is `Authorization: Bearer <token>`.
 The client is not sending a Bearer token, or the key has been revoked.
 Create a new key via `POST /admin/keys` and ensure the client sends
 `Authorization: Bearer <key>`.
+
+**A valid API key gets "no workers available" while workers are connected:**
+The key and the workers are in different accounts. A key reaches only the
+workers of its own account: `GET /admin/keys` shows each key's `account_id`
+and `GET /admin/workers` each worker's. Workers that joined with
+`WORKER_SECRET` serve the account `relay`; put the key there with
+`PUT /admin/keys/{id}/account` and `{"account_id": "relay"}`, or have the
+worker join with one of the key's account's API keys.
 
 **API key auth not taking effect:**
 `MODELRELAY_REQUIRE_API_KEYS` must be set to `true`. When `false`

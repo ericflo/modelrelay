@@ -318,8 +318,16 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
     ));
     let routing_store = Arc::new(FileRoutingConfigStore::new(&tmp_path));
     let key_store = Arc::new(InMemoryApiKeyStore::new());
-    let (meta_a, secret_a) = key_store.create_key("tenant-a".to_string()).await.unwrap();
-    let (meta_b, secret_b) = key_store.create_key("tenant-b".to_string()).await.unwrap();
+    // Two accounts, each with a key and its own workers.
+    let (acct_a, acct_b) = ("acct-a".to_string(), "acct-b".to_string());
+    let (_, secret_a) = key_store
+        .create_key_in("tenant-a".to_string(), Some(acct_a.clone()))
+        .await
+        .unwrap();
+    let (_, secret_b) = key_store
+        .create_key_in("tenant-b".to_string(), Some(acct_b.clone()))
+        .await
+        .unwrap();
 
     let core = Arc::new(Mutex::new(ProxyServerCore::new()));
     let w_a1 = {
@@ -328,21 +336,21 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-a1", &["qwen3"], 4, ModelMetadataMap::new()),
-                Some(meta_a.id.clone()),
+                Some(acct_a.clone()),
             )
             .worker_id;
         let _w2 = g
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-a2", &["qwen3"], 4, ModelMetadataMap::new()),
-                Some(meta_a.id.clone()),
+                Some(acct_a.clone()),
             )
             .worker_id;
         let _wb = g
             .register_worker_for_owner(
                 "local",
                 reg_msg("box-b1", &["secret-model-b"], 4, ModelMetadataMap::new()),
-                Some(meta_b.id.clone()),
+                Some(acct_b.clone()),
             )
             .worker_id;
         w1
@@ -460,7 +468,7 @@ async fn unified_routing_http_api_auth_persistence_and_debug_headers() {
     // Verify FileRoutingConfigStore persisted Tenant A's config to disk!
     let reloaded = routing_store.load_all().await.unwrap();
     let persisted = reloaded
-        .get(&Some(meta_a.id.clone()))
+        .get(&Some(acct_a.clone()))
         .expect("tenant A config persisted on disk");
     assert!(persisted.expose_debug_headers);
     assert!(persisted.model_overrides.contains_key("qwen3"));

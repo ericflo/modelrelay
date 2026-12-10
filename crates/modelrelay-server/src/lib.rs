@@ -123,7 +123,7 @@ impl ProxyServerCore {
             .map(|worker| worker.max_ws_message_bytes)
     }
 
-    /// Replace the in-memory routing config for a specific owner scope (`None` = global).
+    /// Replace the in-memory routing config of an account (`None` = the relay's own).
     pub fn set_routing_config_for_owner(
         &mut self,
         owner_key_id: Option<String>,
@@ -137,14 +137,15 @@ impl ProxyServerCore {
 
     /// Bulk-load persisted per-owner routing configs (typically at server startup).
     pub fn load_routing_configs(&mut self, configs: HashMap<Option<String>, TenantRoutingConfig>) {
-        if let Some(global) = configs.get(&None) {
-            self.default_routing_policy = RoutingPolicy::from(&global.default_policy);
+        if let Some(relays_own) = configs.get(&None) {
+            self.default_routing_policy = RoutingPolicy::from(&relays_own.default_policy);
         }
         self.routing_configs = configs;
     }
 
-    /// Return the configured [`TenantRoutingConfig`] for `owner_key_id` (falling back
-    /// to global config's default policy if no owner-specific config has been saved yet).
+    /// Return the [`TenantRoutingConfig`] of the account `owner_key_id`. One that
+    /// has saved none starts from the default policy of the relay's own
+    /// account, with no model groups of its own.
     #[must_use]
     pub fn routing_config_for_owner(&self, owner_key_id: Option<&str>) -> TenantRoutingConfig {
         let key = owner_key_id.map(ToOwned::to_owned);
@@ -152,11 +153,11 @@ impl ProxyServerCore {
             return cfg.clone();
         }
         if key.is_some()
-            && let Some(global) = self.routing_configs.get(&None)
+            && let Some(relays_own) = self.routing_configs.get(&None)
         {
             return TenantRoutingConfig {
-                default_policy: global.default_policy.clone(),
-                expose_debug_headers: global.expose_debug_headers,
+                default_policy: relays_own.default_policy.clone(),
+                expose_debug_headers: relays_own.expose_debug_headers,
                 ..TenantRoutingConfig::default()
             };
         }
@@ -337,24 +338,11 @@ impl ProxyServerCore {
         out
     }
 
+    /// The model groups of an account: its own and no other's. A pooled
+    /// model is a model like any other, so it is the account's alone.
     fn active_groups_for_owner(&self, owner_key_id: Option<&str>) -> Vec<ModelRoutingGroupConfig> {
-        let key = owner_key_id.map(ToOwned::to_owned);
-        if let Some(cfg) = self.routing_configs.get(&key) {
-            let mut groups = cfg.groups.clone();
-            if key.is_some()
-                && let Some(global) = self.routing_configs.get(&None)
-            {
-                let owned_ids: HashSet<String> = groups.iter().map(|g| g.id.clone()).collect();
-                for g in &global.groups {
-                    if !owned_ids.contains(&g.id) {
-                        groups.push(g.clone());
-                    }
-                }
-            }
-            return groups;
-        }
         self.routing_configs
-            .get(&None)
+            .get(&owner_key_id.map(ToOwned::to_owned))
             .map(|cfg| cfg.groups.clone())
             .unwrap_or_default()
     }
@@ -364,20 +352,15 @@ impl ProxyServerCore {
         owner_key_id: Option<&str>,
         requested_model: &str,
     ) -> Option<ModelRoutingGroupConfig> {
-        for scope in [owner_key_id.map(ToOwned::to_owned), None] {
-            if let Some(cfg) = self.routing_configs.get(&scope)
-                && let Some(group) = cfg.groups.iter().find(|g| {
-                    g.mode == ModelGroupMode::UnifiedPool
-                        && g.pool_model_id.as_deref() == Some(requested_model)
-                })
-            {
-                return Some(group.clone());
-            }
-            if scope.is_none() {
-                break;
-            }
-        }
-        None
+        self.routing_configs
+            .get(&owner_key_id.map(ToOwned::to_owned))?
+            .groups
+            .iter()
+            .find(|g| {
+                g.mode == ModelGroupMode::UnifiedPool
+                    && g.pool_model_id.as_deref() == Some(requested_model)
+            })
+            .cloned()
     }
 
     fn resolve_policy_metadata_for_model(
@@ -390,7 +373,9 @@ impl ProxyServerCore {
             None => vec![None],
         };
 
-        for scope in &scopes {
+        // Groups and per-model overrides are the account's own. Only the
+        // default policy below is inherited from the relay.
+        for scope in scopes.iter().take(1) {
             let Some(cfg) = self.routing_configs.get(scope) else {
                 continue;
             };
@@ -423,7 +408,8 @@ impl ProxyServerCore {
             }
         }
 
-        // 4. Fallback to scope default_policy -> global default_policy -> core default.
+        // 4. Fall back to the account's default policy, then the relay's own
+        //    account's, then the core default.
         for scope in &scopes {
             if let Some(cfg) = self.routing_configs.get(scope) {
                 return (cfg.default_policy.clone(), None, None, false);
@@ -534,9 +520,7 @@ impl ProxyServerCore {
     }
 
     /// The on-demand model a request from `owner_key_id` for `model` falls
-    /// under. A tenant's own model wins over a shared one of the same name.
-    /// A request with no owner (API keys not enforced) may use any scope's,
-    /// as it may use any scope's workers.
+    /// under. A request reaches its own account's models and no others.
     fn on_demand_key(
         &self,
         owner_key_id: Option<&str>,
@@ -545,25 +529,8 @@ impl ProxyServerCore {
         if self.on_demand_models.is_empty() {
             return None;
         }
-        if let Some(owner) = owner_key_id {
-            let own = (Some(owner.to_string()), model.to_string());
-            if self.on_demand_models.contains_key(&own) {
-                return Some(own);
-            }
-        }
-        let shared = (None, model.to_string());
-        if self.on_demand_models.contains_key(&shared) {
-            return Some(shared);
-        }
-        if owner_key_id.is_none() {
-            return self
-                .on_demand_models
-                .keys()
-                .filter(|(_, id)| id == model)
-                .min()
-                .cloned();
-        }
-        None
+        let own = (owner_key_id.map(ToOwned::to_owned), model.to_string());
+        self.on_demand_models.contains_key(&own).then_some(own)
     }
 
     /// How a request from `owner_key_id` for `model` is treated as a request
@@ -619,6 +586,58 @@ impl ProxyServerCore {
                 })
             })
             .collect()
+    }
+
+    /// Records the API key a worker joined with, so the worker follows the
+    /// key when the key is put in another account.
+    pub fn set_worker_join_key(&mut self, worker_id: &str, key_id: &str) {
+        if let Some(worker) = self.workers.get_mut(worker_id) {
+            worker.joined_key_id = Some(key_id.to_string());
+        }
+    }
+
+    /// Follows an API key into the account `to` (`None` is the relay's
+    /// own): the workers that joined with the key serve that account from
+    /// now on.
+    ///
+    /// Releases before accounts kept routing settings under a key's own ID.
+    /// Those go to the account too, unless it has saved its own, and are
+    /// returned when they moved, for the caller to store under the account.
+    pub fn move_key(&mut self, key_id: &str, to: Option<&str>) -> Option<TenantRoutingConfig> {
+        for worker in self.workers.values_mut() {
+            if worker.joined_key_id.as_deref() == Some(key_id) {
+                worker.owner_key_id = to.map(ToOwned::to_owned);
+            }
+        }
+        self.dispatch_all_available();
+        if to == Some(key_id) {
+            return None;
+        }
+        let config = self.routing_configs.remove(&Some(key_id.to_string()))?;
+        let slot = to.map(ToOwned::to_owned);
+        if self.routing_configs.contains_key(&slot) {
+            return None;
+        }
+        if slot.is_none() {
+            self.default_routing_policy = RoutingPolicy::from(&config.default_policy);
+        }
+        self.routing_configs.insert(slot, config.clone());
+        Some(config)
+    }
+
+    /// Makes the workers of the given fleet instances serve the account
+    /// `to`, as when the instances' virtual models moved to it.
+    pub fn adopt_managed_workers(&mut self, instance_ids: &[String], to: Option<&str>) {
+        for worker in self.workers.values_mut() {
+            if worker
+                .managed_instance
+                .as_ref()
+                .is_some_and(|id| instance_ids.contains(id))
+            {
+                worker.owner_key_id = to.map(ToOwned::to_owned);
+            }
+        }
+        self.dispatch_all_available();
     }
 
     /// The connected worker of a fleet instance, if any. When an instance
@@ -820,6 +839,7 @@ impl ProxyServerCore {
                 is_draining: false,
                 graceful_shutdown_deadline: None,
                 managed_instance: self.pending_managed_instance.clone(),
+                joined_key_id: None,
             },
         );
 
@@ -2582,12 +2602,23 @@ impl ProxyServerCore {
 
     #[must_use]
     pub fn admin_workers_snapshot(&self) -> Vec<AdminWorkerInfo> {
+        self.admin_workers_of(None)
+    }
+
+    /// The connected workers: every account's, or with `account` only that
+    /// account's (`Some(None)` is the relay's own).
+    #[must_use]
+    pub fn admin_workers_of(&self, account: Option<Option<&str>>) -> Vec<AdminWorkerInfo> {
         self.worker_order
             .iter()
             .filter_map(|worker_id| {
                 let worker = self.workers.get(worker_id)?;
+                if account.is_some_and(|account| worker.owner_key_id.as_deref() != account) {
+                    return None;
+                }
                 Some(AdminWorkerInfo {
                     worker_id: worker_id.clone(),
+                    account_id: worker.owner_key_id.clone(),
                     provider: worker.provider.clone(),
                     worker_name: worker.worker_name.clone(),
                     models: worker.models.clone(),
@@ -2607,6 +2638,22 @@ impl ProxyServerCore {
         self.provider_queues
             .iter()
             .map(|(provider, queue)| (provider.clone(), queue.len()))
+            .collect()
+    }
+
+    /// The requests of one account waiting in each provider's queue
+    /// (`None` is the relay's own account).
+    #[must_use]
+    pub fn admin_queue_depth_of(&self, account: Option<&str>) -> HashMap<String, usize> {
+        self.provider_queues
+            .iter()
+            .map(|(provider, queue)| {
+                let waiting = queue
+                    .iter()
+                    .filter(|request| request.owner_key_id.as_deref() == account)
+                    .count();
+                (provider.clone(), waiting)
+            })
             .collect()
     }
 
@@ -2767,13 +2814,8 @@ impl ProxyServerCore {
         let mut on_demand = self
             .on_demand_models
             .iter()
-            .filter(|((scope, _), entry)| {
-                entry.listed
-                    && match (scope.as_deref(), owner_key_id) {
-                        (Some(scope), Some(owner)) => scope == owner,
-                        _ => true,
-                    }
-            })
+            // An account sees only its own models.
+            .filter(|((scope, _), entry)| entry.listed && scope.as_deref() == owner_key_id)
             .map(|((_, id), _)| id.clone())
             .collect::<Vec<_>>();
         on_demand.sort();
@@ -3726,6 +3768,10 @@ pub struct RegisteredWorker {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AdminWorkerInfo {
     pub worker_id: String,
+    /// The account the worker serves, by its ID: `relay` for the relay's
+    /// own, which is `None` here.
+    #[serde(serialize_with = "modelrelay_protocol::admin_api::account_json::serialize")]
+    pub account_id: Option<String>,
     pub provider: String,
     pub worker_name: String,
     pub models: Vec<String>,
@@ -3955,6 +4001,8 @@ struct WorkerState {
     graceful_shutdown_deadline: Option<Instant>,
     /// The fleet instance this worker runs on, when the fleet started it.
     managed_instance: Option<String>,
+    /// The API key this worker joined with, when it joined with one.
+    joined_key_id: Option<String>,
 }
 
 impl WorkerState {
@@ -3962,17 +4010,16 @@ impl WorkerState {
         self.reported_load.max(self.in_flight_requests.len())
     }
 
-    /// Returns true if this worker can serve requests from `owner_key_id`.
+    /// Returns true if this worker can serve requests made for the account
+    /// `request_owner`.
     ///
-    /// Shared fleet workers (`self.owner_key_id == None`) can serve any client.
-    /// Tenant-scoped workers (`self.owner_key_id == Some(w)`) only serve clients
-    /// with the matching API key (`Some(w)`), or unauthenticated requests when
-    /// API key enforcement is disabled (`None`).
+    /// A worker serves the account it belongs to and no other: no worker is
+    /// shared between accounts. `None` is the relay's own account, which a
+    /// worker joins with the relay's worker secret, and which a request is
+    /// made for with no API key (on a relay that does not require one) or
+    /// with a key that was put in no other account.
     fn visible_to_owner(&self, request_owner: Option<&str>) -> bool {
-        match (self.owner_key_id.as_deref(), request_owner) {
-            (Some(worker_owner), Some(req_owner)) => worker_owner == req_owner,
-            _ => true,
-        }
+        self.owner_key_id.as_deref() == request_owner
     }
 
     /// Returns true if this worker can handle requests to the given endpoint path.

@@ -10,11 +10,113 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// The name of the relay's own account wherever an account is named: in a
+/// request body, in a query string and in every response.
+///
+/// Every relay has this one account from the start. Its admin token and its
+/// worker secret act for it, and so does a request that carries no API key
+/// on a relay that asks for none. An API key is in it only when the key was
+/// put there by this name.
+pub const RELAY_ACCOUNT: &str = "relay";
+
+/// How an account is written in JSON: always by its ID, the relay's own as
+/// [`RELAY_ACCOUNT`]. In memory the relay's own account is `None`.
+///
+/// Reading, a missing value is the relay's own account too, which is how
+/// releases before accounts wrote what belonged to no API key.
+pub mod account_json {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::RELAY_ACCOUNT;
+
+    /// Writes the account's ID.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the serializer returns.
+    // The signature is the one serde's `with` asks for.
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S: Serializer>(
+        account: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(account.as_deref().unwrap_or(RELAY_ACCOUNT))
+    }
+
+    /// Reads an account's ID.
+    ///
+    /// # Errors
+    ///
+    /// When the value is neither a string nor `null`.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.filter(|id| id != RELAY_ACCOUNT))
+    }
+}
+
 /// Request body for `POST /admin/keys`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateKeyRequest {
     /// Human-readable label for the key (e.g. `"user-alice@example.com"`).
     pub name: String,
+    /// The account the key belongs to. Everything the relay keeps belongs
+    /// to one account and is reached only by that account's keys: workers
+    /// and the models they serve, routing, virtual models, cloud keys and
+    /// spend. Every key names its account; a request that names none is
+    /// refused. [`RELAY_ACCOUNT`] names the relay's own account, the one
+    /// its admin token and worker secret act for.
+    pub account_id: String,
+}
+
+/// Request body for `PUT /admin/keys/{id}/account`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKeyAccountRequest {
+    /// The account to put the key in. [`RELAY_ACCOUNT`] names the relay's
+    /// own.
+    pub account_id: String,
+}
+
+/// Response body for `PUT /admin/keys/{id}/account`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKeyAccountResponse {
+    /// The key, in its account.
+    #[serde(flatten)]
+    pub metadata: ApiKeyMetadata,
+    /// What the key held alone, in the account named by its own ID, and
+    /// the account it moved to holds now. Absent when there was nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<crate::fleet_api::FleetTransferReport>,
+}
+
+/// One account, as `GET /admin/accounts` lists it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountView {
+    /// The account's ID: [`RELAY_ACCOUNT`] for the relay's own, which is
+    /// `None` here.
+    #[serde(default, with = "account_json")]
+    pub account_id: Option<String>,
+    /// Its API keys that have not been revoked.
+    pub keys: Vec<AccountKeyView>,
+    /// How many virtual models it has registered.
+    pub virtual_models: usize,
+}
+
+/// One API key of an account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountKeyView {
+    /// The key's ID.
+    pub id: String,
+    /// The key's name.
+    pub name: String,
+}
+
+/// Response body for `GET /admin/accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountsResponse {
+    /// The relay's own account first, then every other account that has an
+    /// API key or a virtual model.
+    pub accounts: Vec<AccountView>,
 }
 
 /// Metadata about an API key. Returned by `GET /admin/keys` and (flattened) by
@@ -33,6 +135,10 @@ pub struct ApiKeyMetadata {
     pub last_used_at: Option<u64>,
     /// Whether the key has been revoked.
     pub revoked: bool,
+    /// The account the key belongs to: [`RELAY_ACCOUNT`] for the relay's
+    /// own, which is `None` here. Every key is in exactly one account.
+    #[serde(default, with = "account_json")]
+    pub account_id: Option<String>,
 }
 
 /// Response body for `POST /admin/keys`. Includes the raw secret exactly once — the
