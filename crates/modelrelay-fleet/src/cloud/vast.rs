@@ -107,6 +107,10 @@ fn envelope_error(json: &Value) -> Option<String> {
 /// find no worker it can run.
 const CPU_ARCH: &str = "amd64";
 
+/// The newest CUDA a host's NVIDIA driver supports, as Vast.ai lists it for
+/// every machine: a number such as `12.6` or `13.2`.
+const DRIVER_CUDA: &str = "cuda_max_good";
+
 fn query(need: &Need) -> Value {
     let mut query = json!({
         "type": "ondemand",
@@ -133,6 +137,11 @@ fn query(need: &Need) -> Value {
     {
         map.insert("dph_total".to_string(), json!({"lte": need.max_hourly_usd}));
     }
+    if let Some(major) = need.min_driver_cuda
+        && let Some(map) = query.as_object_mut()
+    {
+        map.insert(DRIVER_CUDA.to_string(), json!({"gte": f64::from(major)}));
+    }
     query
 }
 
@@ -141,6 +150,13 @@ fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
     // The search asks for this CPU already. A listing that names another is
     // not one to rent, whatever the search let through.
     if text(ask, "cpu_arch").is_some_and(|arch| !arch.eq_ignore_ascii_case(CPU_ARCH)) {
+        return None;
+    }
+    // Likewise the driver, where the model's server needs a newer one than
+    // some hosts have.
+    if let Some(major) = need.min_driver_cuda
+        && num(ask, DRIVER_CUDA).is_some_and(|cuda| cuda < f64::from(major))
+    {
         return None;
     }
     let hourly = num(ask, "dph_total").filter(|price| valid_price(*price))?;
@@ -385,6 +401,7 @@ mod tests {
             min_ram_gb: 16,
             disk_gb: 80,
             max_hourly_usd: 2.0,
+            min_driver_cuda: None,
         }
     }
 
@@ -423,6 +440,42 @@ mod tests {
         assert!(listing(json!("amd64")).is_some());
         // A listing that leaves the CPU out is one the search matched.
         assert!(listing(Value::Null).is_some());
+    }
+
+    #[test]
+    fn a_newer_driver_is_asked_for_and_offered_once_a_server_needed_one() {
+        // An RTX A6000 as Vast.ai lists one whose driver stops at CUDA 12.6.
+        let listing = |need: &Need, cuda: Value| {
+            let mut ask = json!({
+                "id": 31_337_042, "gpu_name": "RTX A6000", "num_gpus": 1, "gpu_ram": 49_140,
+                "cpu_cores_effective": 16.0, "cpu_ram": 64_000, "dph_total": 0.43,
+                "cpu_arch": "amd64", "driver_version": "560.35.03"
+            });
+            ask["cuda_max_good"] = cuda;
+            offer_from(&ask, need)
+        };
+
+        // Nothing has been learned of the model's server: any driver will do.
+        assert_eq!(query(&need()).get("cuda_max_good"), None);
+        assert!(listing(&need(), json!(12.6)).is_some());
+
+        let newer = Need {
+            min_driver_cuda: Some(13),
+            ..need()
+        };
+        assert_eq!(query(&newer)["cuda_max_good"], json!({"gte": 13.0}));
+        // The rest of the search is as it was.
+        let mut rest = query(&newer);
+        rest.as_object_mut()
+            .expect("object")
+            .remove("cuda_max_good");
+        assert_eq!(rest, query(&need()));
+        assert_eq!(listing(&newer, json!(12.6)), None);
+        assert_eq!(listing(&newer, json!(12.9)), None);
+        assert!(listing(&newer, json!(13.0)).is_some());
+        assert!(listing(&newer, json!(13.2)).is_some());
+        // A listing that leaves the driver out is one the search matched.
+        assert!(listing(&newer, Value::Null).is_some());
     }
 
     #[test]

@@ -286,6 +286,7 @@ mod tests {
                 min_ram_gb: 16,
                 disk_gb: 80,
                 max_hourly_usd: 2.0,
+                min_driver_cuda: None,
             },
         }
     }

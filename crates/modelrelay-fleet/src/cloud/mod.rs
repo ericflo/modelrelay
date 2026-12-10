@@ -52,6 +52,11 @@ pub struct Need {
     pub disk_gb: u32,
     /// Highest all-in hourly price worth listing.
     pub max_hourly_usd: f64,
+    /// The CUDA major version the machine's NVIDIA driver must reach, where
+    /// the model's server has found an older one too old (see
+    /// [`crate::driver`]). Only a cloud that lists its hosts' drivers can
+    /// hold a machine to it.
+    pub min_driver_cuda: Option<u32>,
 }
 
 /// One machine a cloud says can be rented now.

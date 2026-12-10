@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
 use modelrelay_fleet::cloud::{CloudError, RentalState};
+use modelrelay_fleet::diagnose::SERVER_EXITED;
 use modelrelay_fleet::{
     ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, Relay,
     RelayView, Report, Route, Scopes, SecretBox, WorkerLoad,
@@ -621,6 +622,130 @@ async fn a_host_that_started_badly_is_remembered_across_a_restart_and_for_longer
         "sound",
         "two hours on it is still set aside"
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// What vLLM prints on a machine whose NVIDIA driver is older than the CUDA
+/// its `torch` was built with.
+const DRIVER_TOO_OLD_LOG: &str = "[mr 11:45:50] loading: starting the model server\n\
+    (EngineCore pid=412) ERROR 12-10 11:46:02 [core.py:1100] RuntimeError: The NVIDIA driver on \
+    your system is too old (found version 12060). Please update your GPU driver by downloading \
+    and installing a new version from the URL: http://www.nvidia.com/Download/index.aspx\n\
+    (APIServer pid=405) RuntimeError: Engine core initialization failed. See root cause above. \
+    Failed core proc(s): {}\n";
+
+/// The driver the fleet asked `cloud` for each time it rented for `model`.
+async fn drivers_asked(h: &Harness, cloud: &MockCloud, model: &str) -> Vec<Option<u32>> {
+    let names = h
+        .instances()
+        .await
+        .into_iter()
+        .filter(|instance| instance.model_id == model)
+        .map(|instance| instance.name)
+        .collect::<Vec<_>>();
+    cloud
+        .launches()
+        .into_iter()
+        .filter(|(_, launch)| names.contains(&launch.name))
+        .map(|(_, launch)| launch.need.min_driver_cuda)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_model_whose_server_found_a_driver_too_old_is_rented_a_newer_one_from_then_on() {
+    let path = std::env::temp_dir().join(format!(
+        "modelrelay-fleet-driver-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let clock = Arc::new(AtomicU64::new(START));
+    let offers = |vast: &MockCloud| {
+        vast.set_offers(vec![
+            vast.offer("old-driver", "RTX A6000", 48, 0.42),
+            vast.offer("sound", "RTX A6000", 48, 0.59),
+            vast.offer("spare", "RTX A6000", 48, 0.61),
+        ]);
+    };
+
+    // The cheapest machine's server gets as far as the GPU, ten minutes in,
+    // and finds the driver too old for it.
+    let reason = {
+        let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+        let h = Harness::with_store(store, Arc::clone(&clock)).await;
+        let vast = h.key(CloudKind::Vast).await;
+        offers(&vast);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        h.fleet.tick().await;
+        assert_eq!(vast.launches()[0].0.id, "old-driver");
+        assert_eq!(
+            drivers_asked(&h, &vast, "m").await,
+            vec![None],
+            "nothing is known of the model's server yet"
+        );
+        let token = token_of(&vast, 0);
+        h.fleet.bootstrap(&token).await.expect("stage 2");
+        let mut failure = report("failed");
+        failure.detail = SERVER_EXITED.to_string();
+        failure.log = DRIVER_TOO_OLD_LOG.to_string();
+        h.fleet.report(&token, failure).await;
+        h.fleet.tick().await;
+
+        let failed = h.only_instance().await;
+        assert!(failed.failed);
+        let reason = failed.end_reason.expect("reason");
+        assert!(
+            reason.starts_with("the machine's NVIDIA driver is too old for the model's server")
+                && reason.contains("(found version 12060)")
+                && reason.contains("That driver is for CUDA 12.6")
+                && reason.contains("short of CUDA 13 is no longer rented for this model"),
+            "{reason}"
+        );
+        let model = h.fleet.get_model(&home(), "m").await.expect("model");
+        assert_eq!(model.status.last_error.as_deref(), Some(reason.as_str()));
+        assert_ne!(
+            model.status.state,
+            VirtualModelState::Blocked,
+            "another machine serves the model: it is not held"
+        );
+        reason
+    };
+
+    // A new process, as after a deploy. What the server said is still known,
+    // from the reason kept with the instance.
+    let store = Arc::new(FileFleetStore::open(&path).expect("store"));
+    let h = Harness::with_store(store, Arc::clone(&clock)).await;
+    let vast = h.clouds.cloud(CloudKind::Vast);
+    assert_eq!(h.only_instance().await.end_reason, Some(reason));
+
+    // With nothing listed, the reason says what is being asked for.
+    h.advance(31);
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
+    let waiting = model.status.last_error.expect("reason");
+    assert!(
+        waiting.starts_with("no cloud has a matching machine")
+            && waiting.contains("only one for CUDA 13 or later will do"),
+        "{waiting}"
+    );
+
+    offers(&vast);
+    h.advance(601);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(
+        drivers_asked(&h, &vast, "m").await,
+        vec![Some(13)],
+        "the next machine is asked to have a driver for CUDA 13"
+    );
+
+    // Another model of the same account has shown no such need.
+    h.model("other").await;
+    h.relay.queue("other", 1);
+    h.fleet.tick().await;
+    assert_eq!(drivers_asked(&h, &vast, "other").await, vec![None]);
     let _ = std::fs::remove_file(&path);
 }
 

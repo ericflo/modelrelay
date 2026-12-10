@@ -576,6 +576,19 @@ What follows from that:
   forget it. RunPod and Salad rent a kind of machine, not a named host, and
   there the kind is passed over for an hour each time. The history shows each
   as `host_set_aside`.
+- **A model is not rented a driver its server found too old.** A server
+  built with a newer CUDA than a machine's NVIDIA driver supports exits when
+  it first reaches for the GPU, which is after the image is pulled and the
+  weights are down. The relay reads the driver the server names from the end
+  of its log (`The NVIDIA driver on your system is too old (found version
+  12060)` is a driver for CUDA 12.6) and ends the machine as its host's
+  failure, not the model's. From then on it asks Vast.ai, which lists the
+  driver of every host, only for machines whose driver is for the next major
+  CUDA version or later: a driver runs what was built with any CUDA of its
+  own major version, so one found too old is a major version behind. This
+  holds for that model alone, and is read from the stored history of its
+  machines, so a restart does not forget it. No other cloud is asked for a
+  driver; there the host is passed over as any that starts badly.
 - **A machine that is starting is seen through.** When whoever asked gives up
   and nobody asks again, a model with nothing serving keeps the machine it is
   furthest along with until that one serves, and for the idle timeout after.

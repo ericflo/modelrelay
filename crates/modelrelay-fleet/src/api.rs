@@ -1059,6 +1059,9 @@ impl Fleet {
             max_hourly_usd: constraints
                 .max_hourly_usd
                 .unwrap_or(settings.max_instance_hourly_usd),
+            // These are constraints, not a model: no server has found a
+            // driver too old for them.
+            min_driver_cuda: None,
         };
         let mut skipped = Vec::new();
         let mut asking = Vec::new();

@@ -7,6 +7,8 @@
 
 use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
 
+use crate::driver;
+
 /// What the boot script reports when the model server stops without giving a
 /// reason of its own.
 pub const SERVER_EXITED: &str = "the model server exited before it was ready";
@@ -170,6 +172,14 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
         return hold(&format!(
             "the model server refused its arguments: {refusal}"
         ));
+    }
+    // The machine's fault, not the model's: one with a newer driver serves
+    // it. The reason names the driver, for the next rental to go by.
+    if let Some(found) = driver::found_too_old(log) {
+        return Diagnosis {
+            reason: driver::too_old_reason(found),
+            hold: false,
+        };
     }
 
     let reason = match cause_line(log) {
@@ -375,6 +385,40 @@ mod tests {
         let found = diagnose(Some(&spec("vllm", &[])), reported, "");
         assert!(!found.hold);
         assert_eq!(found.reason, reported);
+    }
+
+    #[test]
+    fn a_driver_too_old_for_the_server_is_the_machines_fault_and_is_named() {
+        // PyTorch's own words, as a rented RTX A6000's vLLM printed them. The
+        // engine process dies of it, and what dies after it says less.
+        let log = "[mr 11:45:50] loading: starting the model server\n\
+            (EngineCore pid=412) ERROR 12-10 11:46:02 [core.py:1100] EngineCore failed to start.\n\
+            (EngineCore pid=412) ERROR 12-10 11:46:02 [core.py:1100] RuntimeError: The NVIDIA \
+            driver on your system is too old (found version 12060). Please update your GPU \
+            driver by downloading and installing a new version from the URL: \
+            http://www.nvidia.com/Download/index.aspx Alternatively, go to: https://pytorch.org \
+            to install a PyTorch version that has been compiled with your version of the CUDA \
+            driver.\n\
+            (APIServer pid=405) RuntimeError: Engine core initialization failed. See root cause \
+            above. Failed core proc(s): {}\n\
+            torch.multiprocessing.spawn.ProcessExitedException: process 0 terminated with exit \
+            code 1\n";
+        let found = diagnose(Some(&spec("vllm", &[])), SERVER_EXITED, log);
+        assert!(
+            !found.hold,
+            "a machine with a newer driver serves the model"
+        );
+        assert_eq!(found.reason, driver::too_old_reason(12060));
+        assert_eq!(driver::found_too_old(&found.reason), Some(12060));
+        assert!(
+            found.reason.starts_with(
+                "the machine's NVIDIA driver is too old for the model's server, whose log says: \
+                 The NVIDIA driver on your system is too old (found version 12060). That driver \
+                 is for CUDA 12.6; a machine listed with one short of CUDA 13 is no longer rented"
+            ),
+            "{}",
+            found.reason
+        );
     }
 
     #[test]

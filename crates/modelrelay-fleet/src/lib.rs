@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod cloud;
 pub mod diagnose;
 pub mod dockerfile;
+pub mod driver;
 pub mod fleet;
 pub mod hosts;
 pub mod planner;

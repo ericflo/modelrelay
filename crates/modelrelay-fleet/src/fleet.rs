@@ -26,6 +26,7 @@ use crate::cloud::{
     caps_of, rents_hosts,
 };
 use crate::diagnose::LOG_TAIL_CHARS;
+use crate::driver;
 use crate::hosts;
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
 use crate::runtime::{self, fingerprint};
@@ -1158,6 +1159,14 @@ impl Fleet {
                     })
                     .collect::<Vec<_>>();
                 let slow_cloud = beside.and_then(|(_, cloud)| cloud);
+                // The driver the model's server has shown it needs, by
+                // failing on a machine with an older one.
+                let driver = driver::floor(
+                    inner
+                        .instances
+                        .values()
+                        .filter(|instance| instance.owner == key.0 && instance.model_id == key.1),
+                );
                 Some((
                     model,
                     cap,
@@ -1165,11 +1174,13 @@ impl Fleet {
                     cooling,
                     aside,
                     slow_cloud,
+                    driver,
                     inner.fleet_id.clone(),
                 ))
             })
             .await;
-        let Some((model, cap, clouds, cooling, aside, slow_cloud, fleet_id)) = prepared else {
+        let Some((model, cap, clouds, cooling, aside, slow_cloud, driver, fleet_id)) = prepared
+        else {
             return;
         };
         let spec = &model.spec;
@@ -1192,6 +1203,7 @@ impl Fleet {
             min_ram_gb: spec.constraints.min_ram_gb,
             disk_gb: spec.constraints.disk_gb,
             max_hourly_usd: cap,
+            min_driver_cuda: driver,
         };
         let clouds = clouds
             .into_iter()
@@ -1259,6 +1271,13 @@ impl Fleet {
                 .join(", ");
             let mut reason =
                 format!("no cloud has a matching machine under ${cap:.2}/h (asked {searched})");
+            if let Some(major) = need.min_driver_cuda {
+                reason = format!(
+                    "{reason}; where a cloud lists its machines' NVIDIA drivers, only one for \
+                     CUDA {major} or later will do, since the model's server found an older one \
+                     too old"
+                );
+            }
             if !problems.is_empty() {
                 reason = format!("{reason}; {}", problems.join("; "));
             }

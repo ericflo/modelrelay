@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! LIUM_API_KEY=... cargo run -p modelrelay-fleet --example probe -- check lium
-//! ... -- offers lium [min_vram_gb] [gpu_count]
+//! ... -- offers lium [min_vram_gb] [gpu_count] [min_driver_cuda]
 //! ... -- rentals lium
 //! ... -- rent lium <offer_id> <image> <script_file> <name>     (spends money)
 //! ... -- end lium <rental_id> [aux]
@@ -47,6 +47,7 @@ async fn main() -> Result<(), String> {
         min_ram_gb: 16,
         disk_gb: 80,
         max_hourly_usd: 4.0,
+        min_driver_cuda: arg(4).and_then(|v| v.parse().ok()),
     };
 
     match action.as_str() {
