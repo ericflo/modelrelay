@@ -290,6 +290,71 @@ fn a_directory_a_web_server_lists_is_downloaded_whole() {
     }
 }
 
+/// A web server that lists `/m/` with six weights files, each of which it
+/// takes a while to send, and counts how many it is sending at once.
+fn slow_weights(missing: Option<&'static str>) -> (Host, Arc<AtomicUsize>) {
+    let most = Arc::new(AtomicUsize::new(0));
+    let sending = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&most);
+    let web = host(move |path, _| {
+        if path == "/m/" {
+            let mut page = String::from("<a href=\"config.json\">config.json</a>");
+            for part in 1..=6 {
+                let _ = write!(page, "<a href=\"model-{part}.safetensors\">part</a>");
+            }
+            return body(&page);
+        }
+        if path == "/m/config.json" {
+            return body("{}");
+        }
+        let part = path
+            .strip_prefix("/m/model-")?
+            .strip_suffix(".safetensors")?;
+        if missing == Some(part) {
+            return None;
+        }
+        let now = sending.fetch_add(1, Ordering::SeqCst) + 1;
+        seen.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        sending.fetch_sub(1, Ordering::SeqCst);
+        body(&format!("weights, part {part}"))
+    });
+    (web, most)
+}
+
+#[test]
+fn the_files_of_a_directory_are_downloaded_several_at_a_time() {
+    let (web, most) = slow_weights(None);
+    let got = download(&format!("{}/m/", web.url), "mr_require_model_dir");
+    assert_eq!(got.outcome.as_deref(), Ok("model"));
+    assert_eq!(
+        got.files(),
+        std::iter::once(("config.json".to_string(), "{}".to_string()))
+            .chain((1..=6).map(|part| (
+                format!("model-{part}.safetensors"),
+                format!("weights, part {part}")
+            )))
+            .collect::<BTreeMap<_, _>>(),
+        "every file arrives whole, whichever finished first"
+    );
+    let most = most.load(Ordering::SeqCst);
+    // Counted, not timed: a busy machine makes any download slow.
+    assert!(
+        (3..=6).contains(&most),
+        "{most} were being sent at once: several, and no more than six"
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_downloaded_is_named_though_others_were_under_way() {
+    let (web, _) = slow_weights(Some("4"));
+    let got = download(&format!("{}/m/", web.url), "mr_require_model_dir");
+    assert_eq!(
+        got.outcome.as_ref().map_err(String::as_str),
+        Err("could not download model-4.safetensors from the model's source directory")
+    );
+}
+
 #[test]
 fn a_directory_on_a_site_with_one_index_of_all_its_files_is_read_from_that_index() {
     // As NeuralColumn serves a site: no page for a directory, and at the

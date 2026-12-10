@@ -36,6 +36,10 @@ pub struct BootSpec<'a> {
     pub worker_urls: &'a [String],
     /// Seconds without reaching the relay after which the instance ends itself.
     pub deadman_secs: u64,
+    /// GPUs the model asks for.
+    pub gpu_count: u32,
+    /// Memory the model asks of each GPU, in GB. Zero checks nothing.
+    pub min_vram_gb: u32,
 }
 
 /// The stage-1 script: small enough for every cloud's start command.
@@ -112,6 +116,8 @@ pub fn stage2(spec: &BootSpec<'_>) -> String {
             "HEALTH_PATH" => out.push_str(&quote(&spec.plan.health_path)),
             "HEALTH_LENIENT" => out.push(if spec.plan.health_lenient { '1' } else { '0' }),
             "CONCURRENCY" => out.push_str(&spec.plan.max_concurrency.to_string()),
+            "GPU_COUNT" => out.push_str(&spec.gpu_count.to_string()),
+            "MIN_VRAM_GB" => out.push_str(&spec.min_vram_gb.to_string()),
             "DEADMAN" => out.push_str(&spec.deadman_secs.to_string()),
             "LOG_TAIL" => out.push_str(&crate::diagnose::LOG_TAIL_CHARS.to_string()),
             "WORKER_URLS" => out.push_str(&worker_urls),
@@ -151,15 +157,19 @@ const STAGE1: &str = r#"#!/usr/bin/env bash
 R=@@RELAY@@
 T=@@TOKEN@@
 I=@@INSTANCE@@
-if ! command -v curl >/dev/null 2>&1; then
+# An image without curl is given one. The install is tried again on every
+# pass: a container's network or package lock is often not ready at its start.
+mr_curl() {
+  command -v curl >/dev/null 2>&1 && return 0
   export DEBIAN_FRONTEND=noninteractive
   { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } >/dev/null 2>&1 ||
     apk add --no-cache curl ca-certificates >/dev/null 2>&1 ||
     dnf install -y curl >/dev/null 2>&1 ||
     yum install -y curl >/dev/null 2>&1
-fi
+  command -v curl >/dev/null 2>&1
+}
 n=0
-until curl -fsSL -m 60 -H "Authorization: Bearer $T" -o /tmp/mr-stage2.sh "$R/v1/fleet/bootstrap?instance=$I"; do
+until mr_curl && curl -fsSL -m 60 -H "Authorization: Bearer $T" -o /tmp/mr-stage2.sh "$R/v1/fleet/bootstrap?instance=$I"; do
   n=$((n + 1))
   if [ "$n" -ge 60 ]; then
     echo "mr: could not reach $R; giving up"
@@ -187,6 +197,8 @@ MR_PORT=@@PORT@@
 MR_HEALTH_PATH=@@HEALTH_PATH@@
 MR_HEALTH_LENIENT=@@HEALTH_LENIENT@@
 MR_CONCURRENCY=@@CONCURRENCY@@
+MR_GPU_COUNT=@@GPU_COUNT@@
+MR_MIN_VRAM_GB=@@MIN_VRAM_GB@@
 MR_DEADMAN_SECS=@@DEADMAN@@
 MR_WORKER_URLS=(@@WORKER_URLS@@)
 MR_LAST_OK=$(date +%s)
@@ -312,6 +324,50 @@ mr_fetch() {
     sleep $((try * 5))
   done
   mv "$dest.part" "$dest"
+}
+
+# How many files of a directory are downloaded at once.
+MR_FETCHES=6
+
+# Counts which of the given processes are still running.
+mr_alive() {
+  local pid n=0
+  for pid in "$@"; do
+    if kill -0 "$pid" 2>/dev/null; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+
+# Downloads the files named on standard input, as paths below BASE, into
+# DIR, several at a time: a host gives one connection only so much, and a
+# model's weights are most of what a cold start waits for. TOTAL is how many
+# there are, for the progress that is reported. Returns 1 with MR_WHY set to
+# the first file that could not be had.
+mr_fetch_all() {
+  local base="$1" query="$2" dir="$3" total="$4" path name pid n=0 pids=() failed="$MR_DATA/fetch-failed"
+  mkdir -p "$MR_DATA"
+  rm -f "$failed"
+  while IFS= read -r path; do
+    name=$(mr_decode "$path")
+    case "/$name/" in */../* | *//*) continue ;; esac
+    while [ "$(mr_alive ${pids[@]+"${pids[@]}"})" -ge "$MR_FETCHES" ]; do sleep 1; done
+    [ -s "$failed" ] && break
+    n=$((n + 1))
+    mr_phase downloading "$name ($n of $total)"
+    (mr_fetch "$base$path$query" "$dir/$name" || printf '%s\n' "$name" >> "$failed") &
+    pids+=("$!")
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    [ -s "$failed" ] && break
+    wait "$pid" 2>/dev/null
+  done
+  if [ -s "$failed" ]; then
+    for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null; done
+    MR_WHY="could not download $(head -n 1 "$failed") from the model's source directory"
+    rm -f "$failed"
+    return 1
+  fi
+  return 0
 }
 
 # Percent-encodes a path for a URL, leaving its slashes.
@@ -449,7 +505,7 @@ mr_own_code() {
 # model directory in the Hugging Face layout holds. The weights are found
 # through the index that names their parts. Returns 1 with MR_WHY set.
 mr_probe_dir() {
-  local base="$1" query="$2" dir="$3" name part weights="" found=0
+  local base="$1" query="$2" dir="$3" name weights="" found=0
   mr_phase downloading "config.json"
   if ! mr_fetch "${base}config.json$query" "$dir/config.json" 2>/dev/null; then
     MR_WHY="nothing could be listed at the model's source URL, and no config.json is there: point the source at a model file, at a directory of model files, or at an archive of one"
@@ -461,14 +517,12 @@ mr_probe_dir() {
       break
     fi
   done
-  for part in $weights; do
-    mr_phase downloading "$part"
-    if ! mr_fetch "$base$part$query" "$dir/$part"; then
-      MR_WHY="could not download $part from the model's source directory"
-      return 1
-    fi
+  if [ -n "$weights" ]; then
+    # shellcheck disable=SC2086
+    mr_fetch_all "$base" "$query" "$dir" "$(printf '%s\n' $weights | wc -l | tr -d ' ')" \
+      < <(printf '%s\n' $weights) || return 1
     found=1
-  done
+  fi
   if [ "$found" = 0 ]; then
     for name in model.safetensors pytorch_model.bin; do
       mr_phase downloading "$name"
@@ -504,7 +558,7 @@ mr_probe_dir() {
 # names a model's files go by.
 # Returns 1 with MR_WHY set.
 mr_download_dir() {
-  local url="$1" base query="" list path name tops total n=0 dir="$MR_DATA/model"
+  local url="$1" base query="" list tops total dir="$MR_DATA/model"
   base="${url%%[?#]*}"
   case "$url" in
     *\?*)
@@ -529,16 +583,7 @@ mr_download_dir() {
     fi
   fi
   total=$(printf '%s\n' "$list" | wc -l)
-  while IFS= read -r path; do
-    name=$(mr_decode "$path")
-    case "/$name/" in */../* | *//*) continue ;; esac
-    n=$((n + 1))
-    mr_phase downloading "$name ($n of $((total)))"
-    if ! mr_fetch "$base$path$query" "$dir/$name"; then
-      MR_WHY="could not download $name from the model's source directory"
-      return 1
-    fi
-  done < <(printf '%s\n' "$list")
+  mr_fetch_all "$base" "$query" "$dir" "$((total))" < <(printf '%s\n' "$list") || return 1
   MR_MODEL_PATH="$dir"
 }
 
@@ -647,6 +692,28 @@ rm -f "$MR_DATA/failure"
 export MR_DATA HF_HOME="$MR_DATA/hf" LLAMA_CACHE="$MR_DATA/llama"
 mr_phase boot "the container is up"
 mr_beat
+
+# The GPU: what the machine has is checked against what the model asks for,
+# before anything large is downloaded for it. A listing can be wrong, and a
+# server that finds too little memory says so only after the weights are
+# down, in words that read as the model's own fault. A tenth is allowed for
+# how cards and clouds round. Where nvidia-smi is missing or says nothing,
+# nothing is checked.
+if [ "$MR_MIN_VRAM_GB" -gt 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
+  mr_gpus=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null |
+    tr -d ' \r' | grep -E '^[0-9]+$' || true)
+  if [ -n "$mr_gpus" ]; then
+    mr_gpu_count=$(printf '%s\n' "$mr_gpus" | wc -l | tr -d ' ')
+    mr_gpu_least=$(printf '%s\n' "$mr_gpus" | sort -n | head -n 1)
+    mr_log "GPUs: $mr_gpu_count, the smallest with $mr_gpu_least MiB of memory"
+    if [ "$mr_gpu_count" -lt "$MR_GPU_COUNT" ]; then
+      mr_die "this machine has $mr_gpu_count GPU(s), not the $MR_GPU_COUNT it was rented for"
+    fi
+    if [ "$mr_gpu_least" -lt $((MR_MIN_VRAM_GB * 1024 * 9 / 10)) ]; then
+      mr_die "this machine's GPU has $(((mr_gpu_least + 512) / 1024)) GB of memory, not the $MR_MIN_VRAM_GB GB the model asks for: the cloud listed it wrongly"
+    fi
+  fi
+fi
 
 # The worker: one already in the image, or else downloaded.
 mr_worker_ok() { "$1" --version >/dev/null 2>&1; }
@@ -840,6 +907,8 @@ mod tests {
                 hf_token: Some("hf_abc"),
                 worker_urls: &urls,
                 deadman_secs: 1800,
+                gpu_count: 1,
+                min_vram_gb: 24,
             });
             assert_parses(&script);
             assert!(
@@ -868,6 +937,8 @@ mod tests {
             hf_token: None,
             worker_urls: &[],
             deadman_secs: 1800,
+            gpu_count: 1,
+            min_vram_gb: 24,
         });
         assert!(script.contains("export NOTE='@@TOKEN@@'"));
         assert!(!script.contains("HF_TOKEN="));
@@ -921,6 +992,129 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Runs `script` in bash and returns what it printed.
+    fn bash_prints(script: &str) -> String {
+        let mut child = Command::new("bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash is needed for this test");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write");
+        let output = child.wait_with_output().expect("bash");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// What the step that looks at the GPU reports, run by bash as a machine
+    /// runs it, for a model that asks for `count` GPUs of `need_gb` each, on
+    /// a machine whose `nvidia-smi` is the body `smi`.
+    fn the_gpu_step_reports(need_gb: u32, count: u32, smi: Option<&str>) -> String {
+        let start = STAGE2
+            .find("# The GPU: what the machine has")
+            .expect("the step that looks at the GPU");
+        let end = STAGE2
+            .find("# The worker: one already in the image")
+            .expect("the step after it");
+        let smi = smi.map_or_else(
+            // No nvidia-smi anywhere, and nothing else either.
+            || "PATH=/nonexistent\n".to_string(),
+            |body| format!("nvidia-smi() {{ {body}; }}\n"),
+        );
+        bash_prints(&format!(
+            "set -u\n\
+             mr_die() {{ printf '%s' \"$1\"; exit 3; }}\n\
+             mr_log() {{ :; }}\n\
+             {smi}\
+             MR_MIN_VRAM_GB={need_gb}\n\
+             MR_GPU_COUNT={count}\n\
+             {}\n\
+             printf 'went on'\n",
+            &STAGE2[start..end]
+        ))
+    }
+
+    #[test]
+    fn a_machine_whose_gpu_is_smaller_than_listed_is_told_so_before_anything_is_downloaded() {
+        // A mining card listed with 64 GB that has eight.
+        assert_eq!(
+            the_gpu_step_reports(48, 1, Some("echo 8192")),
+            "this machine's GPU has 8 GB of memory, not the 48 GB the model asks for: \
+             the cloud listed it wrongly"
+        );
+        assert_eq!(
+            the_gpu_step_reports(48, 1, Some("echo 40960")),
+            "this machine's GPU has 40 GB of memory, not the 48 GB the model asks for: \
+             the cloud listed it wrongly"
+        );
+        // Cards of the size asked for, as they report themselves: a little
+        // under the round number, and padded with spaces.
+        for (need, smi) in [
+            (48, "echo ' 49140'"),
+            (48, "echo 46068"),
+            (24, "echo 24564"),
+            (80, "echo 81559"),
+            (16, "printf '16380\\r\\n'"),
+        ] {
+            assert_eq!(the_gpu_step_reports(need, 1, Some(smi)), "went on", "{smi}");
+        }
+    }
+
+    #[test]
+    fn a_machine_with_fewer_gpus_than_rented_is_told_so() {
+        assert_eq!(
+            the_gpu_step_reports(24, 2, Some("echo 24564")),
+            "this machine has 1 GPU(s), not the 2 it was rented for"
+        );
+        assert_eq!(
+            the_gpu_step_reports(24, 2, Some("printf '24564\\n24564\\n'")),
+            "went on"
+        );
+        // The smallest card is the one that counts.
+        assert_eq!(
+            the_gpu_step_reports(24, 2, Some("printf '24564\\n11264\\n'")),
+            "this machine's GPU has 11 GB of memory, not the 24 GB the model asks for: \
+             the cloud listed it wrongly"
+        );
+    }
+
+    #[test]
+    fn a_machine_that_cannot_say_what_gpu_it_has_is_not_judged() {
+        // No nvidia-smi in the image.
+        assert_eq!(the_gpu_step_reports(48, 1, None), "went on");
+        // One that fails, or answers with no number.
+        assert_eq!(the_gpu_step_reports(48, 1, Some("return 9")), "went on");
+        assert_eq!(the_gpu_step_reports(48, 1, Some("echo '[N/A]'")), "went on");
+        // A model that asks for no particular memory.
+        assert_eq!(the_gpu_step_reports(0, 1, Some("echo 8192")), "went on");
+    }
+
+    #[test]
+    fn stage1_tries_again_to_install_curl_when_the_first_try_fails() {
+        let script = stage1("https://relay.example.com", "mrj_secret", "i-1");
+        // An image with no curl, where the first install fails, as when the
+        // container's network is not up yet, and the second works.
+        let printed = bash_prints(&format!(
+            "have_curl=0; installs=0; slept=0\n\
+             command() {{ if [ \"$1\" = -v ] && [ \"$2\" = curl ]; then [ \"$have_curl\" = 1 ]; \
+             else builtin command \"$@\"; fi; }}\n\
+             apt-get() {{ if [ \"$1\" = install ]; then installs=$((installs + 1)); \
+             [ \"$installs\" -ge 2 ] && have_curl=1 && return 0; return 1; fi; return 0; }}\n\
+             apk() {{ return 1; }}; dnf() {{ return 1; }}; yum() {{ return 1; }}\n\
+             curl() {{ [ \"$have_curl\" = 1 ] || {{ printf 'curl was run before it was there'; \
+             exit 9; }}; return 0; }}\n\
+             sleep() {{ slept=$((slept + 1)); }}\n\
+             exec() {{ printf 'stage 2 after %s installs and %s waits' \"$installs\" \"$slept\"; \
+             exit 0; }}\n\
+             {script}"
+        ));
+        assert_eq!(printed, "stage 2 after 2 installs and 1 waits");
+    }
+
     #[test]
     fn a_machine_that_is_not_x86_is_told_so_when_no_worker_runs_there() {
         assert_eq!(
@@ -965,6 +1159,8 @@ mod tests {
             hf_token: None,
             worker_urls: &[],
             deadman_secs: 1800,
+            gpu_count: 1,
+            min_vram_gb: 24,
         });
         assert_parses(&script);
         let written = script

@@ -367,6 +367,17 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_that_is_not_what_was_listed_is_the_machines_fault_not_the_models() {
+        // What the boot script reports when the GPU is smaller than the
+        // cloud said: another machine would do, so the model is not held.
+        let reported = "this machine's GPU has 8 GB of memory, not the 48 GB the model asks \
+                        for: the cloud listed it wrongly";
+        let found = diagnose(Some(&spec("vllm", &[])), reported, "");
+        assert!(!found.hold);
+        assert_eq!(found.reason, reported);
+    }
+
+    #[test]
     fn causes_in_the_configuration_hold_the_model() {
         for (log, word) in [
             (

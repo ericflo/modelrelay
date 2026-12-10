@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 use crate::bootstrap::{self, BootSpec};
-use crate::cloud::rank::rank;
+use crate::cloud::rank::{effective_price, rank};
 use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
     caps_of, rents_hosts,
@@ -49,6 +49,9 @@ const MAX_HISTORY: usize = 3000;
 const RENT_ATTEMPTS: usize = 5;
 /// How long an offer that was just taken by someone else is skipped.
 const OFFER_COOLDOWN_SECS: u64 = 600;
+/// How much more than the cheapest machine one on another cloud may cost
+/// and still be preferred, when it is rented beside a slow one.
+const HEDGE_PRICE_STRETCH: f64 = 1.5;
 /// Rentals in a row that a cloud may fail to start for a model before the
 /// cloud is set aside for it.
 const CLOUD_STRIKES: u32 = 2;
@@ -891,7 +894,11 @@ impl Fleet {
             Action::Close { instance_id } => {
                 self.with(|inner| inner.close(&instance_id, now)).await;
             }
-            Action::Launch { key, price_cap } => self.launch(key, price_cap).await,
+            Action::Launch {
+                key,
+                price_cap,
+                hedge_for,
+            } => self.launch(key, price_cap, hedge_for).await,
         }
     }
 
@@ -1049,8 +1056,11 @@ impl Fleet {
 
     /// Rents one instance for a model: asks every usable cloud what it has,
     /// ranks the answers together, and takes the best that will have it.
+    ///
+    /// With `hedge_for` it is rented beside an instance that is slow to
+    /// start: on another host, and on another cloud if one has a machine.
     #[allow(clippy::too_many_lines)]
-    async fn launch(&self, key: ModelKey, price_cap: f64) {
+    async fn launch(&self, key: ModelKey, price_cap: f64, hedge_for: Option<String>) {
         let now = self.now();
         let Some(public_url) = self.config.public_url.clone() else {
             return;
@@ -1083,6 +1093,12 @@ impl Fleet {
                     .filter(|cloud| !inner.list_failed_at.contains_key(&(key.0.clone(), *cloud)))
                     .collect::<Vec<_>>();
                 inner.offer_cooldowns.retain(|_, until| *until > now);
+                // The instance this one is rented beside, which is slow to
+                // start: its host is no place for a second try.
+                let beside = hedge_for
+                    .as_deref()
+                    .and_then(|id| inner.instances.get(id))
+                    .map(|slow| (slow.offer_key.clone(), slow.cloud));
                 // Offers someone else just took, and hosts that started
                 // badly for the fleet before.
                 let cooling = inner
@@ -1090,6 +1106,7 @@ impl Fleet {
                     .keys()
                     .cloned()
                     .chain(inner.hosts_set_aside(now))
+                    .chain(beside.as_ref().and_then(|(host, _)| host.clone()))
                     .collect::<Vec<_>>();
                 let aside = clouds
                     .iter()
@@ -1101,10 +1118,19 @@ impl Fleet {
                             .is_some_and(|(_, until)| now < *until)
                     })
                     .collect::<Vec<_>>();
-                Some((model, cap, clouds, cooling, aside, inner.fleet_id.clone()))
+                let slow_cloud = beside.and_then(|(_, cloud)| cloud);
+                Some((
+                    model,
+                    cap,
+                    clouds,
+                    cooling,
+                    aside,
+                    slow_cloud,
+                    inner.fleet_id.clone(),
+                ))
             })
             .await;
-        let Some((model, cap, clouds, cooling, aside, fleet_id)) = prepared else {
+        let Some((model, cap, clouds, cooling, aside, slow_cloud, fleet_id)) = prepared else {
             return;
         };
         let spec = &model.spec;
@@ -1174,6 +1200,16 @@ impl Fleet {
         let mut ranked = rank(offers, &need, &spec.constraints.gpu_models, &|offer| {
             cooling.contains(&offer.cooldown_key())
         });
+        // A machine rented beside a slow one goes to another cloud when one
+        // has a machine at a like price: what slows one host of a cloud
+        // often slows its neighbours.
+        if let (Some(slow_cloud), Some(cheapest)) =
+            (slow_cloud, ranked.first().map(effective_price))
+        {
+            ranked.sort_by_key(|offer| {
+                offer.cloud == slow_cloud || effective_price(offer) > cheapest * HEDGE_PRICE_STRETCH
+            });
+        }
         // A cloud set aside for this model is tried only after the others.
         ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
         if ranked.is_empty() {
@@ -1234,6 +1270,7 @@ impl Fleet {
                 end_reason: None,
                 failed: false,
                 model_fault: false,
+                hedge_for: hedge_for.clone(),
                 last_report_at: None,
                 log_tail: None,
                 remote: None,
@@ -1428,6 +1465,8 @@ impl Fleet {
             hf_token: hf_token.as_deref(),
             worker_urls: &self.config.worker_urls,
             deadman_secs: self.config.deadman_secs,
+            gpu_count: model.spec.constraints.gpu_count,
+            min_vram_gb: model.spec.constraints.min_vram_gb,
         }))
     }
 
@@ -1771,12 +1810,17 @@ impl Inner {
             None,
             Some(&instance),
             format!(
-                "rented {} on {} at ${:.3}/h for {} (instance {})",
+                "rented {} on {} at ${:.3}/h for {} (instance {}){}",
                 offer.gpu_label(),
                 offer.cloud.title(),
                 offer.hourly_usd,
                 instance.model_id,
-                instance.id
+                instance.id,
+                instance.hedge_for.as_deref().map_or_else(String::new, |slow| {
+                    format!(
+                        ", beside instance {slow}, which has not called home; whichever serves first is kept"
+                    )
+                }),
             ),
         );
         self.save_instance(id);

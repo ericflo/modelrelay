@@ -120,6 +120,9 @@ pub enum Action {
         key: ModelKey,
         /// The most it may cost, in dollars an hour.
         price_cap: f64,
+        /// The instance it is rented beside, when that one is slow to start:
+        /// it goes on another host, and whichever serves first is kept.
+        hedge_for: Option<String>,
     },
 }
 
@@ -347,6 +350,17 @@ fn judge(
     None
 }
 
+/// The two instances rented for one place, when both are still on their way:
+/// the one that was slow to start, and the one rented beside it.
+fn pair<'a>(capacity: &[&'a InstanceRecord]) -> Option<(&'a InstanceRecord, &'a InstanceRecord)> {
+    capacity.iter().find_map(|second| {
+        let first = capacity
+            .iter()
+            .find(|first| second.hedge_for.as_deref() == Some(first.id.as_str()))?;
+        Some((*first, *second))
+    })
+}
+
 /// The scaling rules: how many instances one model should have.
 #[allow(clippy::too_many_lines)]
 fn scale<'a>(
@@ -415,58 +429,95 @@ fn scale<'a>(
             .div_ceil(concurrency)
             .clamp(spec.scaling.min_instances, spec.scaling.max_instances)
     };
+    // Two instances rented for the one place, the second because the first
+    // was slow to start: when either serves, the other is not waited for.
+    if off.is_none() {
+        let serves = |id: &str| {
+            capacity.iter().any(|instance| {
+                instance.id == id
+                    && instance.state == InstanceState::Ready
+                    && instance.worker.is_some()
+            })
+        };
+        let beaten = capacity
+            .iter()
+            .filter(|instance| instance.state != InstanceState::Ready)
+            .filter(|instance| {
+                instance.hedge_for.as_deref().is_some_and(serves)
+                    || capacity.iter().any(|other| {
+                        other.hedge_for.as_deref() == Some(instance.id.as_str())
+                            && serves(&other.id)
+                    })
+            })
+            .map(|instance| instance.id.clone())
+            .collect::<Vec<_>>();
+        for id in beaten {
+            if capacity.len() <= desired as usize {
+                break;
+            }
+            capacity.retain(|instance| instance.id != id);
+            out.actions.push(Action::End {
+                instance_id: id,
+                reason: "another machine was ready first".to_string(),
+                failed: false,
+                hold: false,
+            });
+        }
+    }
     let have = u32::try_from(capacity.len()).unwrap_or(u32::MAX);
+    // A pair still racing is one place, not a surplus of one.
+    let racing = u32::from(ready == 0 && pair(&capacity).is_some());
+
+    let usable = world.clouds.get(&model.owner).is_some_and(|clouds| {
+        clouds.iter().any(|cloud| {
+            spec.constraints.clouds.is_empty() || spec.constraints.clouds.contains(cloud)
+        })
+    });
+    let usage = scope_usage.entry(&model.owner).or_default();
+    let per_instance = spec
+        .constraints
+        .max_hourly_usd
+        .unwrap_or(settings.max_instance_hourly_usd);
+    let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+    let over_budget = settings.daily_budget_usd.is_some_and(|budget| {
+        world.spent_today.get(&model.owner).copied().unwrap_or(0.0) >= budget
+    });
+    // A hard reason holds until the owner changes something; a limit holds
+    // until an instance ends; a backoff holds until its time.
+    let hard = if let Some(reason) = world.halt {
+        Some(reason.to_string())
+    } else if let Some(reason) = &note.hold {
+        Some(reason.clone())
+    } else if !usable {
+        Some(
+            if world
+                .clouds
+                .get(&model.owner)
+                .is_some_and(|c| !c.is_empty())
+            {
+                "none of the clouds this model allows has a usable key".to_string()
+            } else {
+                "no GPU cloud key is configured".to_string()
+            },
+        )
+    } else if over_budget {
+        Some("today's spending budget is used up".to_string())
+    } else {
+        None
+    };
+    let limit = if usage.0 >= settings.max_instances {
+        Some("the scope's instance limit is reached".to_string())
+    } else if price_cap < 0.01 {
+        Some("the scope's hourly spending limit is reached".to_string())
+    } else {
+        None
+    };
+    let barred = hard.or(limit);
 
     let mut block = off.map(str::to_string);
     let mut surplus_since = None;
     if have < desired {
-        let usable = world.clouds.get(&model.owner).is_some_and(|clouds| {
-            clouds.iter().any(|cloud| {
-                spec.constraints.clouds.is_empty() || spec.constraints.clouds.contains(cloud)
-            })
-        });
-        let usage = scope_usage.entry(&model.owner).or_default();
-        let per_instance = spec
-            .constraints
-            .max_hourly_usd
-            .unwrap_or(settings.max_instance_hourly_usd);
-        let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
-        let over_budget = settings.daily_budget_usd.is_some_and(|budget| {
-            world.spent_today.get(&model.owner).copied().unwrap_or(0.0) >= budget
-        });
-
-        // A hard reason holds until the owner changes something; a limit
-        // holds until an instance ends; a backoff holds until its time.
-        let hard = if let Some(reason) = world.halt {
-            Some(reason.to_string())
-        } else if let Some(reason) = &note.hold {
-            Some(reason.clone())
-        } else if !usable {
-            Some(
-                if world
-                    .clouds
-                    .get(&model.owner)
-                    .is_some_and(|c| !c.is_empty())
-                {
-                    "none of the clouds this model allows has a usable key".to_string()
-                } else {
-                    "no GPU cloud key is configured".to_string()
-                },
-            )
-        } else if over_budget {
-            Some("today's spending budget is used up".to_string())
-        } else {
-            None
-        };
-        let limit = if usage.0 >= settings.max_instances {
-            Some("the scope's instance limit is reached".to_string())
-        } else if price_cap < 0.01 {
-            Some("the scope's hourly spending limit is reached".to_string())
-        } else {
-            None
-        };
-
-        if let Some(reason) = hard.or(limit) {
+        if let Some(reason) = barred {
             // With nothing on the way, waiting in the queue would be for nothing.
             if have == 0 {
                 block = Some(reason);
@@ -478,6 +529,7 @@ fn scale<'a>(
             out.actions.push(Action::Launch {
                 key: key.clone(),
                 price_cap,
+                hedge_for: None,
             });
         } else if have == 0 && note.blocked_until.is_some_and(|until| now < until) {
             block = Some(
@@ -486,7 +538,49 @@ fn scale<'a>(
                     .unwrap_or_else(|| "no machine could be rented".to_string()),
             );
         }
-    } else if have > desired {
+    } else if have == desired {
+        // A request waits, nothing serves, and the one instance on its way
+        // has not called home in the time a healthy host takes to pull the
+        // image. Waiting it out costs the caller its whole time limit, and
+        // its host is as likely as not to be the trouble. A second is
+        // rented on another host, and whichever serves first is kept.
+        let wait = spec.scaling.hedge_after_secs;
+        let rented_for = |instance: &InstanceRecord| {
+            instance
+                .rented_at
+                .map(|at| now.saturating_sub(at.max(world.started_at)))
+        };
+        let stalled = capacity
+            .iter()
+            .filter(|instance| instance.state != InstanceState::Ready)
+            .all(|instance| {
+                instance.state == InstanceState::Provisioning
+                    && instance.contact_at.is_none()
+                    && rented_for(instance).is_some_and(|secs| secs >= wait)
+            });
+        let slowest = capacity
+            .iter()
+            .filter(|instance| instance.state == InstanceState::Provisioning)
+            .min_by_key(|instance| instance.rented_at);
+        if wait > 0
+            && off.is_none()
+            && ready == 0
+            && queued > 0
+            && racing == 0
+            && stalled
+            && barred.is_none()
+            && !pause
+            && now >= note.retry_at
+            && let Some(slow) = slowest
+        {
+            usage.0 += 1;
+            out.actions.push(Action::Launch {
+                key: key.clone(),
+                price_cap,
+                hedge_for: Some(slow.id.clone()),
+            });
+        }
+    } else if have > desired + racing {
         let since = note.surplus_since.unwrap_or(now);
         if off.is_some() || now.saturating_sub(since) >= spec.scaling.idle_timeout_secs {
             // Those that have not called home go first, then the others not
@@ -508,7 +602,7 @@ fn scale<'a>(
                     .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
                     .then_with(|| b.created_at.cmp(&a.created_at))
             });
-            let mut surplus = (have - desired) as usize;
+            let mut surplus = (have - desired - racing) as usize;
             // A model with nothing serving keeps the instance it is furthest
             // along with until that one serves. Starting is most of what a
             // cold model costs its caller, and one given up on is started
@@ -730,6 +824,7 @@ mod tests {
             vec![Action::Launch {
                 key: (acct(), "m".to_string()),
                 price_cap: 4.0,
+                hedge_for: None,
             }]
         );
     }
@@ -842,6 +937,7 @@ mod tests {
         assert!(plan.actions.contains(&Action::Launch {
             key: (acct(), "b".to_string()),
             price_cap: 0.75,
+            hedge_for: None,
         }));
     }
 
@@ -986,6 +1082,184 @@ mod tests {
                 reason: "idle".to_string(),
             }]
         );
+    }
+
+    /// An instance rented `ago` seconds before [`NOW`] that has not called home.
+    fn pulling(id: &str, model: &ModelRecord, ago: u64) -> InstanceRecord {
+        let mut record = instance(id, model, InstanceState::Provisioning);
+        record.created_at = NOW - ago - 5;
+        record.rented_at = Some(NOW - ago);
+        record
+    }
+
+    fn hedges(plan: &Plan) -> Vec<Option<String>> {
+        plan.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Launch { hedge_for, .. } => Some(hedge_for.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_instance_is_rented_beside_one_that_has_not_called_home() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+
+        // Six minutes in, a healthy host may still be pulling the image.
+        fixture.instances = vec![pulling("slow", &m, 360)];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        // Seven minutes in it has had its time.
+        fixture.instances = vec![pulling("slow", &m, 420)];
+        assert_eq!(
+            fixture.plan().actions,
+            vec![Action::Launch {
+                key: (acct(), "m".to_string()),
+                price_cap: 4.0,
+                hedge_for: Some("slow".to_string()),
+            }]
+        );
+
+        // One that has called home is working: it is waited for.
+        let mut booting = pulling("slow", &m, 900);
+        booting.state = InstanceState::Booting;
+        booting.contact_at = Some(NOW - 600);
+        booting.last_report_at = Some(NOW);
+        fixture.instances = vec![booting];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        // With nobody waiting, nothing more is spent on it.
+        let mut idle = Fixture::new(vec![m.clone()]);
+        idle.instances = vec![pulling("slow", &m, 420)];
+        assert_eq!(idle.plan().actions, Vec::<Action>::new());
+
+        // A model can ask never to have a second.
+        let mut never = m.clone();
+        never.spec.scaling.hedge_after_secs = 0;
+        let mut fixture = Fixture::new(vec![never.clone()]).queue("m", 1);
+        fixture.instances = vec![pulling("slow", &never, 900)];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+    }
+
+    #[test]
+    fn a_pair_is_two_at_most_and_is_not_trimmed_as_surplus() {
+        let m = model("m");
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+        let mut second = pulling("second", &m, 500);
+        second.hedge_for = Some("slow".to_string());
+        fixture.instances = vec![pulling("slow", &m, 1000), second];
+        // Both are slow now, and long past the idle timeout as a surplus
+        // would count it: there is still no third, and neither is ended.
+        fixture.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                surplus_since: Some(NOW - 5000),
+                ..ModelNote::default()
+            },
+        );
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].status.instances_starting, 2);
+
+        // The first is given up on. The second is alone and slow, and gets
+        // one beside it in turn.
+        let mut second = pulling("second", &m, 500);
+        second.hedge_for = Some("slow".to_string());
+        fixture.instances = vec![second];
+        assert_eq!(hedges(&fixture.plan()), vec![Some("second".to_string())]);
+    }
+
+    #[test]
+    fn whichever_of_a_pair_serves_first_is_kept_and_the_other_ended_at_once() {
+        let m = model("m");
+        let ended = |id: &str| Action::End {
+            instance_id: id.to_string(),
+            reason: "another machine was ready first".to_string(),
+            failed: false,
+            hold: false,
+        };
+
+        // The second serves: the slow first is ended.
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("m", 1);
+        let mut second = instance("second", &m, InstanceState::Ready);
+        second.hedge_for = Some("slow".to_string());
+        second.ready_at = Some(NOW - 5);
+        fixture.instances = vec![pulling("slow", &m, 900), second];
+        assert_eq!(fixture.plan().actions, vec![ended("slow")]);
+
+        // The first serves after all: the second is ended.
+        let mut second = pulling("second", &m, 200);
+        second.hedge_for = Some("first".to_string());
+        let mut first = instance("first", &m, InstanceState::Ready);
+        first.ready_at = Some(NOW - 5);
+        fixture.instances = vec![first, second];
+        assert_eq!(fixture.plan().actions, vec![ended("second")]);
+
+        // Demand for two keeps both.
+        let mut busy = instance("first", &m, InstanceState::Ready);
+        busy.worker = Some(worker(16));
+        let mut second = pulling("second", &m, 200);
+        second.hedge_for = Some("first".to_string());
+        let mut two = m.clone();
+        two.spec.scaling.max_instances = 2;
+        let mut fixture = Fixture::new(vec![two]).queue("m", 16);
+        fixture.instances = vec![busy, second];
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+    }
+
+    #[test]
+    fn a_second_instance_respects_every_limit_a_first_does() {
+        let m = model("m");
+        let slow = || vec![pulling("slow", &m, 900)];
+
+        let mut capped = Fixture::new(vec![m.clone()]).queue("m", 1);
+        capped.instances = slow();
+        capped.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        assert_eq!(launches(&capped.plan()), 0, "the account's instance limit");
+
+        let mut spent = Fixture::new(vec![m.clone()]).queue("m", 1);
+        spent.instances = slow();
+        spent.settings.insert(
+            acct(),
+            FleetSettings {
+                daily_budget_usd: Some(1.0),
+                ..FleetSettings::default()
+            },
+        );
+        spent.spent.insert(acct(), 1.5);
+        assert_eq!(launches(&spent.plan()), 0, "the day's budget");
+
+        let mut halted = Fixture::new(vec![m.clone()]).queue("m", 1);
+        halted.instances = slow();
+        halted.halt = Some("the relay has no public URL");
+        assert_eq!(launches(&halted.plan()), 0, "a relay that cannot rent");
+
+        let mut backing_off = Fixture::new(vec![m.clone()]).queue("m", 1);
+        backing_off.instances = slow();
+        backing_off.notes.insert(
+            (acct(), "m".to_string()),
+            ModelNote {
+                retry_at: NOW + 60,
+                ..ModelNote::default()
+            },
+        );
+        assert_eq!(
+            launches(&backing_off.plan()),
+            0,
+            "the pause after a failure"
+        );
+
+        let mut free = Fixture::new(vec![m.clone()]).queue("m", 1);
+        free.instances = slow();
+        assert_eq!(launches(&free.plan()), 1);
     }
 
     #[test]

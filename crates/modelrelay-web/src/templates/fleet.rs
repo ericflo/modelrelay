@@ -976,6 +976,7 @@ const FLEET_JS: &str = r#"
     sc.grid.appendChild(field('Idle timeout (s)', input('mr-fl-f-idle', s.idle_timeout_secs === undefined ? 600 : s.idle_timeout_secs, { type: 'number', min: 0 }), 'How long a machine with nothing to do is kept.'));
     sc.grid.appendChild(field('Requests per instance', input('mr-fl-f-conc', s.max_concurrency, { type: 'number', min: 1, placeholder: 'default for type' })));
     sc.grid.appendChild(field('Cold-start wait (s)', input('mr-fl-f-cold', s.cold_start_timeout_secs === undefined ? 900 : s.cold_start_timeout_secs, { type: 'number', min: 30 }), 'How long a request waits for a machine to boot.'));
+    sc.grid.appendChild(field('Second machine after (s)', input('mr-fl-f-hedge', s.hedge_after_secs === undefined ? 420 : s.hedge_after_secs, { type: 'number', min: 0 }), 'A machine that has not called home by then gets a second rented beside it, on another host. The first to serve is kept. 0 never rents a second.'));
     body.appendChild(sc.node);
 
     var adv = el('details', 'mr-fl-group');
@@ -1040,7 +1041,8 @@ const FLEET_JS: &str = r#"
       constraints: readConstraints(),
       scaling: Object.assign({}, prior.scaling || {}, {
         min_instances: num('mr-fl-f-min'), max_instances: num('mr-fl-f-max'),
-        idle_timeout_secs: num('mr-fl-f-idle'), cold_start_timeout_secs: num('mr-fl-f-cold')
+        idle_timeout_secs: num('mr-fl-f-idle'), cold_start_timeout_secs: num('mr-fl-f-cold'),
+        hedge_after_secs: num('mr-fl-f-hedge')
       }),
       enabled: prior.enabled === undefined ? true : prior.enabled
     };

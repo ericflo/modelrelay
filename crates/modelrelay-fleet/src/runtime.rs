@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
+use modelrelay_protocol::fleet_api::{RuntimeKind, ScalingPolicy, VirtualModelSpec};
 use modelrelay_protocol::words::quote_word;
 use sha2::{Digest, Sha256};
 
@@ -191,6 +191,38 @@ pub fn fingerprint(spec: &VirtualModelSpec) -> String {
     })
 }
 
+/// Whether a model's scaling settings are ones the fleet can keep to.
+fn validate_scaling(scaling: &ScalingPolicy) -> Result<(), String> {
+    if !(1..=64).contains(&scaling.max_instances) {
+        return Err("the most instances must be between 1 and 64".to_string());
+    }
+    if scaling.min_instances > scaling.max_instances {
+        return Err("the fewest instances cannot exceed the most".to_string());
+    }
+    if !(30..=604_800).contains(&scaling.idle_timeout_secs) {
+        return Err("the idle timeout must be between 30 seconds and 7 days".to_string());
+    }
+    if !(10..=7200).contains(&scaling.cold_start_timeout_secs) {
+        return Err("the cold start timeout must be between 10 seconds and 2 hours".to_string());
+    }
+    if !(300..=21_600).contains(&scaling.boot_timeout_secs) {
+        return Err("the boot timeout must be between 5 minutes and 6 hours".to_string());
+    }
+    if scaling.hedge_after_secs != 0 && !(60..=7200).contains(&scaling.hedge_after_secs) {
+        return Err(
+            "the wait before a second machine must be between 1 minute and 2 hours, or 0 for never"
+                .to_string(),
+        );
+    }
+    if scaling
+        .max_concurrency
+        .is_some_and(|limit| !(1..=4096).contains(&limit))
+    {
+        return Err("the concurrency must be between 1 and 4096".to_string());
+    }
+    Ok(())
+}
+
 fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
     validate_model_id(&spec.model_id)?;
     if let Some(image) = &spec.image {
@@ -266,28 +298,7 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
     {
         return Err("the price limit must be above zero".to_string());
     }
-    let scaling = &spec.scaling;
-    if !(1..=64).contains(&scaling.max_instances) {
-        return Err("the most instances must be between 1 and 64".to_string());
-    }
-    if scaling.min_instances > scaling.max_instances {
-        return Err("the fewest instances cannot exceed the most".to_string());
-    }
-    if !(30..=604_800).contains(&scaling.idle_timeout_secs) {
-        return Err("the idle timeout must be between 30 seconds and 7 days".to_string());
-    }
-    if !(10..=7200).contains(&scaling.cold_start_timeout_secs) {
-        return Err("the cold start timeout must be between 10 seconds and 2 hours".to_string());
-    }
-    if !(300..=21_600).contains(&scaling.boot_timeout_secs) {
-        return Err("the boot timeout must be between 5 minutes and 6 hours".to_string());
-    }
-    if scaling
-        .max_concurrency
-        .is_some_and(|limit| !(1..=4096).contains(&limit))
-    {
-        return Err("the concurrency must be between 1 and 4096".to_string());
-    }
+    validate_scaling(&spec.scaling)?;
     Ok(())
 }
 

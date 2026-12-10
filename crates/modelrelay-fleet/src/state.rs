@@ -213,6 +213,10 @@ pub struct InstanceRecord {
     /// the model's, and says nothing against the host.
     #[serde(default)]
     pub model_fault: bool,
+    /// The instance this one was rented beside, because that one was slow
+    /// to start. Whichever of the two serves first is kept.
+    #[serde(default)]
+    pub hedge_for: Option<String>,
 
     /// Unix seconds of its last report.
     #[serde(skip)]

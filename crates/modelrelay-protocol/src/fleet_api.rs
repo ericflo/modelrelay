@@ -314,6 +314,10 @@ const fn default_boot_timeout_secs() -> u64 {
     2400
 }
 
+const fn default_hedge_after_secs() -> u64 {
+    420
+}
+
 /// How many instances a virtual model may run, and when they come and go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScalingPolicy {
@@ -339,6 +343,13 @@ pub struct ScalingPolicy {
     /// it is ended as failed.
     #[serde(default = "default_boot_timeout_secs")]
     pub boot_timeout_secs: u64,
+    /// Seconds an instance may go from its rental without calling home
+    /// before a second one is rented on another host, while a request waits
+    /// and nothing serves. Whichever serves first is kept and the other is
+    /// ended. A healthy host has pulled the image and called home well
+    /// within this. Zero never rents a second.
+    #[serde(default = "default_hedge_after_secs")]
+    pub hedge_after_secs: u64,
 }
 
 impl Default for ScalingPolicy {
@@ -350,6 +361,7 @@ impl Default for ScalingPolicy {
             max_concurrency: None,
             cold_start_timeout_secs: default_cold_start_timeout_secs(),
             boot_timeout_secs: default_boot_timeout_secs(),
+            hedge_after_secs: default_hedge_after_secs(),
         }
     }
 }

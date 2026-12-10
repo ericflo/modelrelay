@@ -626,8 +626,10 @@ async fn an_instance_let_go_before_it_called_home_counts_against_its_host_when_i
     h.fleet.tick().await;
     assert_eq!(vast.launches()[0].0.id, "slow");
 
-    // A quarter of an hour in it is still pulling its image, and its owner
-    // ends it. That is no failure, and it says the same about the host.
+    // Whoever asked gives up. A quarter of an hour in the machine is still
+    // pulling its image, and its owner ends it. That is no failure, and it
+    // says the same about the host.
+    h.relay.queue("m", 0);
     h.advance(900);
     h.fleet.tick().await;
     let instance = h.only_instance().await;
@@ -645,6 +647,7 @@ async fn an_instance_let_go_before_it_called_home_counts_against_its_host_when_i
     );
     assert!(!h.only_instance().await.failed);
 
+    h.relay.queue("m", 1);
     h.fleet.tick().await;
     h.fleet.tick().await;
     assert_eq!(
@@ -652,6 +655,173 @@ async fn an_instance_let_go_before_it_called_home_counts_against_its_host_when_i
         "sound",
         "the next machine is another host"
     );
+}
+
+#[tokio::test]
+async fn a_second_machine_is_rented_beside_a_slow_one_and_the_first_to_serve_is_kept() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    vast.set_offers(vec![
+        vast.offer("slow", "RTX A6000", 48, 0.42),
+        vast.offer("neighbour", "RTX A6000", 48, 0.45),
+    ]);
+    runpod.set_offers(vec![runpod.offer("elsewhere", "A40", 48, 0.59)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches()[0].0.id,
+        "slow",
+        "the cheapest is tried first"
+    );
+    let slow = h.only_instance().await;
+
+    // For seven minutes it is waited for.
+    h.advance(419);
+    h.fleet.tick().await;
+    assert_eq!(h.instances().await.len(), 1);
+
+    // It has still not called home, and a request is still waiting: a second
+    // machine is rented, on another cloud though the same one has a cheaper.
+    h.advance(1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0.id, "elsewhere");
+    let rented = events_of(&h, "rented").await;
+    assert!(
+        rented
+            .last()
+            .is_some_and(|message| message.ends_with(&format!(
+                ", beside instance {}, which has not called home; whichever serves first is kept",
+                slow.id
+            ))),
+        "{rented:?}"
+    );
+    let second = h
+        .instances()
+        .await
+        .into_iter()
+        .find(|instance| instance.id != slow.id)
+        .expect("second");
+    let model = h.fleet.get_model(&home(), "m").await.expect("model");
+    assert_eq!(model.status.instances_starting, 2);
+
+    // Two is the most: while both start, nothing more is rented.
+    h.advance(120);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(h.instances().await.len(), 2);
+    assert_eq!(vast.ended(), Vec::<String>::new());
+
+    // The second serves. The first is not waited for any longer, and its
+    // host is remembered as slow.
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.relay.connect(&second.id, 1);
+    h.relay.queue("m", 0);
+    h.advance(120);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let all = h.instances().await;
+    let state_of = |id: &str| {
+        all.iter()
+            .find(|instance| instance.id == id)
+            .map(|instance| (instance.state, instance.failed, instance.end_reason.clone()))
+            .expect("instance")
+    };
+    assert_eq!(state_of(&second.id).0, InstanceState::Ready);
+    let (state, failed, reason) = state_of(&slow.id);
+    assert!(
+        matches!(
+            state,
+            InstanceState::Terminating | InstanceState::Terminated
+        ),
+        "{state:?}"
+    );
+    assert!(!failed);
+    assert_eq!(reason.as_deref(), Some("another machine was ready first"));
+    assert_eq!(vast.ended().len(), 1);
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+    assert_eq!(
+        events_of(&h, "host_set_aside").await,
+        vec![format!(
+            "instance {} never called home: the host on Vast.ai is not rented again for 1 hour",
+            slow.id
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_second_machine_stays_on_the_same_cloud_when_another_would_cost_much_more() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    vast.set_offers(vec![
+        vast.offer("slow", "RTX A6000", 48, 0.42),
+        vast.offer("neighbour", "RTX A6000", 48, 0.45),
+    ]);
+    // Twice the price of the neighbour: too much to pay for being elsewhere.
+    runpod.set_offers(vec![runpod.offer("elsewhere", "A40", 48, 0.90)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    h.advance(420);
+    h.fleet.tick().await;
+    let launches = vast.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].0.id, "neighbour", "never the slow host itself");
+    assert_eq!(runpod.launches().len(), 0);
+}
+
+#[tokio::test]
+async fn a_slow_machine_that_serves_first_after_all_is_the_one_kept() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![
+        vast.offer("first", "RTX A6000", 48, 0.42),
+        vast.offer("second", "RTX A6000", 48, 0.45),
+    ]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let first = h.only_instance().await;
+    h.advance(420);
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches()[1].0.id,
+        "second",
+        "with one cloud, the second machine is another host of it"
+    );
+
+    // The first was only slow: it calls home and serves before the second.
+    let token = token_of(&vast, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2");
+    h.relay.connect(&first.id, 1);
+    h.relay.queue("m", 0);
+    h.advance(60);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let all = h.instances().await;
+    let second = all
+        .iter()
+        .find(|instance| instance.id != first.id)
+        .expect("second");
+    assert_eq!(
+        all.iter()
+            .find(|instance| instance.id == first.id)
+            .expect("first")
+            .state,
+        InstanceState::Ready
+    );
+    assert_eq!(
+        second.end_reason.as_deref(),
+        Some("another machine was ready first")
+    );
+    assert!(!second.failed);
+    // Ended a minute after it was rented, the second says nothing about
+    // its host; and the first, which served, has nothing against its own.
+    assert_eq!(events_of(&h, "host_set_aside").await, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1504,6 +1674,27 @@ async fn bad_specs_are_refused_with_a_reason() {
         h.fleet.delete_model(&home(), "nope").await,
         Err(ApiError::NotFound(_))
     ));
+
+    // The wait before a second machine: a minute at least, or never.
+    let mut hasty = spec("m");
+    hasty.scaling.hedge_after_secs = 20;
+    match h.fleet.put_model(&home(), hasty, true).await {
+        Err(ApiError::BadRequest(reason)) => {
+            assert!(
+                reason.contains("the wait before a second machine"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let mut never = spec("m");
+    never.scaling.hedge_after_secs = 0;
+    h.fleet
+        .put_model(&home(), never, true)
+        .await
+        .expect("0 means never");
+    // A model stored before the setting existed has the default.
+    assert_eq!(spec("old").scaling.hedge_after_secs, 420);
 }
 
 #[tokio::test]

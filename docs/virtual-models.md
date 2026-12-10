@@ -248,7 +248,7 @@ message, and nothing more is rented for it until it is saved again. Changing
 |---|---|---|
 | `gpu_count` | 1 | GPUs in the machine. |
 | `min_vram_gb` | 24 | VRAM per GPU. |
-| `gpu_models` | any | Only these GPUs, such as `["RTX 4090", "A6000"]`. Without it, cards that are too old or are not what their listing suggests are left out: GTX, Titan and Quadro cards, the RTX 20 series, small Tesla cards, and mining cards (CMP). Naming one here rents it anyway. |
+| `gpu_models` | any | Only these GPUs, such as `["RTX 4090", "A6000"]`. Without it, cards that are too old are left out: GTX, Titan and Quadro cards, the RTX 20 series and small Tesla cards. Naming one here rents it anyway. |
 | `min_cpu_cores` | 4 | CPU cores. |
 | `min_ram_gb` | 16 | System memory. |
 | `disk_gb` | 80 | Disk. Model weights are downloaded onto it. |
@@ -265,11 +265,12 @@ started badly the last time it was rented is passed over (see
 | Field | Default | Meaning |
 |---|---|---|
 | `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
-| `max_instances` | 1 | The most machines at once. |
+| `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here; it is counted against the account's limits. |
 | `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Requests one machine is sent at once. One more machine is wanted for each multiple of this. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
 | `cold_start_timeout_secs` | 900 | How long a request waits for a machine to boot. |
 | `boot_timeout_secs` | 2400 | How long a machine may take to boot before it is ended as failed. |
+| `hedge_after_secs` | 420 | How long a machine may go without calling home before a second is rented beside it, while a request waits. `0` never rents a second. |
 
 ## What a request sees
 
@@ -497,6 +498,26 @@ What follows from that:
   furthest along with until that one serves, and for the idle timeout after.
   Starting is most of what a cold model costs, and a machine given up on is
   started again from nothing at the next request.
+- **A slow start gets a second machine.** A machine calls home once its
+  image is pulled, a few minutes after it is rented on a host with a working
+  link. One that has not after `hedge_after_secs` (seven minutes), while a
+  request waits and nothing serves, gets a second machine rented beside it:
+  never on the same host, and on another cloud when one has a machine for no
+  more than half again the price. Whichever serves first is kept and the
+  other is ended at once, as `another machine was ready first`. Two is the
+  most, both count against the account's limits, and for those minutes both
+  are paid for.
+- **A machine is checked against its listing.** Before anything is
+  downloaded, the machine's GPUs are counted and their memory read. A machine
+  with fewer GPUs than it was rented for, or with a tenth or more less memory
+  than the model asks for, is ended as the host's failure, not the model's:
+  the next machine is another host, and the model is not blocked. Without
+  this the model server would find the shortfall only after the weights were
+  down, and say the model did not fit.
+- **Weights are downloaded several files at a time.** A model whose source is
+  a directory at a URL has six of its files fetched at once. A host gives
+  one connection only so much, and the weights are most of what a cold start
+  waits for.
 - **A fault in the model's settings stops the renting.** When the model
   server exits, the relay reads the end of its log. A repository that needs
   `--trust-remote-code`, a gated or missing Hugging Face repository, a model
