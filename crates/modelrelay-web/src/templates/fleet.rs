@@ -643,7 +643,7 @@ const FLEET_JS: &str = r#"
     var parts = [];
     parts.push(status.instances_ready + ' ready');
     if (status.instances_starting) parts.push(status.instances_starting + ' starting');
-    if (status.queued_requests) parts.push(status.queued_requests + ' waiting');
+    if (status.queued_requests) parts.push(status.queued_requests + (status.waiting_for_slot ? ' waiting for an account rental slot' : ' waiting'));
     if (status.in_flight_requests) parts.push(status.in_flight_requests + ' in flight');
     parts.push('last request ' + ago(status.last_request_at));
     return parts.join(' · ');
@@ -686,7 +686,11 @@ const FLEET_JS: &str = r#"
       meta.appendChild(el('span', null, (s.min_instances || 0) + '–' + (s.max_instances || 1) + ' instances, idle ' + duration(s.idle_timeout_secs)));
       item.appendChild(meta);
       if (m.status) item.appendChild(el('div', 'mr-fl-line muted', statusLine(m.status)));
-      if (m.status && m.status.last_error) item.appendChild(el('div', 'mr-fl-line err', m.status.last_error));
+      if (m.status && m.status.last_error) {
+        var retrying = st === 'starting';
+        item.appendChild(el('div', retrying ? 'mr-fl-line muted' : 'mr-fl-line err',
+          (retrying ? 'Previous attempt — ' : '') + m.status.last_error));
+      }
       (m.warnings || []).forEach(function(w) { item.appendChild(el('div', 'mr-fl-line warn', w)); });
       if (m.command) {
         // The list is redrawn as it refreshes; an opened command stays open.

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- When a virtual model needs a backup rental, the fleet compares equally priced hosts using recent races against a similar stalled primary. It learns from early primary recoveries and rotates eligible backups across providers.
+
+### Fixed
+
+- A cold request can wait within its existing timeout when another on-demand model holds the account's last rental slot. The dashboard shows this wait and labels an earlier launch failure while a replacement starts.
+
 ## [0.1.18] — 2026-12-10
 
 ### Added

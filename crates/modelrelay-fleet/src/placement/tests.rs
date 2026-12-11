@@ -806,3 +806,280 @@ fn target_model_can_learn_that_a_slow_image_host_loads_its_weights_faster() {
         "{choices:?}"
     );
 }
+
+fn racing_primary(machine: &Offer, start: u64, runtime: RuntimeKind) -> InstanceRecord {
+    let mut primary = boot(machine, 500, 100);
+    primary.id = format!("primary-{start}");
+    primary.runtime = runtime;
+    primary.hourly_usd = machine.hourly_usd;
+    primary.created_at = start;
+    primary.rented_at = Some(start);
+    primary.rent_requested_at = Some(start);
+    primary.contact_at = None;
+    primary.ready_at = None;
+    primary.state = modelrelay_protocol::fleet_api::InstanceState::Provisioning;
+    primary
+}
+
+/// Persist only what a two-machine race reveals. A loser has no ready time.
+fn record_race(
+    history: &mut std::collections::BTreeMap<String, InstanceRecord>,
+    mut primary: InstanceRecord,
+    backup: &Offer,
+    start: u64,
+    primary_remaining: u64,
+    backup_secs: u64,
+) {
+    let mut second = racing_primary(backup, start, primary.runtime);
+    second.id = format!("backup-{}", primary.id);
+    second.hedge_for = Some(primary.id.clone());
+    let finish = start + primary_remaining.min(backup_secs);
+    let (winner, loser) = if backup_secs <= primary_remaining {
+        (&mut second, &mut primary)
+    } else {
+        (&mut primary, &mut second)
+    };
+    winner.contact_at = Some(finish - 1);
+    winner.ready_at = Some(finish);
+    winner.ending_at = Some(finish + 600);
+    loser.ending_at = Some(finish);
+    loser.end_reason = Some("another machine was ready first".into());
+    for mut r in [primary, second] {
+        r.state = modelrelay_protocol::fleet_api::InstanceState::Terminated;
+        r.ended_at = r.ending_at;
+        history.insert(r.id.clone(), r);
+    }
+}
+
+#[test]
+fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
+    let first = offer(CloudKind::Vast, "primary", 16);
+    let a = offer(CloudKind::Runpod, "slow", 16);
+    let b = offer(CloudKind::Salad, "fast", 24);
+    let current = racing_primary(&first, NOW - 60, RuntimeKind::Vllm);
+    let mut rows = std::collections::BTreeMap::new();
+    for i in 0..10 {
+        let start = NOW - 2000 + i * 80;
+        let primary = racing_primary(&first, start - 60, current.runtime);
+        let (machine, secs) = if i % 2 == 0 { (&a, 400) } else { (&b, 40) };
+        record_race(&mut rows, primary, machine, start, 230, secs);
+    }
+    let choose = |rows: &std::collections::BTreeMap<String, InstanceRecord>,
+                  current: &InstanceRecord,
+                  challenger: Offer,
+                  aside: &[CloudKind]| {
+        let history = HedgeHistory::read(rows, current, NOW).unwrap();
+        let mut offers = VecDeque::from([a.clone(), challenger]);
+        let (picked, reason) = history.take(&mut offers, aside, false).unwrap();
+        assert_eq!(offers.len(), 1);
+        (picked.id, reason)
+    };
+    assert_eq!(
+        choose(&rows, &current, b.clone(), &[]),
+        (b.id.clone(), "observed_hedge_race")
+    );
+    assert_eq!(choose(&rows, &current, b.clone(), &[b.cloud]).0, a.id);
+    let mut fee = b.clone();
+    fee.fixed_usd += 0.0001;
+    assert_eq!(choose(&rows, &current, fee, &[]).0, a.id);
+    let mut premium = b.clone();
+    premium.hourly_usd += 0.001;
+    assert_eq!(choose(&rows, &current, premium, &[]).0, a.id);
+    let mut same_cloud = b.clone();
+    same_cloud.cloud = first.cloud;
+    assert_eq!(choose(&rows, &current, same_cloud, &[]).0, a.id);
+    let mut cheaper_primary = current.clone();
+    cheaper_primary.hourly_usd -= 0.01;
+    assert_eq!(choose(&rows, &cheaper_primary, b.clone(), &[]).0, a.id);
+
+    // Neither leg may import another tenant, runtime, primary class or stall age.
+    for changed in [
+        "owner", "runtime", "model", "tier", "age", "image", "old", "contact", "missing",
+    ] {
+        let mut wrong = rows.clone();
+        for r in wrong.values_mut() {
+            if r.hedge_for.is_some() {
+                continue;
+            }
+            match changed {
+                "owner" => r.owner = "other".into(),
+                "runtime" => r.runtime = RuntimeKind::Sglang,
+                "model" => r.fingerprint = "changed".into(),
+                "tier" => r.offer_tier = None,
+                "age" => r.rented_at = r.rented_at.map(|at| at - 300),
+                "image" => r.image_request = Some(profile("").image_request),
+                "old" => (),
+                "contact" => r.contact_at = r.rented_at,
+                "missing" => r.rented_at = None,
+                _ => unreachable!(),
+            }
+        }
+        if changed == "old" {
+            for r in wrong.values_mut().filter(|r| r.hedge_for.is_some()) {
+                r.rent_requested_at = Some(NOW - DAY - 1);
+            }
+        }
+        assert_eq!(
+            choose(&wrong, &current, b.clone(), &[]).0,
+            a.id,
+            "{changed}"
+        );
+    }
+    // Repeated fast primary recoveries never certify an inert backup.
+    let mut recovered = rows.clone();
+    for r in recovered.values_mut().filter(|r| r.cloud == Some(b.cloud)) {
+        r.ready_at = None;
+    }
+    assert_eq!(choose(&recovered, &current, b.clone(), &[]).0, a.id);
+    let history = HedgeHistory::read(&rows, &current, NOW).unwrap();
+    let mut retry = VecDeque::from([a.clone(), b]);
+    assert_eq!(
+        history.take(&mut retry, &[], false).unwrap().1,
+        "observed_hedge_race"
+    );
+    assert_eq!(history.take(&mut retry, &[], false).unwrap().0.id, a.id);
+    assert!(history.take(&mut retry, &[], false).is_none());
+}
+
+#[test]
+fn backup_market_learns_correlated_stalls_and_counts_both_rentals() {
+    let incumbent = offer(CloudKind::Clore, "primary", 24);
+    let backups = [
+        offer(CloudKind::Runpod, "a", 16),
+        offer(CloudKind::Vast, "b", 16),
+        offer(CloudKind::Lium, "c", 24),
+        offer(CloudKind::Salad, "d", 24),
+    ];
+    let mut premium = offer(CloudKind::Runpod, "premium", 48);
+    premium.hourly_usd += 0.01;
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        for equal in [false, true] {
+            let mut results = vec![];
+            for learn in [false, true] {
+                let mut rows = std::collections::BTreeMap::new();
+                let mut counts = [0; 4];
+                let mut waits = Vec::new();
+                let mut billed_secs = 0;
+                for step in 0..240_u64 {
+                    let now = NOW + step * 600;
+                    let primary = racing_primary(&incumbent, now - 120, runtime);
+                    let mut quotes: Vec<_> = backups
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            // Inventory sometimes leaves just one equal-price supplier.
+                            // Both policies learn only from the backup actually rented.
+                            if step % 20 < 4 {
+                                *i as u64 == step % 20
+                            } else {
+                                !(step + 3 * *i as u64).is_multiple_of(11)
+                            }
+                        })
+                        .map(|(_, o)| o.clone())
+                        .chain([premium.clone()])
+                        .collect();
+                    crate::cloud::rank::rank_hedge(&mut quotes, incumbent.cloud, 120);
+                    let mut quotes = VecDeque::from(quotes);
+                    let picked = if learn {
+                        HedgeHistory::read(&rows, &primary, now)
+                            .unwrap()
+                            .take(&mut quotes, &[], step % 5 == 2)
+                            .unwrap()
+                            .0
+                    } else {
+                        quotes.pop_front().unwrap()
+                    };
+                    let i = backups
+                        .iter()
+                        .position(|o| o.id == picked.id)
+                        .expect("same-priced backup");
+                    counts[i] += 1;
+                    let backup_time = if equal {
+                        75
+                    } else {
+                        match runtime {
+                            RuntimeKind::Vllm => [if step < 150 { 295 } else { 69 }, 82, 62, 76][i],
+                            _ => [if step < 150 { 262 } else { 83 }, 68, 81, 57][i],
+                        }
+                    } + step * 13 % 17;
+                    let residual = if step % 7 == 0 {
+                        25
+                    } else {
+                        245 + step * 3 % 41
+                    };
+                    let overlap = residual.min(backup_time);
+                    waits.push(120 + overlap);
+                    billed_secs += 120 + 2 * overlap + 600;
+                    record_race(&mut rows, primary, &picked, now, residual, backup_time);
+                }
+                waits.sort_unstable();
+                eprintln!(
+                    "{runtime:?} equal={equal} learn={learn} p50={}s p95={}s billed_seconds={billed_secs} backups={counts:?}",
+                    waits[119], waits[227]
+                );
+                if learn {
+                    assert!(counts.iter().all(|n| *n >= 5));
+                }
+                results.push((waits[227], billed_secs));
+            }
+            if equal {
+                assert_eq!(results[0], results[1]);
+            } else {
+                assert!(
+                    results[1].0 < results[0].0 && results[1].1 < results[0].1,
+                    "{results:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fast_incumbent_backup_needs_comparable_evidence_to_share_traffic() {
+    let primary = offer(CloudKind::Clore, "stalled", 16);
+    let good = offer(CloudKind::Runpod, "known", 16);
+    let peer = offer(CloudKind::Vast, "peer", 16);
+    let current = racing_primary(&primary, NOW - 120, RuntimeKind::Vllm);
+    let mut rows = std::collections::BTreeMap::new();
+    let choose = |rows: &std::collections::BTreeMap<String, InstanceRecord>| {
+        let mut quotes = VecDeque::from([good.clone(), peer.clone()]);
+        HedgeHistory::read(rows, &current, NOW)
+            .unwrap()
+            .take(&mut quotes, &[], true)
+            .unwrap()
+            .0
+            .id
+    };
+    for n in 0..5 {
+        let at = NOW - 1000 - n * 180;
+        record_race(
+            &mut rows,
+            racing_primary(&primary, at - 120, current.runtime),
+            &good,
+            at,
+            260,
+            55,
+        );
+    }
+    assert_eq!(
+        choose(&rows),
+        good.id,
+        "an unknown peer cannot prolong a healthy race"
+    );
+    for n in 0..5 {
+        let at = NOW - 1100 - n * 180;
+        record_race(
+            &mut rows,
+            racing_primary(&primary, at - 120, current.runtime),
+            &peer,
+            at,
+            260,
+            55,
+        );
+    }
+    assert_eq!(
+        choose(&rows),
+        peer.id,
+        "both proven backups can receive traffic"
+    );
+}

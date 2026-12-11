@@ -28,7 +28,7 @@ use crate::cloud::{
 use crate::diagnose::LOG_TAIL_CHARS;
 use crate::driver;
 use crate::hosts;
-use crate::placement::{StartupHistory, StartupProfile};
+use crate::placement::{HedgeHistory, StartupHistory, StartupProfile};
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
 use crate::runtime::{self, fingerprint};
 use crate::secrets::{SecretBox, random_hex, sha256_hex};
@@ -1387,6 +1387,24 @@ impl Fleet {
         } else {
             None
         };
+        let hedge_history = if let Some(id) = &hedge_for
+            && ranked.len() > 1
+        {
+            let inner = self.state.lock().await;
+            inner
+                .instances
+                .get(id)
+                .filter(|r| {
+                    r.fingerprint == fingerprint
+                        && r.runtime == profile.runtime
+                        && r.image_request
+                            .as_ref()
+                            .is_none_or(|image| image == &profile.image_request)
+                })
+                .and_then(|primary| HedgeHistory::read(&inner.instances, primary, self.now()))
+        } else {
+            None
+        };
         let explore = rand::random_ratio(1, 5);
         let mut ranked = VecDeque::from(ranked);
         let mut last_error = "no offer could be rented".to_string();
@@ -1395,9 +1413,12 @@ impl Fleet {
             let first_ranked_cloud = front.cloud;
             let first_ranked_hourly = front.hourly_usd;
             let first_ranked_fee = front.fixed_usd;
-            let next = match &history {
-                Some(history) => history.take(&mut ranked, &aside, explore),
-                None => ranked.pop_front().map(|o| {
+            let next = if let Some(backup) = &hedge_history {
+                backup.take(&mut ranked, &aside, explore)
+            } else if let Some(history) = &history {
+                history.take(&mut ranked, &aside, explore)
+            } else {
+                ranked.pop_front().map(|o| {
                     (
                         o,
                         if hedge_for.is_some() {
@@ -1406,7 +1427,7 @@ impl Fleet {
                             "only_offer"
                         },
                     )
-                }),
+                })
             };
             let Some((offer, placement_reason)) = next else {
                 break;

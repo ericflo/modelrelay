@@ -12,6 +12,9 @@ use crate::state::{ImageRequest, InstanceRecord, ModelKey};
 const DAY: u64 = 24 * 3600;
 const WEEK: u64 = 7 * DAY;
 
+mod hedge;
+pub(crate) use hedge::HedgeHistory;
+
 pub(crate) struct StartupProfile<'a> {
     pub fingerprint: &'a str,
     pub runtime: RuntimeKind,
@@ -129,7 +132,7 @@ struct Peer<'a> {
     index: usize,
     ready_secs: u64,
     evidence: Option<&'a Starts>,
-    contact: Option<&'a Contacts>,
+    contact: Option<&'a RecentTimings>,
     recent_measurement: bool,
     frequently_failed: bool,
     last_cloud: CloudUse,
@@ -138,22 +141,40 @@ struct Peer<'a> {
 }
 
 #[derive(Default)]
-struct Contacts {
+struct RecentTimings {
     timings: Timings,
     last: u64,
     last_bound: u64,
     last_completed: Option<u64>,
 }
 
-#[derive(Default)]
-struct CardContacts {
-    all: Contacts,
-    hosts: HashMap<String, Contacts>,
+impl RecentTimings {
+    fn upper(&self) -> Option<u64> {
+        Some(self.timings.upper_quartile()?.max(self.last_bound))
+    }
+
+    fn recheck(&self, lower: u64, best: u64, now: u64, explore: bool) -> bool {
+        // Recheck after roughly one hour per minute of avoidable wait.
+        let interval = lower
+            .saturating_sub(best)
+            .saturating_mul(60)
+            .clamp(3600, 6 * 3600);
+        (explore && now.saturating_sub(self.last) >= interval)
+            || self
+                .last_completed
+                .is_some_and(|s| s <= best.saturating_add(30.max(best / 4)))
+    }
 }
 
-impl CardContacts {
+#[derive(Default)]
+struct CardTimings {
+    all: RecentTimings,
+    hosts: HashMap<String, RecentTimings>,
+}
+
+impl CardTimings {
     fn record(&mut self, host: Option<&String>, rented: u64, completed: Option<u64>, bound: u64) {
-        let record = |c: &mut Contacts| {
+        let record = |c: &mut RecentTimings| {
             // Reads from the instance table can arrive in any order. For starts
             // in the same second, retain the less optimistic latest observation.
             if c.timings.bounds.is_empty() || rented > c.last {
@@ -172,7 +193,13 @@ impl CardContacts {
         }
     }
 
-    fn evidence(&self, host: &str) -> Option<&Contacts> {
+    fn sort(&mut self) {
+        for c in self.hosts.values_mut().chain([&mut self.all]) {
+            c.timings.sort();
+        }
+    }
+
+    fn evidence(&self, host: &str) -> Option<&RecentTimings> {
         self.hosts
             .get(host)
             .into_iter()
@@ -192,7 +219,7 @@ pub(crate) struct StartupHistory {
     refresh_before: u64,
     // None for a constraint-only preview or a model kept rented indefinitely.
     service_secs: Option<u64>,
-    contacts: HashMap<Card, CardContacts>,
+    contacts: HashMap<Card, CardTimings>,
     now: u64,
 }
 
@@ -223,9 +250,7 @@ impl StartupHistory {
             starts.billed_bounds.sort_unstable();
         }
         for card in history.contacts.values_mut() {
-            for c in card.hosts.values_mut().chain([&mut card.all]) {
-                c.timings.sort();
-            }
+            card.sort();
         }
         history
     }
@@ -569,23 +594,12 @@ impl StartupHistory {
                     return None;
                 }
                 let c = p.contact?;
-                let high = c.timings.upper_quartile()?.max(c.last_bound);
+                let high = c.upper()?;
                 (high.saturating_add(30.max(lower / 4)) <= lower).then_some((p, high))
             })
         };
         let best = faster().map(|(_, high)| high).min()?;
-        // Allow an exploratory retest after roughly one hour per minute of
-        // avoidable wait. Reopen a recovering host as soon as a new boot
-        // reaches the relay in a comparable time.
-        let recheck = lower
-            .saturating_sub(best)
-            .saturating_mul(60)
-            .clamp(3600, 6 * 3600);
-        if (explore && self.now.saturating_sub(contact.last) >= recheck)
-            || contact
-                .last_completed
-                .is_some_and(|s| s <= best.saturating_add(30.max(best / 4)))
-        {
+        if contact.recheck(lower, best, self.now, explore) {
             return None;
         }
         faster()

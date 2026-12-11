@@ -464,6 +464,9 @@ pub struct VirtualModelStatus {
     pub instances_starting: u32,
     /// Requests waiting in the queue for this model.
     pub queued_requests: u32,
+    /// Queued demand can start a rental when another model frees an account slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_slot: bool,
     /// Requests being served by this model's instances.
     pub in_flight_requests: u32,
     /// Why the last launch failed, if it did.

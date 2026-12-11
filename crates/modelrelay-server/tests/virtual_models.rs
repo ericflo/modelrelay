@@ -237,9 +237,13 @@ impl Relay {
 /// What the stage-1 script of the first rental carries: the instance's ID
 /// and its join token.
 async fn first_launch(cloud: &MockCloud) -> (String, String) {
+    launch_at(cloud, 0).await
+}
+
+async fn launch_at(cloud: &MockCloud, index: usize) -> (String, String) {
     let launch = timeout(Duration::from_secs(30), async {
         loop {
-            if let Some((_, launch)) = cloud.launches().into_iter().next() {
+            if let Some((_, launch)) = cloud.launches().into_iter().nth(index) {
                 return launch;
             }
             sleep(Duration::from_millis(20)).await;
@@ -834,6 +838,70 @@ async fn a_virtual_model_that_cannot_start_is_refused_at_once() {
         .await;
     assert_eq!(view["data"][0]["status"]["state"], "blocked", "{view}");
     assert_eq!(view["fleet"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn a_cold_request_survives_another_models_temporary_rental_slot() {
+    let relay = Arc::new(Relay::start().await);
+    let cloud = relay.runpod().await;
+    assert_eq!(
+        relay
+            .admin_for(
+                ACCOUNT,
+                reqwest::Method::PUT,
+                "/admin/fleet/settings",
+                Some(json!({"max_instances":1}))
+            )
+            .await
+            .0,
+        200
+    );
+    relay.register("first").await;
+    relay.register("second").await;
+    let request = |model: &'static str| {
+        let relay = Arc::clone(&relay);
+        tokio::spawn(async move { ask(&relay, Some(&relay.key), model).await })
+    };
+    let first = request("first");
+    first_launch(&cloud).await;
+    let second = request("second");
+    eventually("the second request waits for an account slot", || async {
+        let (_, model) = relay
+            .admin_for(
+                ACCOUNT,
+                reqwest::Method::GET,
+                "/admin/virtual-models/second",
+                None,
+            )
+            .await;
+        (model["status"]["waiting_for_slot"] == true).then_some(())
+    })
+    .await;
+    assert_eq!(cloud.launches().len(), 1);
+    assert!(!second.is_finished());
+
+    // The owner retires the first model. The original second request can now boot and serve.
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::DELETE,
+            "/admin/virtual-models/first",
+            None,
+        )
+        .await;
+    assert!((200..300).contains(&status));
+    first.abort();
+    let (_, token) = launch_at(&cloud, 1).await;
+    let worker = tokio::spawn(worker(&relay, spawn_backend().await, &token, &["second"]).run());
+    assert_eq!(
+        timeout(Duration::from_secs(30), second)
+            .await
+            .unwrap()
+            .unwrap(),
+        200
+    );
+    assert_eq!(cloud.launches().len(), 2);
+    worker.abort();
 }
 
 #[tokio::test]

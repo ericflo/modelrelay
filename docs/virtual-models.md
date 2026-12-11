@@ -387,6 +387,12 @@ usable cloud key, a spending limit reached, the model or the fleet switched
 off, three failed launches in a row, or a fault in the model's own settings
 (see *How the fleet is kept in line*).
 
+When another on-demand model occupies the last account instance slot, a cold
+request can queue until a slot opens or its cold-start timeout expires. The
+dashboard shows the slot wait. Other models keep their configured minimums and
+idle timeouts. An account whose other models reserve every slot still refuses
+the request immediately.
+
 Two things do not start a machine:
 
 - **Listing models.** `/v1/models` lists enabled virtual models whether or
@@ -815,6 +821,17 @@ What follows from that:
   The relay prices each backup for the configured hedge interval, up to one
   hour, including its full one-time fee. It prefers another cloud within 50%
   of both the lowest backup quote for that interval and its hourly rate.
+  When several backups have the same hourly price and entry fee, the relay
+  learns from the past day's races for the same account and model configuration.
+  It compares races where the same primary cloud, GPU and tier had already
+  stalled for a similar length of time. A primary that recovers gives a lower
+  bound on the backup's startup time. A backup that serves first gives a
+  completed measurement. With five observations on each side, a consistently
+  faster backup can win. A fast incumbent shares traffic with backups whose
+  upper-quartile finish time is at least as good. When even the fast quarter
+  stalls for another one to two minutes, ordinary backup requests can also try
+  unmeasured providers and smaller cards. The original order applies when the backup rate exceeds
+  the primary's serving rate.
   Whichever serves first is kept and the other is ended at once, as
   `another machine was ready first`. Two is the most, both count against the
   account's limits, and both accrue charges while rented.

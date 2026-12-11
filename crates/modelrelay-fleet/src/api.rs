@@ -131,6 +131,7 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
             instances_ready: 0,
             instances_starting: 0,
             queued_requests: 0,
+            waiting_for_slot: false,
             in_flight_requests: 0,
             last_error: halt.map(str::to_string),
             last_request_at: None,
@@ -157,6 +158,7 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
     status.instances_ready = ready;
     status.instances_starting = starting;
     status.queued_requests = inner.queued.get(&record.key()).copied().unwrap_or(0);
+    status.waiting_for_slot &= ready == 0 && starting == 0 && status.queued_requests > 0;
     status.state = match status.state {
         VirtualModelState::Disabled | VirtualModelState::Blocked => status.state,
         _ if ready > 0 => VirtualModelState::Ready,

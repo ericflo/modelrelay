@@ -191,9 +191,30 @@ pub fn plan(world: &World<'_>) -> Plan {
         }
     }
 
+    let mut reserved: HashMap<&Scope, u64> = HashMap::new();
+    for model in world
+        .models
+        .iter()
+        .filter(|m| m.spec.enabled && m.spec.scaling.min_instances > 0)
+    {
+        *reserved.entry(&model.owner).or_default() += u64::from(model.spec.scaling.min_instances);
+    }
     for model in world.models {
         let pause = failing.contains(&model.key());
-        scale(world, model, &settled, pause, &mut scope_usage, &mut out);
+        let other_minimums = reserved
+            .get(&model.owner)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(u64::from(model.spec.scaling.min_instances));
+        scale(
+            world,
+            model,
+            &settled,
+            pause,
+            &mut scope_usage,
+            other_minimums,
+            &mut out,
+        );
     }
     out
 }
@@ -400,6 +421,7 @@ fn scale<'a>(
     settled: &[&str],
     pause: bool,
     scope_usage: &mut HashMap<&'a Scope, (u32, f64)>,
+    other_minimums: u64,
     out: &mut Plan,
 ) {
     let now = world.now;
@@ -592,6 +614,7 @@ fn scale<'a>(
     };
 
     let mut block = off.map(str::to_string);
+    let mut waiting_for_slot = false;
     let mut surplus_since = None;
     if current < desired {
         // The account's limits leave no room for a machine beside the one
@@ -624,10 +647,20 @@ fn scale<'a>(
             .clone()
             .or_else(|| no_room(settings, per_instance, *usage, 0.0));
         if let Some(reason) = barred {
-            // With nothing serving and nothing on the way, waiting in the
-            // queue would be for nothing.
             if have == 0 {
-                block = Some(reason);
+                // An on-demand rental elsewhere in the account can end during the
+                // request's existing queue deadline. Only refuse immediately if
+                // the configured floors, a hard error or a limit rule out a slot.
+                let can_wait = hard.is_none()
+                    && usage.0 >= settings.max_instances
+                    && per_instance.min(settings.max_hourly_usd) >= 0.01
+                    && note.blocked_until.is_none_or(|until| now >= until)
+                    && other_minimums < u64::from(settings.max_instances);
+                if can_wait {
+                    waiting_for_slot = queued > 0;
+                } else {
+                    block = Some(reason);
+                }
             }
         } else if pause {
             // An instance of this model failed this very tick.
@@ -807,6 +840,7 @@ fn scale<'a>(
             instances_ready: u32::try_from(ready).unwrap_or(u32::MAX),
             instances_starting: starting,
             queued_requests: queued,
+            waiting_for_slot,
             in_flight_requests: in_flight,
             last_error: block.clone().or_else(|| note.last_error.clone()),
             last_request_at: note.last_request_at,
@@ -1042,10 +1076,31 @@ mod tests {
         );
         let plan = fixture.plan();
         assert_eq!(launches(&plan), 1, "only one fits under the limit");
+        assert!(plan.outlooks[1].block.is_none());
+        assert!(plan.outlooks[1].status.waiting_for_slot);
+
+        fixture.models[0].spec.scaling.min_instances = 1;
+        let pinned = fixture.plan();
         assert_eq!(
-            plan.outlooks[1].block.as_deref(),
+            pinned.outlooks[1].block.as_deref(),
             Some("the scope's instance limit is reached")
         );
+        assert!(!pinned.outlooks[1].status.waiting_for_slot);
+        fixture.models[0].spec.scaling.min_instances = 0;
+        fixture.settings.get_mut(&acct()).unwrap().max_instances = 0;
+        assert!(fixture.plan().outlooks[1].block.is_some());
+
+        fixture.settings.get_mut(&acct()).unwrap().max_instances = 1;
+        fixture.queued.remove(&(acct(), "a".into()));
+        let released = fixture.plan();
+        assert_eq!(launches(&released), 1);
+        assert!(
+            released
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Launch { key, .. } if key.1 == "b"))
+        );
+        assert!(!released.outlooks[1].status.waiting_for_slot);
 
         // The hourly limit leaves less room than the model would pay.
         let mut fixture = Fixture::new(vec![a.clone(), model("b")]).queue("b", 1);
