@@ -23,6 +23,7 @@ const START: u64 = 1_800_000_000;
 struct TestRelay {
     view: Mutex<RelayView>,
     observations: AtomicU64,
+    remaining_wait: Mutex<Option<Duration>>,
     routes: Mutex<Vec<Route>>,
     drained: Mutex<Vec<String>>,
     disconnected: Mutex<Vec<String>>,
@@ -77,6 +78,10 @@ impl TestRelay {
 
 #[async_trait]
 impl Relay for TestRelay {
+    async fn remaining_wait(&self, _key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
+        *self.remaining_wait.lock().unwrap()
+    }
+
     async fn observe(&self) -> RelayView {
         self.observations.fetch_add(1, Ordering::Relaxed);
         self.view
@@ -538,6 +543,101 @@ async fn losing_the_last_quote_refreshes_other_markets_within_both_price_limits(
     assert_eq!(runpod.launches()[0].0, good);
     assert_eq!(token_of(&vast, 0), token_of(&runpod, 0));
     assert_eq!(h.only_instance().await.state, InstanceState::Provisioning);
+}
+
+#[tokio::test]
+async fn a_repriced_fallback_competes_at_its_new_price() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![vast.offer("gone", "RTX 3090", 24, 0.21)]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.push_offers(vec![runpod.offer("3090", "RTX 3090", 24, 0.34)]);
+    let repriced = runpod.offer("3090", "RTX 3090", 24, 0.20);
+    runpod.set_offers(vec![repriced.clone()]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0, repriced);
+    assert_eq!(token_of(&vast, 0), token_of(&runpod, 0));
+}
+
+#[tokio::test]
+async fn new_bargains_leave_one_rental_attempt_for_a_known_fallback() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.push_offers(vec![vast.offer("taken", "RTX 3090", 24, 0.21)]);
+    vast.set_offers(
+        (0..6)
+            .map(|i| vast.offer(&format!("new-{i}"), "RTX 3090", 24, 0.20))
+            .collect(),
+    );
+    for _ in 0..5 {
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    }
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("fallback", "RTX A6000", 48, 0.34)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 4);
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.live().len(), 1);
+}
+
+#[tokio::test]
+async fn a_sold_out_premium_fallback_can_still_recover_at_its_own_price_ceiling() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![
+        vast.offer("taken", "RTX 3090", 24, 0.21),
+        vast.offer("premium", "RTX A6000", 48, 0.34),
+    ]);
+    for _ in 0..2 {
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    }
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.push_offers(vec![]);
+    let good = runpod.offer("available", "RTX 3090", 24, 0.27);
+    runpod.set_offers(vec![good.clone()]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 2);
+    assert_eq!(runpod.launches()[0].0, good);
+    assert_eq!(token_of(&vast, 0), token_of(&runpod, 0));
+}
+
+#[tokio::test]
+async fn tight_deadlines_and_price_tradeoffs_use_the_known_alternative_immediately() {
+    // The second quote is either dearer in both charges with a short deadline,
+    // identical, or trades a lower hourly rate for a higher entry fee.
+    for (rate, fee, remaining) in [
+        (0.34, 0.01, Some(Duration::from_millis(500))),
+        (0.21, 0.0, None),
+        (0.19, 0.04, None),
+    ] {
+        let h = Harness::new().await;
+        *h.relay.remaining_wait.lock().unwrap() = remaining;
+        let vast = h.key(CloudKind::Vast).await;
+        let mut fallback = vast.offer("b", "RTX A6000", 48, rate);
+        fallback.fixed_usd = fee;
+        vast.set_offers(vec![
+            vast.offer("a", "RTX 3090", 24, 0.21),
+            fallback.clone(),
+        ]);
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+        let runpod = h.key(CloudKind::Runpod).await;
+        runpod.push_offers(vec![]);
+        runpod.set_offers(vec![runpod.offer("new", "RTX 3090", 24, 0.10)]);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        h.fleet.tick().await;
+        assert_eq!(vast.launches().len(), 2);
+        assert_eq!(vast.launches()[1].0, fallback);
+        assert_eq!(runpod.launches().len(), 0);
+    }
 }
 
 #[tokio::test]

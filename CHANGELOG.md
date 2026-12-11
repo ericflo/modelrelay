@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A cold start and overlapping offer previews on the same RunPod account can share a live GPU catalog request for the same tier and hardware requirements. Each caller still compares prices and applies its own model constraints.
 
-- When a provider reports that the last eligible offer has been taken, the fleet checks the responding marketplaces once more. It can rent newly available stock within the lost offer's hourly rate and one-time fee during the same cold start.
+- After a provider reports an offer taken, a cold start can recheck the responding marketplaces when only costlier fallbacks remain. Fresh offers must fit the lost quote's hourly rate and one-time fee. The fleet keeps a rental attempt for a known fallback and can still refresh when the last eligible offer is taken.
 
 - A pending SaladCloud rental can use confirmed stock while a more expensive class is slow to answer. Cheaper and equally priced classes get the full lookup deadline, and offer previews continue collecting higher-priced alternatives.
 

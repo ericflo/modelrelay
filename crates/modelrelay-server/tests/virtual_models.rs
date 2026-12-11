@@ -387,12 +387,21 @@ async fn benchmark_cold_stream_after_cancelled_market_previews() {
 #[ignore = "local cold-stream timing fixture with stock moving between providers"]
 async fn benchmark_cold_stream_when_the_last_offer_is_taken() {
     tokio::join!(
-        time_stock_move(RuntimeKind::Vllm),
-        time_stock_move(RuntimeKind::Sglang)
+        time_stock_move(RuntimeKind::Vllm, 0),
+        time_stock_move(RuntimeKind::Sglang, 0)
     );
 }
 
-async fn time_stock_move(runtime: RuntimeKind) {
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with stale costlier fallback listings"]
+async fn benchmark_cold_stream_with_stale_premium_fallbacks() {
+    tokio::join!(
+        time_stock_move(RuntimeKind::Vllm, 4),
+        time_stock_move(RuntimeKind::Sglang, 4)
+    );
+}
+
+async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize) {
     let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
     let runpod = relay.runpod().await;
     let mut replacement = runpod.offer("3090", "RTX 3090", 24, 0.21);
@@ -409,11 +418,21 @@ async fn time_stock_move(runtime: RuntimeKind) {
         .await;
     assert_eq!(status, 200);
     let vast = relay.clouds.cloud(CloudKind::Vast);
-    vast.set_offers(vec![vast.offer("gone", "RTX 3090", 24, 0.21)]);
-    vast.push_rent(MockRent::Fail(CloudError::NoRoom("no_such_ask".into())));
+    let mut listings = vec![vast.offer("gone", "RTX 3090", 24, 0.21)];
+    for i in 0..premium_fallbacks {
+        listings.push(vast.offer(&format!("premium-{i}"), "RTX A6000", 48, 0.34));
+    }
+    for _ in &listings {
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("no_such_ask".into())));
+    }
+    vast.set_offers(listings);
     register_benchmark_model(&relay, runtime).await;
     // Allow the original planner's first backoff to elapse in a baseline run.
     time_registered_cold_stream(&relay, runtime, wait_for_launch(&runpod, 0), 45).await;
+    eprintln!(
+        "Vast rental attempts {} ({runtime:?})",
+        vast.launches().len()
+    );
     assert_eq!(vast.launches().len(), 1);
     assert_eq!(vast.live().len(), 0);
     assert_eq!(runpod.launches().len(), 1);

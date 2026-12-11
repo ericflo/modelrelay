@@ -62,7 +62,7 @@ const ERROR_COOLDOWN_SECS: u64 = 60;
 /// counts as a stray.
 const STRAY_GRACE_SECS: u64 = 180;
 
-/// Look for stock that appeared after the last available quote was taken.
+/// Look for stock that appeared after an affordable quote was taken.
 /// All working markets share one read deadline and the lost quote's price ceilings.
 async fn replacement_quotes(
     clients: &HashMap<CloudKind, Arc<dyn Cloud>>,
@@ -1493,8 +1493,18 @@ impl Fleet {
         let explore = rand::random_ratio(1, 5);
         let mut last_error = "no offer could be rented".to_string();
         let mut missed = HashSet::new();
-        let mut refreshed = false;
+        let mut refreshed_empty_market = false;
+        let mut original_fallbacks: Option<HashSet<StockKey>> = None;
         for attempt in 1..=RENT_ATTEMPTS {
+            // If new bargains also sell out, leave a try for a known fallback.
+            if attempt == RENT_ATTEMPTS
+                && let Some(fallbacks) = &original_fallbacks
+            {
+                let original = |o: &Offer| fallbacks.contains(&o.stock_key(&need));
+                if ranked.iter().any(original) {
+                    ranked.retain(original);
+                }
+            }
             let Some(front) = ranked.front() else { break };
             if ranked.len() > 1
                 && let Some(read) = read_history.take()
@@ -1533,6 +1543,11 @@ impl Fleet {
             let Some((offer, placement_reason)) = next else {
                 break;
             };
+            if let Some(fallbacks) = &mut original_fallbacks
+                && fallbacks.contains(&offer.stock_key(&need))
+            {
+                fallbacks.clear();
+            }
             tracing::info!(
                 %instance_id, model = %key.1, runtime = ?spec.runtime, %first_ranked_cloud, first_ranked_hourly, first_ranked_fee, remaining_wait_secs,
                 cloud = %offer.cloud, gpu = %offer.gpu, vram_gb = offer.vram_gb,
@@ -1595,30 +1610,78 @@ impl Fleet {
                         .entry(owner.clone())
                         .or_default()
                         .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
-                    if ranked.is_empty() && !refreshed && attempt < RENT_ATTEMPTS {
-                        refreshed = true;
-                        let wait = self
-                            .relay
-                            .remaining_wait(&key)
-                            .await
-                            .map_or(OPTIONAL_QUOTE_WAIT, |left| left.min(OPTIONAL_QUOTE_WAIT));
-                        if wait.is_zero() {
+                    if attempt == RENT_ATTEMPTS {
+                        break;
+                    }
+                    let exhausted = ranked.is_empty();
+                    if exhausted {
+                        if refreshed_empty_market {
                             break;
                         }
-                        let fresh = replacement_quotes(
-                            &clients,
-                            &need,
-                            &spec.constraints.gpu_models,
-                            &offer,
-                            &missed,
-                            &rank,
-                            tokio::time::Instant::now() + wait,
-                        )
-                        .await;
-                        tracing::info!(%instance_id, model = %key.1, lost_cloud = %offer.cloud,
-                            hourly_limit = offer.hourly_usd, fee_limit = offer.fixed_usd,
-                            replacement_offers = fresh.len(), "virtual model stock refresh");
+                        refreshed_empty_market = true;
+                    } else {
+                        // A cheaper hourly rate can repay a larger entry fee.
+                        // Check again only if every remaining quote is strictly
+                        // costlier at every positive rental duration.
+                        let all_costlier = ranked.iter().all(|o| {
+                            o.hourly_usd >= offer.hourly_usd
+                                && o.fixed_usd >= offer.fixed_usd
+                                && (o.hourly_usd > offer.hourly_usd
+                                    || o.fixed_usd > offer.fixed_usd)
+                        });
+                        if !all_costlier
+                            || original_fallbacks.is_some()
+                            || hedge_for.is_some()
+                            || attempt + 1 == RENT_ATTEMPTS
+                        {
+                            continue;
+                        }
+                        original_fallbacks =
+                            Some(ranked.iter().map(|o| o.stock_key(&need)).collect());
+                    }
+                    // Leave time to try a known fallback if the lookup is slow.
+                    let reserve = if exhausted {
+                        Duration::ZERO
+                    } else {
+                        OPTIONAL_QUOTE_WAIT
+                    };
+                    let wait = self
+                        .relay
+                        .remaining_wait(&key)
+                        .await
+                        .map_or(OPTIONAL_QUOTE_WAIT, |left| {
+                            left.saturating_sub(reserve).min(OPTIONAL_QUOTE_WAIT)
+                        });
+                    if wait.is_zero() {
+                        continue;
+                    }
+                    let lookup_start = tokio::time::Instant::now();
+                    let mut fresh = replacement_quotes(
+                        &clients,
+                        &need,
+                        &spec.constraints.gpu_models,
+                        &offer,
+                        &missed,
+                        &rank,
+                        lookup_start + wait,
+                    )
+                    .await;
+                    tracing::info!(%instance_id, model = %key.1, lost_cloud = %offer.cloud,
+                        hourly_limit = offer.hourly_usd, fee_limit = offer.fixed_usd,
+                        refresh_ms = lookup_start.elapsed().as_millis(),
+                        known_fallbacks = ranked.len(), replacement_offers = fresh.len(), "virtual model stock refresh");
+                    if exhausted {
                         ranked = prioritize(fresh);
+                    } else if !fresh.is_empty() {
+                        // A fresh quote supersedes an older price for the same stock.
+                        let updated: HashSet<_> =
+                            fresh.iter().map(|o| o.stock_key(&need)).collect();
+                        fresh.extend(
+                            ranked
+                                .drain(..)
+                                .filter(|o| !updated.contains(&o.stock_key(&need))),
+                        );
+                        ranked = prioritize(rank(fresh).await);
                     }
                 }
                 Err(error) => {

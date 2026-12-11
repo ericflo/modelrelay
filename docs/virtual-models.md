@@ -388,6 +388,13 @@ type, tier, GPU count, per-GPU CPU and RAM, disk, and requested CUDA minimum.
 Other accounts and requests for different capacity can still use that GPU.
 Boot failures have their own [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
 
+When all remaining quotes cost more for any rental duration, an ordinary
+cold start can check the responding marketplaces once for stock within the
+lost quote's hourly rate and entry fee. Fresh quotes enter the normal ranking.
+The check takes up to two seconds and leaves the last two seconds of a known
+queue deadline for the fallback. With at least two rental attempts left,
+the fleet can try new stock and still give a previously listed fallback a turn.
+
 `scaling` says how many and for how long.
 
 | Field | Default | Meaning |
@@ -589,8 +596,13 @@ becomes available at $0.21/hour. With rental attempts left, the fleet checks
 the responding markets once in parallel before entering backoff. The lookup
 has up to two seconds, shortened to the caller's remaining wait when known.
 Each replacement must fit both the lost quote's hourly rate and its one-time
-fee. The `virtual model stock refresh` event records those limits and the
-number of replacement offers.
+fee. The `virtual model stock refresh` event records those limits, the number
+of known fallbacks and replacement offers, and the elapsed `refresh_ms`.
+
+Run `benchmark_cold_stream_with_stale_premium_fallbacks` for the same
+handoff with four sold-out $0.34/hour RTX A6000 listings still advertised.
+The benchmark counts the rejected rentals and checks that the one successful
+rental is the $0.21/hour Community RTX 3090.
 
 Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.
