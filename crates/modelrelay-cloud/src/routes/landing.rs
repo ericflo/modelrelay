@@ -617,7 +617,8 @@ curl {relay_url}/v1/models \
 curl -N {relay_url}/v1/chat/completions \
   -H <span class="tk-s">"Content-Type: application/json"</span> \
   -H <span class="tk-s">"Authorization: Bearer $MODELRELAY_API_KEY"</span> \
-  -d <span class="tk-g">'{{"model":"qwen3.5-27b","stream":true,"messages":[{{"role":"user","content":"Hi!"}}]}}'</span></pre>
+  -d <span class="tk-g">'{{"model":"qwen3.5-27b","stream":true,
+       "messages":[{{"role":"user","content":"Hi!"}}]}}'</span></pre>
         </div>
         <div class="term-foot">
           <span>OpenAI Chat Completions and Responses, Anthropic Messages</span>
