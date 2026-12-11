@@ -477,9 +477,11 @@ for its pod by name and waits for confirmation when the outcome is unclear. [Liu
 Boot failures have their own [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
 
 When all remaining quotes cost more for any rental duration, an ordinary
-cold start can check the responding marketplaces once for stock within the
-lost quote's hourly rate and entry fee. On each responding cloud, the fleet
-can share a matching lookup that started after the refusal. An older preview
+cold start can check the responding marketplaces once for new stock.
+After a stockout, a replacement can cost up to the lowest remaining hourly
+rate and the lowest remaining entry fee, even if those come from different
+offers. With no fallback, the lost quote sets both limits. On each responding
+cloud, the fleet can share a matching lookup that started after the refusal. An older preview
 can finish for its original caller while the rental checks current stock.
 Fresh quotes enter the normal ranking.
 The check takes up to two seconds and leaves the last two seconds of a known
@@ -738,8 +740,10 @@ $0.34/hour. Both cards use the same simulated service delay.
 
 Run `benchmark_cold_stream_with_stale_premium_fallbacks` for the same
 handoff with four sold-out $0.34/hour RTX A6000 listings still advertised.
-The benchmark counts the rejected rentals and checks that the one successful
-rental is the $0.21/hour Community RTX 3090.
+Run `cold_stream_rents_new_stock_below_the_remaining_fallback_rate` for a
+$0.24/hour Community RTX 3090 that appears after the $0.21/hour Vast offer
+is taken. Both fixtures time vLLM and SGLang through first text and check
+that each launch receives one refusal and rents one RTX 3090.
 
 Run `benchmark_cold_stream_after_lium_gpu_count_refusal` to time a single-GPU
 request after Lium refuses four GPUs on the same host. The replay offers one

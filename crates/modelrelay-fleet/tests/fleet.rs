@@ -837,6 +837,43 @@ async fn new_bargains_leave_one_rental_attempt_for_a_known_fallback() {
 }
 
 #[tokio::test]
+async fn a_stockout_compares_fresh_quotes_with_every_remaining_fallback() {
+    for (hourly, entry, expected) in [
+        (0.30, 0.01, "new"),
+        (0.32, 0.01, "new"),
+        (0.22, 0.02, "low-fee"),
+        (0.33, 0.00, "low-fee"),
+    ] {
+        let h = Harness::new().await;
+        let vast = h.key(CloudKind::Vast).await;
+        let gone = vast.offer("gone", "RTX 3090", 24, 0.21);
+        let mut low_fee = vast.offer("low-fee", "RTX A6000", 48, 0.34);
+        low_fee.fixed_usd = 0.01;
+        let mut low_rate = vast.offer("low-rate", "RTX A6000", 48, 0.32);
+        low_rate.fixed_usd = 0.06;
+        vast.set_offers(vec![gone, low_fee, low_rate]);
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+        let runpod = h.key(CloudKind::Runpod).await;
+        runpod.push_offers(vec![]);
+        let mut fresh = runpod.offer("new", "RTX 3090", 24, hourly);
+        fresh.fixed_usd = entry;
+        runpod.set_offers(vec![fresh]);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        h.fleet.tick().await;
+        let instance = h.only_instance().await;
+        assert_eq!(instance.state, InstanceState::Provisioning);
+        assert_eq!(vast.live().len() + runpod.live().len(), 1);
+        let cloud = if expected == "new" { &runpod } else { &vast };
+        assert_eq!(
+            cloud.launches().last().unwrap().0.id,
+            expected,
+            "{hourly} / {entry}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_sold_out_premium_fallback_can_still_recover_at_its_own_price_ceiling() {
     let h = Harness::new().await;
     let vast = h.key(CloudKind::Vast).await;
@@ -848,6 +885,8 @@ async fn a_sold_out_premium_fallback_can_still_recover_at_its_own_price_ceiling(
         vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
     }
     let runpod = h.key(CloudKind::Runpod).await;
+    runpod.push_offers(vec![]);
+    // The replacement appears only after the premium fallback also sells out.
     runpod.push_offers(vec![]);
     let good = runpod.offer("available", "RTX 3090", 24, 0.27);
     runpod.set_offers(vec![good.clone()]);

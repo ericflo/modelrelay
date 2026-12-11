@@ -1710,28 +1710,30 @@ impl Fleet {
                     if wait.is_zero() {
                         continue;
                     }
-                    // A corrected quote competes up to the cheapest remaining fallback.
-                    // With no fallback or rate in the refusal, the fresh listing sets the ceiling.
-                    let (ceiling, live_rate) = match &error {
-                        CloudError::PriceChanged {
-                            usd_per_gpu_hour, ..
-                        } => {
-                            let rate = usd_per_gpu_hour
-                                .as_ref()
-                                .and_then(serde_json::Number::as_f64);
-                            let live_total = rate
-                                .map(|price| price * f64::from(offer.gpu_count))
-                                .filter(|price| price.is_finite() && *price > offer.hourly_usd);
-                            (
-                                ranked
-                                    .iter()
-                                    .map(|o| o.hourly_usd)
-                                    .min_by(f64::total_cmp)
-                                    .or(live_total),
-                                rate,
-                            )
-                        }
-                        _ => (Some(offer.hourly_usd), None),
+                    let fallback_hourly =
+                        ranked.iter().map(|o| o.hourly_usd).min_by(f64::total_cmp);
+                    let (ceiling, fee_limit, live_rate) = if let CloudError::PriceChanged {
+                        usd_per_gpu_hour,
+                        ..
+                    } = &error
+                    {
+                        let rate = usd_per_gpu_hour
+                            .as_ref()
+                            .and_then(serde_json::Number::as_f64);
+                        let live_total = rate
+                            .map(|price| price * f64::from(offer.gpu_count))
+                            .filter(|price| price.is_finite() && *price > offer.hourly_usd);
+                        (fallback_hourly.or(live_total), offer.fixed_usd, rate)
+                    } else {
+                        // A lost bargain is no longer rentable. A fresh quote at or
+                        // below both fallback minima costs no more at any duration.
+                        let fallback_fee =
+                            ranked.iter().map(|o| o.fixed_usd).min_by(f64::total_cmp);
+                        (
+                            Some(fallback_hourly.unwrap_or(offer.hourly_usd)),
+                            fallback_fee.unwrap_or(offer.fixed_usd),
+                            None,
+                        )
                     };
                     let mut hourly_limit = ceiling
                         .unwrap_or(need.max_hourly_usd)
@@ -1746,7 +1748,7 @@ impl Fleet {
                                 update_stale_ask(candidate, &offer, rate);
                             }
                             candidate.hourly_usd <= hourly_limit
-                                && candidate.fixed_usd <= offer.fixed_usd
+                                && candidate.fixed_usd <= fee_limit
                                 && !missed.contains(&candidate.stock_key(&refresh_need))
                         });
                         rank(offers)
@@ -1772,7 +1774,7 @@ impl Fleet {
                         fresh.retain(|o| o.hourly_usd <= hourly_limit);
                     }
                     tracing::info!(%instance_id, model = %key.1, lost_cloud = %offer.cloud,
-                        hourly_limit, fee_limit = offer.fixed_usd,
+                        hourly_limit, fee_limit,
                         refresh_ms = lookup_start.elapsed().as_millis(),
                         known_fallbacks = ranked.len(), replacement_offers = fresh.len(), "virtual model stock refresh");
                     if exhausted {

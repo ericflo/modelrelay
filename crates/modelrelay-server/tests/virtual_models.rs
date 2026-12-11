@@ -388,10 +388,11 @@ async fn benchmark_cold_stream_after_cancelled_market_previews() {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with stock moving between providers"]
 async fn benchmark_cold_stream_when_the_last_offer_is_taken() {
-    tokio::join!(
-        time_stock_move(RuntimeKind::Vllm, 0),
-        time_stock_move(RuntimeKind::Sglang, 0)
+    let attempts = tokio::join!(
+        time_stock_move(RuntimeKind::Vllm, 0, 0.21),
+        time_stock_move(RuntimeKind::Sglang, 0, 0.21)
     );
+    assert_eq!(attempts, (1, 1));
 }
 
 #[tokio::test]
@@ -649,16 +650,26 @@ async fn time_clore_price(runtime: RuntimeKind) -> CloudKind {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with stale costlier fallback listings"]
 async fn benchmark_cold_stream_with_stale_premium_fallbacks() {
-    tokio::join!(
-        time_stock_move(RuntimeKind::Vllm, 4),
-        time_stock_move(RuntimeKind::Sglang, 4)
+    let attempts = tokio::join!(
+        time_stock_move(RuntimeKind::Vllm, 4, 0.21),
+        time_stock_move(RuntimeKind::Sglang, 4, 0.21)
     );
+    assert_eq!(attempts, (1, 1));
 }
 
-async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize) {
+#[tokio::test]
+async fn cold_stream_rents_new_stock_below_the_remaining_fallback_rate() {
+    let attempts = tokio::join!(
+        time_stock_move(RuntimeKind::Vllm, 4, 0.24),
+        time_stock_move(RuntimeKind::Sglang, 4, 0.24)
+    );
+    assert_eq!(attempts, (1, 1));
+}
+
+async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize, new_rate: f64) -> usize {
     let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
     let runpod = relay.runpod().await;
-    let mut replacement = runpod.offer("3090", "RTX 3090", 24, 0.21);
+    let mut replacement = runpod.offer("3090", "RTX 3090", 24, new_rate);
     replacement.trust = Some("community".into());
     runpod.set_offers(vec![replacement.clone()]);
     runpod.push_offers(vec![]);
@@ -687,11 +698,11 @@ async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize) {
         "Vast rental attempts {} ({runtime:?})",
         vast.launches().len()
     );
-    assert_eq!(vast.launches().len(), 1);
     assert_eq!(vast.live().len(), 0);
     assert_eq!(runpod.launches().len(), 1);
     assert_eq!(runpod.launches()[0].0, replacement);
     assert_eq!(runpod.live().len(), 1);
+    vast.launches().len()
 }
 
 async fn relay_with_lium(api: Router) -> Relay {
