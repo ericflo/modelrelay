@@ -51,8 +51,14 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalSession {
 /// What a signed-in account does on its dashboard, and what an
 /// administrator decides there about the accounts.
 fn dashboard_routes() -> Router<Arc<CloudState>> {
-    Router::new()
-        .route("/dashboard", get(dashboard::page))
+    // Each section of the dashboard has an address of its own. They are one
+    // document, which shows the section its address names.
+    let pages = modelrelay_web::templates::AppView::ALL
+        .into_iter()
+        .fold(Router::new(), |router, view| {
+            router.route(view.path(), get(dashboard::page))
+        });
+    pages
         .route("/dashboard/billing-portal", post(dashboard::billing_portal))
         .route("/dashboard/keys/generate", post(dashboard::keys_generate))
         .route("/dashboard/keys/{id}/revoke", post(dashboard::keys_revoke))

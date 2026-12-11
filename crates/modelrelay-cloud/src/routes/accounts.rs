@@ -772,6 +772,11 @@ pub struct RegistrationForm {
     _csrf: Option<String>,
 }
 
+/// Where an administrator lands after changing something about the accounts.
+const ACCOUNTS_PAGE: &str = "/dashboard/accounts";
+/// Where an account lands after changing something of its own.
+const SETTINGS_PAGE: &str = "/dashboard/settings";
+
 /// POST /dashboard/accounts/registration — open or close `/signup`.
 pub async fn registration_set(
     session: Session,
@@ -802,7 +807,7 @@ pub async fn registration_set(
         );
     }
     tracing::info!(by = %admin, registration = value, "registration setting changed");
-    Redirect::to("/dashboard").into_response()
+    Redirect::to(ACCOUNTS_PAGE).into_response()
 }
 
 #[derive(Deserialize)]
@@ -847,7 +852,7 @@ pub async fn account_create(
         Ok(account) => {
             tracing::info!(by = %admin, account = %account.id, "an administrator made an account");
             give_first_key(&state, &pool, account.id).await;
-            Redirect::to("/dashboard").into_response()
+            Redirect::to(ACCOUNTS_PAGE).into_response()
         }
         Err(CreateError::Taken) => accounts_error(PATH, "That email already has an account."),
         Err(CreateError::Closed) => accounts_error(PATH, "Registration is closed."),
@@ -917,7 +922,7 @@ pub async fn account_admin_set(
                     "could not revoke the API keys of an account that may no longer use the relay"
                 );
             }
-            Redirect::to("/dashboard").into_response()
+            Redirect::to(ACCOUNTS_PAGE).into_response()
         }
         Ok(false) => accounts_error(
             &path,
@@ -1000,7 +1005,7 @@ pub async fn account_remove(
                 tracing::error!(account = %account, error, "could not look again for API keys of a removed account");
             }
             tracing::info!(by = %admin, account = %account, revoked, "an administrator removed an account");
-            Redirect::to("/dashboard").into_response()
+            Redirect::to(ACCOUNTS_PAGE).into_response()
         }
         Ok(false) => accounts_error(&path, "There is no such account."),
         Err(e) => {
@@ -1036,7 +1041,7 @@ pub async fn account_password_set(
     match store_password(&pool, account, &form.password).await {
         Ok(true) => {
             tracing::info!(by = %admin, account = %account, "an administrator set an account's password");
-            Redirect::to("/dashboard").into_response()
+            Redirect::to(ACCOUNTS_PAGE).into_response()
         }
         Ok(false) => accounts_error(&path, "There is no such account."),
         Err(e) => {
@@ -1086,7 +1091,7 @@ pub async fn password_change(
         return accounts_error(PATH, problem);
     }
     match store_password(&pool, user_id, &form.password).await {
-        Ok(_) => Redirect::to("/dashboard").into_response(),
+        Ok(_) => Redirect::to(SETTINGS_PAGE).into_response(),
         Err(e) => {
             tracing::error!("password update error: {e}");
             accounts_error(PATH, "Could not save the password. Please try again.")
@@ -1136,7 +1141,7 @@ pub(super) fn password_card_html(has_password: bool, csrf_field: &str) -> String
               <p class="dash-surface-sub">{sub}</p>
             </div>
           </div>
-          <form method="POST" action="/dashboard/password" data-stay-tab="account" class="acct-form">
+          <form method="POST" action="/dashboard/password" class="acct-form">
             {csrf_field}
             {current}
             <div class="form-group">
@@ -1212,7 +1217,7 @@ pub(super) async fn accounts_panel_html(
               <p class="dash-surface-sub">{state_text}</p>
             </div>
           </div>
-          <form method="POST" action="/dashboard/accounts/registration" data-stay-tab="accounts">
+          <form method="POST" action="/dashboard/accounts/registration">
             {csrf_field}
             <input type="hidden" name="open" value="{next}">
             <button type="submit" class="btn btn-sm btn-secondary">{button}</button>
@@ -1225,7 +1230,7 @@ pub(super) async fn accounts_panel_html(
               <p class="dash-surface-sub">Pass the password on to its owner, who can change it after signing in.</p>
             </div>
           </div>
-          <form method="POST" action="/dashboard/accounts/create" data-stay-tab="accounts" class="acct-form">
+          <form method="POST" action="/dashboard/accounts/create" class="acct-form">
             {csrf_field}
             <div class="form-group">
               <label for="acct-make-email">Email</label>
@@ -1284,7 +1289,7 @@ pub(super) async fn accounts_panel_html(
             String::new()
         } else {
             format!(
-                r#"<form method="POST" action="/dashboard/accounts/{id}/remove" data-stay-tab="accounts">
+                r#"<form method="POST" action="/dashboard/accounts/{id}/remove">
                   {csrf_field}
                   <button type="submit" class="btn btn-sm btn-danger"
                     onclick="return confirm('Remove this account? Its API keys stop working and nobody can sign in to it. This cannot be undone.')">Remove</button>
@@ -1299,12 +1304,12 @@ pub(super) async fn accounts_panel_html(
                 <span class="acct-meta">Since {joined} &middot; {keys} &middot; ID <code class="acct-id">{id}</code></span>
               </div>
               <div class="acct-actions">
-                <form method="POST" action="/dashboard/accounts/{id}/admin" data-stay-tab="accounts">
+                <form method="POST" action="/dashboard/accounts/{id}/admin">
                   {csrf_field}
                   <input type="hidden" name="admin" value="{flag_value}">
                   <button type="submit" class="{flag_class}">{flag_label}</button>
                 </form>
-                <form method="POST" action="/dashboard/accounts/{id}/password" data-stay-tab="accounts" class="acct-inline">
+                <form method="POST" action="/dashboard/accounts/{id}/password" class="acct-inline">
                   {csrf_field}
                   <input type="text" name="password" required minlength="{MIN_PASSWORD_CHARS}" placeholder="New password" autocomplete="off" aria-label="New password for {email}">
                   <button type="submit" class="btn btn-sm btn-secondary">Set password</button>

@@ -1,8 +1,10 @@
+mod app;
 mod fleet;
 mod integrate;
 mod routing;
 mod setup;
 
+pub use app::{AppShell, AppView, app_shell};
 pub use fleet::{FleetPanelAssets, FleetPanelConfig, render_fleet_panel};
 pub use integrate::{integrate_page, integrate_page_with_config};
 pub use routing::{RoutingPanelAssets, RoutingPanelConfig, render_routing_panel};
@@ -1034,7 +1036,19 @@ mod tests {
                 "integrate, signed in",
                 integrate_page_with_config(Some(&signed_in)),
             ),
-            ("virtual models panel", fleet.css + &fleet.html + &fleet.js),
+            (
+                "fleet pages",
+                [
+                    fleet.css,
+                    fleet.models,
+                    fleet.machines,
+                    fleet.spend,
+                    fleet.clouds,
+                    fleet.overlays,
+                    fleet.js,
+                ]
+                .concat(),
+            ),
             ("routing panel", routing.css + &routing.html + &routing.js),
             ("Pi extension", PI_EXTENSION_TS.to_string()),
         ];

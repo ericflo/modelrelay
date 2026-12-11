@@ -25,18 +25,26 @@ pub struct FleetPanelConfig {
     pub csrf_token: Option<String>,
 }
 
-/// Rendered CSS, HTML, and JavaScript fragments for embedding the panel.
+/// Rendered CSS, HTML, and JavaScript fragments of the fleet pages.
 #[derive(Debug, Clone)]
 pub struct FleetPanelAssets {
     /// Inline `<style>` block containing `.mr-fl-*` rules.
     pub css: String,
-    /// The panel's markup.
-    pub html: String,
-    /// Inline `<script>` blocks that configure and drive the panel.
+    /// The virtual models, for the Models page.
+    pub models: String,
+    /// What is rented, what was, and what happened, for the Machines page.
+    pub machines: String,
+    /// What it cost and the limits on it, for the Spend page.
+    pub spend: String,
+    /// The GPU cloud keys, for the GPU Clouds page.
+    pub clouds: String,
+    /// The dialog the pages share, for the end of the document.
+    pub overlays: String,
+    /// Inline `<script>` blocks that configure and drive the pages.
     pub js: String,
 }
 
-/// Render the shared Virtual Models dashboard panel.
+/// Render the fleet pages' fragments.
 #[must_use]
 pub fn render_fleet_panel(config: &FleetPanelConfig) -> FleetPanelAssets {
     let config_json = serde_json::to_string(config)
@@ -44,61 +52,71 @@ pub fn render_fleet_panel(config: &FleetPanelConfig) -> FleetPanelAssets {
         .replace("</", "<\\/");
     FleetPanelAssets {
         css: format!("<style>{FLEET_CSS}</style>"),
-        html: FLEET_HTML.to_string(),
+        models: FLEET_MODELS_HTML.to_string(),
+        machines: FLEET_MACHINES_HTML.to_string(),
+        spend: FLEET_SPEND_HTML.to_string(),
+        clouds: FLEET_CLOUDS_HTML.to_string(),
+        overlays: FLEET_OVERLAYS_HTML.to_string(),
         js: format!(
             "<script>window.__mrFleetPanelConfig = {config_json};</script>\n<script>{FLEET_JS}</script>"
         ),
     }
 }
 
-const FLEET_HTML: &str = r#"
-<section class="mr-fl-section" id="mr-fl-section" aria-label="Virtual Models">
-  <div class="mr-fl-surface">
-    <div class="mr-fl-head">
-      <div class="mr-fl-head-title">
-        <h2>Virtual Models</h2>
-        <p class="mr-fl-sub">A virtual model has no machine behind it until a request arrives. The relay then rents a GPU, boots the model, attaches a worker, and gives the machine back once it has been idle.</p>
+const FLEET_MODELS_HTML: &str = r#"
+<div class="mr-fl-section">
+  <div id="mr-fl-banner" class="callout warn" hidden></div>
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Virtual models <span class="count" id="mr-fl-count-models"></span></h2>
+        <p class="panel-sub">No machine until a request arrives: the relay rents a GPU, boots the model, and gives the machine back once it is idle.</p>
       </div>
-      <div class="mr-fl-head-actions">
-        <button type="button" class="btn btn-sm" id="mr-fl-new-model">+ New Virtual Model</button>
-      </div>
+      <button type="button" class="btn btn-sm" id="mr-fl-new-model">+ New virtual model</button>
     </div>
-
-    <div id="mr-fl-toast" class="mr-fl-toast" role="status" aria-live="polite" hidden></div>
-    <div id="mr-fl-banner" class="mr-fl-banner" hidden></div>
-
-    <div class="mr-fl-segs" role="tablist" aria-label="Virtual model views">
-      <button type="button" class="mr-fl-seg is-active" role="tab" aria-selected="true" data-seg="models">Models <span class="mr-fl-seg-count" id="mr-fl-count-models"></span></button>
-      <button type="button" class="mr-fl-seg" role="tab" aria-selected="false" data-seg="clouds">GPU Clouds <span class="mr-fl-seg-count" id="mr-fl-count-clouds"></span></button>
-      <button type="button" class="mr-fl-seg" role="tab" aria-selected="false" data-seg="fleet">Fleet &amp; Spend <span class="mr-fl-seg-count" id="mr-fl-count-fleet"></span></button>
-    </div>
-
-    <div class="mr-fl-view" data-view="models" role="tabpanel">
+    <div class="panel-body">
       <div id="mr-fl-models"><div class="mr-fl-empty">Loading virtual models&hellip;</div></div>
     </div>
-
-    <div class="mr-fl-view" data-view="clouds" role="tabpanel" hidden>
-      <p class="mr-fl-note">Keys are stored on the relay and never shown again. The relay rents the cheapest machine that fits across every cloud with a working key.</p>
-      <div id="mr-fl-clouds"><div class="mr-fl-empty">Loading GPU clouds&hellip;</div></div>
-      <h3 class="mr-fl-h3">Spending limits</h3>
-      <div id="mr-fl-limits"></div>
-    </div>
-
-    <div class="mr-fl-view" data-view="fleet" role="tabpanel" hidden>
-      <div class="mr-fl-kpis" id="mr-fl-kpis"></div>
-      <h3 class="mr-fl-h3">Rented now</h3>
-      <div id="mr-fl-live"><div class="mr-fl-empty">Loading instances&hellip;</div></div>
-      <h3 class="mr-fl-h3">Spend</h3>
-      <div id="mr-fl-spend"></div>
-      <h3 class="mr-fl-h3">Launch history</h3>
-      <div id="mr-fl-history"></div>
-      <h3 class="mr-fl-h3">Activity</h3>
-      <div id="mr-fl-events"></div>
-    </div>
   </div>
+</div>
+"#;
 
-  <div class="mr-fl-tip" id="mr-fl-tip" role="tooltip" hidden></div>
+const FLEET_MACHINES_HTML: &str = r#"
+<div class="mr-fl-section stack">
+  <div class="panel">
+    <div class="panel-head"><h2 class="panel-title">Rented now <span class="count" id="mr-fl-count-fleet"></span></h2></div>
+    <div class="panel-body"><div id="mr-fl-live"><div class="mr-fl-empty">Loading instances&hellip;</div></div></div>
+  </div>
+  <div class="panel">
+    <div class="panel-head"><h2 class="panel-title">Launch history</h2></div>
+    <div class="panel-body"><div id="mr-fl-history"></div></div>
+  </div>
+  <div class="panel">
+    <div class="panel-head"><h2 class="panel-title">Activity</h2></div>
+    <div class="panel-body"><div id="mr-fl-events"></div></div>
+  </div>
+</div>
+"#;
 
+const FLEET_SPEND_HTML: &str = r#"
+<div class="mr-fl-section stack">
+  <div class="mr-fl-kpis" id="mr-fl-kpis"></div>
+  <div id="mr-fl-spend"></div>
+  <div class="panel">
+    <div class="panel-head"><h2 class="panel-title">Spending limits</h2></div>
+    <div class="panel-body"><div id="mr-fl-limits"><div class="mr-fl-empty">Loading limits&hellip;</div></div></div>
+  </div>
+</div>
+"#;
+
+const FLEET_CLOUDS_HTML: &str = r#"
+<div class="mr-fl-section">
+  <div id="mr-fl-clouds"><div class="mr-fl-empty">Loading GPU clouds&hellip;</div></div>
+</div>
+"#;
+
+const FLEET_OVERLAYS_HTML: &str = r#"
+<div class="mr-fl-section">
   <div class="mr-fl-backdrop" id="mr-fl-backdrop" hidden>
     <div class="mr-fl-modal" role="dialog" aria-modal="true" aria-labelledby="mr-fl-modal-title">
       <div class="mr-fl-modal-head">
@@ -113,7 +131,7 @@ const FLEET_HTML: &str = r#"
       <div class="mr-fl-modal-foot" id="mr-fl-modal-foot"></div>
     </div>
   </div>
-</section>
+</div>
 "#;
 
 const FLEET_CSS: &str = r"
@@ -193,27 +211,6 @@ const FLEET_CSS: &str = r"
       border: 1px solid rgba(217, 119, 6, 0.32);
     }
     .mr-fl-banner strong { font-weight: 700; }
-
-    .mr-fl-segs {
-      display: inline-flex; gap: 2px; padding: 3px; margin-bottom: 14px;
-      background: var(--mr-well); border: 1px solid var(--mr-hairline); border-radius: 10px;
-      max-width: 100%; overflow-x: auto;
-    }
-    .mr-fl-seg {
-      display: inline-flex; align-items: center; gap: 7px;
-      padding: 6px 13px; border: none; border-radius: 7px; background: transparent;
-      color: var(--text-secondary); font-family: inherit; font-size: 0.82rem; font-weight: 600;
-      cursor: pointer; white-space: nowrap;
-    }
-    .mr-fl-seg:hover { color: var(--text-strong); }
-    .mr-fl-seg.is-active {
-      background: var(--mr-surface); color: var(--text-strong);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), inset 0 0 0 1px var(--mr-surface-border);
-    }
-    .mr-fl-seg:focus-visible, .mr-fl-col:focus-visible, .mr-fl-linkbtn:focus-visible {
-      outline: 2px solid var(--accent); outline-offset: 2px;
-    }
-    .mr-fl-seg-count { font-variant-numeric: tabular-nums; color: var(--text-muted); font-weight: 600; }
 
     .mr-fl-empty {
       color: var(--text-muted); text-align: center; padding: 24px 16px; font-size: 0.86rem;
@@ -465,8 +462,8 @@ const FLEET_CSS: &str = r"
 const FLEET_JS: &str = r#"
 (function() {
   var cfg = window.__mrFleetPanelConfig || {};
-  var root = document.getElementById('mr-fl-section');
-  if (!root) return;
+  var MR = window.MR;
+  if (!MR || !document.getElementById('mr-fl-models')) return;
 
   var POLL_MS = 5000;
   var RUNTIMES = [
@@ -514,11 +511,10 @@ const FLEET_JS: &str = r#"
   var DOCKERFILE_EXAMPLE = 'FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD ["--model-id", "BAAI/bge-small-en-v1.5", "--port", "8080"]';
 
   var state = {
-    seg: 'models', models: null, health: null, creds: null, settings: null,
+    models: null, health: null, creds: null, settings: null,
     instances: null, spend: null, events: null, openInstance: null, editing: null,
-    cloudsLoaded: false, busy: false, allHistory: false, openCommands: {}
+    cloudsLoaded: false, limitsLoaded: false, busy: false, allHistory: false, openCommands: {}
   };
-  var toastTimer = null;
 
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) {
@@ -563,14 +559,7 @@ const FLEET_JS: &str = r#"
         d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   }
 
-  function showToast(msg, isError) {
-    var node = $('mr-fl-toast');
-    node.textContent = msg;
-    node.className = 'mr-fl-toast' + (isError ? ' err' : '');
-    node.hidden = false;
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function() { node.hidden = true; }, 5000);
-  }
+  function showToast(msg, isError) { MR.toast(msg, isError); }
 
   // ── Talking to the relay ──
   function modelPath(id) {
@@ -601,19 +590,6 @@ const FLEET_JS: &str = r#"
   }
 
   // ── Views ──
-  function activate(seg) {
-    state.seg = seg;
-    Array.prototype.forEach.call(root.querySelectorAll('.mr-fl-seg'), function(b) {
-      var on = b.dataset.seg === seg;
-      b.classList.toggle('is-active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-    Array.prototype.forEach.call(root.querySelectorAll('.mr-fl-view'), function(v) {
-      v.hidden = v.dataset.view !== seg;
-    });
-    refresh(true);
-  }
-
   function gate(container, err) {
     clear(container);
     var text;
@@ -714,7 +690,12 @@ const FLEET_JS: &str = r#"
       (spec.enabled ? 'Enabled ' : 'Disabled ') + m.model_id + '.');
   }
   async function deleteModel(m) {
-    if (!confirm('Delete virtual model "' + m.model_id + '"? Any instance rented for it is ended.')) return;
+    var sure = await MR.confirm({
+      title: 'Delete ' + m.model_id + '?',
+      body: 'Requests for this model will fail, and any machine rented for it is ended.',
+      confirm: 'Delete model', danger: true
+    });
+    if (!sure) return;
     await act(function() { return api('DELETE', modelPath(m.model_id)); }, 'Deleted ' + m.model_id + '.');
   }
   async function act(call, done) {
@@ -722,6 +703,7 @@ const FLEET_JS: &str = r#"
       await call();
       if (done) showToast(done, false);
       state.cloudsLoaded = false;
+      state.limitsLoaded = false;
       await refresh(true);
       return true;
     } catch (e) {
@@ -1023,7 +1005,7 @@ const FLEET_JS: &str = r#"
       gpu_count: num('mr-fl-f-gpus'), min_vram_gb: num('mr-fl-f-vram'),
       min_cpu_cores: num('mr-fl-f-cpu'), min_ram_gb: num('mr-fl-f-ram'), disk_gb: num('mr-fl-f-disk'),
       gpu_models: $('mr-fl-f-gpu-models').value.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
-      clouds: Array.prototype.filter.call(root.querySelectorAll('.mr-fl-f-cloud'), function(b) { return b.checked; })
+      clouds: Array.prototype.filter.call(document.querySelectorAll('.mr-fl-f-cloud'), function(b) { return b.checked; })
         .map(function(b) { return b.value; })
     };
     var price = num('mr-fl-f-price');
@@ -1152,7 +1134,8 @@ const FLEET_JS: &str = r#"
     var container = clear($('mr-fl-clouds'));
     var creds = state.creds || [];
     var working = creds.filter(function(c) { return c.configured && c.enabled && c.provider !== 'huggingface'; }).length;
-    $('mr-fl-count-clouds').textContent = working ? String(working) : '';
+    var cloudCount = $('nav-count-clouds');
+    if (cloudCount) cloudCount.textContent = working ? String(working) : '';
     var list = el('div', 'mr-fl-list');
     creds.forEach(function(c) {
       var item = el('div', 'mr-fl-item');
@@ -1211,15 +1194,19 @@ const FLEET_JS: &str = r#"
           act(function() { return api('POST', '/fleet/credentials/' + c.provider + '/verify'); }, null);
         }));
         form.appendChild(button('Remove', 'btn btn-sm btn-danger', function() {
-          if (!confirm('Remove the stored ' + c.title + ' key?')) return;
-          act(function() { return api('DELETE', '/fleet/credentials/' + c.provider); }, 'Removed the ' + c.title + ' key.');
+          MR.confirm({
+            title: 'Remove the ' + c.title + ' key?',
+            body: 'Nothing more is rented from ' + c.title + ' until a key is stored again.',
+            confirm: 'Remove key', danger: true
+          }).then(function(sure) {
+            if (sure) act(function() { return api('DELETE', '/fleet/credentials/' + c.provider); }, 'Removed the ' + c.title + ' key.');
+          });
         }));
       }
       item.appendChild(form);
       list.appendChild(item);
     });
     container.appendChild(list);
-    renderLimits();
   }
 
   function renderLimits() {
@@ -1252,8 +1239,16 @@ const FLEET_JS: &str = r#"
         showToast('Fill in the three limits with numbers.', true);
         return;
       }
-      if (!on.checked && s.enabled && !confirm('Turn renting off? Every machine rented for this account is ended and requests for its virtual models are refused.')) return;
-      act(function() { return api('PUT', '/fleet/settings', next); }, 'Saved the spending limits.');
+      var save = function() { act(function() { return api('PUT', '/fleet/settings', next); }, 'Saved the spending limits.'); };
+      if (!on.checked && s.enabled) {
+        MR.confirm({
+          title: 'Turn renting off?',
+          body: 'Every machine rented for this account is ended, and requests for its virtual models are refused.',
+          confirm: 'Turn renting off', danger: true
+        }).then(function(sure) { if (sure) save(); });
+      } else {
+        save();
+      }
     }));
     box.appendChild(foot);
     box.appendChild(el('div', 'mr-fl-help', 'Unticking the box is the off switch: nothing new is rented and what is running is given back.'));
@@ -1303,6 +1298,8 @@ const FLEET_JS: &str = r#"
     var s = state.spend;
     if (!s) return;
     $('mr-fl-count-fleet').textContent = s.active_instances ? String(s.active_instances) : '';
+    var spendCount = $('nav-count-spend');
+    if (spendCount) spendCount.textContent = s.current_hourly_usd > 0 ? rate(s.current_hourly_usd) : '';
     [
       ['Rented now', String(s.active_instances), s.active_instances === 1 ? 'instance' : 'instances'],
       ['Burning', rate(s.current_hourly_usd), 'right now'],
@@ -1391,8 +1388,13 @@ const FLEET_JS: &str = r#"
         end.type = 'button';
         end.style.color = 'var(--danger-fg)';
         end.addEventListener('click', function() {
-          if (!confirm('End this ' + i.model_id + ' instance now? Requests it is serving are sent elsewhere or fail.')) return;
-          act(function() { return api('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); }, 'Ending the instance.');
+          MR.confirm({
+            title: 'End this ' + i.model_id + ' machine?',
+            body: 'Requests it is serving are sent elsewhere or fail. The rental stops being charged.',
+            confirm: 'End machine', danger: true
+          }).then(function(sure) {
+            if (sure) act(function() { return api('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); }, 'Ending the machine.');
+          });
         });
         actions.appendChild(end);
       }
@@ -1412,21 +1414,8 @@ const FLEET_JS: &str = r#"
     return wrap;
   }
 
-  var tip = $('mr-fl-tip');
-  function showTip(target, value, lines) {
-    clear(tip);
-    tip.appendChild(el('strong', null, value));
-    lines.forEach(function(line) { tip.appendChild(el('div', null, line)); });
-    tip.hidden = false;
-    var box = target.getBoundingClientRect();
-    var mine = tip.getBoundingClientRect();
-    var left = Math.min(Math.max(8, box.left + box.width / 2 - mine.width / 2), window.innerWidth - mine.width - 8);
-    var top = box.top - mine.height - 8;
-    if (top < 8) top = box.bottom + 8;
-    tip.style.left = left + 'px';
-    tip.style.top = top + 'px';
-  }
-  function hideTip() { tip.hidden = true; }
+  function showTip(target, value, lines) { MR.tip.show(target, value, lines); }
+  function hideTip() { MR.tip.hide(); }
 
   function barList(title, buckets, names) {
     var card = el('div', 'mr-fl-card');
@@ -1572,11 +1561,15 @@ const FLEET_JS: &str = r#"
     renderModels();
   }
   async function loadClouds() {
-    var got = await Promise.all([api('GET', '/fleet/credentials'), api('GET', '/fleet/settings')]);
-    state.creds = (got[0] && got[0].data) || [];
-    state.settings = got[1];
+    var got = await api('GET', '/fleet/credentials');
+    state.creds = (got && got.data) || [];
     state.cloudsLoaded = true;
     renderClouds();
+  }
+  async function loadLimits() {
+    state.settings = await api('GET', '/fleet/settings');
+    state.limitsLoaded = true;
+    renderLimits();
   }
   async function loadFleet() {
     var got = await Promise.all([
@@ -1590,46 +1583,42 @@ const FLEET_JS: &str = r#"
     renderFleet();
   }
 
-  function viewBox() {
-    return state.seg === 'models' ? $('mr-fl-models') : state.seg === 'clouds' ? $('mr-fl-clouds') : $('mr-fl-live');
+  // Each page asks for what it shows, and only while it is the one showing.
+  function viewBox(view) {
+    return view === 'models' ? $('mr-fl-models') : view === 'clouds' ? $('mr-fl-clouds') : $('mr-fl-live');
   }
   async function refresh(force) {
-    if (state.busy || root.offsetParent === null) return;
-    if (!force && (document.hidden || !$('mr-fl-backdrop').hidden)) return;
+    var view = MR.view();
+    if (state.busy || ['models', 'clouds', 'machines', 'spend'].indexOf(view) < 0) return;
+    if (!force && (document.hidden || !$('mr-fl-backdrop').hidden || MR.dialogOpen())) return;
     state.busy = true;
     try {
-      if (state.seg === 'models') await loadModels();
+      if (view === 'models') await loadModels();
       // The key forms are not redrawn under someone typing in them.
-      else if (state.seg === 'clouds') { if (force || !state.cloudsLoaded) await loadClouds(); }
-      else await loadFleet();
+      else if (view === 'clouds') { if (force || !state.cloudsLoaded) await loadClouds(); }
+      else {
+        await loadFleet();
+        if (view === 'spend' && (force || !state.limitsLoaded)) await loadLimits();
+      }
     } catch (e) {
-      var blank = state.seg === 'models' ? !state.models : state.seg === 'clouds' ? !state.creds : !state.instances;
-      if (blank || e.status === 401 || e.status === 403) gate(viewBox(), e);
+      var blank = view === 'models' ? !state.models : view === 'clouds' ? !state.creds : !state.instances;
+      if (blank || e.status === 401 || e.status === 403) gate(viewBox(view), e);
     } finally {
       state.busy = false;
     }
   }
 
-  Array.prototype.forEach.call(root.querySelectorAll('.mr-fl-seg'), function(b) {
-    b.addEventListener('click', function() { activate(b.dataset.seg); });
-  });
   $('mr-fl-new-model').addEventListener('click', function() { openModelForm(null); });
   $('mr-fl-modal-close').addEventListener('click', closeModal);
   $('mr-fl-backdrop').addEventListener('mousedown', function(e) { if (e.target === this) closeModal(); });
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape' && !$('mr-fl-backdrop').hidden) closeModal();
   });
-  window.addEventListener('scroll', hideTip, true);
 
   window.__mrPollFleet = function() { return refresh(false); };
+  window.addEventListener('mr:view', function() { refresh(true); });
   refresh(true);
   setInterval(function() { refresh(false); }, POLL_MS);
-  // A panel inside a hidden tab loads when its tab is first shown.
-  if (typeof IntersectionObserver === 'function') {
-    new IntersectionObserver(function(entries) {
-      if (entries.some(function(e) { return e.isIntersecting; })) refresh(false);
-    }).observe(root);
-  }
 })();
 "#;
 
@@ -1645,34 +1634,36 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_carries_its_three_views_and_its_config() {
+    fn each_page_gets_its_part_of_the_fleet_and_the_script_its_config() {
         let panel = render_fleet_panel(&config());
-        for needle in [
-            "Virtual Models",
-            "GPU Clouds",
-            "Fleet &amp; Spend",
-            "mr-fl-models",
-            "mr-fl-clouds",
-            "mr-fl-kpis",
-        ] {
-            assert!(panel.html.contains(needle), "missing {needle}");
-        }
+        assert!(panel.models.contains(r#"id="mr-fl-models""#));
+        assert!(panel.machines.contains(r#"id="mr-fl-live""#));
+        assert!(panel.machines.contains(r#"id="mr-fl-history""#));
+        assert!(panel.spend.contains(r#"id="mr-fl-kpis""#));
+        assert!(panel.spend.contains(r#"id="mr-fl-limits""#));
+        assert!(panel.clouds.contains(r#"id="mr-fl-clouds""#));
+        assert!(panel.overlays.contains(r#"id="mr-fl-backdrop""#));
         assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
         assert!(!panel.js.contains("allScopes"));
         // One account, and never a choice of which: a signed-in user sees
         // their own.
+        let markup = [
+            &panel.models,
+            &panel.machines,
+            &panel.spend,
+            &panel.clouds,
+            &panel.overlays,
+        ];
         for gone in [
             "scope=all",
             "account_id=",
             "/accounts",
             "<select id=\"mr-fl-account\"",
         ] {
-            assert!(
-                !FLEET_JS.contains(gone) && !FLEET_HTML.contains(gone),
-                "{gone}"
-            );
+            assert!(!FLEET_JS.contains(gone), "{gone}");
+            assert!(markup.iter().all(|html| !html.contains(gone)), "{gone}");
         }
-        assert!(panel.css.contains(".mr-fl-surface"));
+        assert!(panel.css.contains(".mr-fl-table"));
     }
 
     #[test]
