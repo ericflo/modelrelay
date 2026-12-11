@@ -564,19 +564,32 @@ pub async fn workers(session: Session, State(state): State<Arc<CloudState>>) -> 
             Ok(body) => axum::Json(body).into_response(),
             Err(e) => {
                 tracing::error!("workers proxy parse error: {e}");
-                axum::Json(serde_json::json!({"workers": []})).into_response()
+                relay_unreachable(serde_json::json!({"workers": []}))
             }
         },
         Ok(resp) => {
             let status = resp.status();
             tracing::warn!("workers proxy upstream error: {status}");
-            axum::Json(serde_json::json!({"workers": []})).into_response()
+            relay_unreachable(serde_json::json!({"workers": []}))
         }
         Err(e) => {
             tracing::error!("workers proxy request error: {e}");
-            axum::Json(serde_json::json!({"workers": []})).into_response()
+            relay_unreachable(serde_json::json!({"workers": []}))
         }
     }
+}
+
+/// The answer when the relay could not be asked: a failure, with the empty
+/// shape the page expects beside it. Answering 200 with nothing in it would
+/// tell an account with ten machines that it has none.
+fn relay_unreachable(mut empty: serde_json::Value) -> Response {
+    if let Some(body) = empty.as_object_mut() {
+        body.insert(
+            "error".to_string(),
+            serde_json::Value::String("The relay is not answering.".to_string()),
+        );
+    }
+    (StatusCode::BAD_GATEWAY, axum::Json(empty)).into_response()
 }
 
 // ─── GET /dashboard/stats ───────────────────────────────────────────────────
@@ -614,17 +627,17 @@ pub async fn stats(session: Session, State(state): State<Arc<CloudState>>) -> Re
             Ok(body) => axum::Json(body).into_response(),
             Err(e) => {
                 tracing::error!("stats proxy parse error: {e}");
-                axum::Json(empty_stats()).into_response()
+                relay_unreachable(empty_stats())
             }
         },
         Ok(resp) => {
             let status = resp.status();
             tracing::warn!("stats proxy upstream error: {status}");
-            axum::Json(empty_stats()).into_response()
+            relay_unreachable(empty_stats())
         }
         Err(e) => {
             tracing::error!("stats proxy request error: {e}");
-            axum::Json(empty_stats()).into_response()
+            relay_unreachable(empty_stats())
         }
     }
 }
@@ -1098,6 +1111,20 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relay that cannot be asked is a failure the page can tell from an
+    /// account with no machines: not a 200 with an empty list.
+    #[tokio::test]
+    async fn an_unreachable_relay_is_an_error_not_an_empty_answer() {
+        let response = relay_unreachable(serde_json::json!({"workers": []}));
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["workers"], serde_json::json!([]));
+        assert_eq!(body["error"], "The relay is not answering.");
+    }
 
     #[test]
     fn escapes_ampersand() {

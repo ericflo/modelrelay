@@ -161,6 +161,7 @@
       s.error = err;
     }).then(function() {
       s.at = Date.now(); s.loading = null;
+      showDown();
       s.subs.slice().forEach(function(fn) { try { fn(s.data, s.error); } catch (e) { console.error(e); } });
       return s.data;
     });
@@ -168,13 +169,51 @@
   }
   MR.data = function(name) { return store[name] ? store[name].data : null; };
   MR.failure = function(name) { return store[name] ? store[name].error : null; };
-  MR.loaded = function(name) { return !!(store[name] && store[name].at); };
+  // An answer the relay will give again however often it is asked: this
+  // account may not, or this relay has no such thing.
+  function settled(err) { return !!err && (err.status === 401 || err.status === 403 || err.status === 404); }
+  // Whether there is something to show for a source. A relay that did not
+  // answer has not said "nothing": a page must not take that for an empty
+  // account, so until it answers the source is still loading.
+  MR.loaded = function(name) {
+    var s = store[name];
+    if (!s || !s.at) return false;
+    return s.data !== null || !s.error || settled(s.error);
+  };
+  // The relay is not answering: what every page needs could not be fetched.
+  MR.down = function() {
+    return ['workers', 'routing'].some(function(name) {
+      var s = store[name];
+      return !!(s && needed().indexOf(name) >= 0 && s.error && !settled(s.error));
+    });
+  };
   MR.refresh = function(names) {
     return Promise.all([].concat(names).map(refresh));
   };
   MR.on = function(names, fn) {
     [].concat(names).forEach(function(name) { if (store[name]) store[name].subs.push(fn); });
   };
+
+  // One line above every page while the relay is not answering, so that
+  // figures that have stopped moving, or have not arrived, are explained.
+  var downBar = null;
+  function showDown() {
+    var down = MR.down();
+    if (!down && !downBar) return;
+    if (!downBar) {
+      var content = $('app-content');
+      if (!content) return;
+      downBar = el('div', 'app-down');
+      downBar.setAttribute('role', 'status');
+      downBar.appendChild(MR.icon ? MR.icon('alert') : el('span'));
+      var text = el('div', 'app-down-text');
+      text.appendChild(el('strong', null, 'The relay is not answering.'));
+      text.appendChild(document.createTextNode(' Your machines and models cannot be shown or changed until it does. This page keeps trying.'));
+      downBar.appendChild(text);
+      content.insertBefore(downBar, content.firstChild);
+    }
+    downBar.hidden = !down;
+  }
 
   // Pages say what they show; the shell keeps that fresh while they are up.
   var pages = {};

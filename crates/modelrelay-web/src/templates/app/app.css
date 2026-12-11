@@ -149,6 +149,15 @@ body.app a:hover { text-decoration: none; }
   padding: 26px var(--pad) 56px;
 }
 .view { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+/* The relay is not answering: one line above whatever page is showing. */
+.app-down {
+  display: flex; align-items: flex-start; gap: 10px; margin-bottom: 16px;
+  padding: 11px 14px; border-radius: 10px; font-size: 13.5px;
+  background: var(--danger-soft); border: 1px solid rgba(220, 38, 38, 0.32); color: var(--danger-fg);
+}
+.app-down[hidden] { display: none; }
+.app-down svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+.app-down strong { font-weight: 650; }
 
 /* Mobile tab bar and its "More" sheet */
 .app-tabbar { display: none; }
