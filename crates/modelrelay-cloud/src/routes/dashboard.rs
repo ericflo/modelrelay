@@ -195,9 +195,11 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         csrf_token: &csrf_token,
         fleet_base: FLEET_PROXY_BASE,
         views: &views,
-        // What the navigation counts, wherever the account is.
+        // What the navigation counts, wherever the account is: its machines,
+        // its models (on its own machines and virtual), what renting costs
+        // now, and whether a cloud has refused its key.
         always: if entitled {
-            &["workers", "stats", "spend"]
+            &["workers", "routing", "models", "spend", "creds"]
         } else {
             &[]
         },

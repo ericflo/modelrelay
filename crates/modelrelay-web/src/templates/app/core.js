@@ -183,6 +183,9 @@
       (window.requestAnimationFrame || setTimeout)(draw);
     };
     MR.on(def.needs || [], def.draw);
+    // The page on screen asks for what it shows as soon as it has said what
+    // that is, rather than at the next round.
+    if (MR.view() === view) setTimeout(function() { tick(false); def.draw(); }, 0);
   };
   function needed() {
     var names = (cfg.always || []).slice();
@@ -190,14 +193,20 @@
     if (page) (page.needs || []).forEach(function(n) { if (names.indexOf(n) < 0) names.push(n); });
     return names;
   }
+  // What only the navigation counts is asked for less often than what the
+  // page on screen is showing.
+  var BACKGROUND = 20000;
   function tick(force) {
     if (document.hidden && !force) return;
     var now = Date.now();
+    var page = pages[MR.view()];
+    var showing = (page && page.needs) || [];
     needed().forEach(function(name) {
       var s = store[name];
       if (!s || s.loading) return;
+      var wait = showing.indexOf(name) < 0 ? Math.max(s.every, BACKGROUND) : s.every;
       // A source the account may not use is not asked for every few seconds.
-      var wait = s.error && (s.error.status === 401 || s.error.status === 403 || s.error.status === 404) ? 60000 : s.every;
+      if (s.error && (s.error.status === 401 || s.error.status === 403 || s.error.status === 404)) wait = 60000;
       if (force || !s.at || now - s.at >= wait) refresh(name);
     });
   }
@@ -648,10 +657,7 @@
   // ── Keeping it fresh ──
   document.addEventListener('visibilitychange', function() { if (!document.hidden) tick(false); });
   setInterval(function() { tick(false); }, 1000);
-  // Pages register after this script; ask once they have.
-  setTimeout(function() {
-    tick(true);
-    var page = pages[MR.view()];
-    if (page && page.draw) page.draw();
-  }, 0);
+  // What the navigation counts is asked for at once. A page asks for what
+  // it shows when it registers, which is after this script.
+  setTimeout(function() { tick(false); }, 0);
 })();
