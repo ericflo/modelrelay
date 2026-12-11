@@ -5,12 +5,13 @@
 //! a retry could rent twice. And redirects are never followed, because a
 //! redirect would carry the API key to another host.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep_until};
 
 use super::CloudError;
 
@@ -240,24 +241,20 @@ impl Throttle {
     pub(super) const fn new(interval: Duration) -> Self {
         Self {
             interval,
-            next: Mutex::new(None),
+            next: Mutex::const_new(None),
         }
     }
 
     pub(super) async fn wait(&self) {
-        let delay = {
-            let mut next = self
-                .next
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = Instant::now();
-            let start = next.map_or(now, |at| at.max(now));
-            *next = Some(start + self.interval);
-            start.saturating_duration_since(now)
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        // A cancelled waiter releases its place. Only a caller that passes
+        // the gate starts a new interval, including after a late timer wake.
+        let mut next = self.next.lock().await;
+        if let Some(at) = *next
+            && at > Instant::now()
+        {
+            sleep_until(at).await;
         }
+        *next = Some(Instant::now() + self.interval);
     }
 }
 
@@ -371,5 +368,33 @@ mod tests {
         throttle.wait().await;
         throttle.wait().await;
         assert!(started.elapsed() >= Duration::from_millis(80));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_waiters_and_late_wakes_spend_only_actual_intervals() {
+        use futures_util::poll;
+
+        let interval = Duration::from_secs(1);
+        let throttle = Throttle::new(interval);
+        throttle.wait().await;
+        // Cancel the waiter at the timer and one behind it.
+        let mut first = Box::pin(throttle.wait());
+        assert!(poll!(&mut first).is_pending());
+        assert!(poll!(Box::pin(throttle.wait())).is_pending());
+        let mut second = Box::pin(throttle.wait());
+        assert!(poll!(&mut second).is_pending());
+        drop(first);
+        tokio::time::advance(interval).await;
+        assert!(poll!(&mut second).is_ready());
+
+        let mut third = Box::pin(throttle.wait());
+        let mut fourth = Box::pin(throttle.wait());
+        assert!(poll!(&mut third).is_pending());
+        assert!(poll!(&mut fourth).is_pending());
+        tokio::time::advance(interval * 5).await;
+        assert!(poll!(&mut third).is_ready());
+        assert!(poll!(&mut fourth).is_pending());
+        tokio::time::advance(interval).await;
+        assert!(poll!(&mut fourth).is_ready());
     }
 }

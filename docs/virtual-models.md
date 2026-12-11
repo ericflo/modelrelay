@@ -578,6 +578,14 @@ Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
 to time a one-GPU vLLM request immediately after the mock provider rejects
 a four-GPU SGLang request for the same GPU type and tier.
 
+Run `benchmark_cold_stream_after_cancelled_market_previews` to time a cold
+request after four Clore previews are cancelled while waiting for the next
+API call. The fixture uses the real Clore adapter against a local HTTP server.
+Overlapping searches share the current marketplace read and filter the same
+response for each model. The next search after completion fetches fresh prices
+and availability. Clore limits authenticated calls to one per second per
+account. [Clore API rate limits](https://clore.ai/api-docs)
+
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
 local HTTP server. Each mock rental runs the fleet's download script in a

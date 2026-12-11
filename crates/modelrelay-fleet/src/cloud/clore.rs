@@ -8,9 +8,11 @@
 //! as a second process inside the container once that is up.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -30,17 +32,20 @@ const ORDER_FEE_USD: f64 = 0.10;
 const RENTAL_HOURS: u32 = 24;
 /// One environment value may hold this many characters.
 const ENV_VALUE_LIMIT: usize = 1536;
-/// One request a second for a key.
+/// Clore limits authenticated API requests to one per second per account.
 const REQUEST_INTERVAL: Duration = Duration::from_millis(1100);
 /// Hosts Clore scores below this are not rented.
 const MIN_RELIABILITY: f64 = 0.95;
 /// One order every five seconds.
 const ORDER_INTERVAL: Duration = Duration::from_secs(5);
 
+type MarketRead = BoxFuture<'static, Result<Arc<Value>, CloudError>>;
+
 /// A Clore.ai account.
 #[derive(Debug)]
 pub struct Clore {
-    api: Api,
+    api: Arc<Api>,
+    market_read: Mutex<Option<WeakShared<MarketRead>>>,
     order_gate: Throttle,
 }
 
@@ -50,10 +55,35 @@ impl Clore {
     pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
         Self {
             // The header is literally named `auth`.
-            api: Api::new(client, CloudKind::Clore, base, "auth", key.to_string())
-                .with_min_interval(REQUEST_INTERVAL),
+            api: Arc::new(
+                Api::new(client, CloudKind::Clore, base, "auth", key.to_string())
+                    .with_min_interval(REQUEST_INTERVAL),
+            ),
+            market_read: Mutex::default(),
             order_gate: Throttle::new(ORDER_INTERVAL),
         }
+    }
+
+    // Every model reads the same marketplace on this account and applies its
+    // own constraints locally. Only overlapping readers share the HTTP call.
+    fn marketplace(&self) -> Shared<MarketRead> {
+        let mut pending = self
+            .market_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(read) = pending.as_ref().and_then(WeakShared::upgrade)
+            && read.peek().is_none()
+        {
+            return read;
+        }
+        let api = Arc::clone(&self.api);
+        let read = async move {
+            unwrap_code(api.read_raw(Method::GET, "/marketplace", None).await?).map(Arc::new)
+        }
+        .boxed()
+        .shared();
+        *pending = read.downgrade();
+        read
     }
 
     async fn orders(&self) -> Result<Vec<Value>, CloudError> {
@@ -295,7 +325,7 @@ impl Cloud for Clore {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let body = unwrap_code(self.api.read_raw(Method::GET, "/marketplace", None).await?)?;
+        let body = self.marketplace().await?;
         let servers = body
             .get("servers")
             .and_then(Value::as_array)

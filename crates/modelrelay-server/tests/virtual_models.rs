@@ -10,10 +10,10 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use modelrelay_fleet::cloud::CloudError;
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
+use modelrelay_fleet::cloud::{Clore, Cloud, CloudConnector, CloudError, CloudSecret};
 use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
-use modelrelay_protocol::fleet_api::CloudKind;
+use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints};
 use modelrelay_server::{
     CoreRelay, FleetHttpOptions, ProxyHttpApp, ProxyServerCore, WorkerSocketApp,
     testing::{self, ACCOUNT},
@@ -48,6 +48,14 @@ impl Relay {
     }
 
     async fn start_with_tick(ephemeral: bool, tick: Duration) -> Self {
+        Self::start_with_connector(ephemeral, tick, |clouds| Arc::new(clouds.clone())).await
+    }
+
+    async fn start_with_connector(
+        ephemeral: bool,
+        tick: Duration,
+        connector: impl FnOnce(&MockConnector) -> Arc<dyn CloudConnector>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let core = Arc::new(Mutex::new(ProxyServerCore::new()));
@@ -62,7 +70,7 @@ impl Relay {
                 ..FleetConfig::default()
             },
             Arc::new(MemoryFleetStore::new()),
-            Arc::new(clouds.clone()),
+            connector(&clouds),
             SecretBox::new(Some("test passphrase")),
             Arc::new(CoreRelay::new(Arc::clone(&core))),
         )
@@ -277,6 +285,73 @@ async fn spawn_backend() -> SocketAddr {
 async fn benchmark_cold_stream_first_output() {
     let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
     let cloud = relay.runpod().await;
+    time_cold_stream(&relay, &cloud, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with cancelled market previews"]
+async fn benchmark_cold_stream_after_cancelled_market_previews() {
+    struct Markets(MockConnector, Arc<Clore>);
+    impl CloudConnector for Markets {
+        fn connect(
+            &self,
+            kind: CloudKind,
+            secret: &CloudSecret,
+        ) -> Result<Arc<dyn Cloud>, CloudError> {
+            if kind == CloudKind::Clore {
+                Ok(self.1.clone())
+            } else {
+                self.0.connect(kind, secret)
+            }
+        }
+    }
+    let api = Router::new()
+        .route(
+            "/marketplace",
+            get(async || Json(json!({"code":0, "servers":[]}))),
+        )
+        .route(
+            "/my_orders",
+            get(async || Json(json!({"code":0, "orders":[]}))),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |clouds| {
+        Arc::new(Markets(
+            clouds.clone(),
+            Arc::new(Clore::new(reqwest::Client::new(), &base, "test")),
+        ))
+    })
+    .await;
+    let cloud = relay.runpod().await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/clore",
+            Some(json!({"api_key":"clore-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let owner = ACCOUNT.to_string();
+    let constraints = ResourceConstraints {
+        clouds: vec![CloudKind::Clore],
+        ..ResourceConstraints::default()
+    };
+    let preview = || relay.fleet.offers(&owner, &constraints);
+    let initial = preview().await;
+    assert_eq!(initial.data.len(), 0);
+    assert!(
+        initial
+            .skipped
+            .iter()
+            .all(|entry| entry.cloud != CloudKind::Clore)
+    );
+    // All four callers leave while waiting for the next permitted API request.
+    let mut previews = Box::pin(futures_util::future::join_all((0..4).map(|_| preview())));
+    assert!(futures_util::poll!(&mut previews).is_pending());
+    drop(previews);
     time_cold_stream(&relay, &cloud, 0).await;
 }
 

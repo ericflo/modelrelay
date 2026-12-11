@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use modelrelay_fleet::cloud::rank::rank;
-use modelrelay_fleet::cloud::{Cloud, CloudError, Launch, Need, RunPod, Salad, Vast};
+use modelrelay_fleet::cloud::{Clore, Cloud, CloudError, Launch, Need, RunPod, Salad, Vast};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -52,6 +52,42 @@ fn need() -> Need {
         max_hourly_usd: 1.0,
         min_driver_cuda: None,
     }
+}
+
+#[tokio::test]
+async fn clore_shares_only_in_flight_inventory_and_filters_for_each_reader() {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route("/marketplace", get(move || {
+        let revision = revision.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let servers: Vec<_> = [1, 2].into_iter().map(|count| json!({
+                "id": format!("{count}-{revision}"), "mrl": 24,
+                "price": {"on_demand": {"USD-Blockchain": 4.8}},
+                "specs": {"gpu": format!("{count}x NVIDIA RTX 4090"), "gpuram":24, "net":{"down":200}}
+            })).collect();
+            Json(json!({"code":0, "servers":servers}))
+        }
+    }));
+    let (base, requests) = serve(app).await;
+    let cloud = Clore::new(reqwest::Client::new(), &base, "test");
+    let one = need();
+    let two = Need {
+        gpu_count: 2,
+        ..need()
+    };
+    let mut cancelled = Box::pin(cloud.offers(&one));
+    let mut single = Box::pin(cloud.offers(&one));
+    let mut double = Box::pin(cloud.offers(&two));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut single).is_pending());
+    assert!(futures_util::poll!(&mut double).is_pending());
+    drop(cancelled);
+    let (single, double) = tokio::join!(single, double);
+    assert_eq!(single.unwrap()[0].id, "1-0");
+    assert_eq!(double.unwrap()[0].id, "2-0");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 1);
+    assert_eq!(cloud.offers(&one).await.unwrap()[0].id, "1-1");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
