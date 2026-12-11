@@ -26,6 +26,7 @@ pub enum MockRent {
 #[derive(Debug, Default)]
 struct MockState {
     offers: Vec<Offer>,
+    offer_script: VecDeque<Vec<Offer>>,
     rentals: BTreeMap<String, Rental>,
     next_id: u64,
     rent_script: VecDeque<MockRent>,
@@ -83,6 +84,11 @@ impl MockCloud {
     /// Replaces what [`Cloud::offers`] returns.
     pub fn set_offers(&self, offers: Vec<Offer>) {
         self.lock().offers = offers;
+    }
+
+    /// Answers one upcoming search before resuming the standing offers.
+    pub fn push_offers(&self, offers: Vec<Offer>) {
+        self.lock().offer_script.push_back(offers);
     }
 
     /// Queues the outcome of an upcoming rental. Unscripted rentals succeed.
@@ -168,10 +174,13 @@ impl Cloud for MockCloud {
     }
 
     async fn offers(&self, _need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let state = self.lock();
+        let mut state = self.lock();
         match &state.offers_error {
             Some(error) => Err(error.clone()),
-            None => Ok(state.offers.clone()),
+            None => Ok(state
+                .offer_script
+                .pop_front()
+                .unwrap_or_else(|| state.offers.clone())),
         }
     }
 

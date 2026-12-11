@@ -583,6 +583,15 @@ Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
 to time a one-GPU vLLM request immediately after the mock provider rejects
 a four-GPU SGLang request for the same GPU type and tier.
 
+Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
+when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090
+becomes available at $0.21/hour. With rental attempts left, the fleet checks
+the responding markets once in parallel before entering backoff. The lookup
+has up to two seconds, shortened to the caller's remaining wait when known.
+Each replacement must fit both the lost quote's hourly rate and its one-time
+fee. The `virtual model stock refresh` event records those limits and the
+number of replacement offers.
+
 Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.
 Both workloads use the same Community RTX 3090 offer at $0.22/hour.

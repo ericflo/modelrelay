@@ -506,6 +506,117 @@ async fn a_rejected_vast_listing_can_be_replaced_on_the_same_host() {
 }
 
 #[tokio::test]
+async fn losing_the_last_quote_refreshes_other_markets_within_both_price_limits() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let mut gone = vast.offer("gone", "RTX 3090", 24, 0.21);
+    gone.fixed_usd = 0.01;
+    // The stale listing is still advertised after the rental was refused.
+    vast.set_offers(vec![gone.clone()]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("no_such_ask".into())));
+    runpod.push_offers(vec![]);
+    let mut costly_entry = runpod.offer("fee", "RTX 3090", 24, 0.10);
+    costly_entry.fixed_usd = 0.02;
+    let mut blocked = runpod.offer("blocked", "RTX 3090", 24, 0.12);
+    blocked.region = Some("CN".into());
+    let good = runpod.offer("new-stock", "RTX 3090", 24, 0.20);
+    runpod.set_offers(vec![
+        costly_entry,
+        blocked,
+        runpod.offer("premium", "A6000", 48, 0.22),
+        runpod.offer("small", "RTX 4080", 16, 0.14),
+        good.clone(),
+    ]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+
+    assert_eq!(vast.launches().len(), 1);
+    assert_eq!(vast.live().len(), 0);
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0, good);
+    assert_eq!(token_of(&vast, 0), token_of(&runpod, 0));
+    assert_eq!(h.only_instance().await.state, InstanceState::Provisioning);
+}
+
+#[tokio::test]
+async fn a_second_stockout_ends_the_refresh_in_the_same_launch() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let gone = vast.offer("first", "RTX 3090", 24, 0.20);
+    let mut relisted = gone.clone();
+    relisted.id = "second".into();
+    vast.push_offers(vec![gone.clone()]);
+    vast.push_offers(vec![gone, relisted]);
+    vast.set_offers(vec![vast.offer("third", "RTX 3090", 24, 0.20)]);
+    for _ in 0..2 {
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    }
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches()
+            .iter()
+            .map(|(o, _)| o.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(h.only_instance().await.failed);
+    assert_eq!(vast.live().len(), 0);
+    h.fleet.tick().await;
+    assert_eq!(
+        vast.launches().len(),
+        2,
+        "the ordinary backoff still applies"
+    );
+}
+
+#[tokio::test]
+async fn a_stock_refresh_excludes_price_increases_and_a_cloud_that_refused_the_rental() {
+    let h = Harness::new().await;
+    let denied = h.key(CloudKind::Runpod).await;
+    denied.set_offers(vec![denied.offer("denied", "RTX 3090", 24, 0.10)]);
+    denied.push_rent(MockRent::Fail(CloudError::Auth("key refused".into())));
+    let vast = h.key(CloudKind::Vast).await;
+    let lost = vast.offer("gone", "RTX 3090", 24, 0.21);
+    let mut entry_fee = vast.offer("fee", "RTX 3090", 24, 0.12);
+    entry_fee.fixed_usd = 0.01;
+    vast.push_offers(vec![lost]);
+    vast.set_offers(vec![entry_fee, vast.offer("premium", "A6000", 48, 0.22)]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(denied.launches().len(), 1);
+    assert_eq!(vast.launches().len(), 1);
+    assert!(h.only_instance().await.failed);
+}
+
+#[tokio::test]
+async fn a_refresh_only_uses_the_remaining_rental_attempts() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let offers = |start, end| {
+        (start..=end)
+            .map(|i| vast.offer(&format!("ask-{i}"), "RTX 3090", 24, 0.20))
+            .collect()
+    };
+    vast.push_offers(offers(1, 4));
+    vast.set_offers(offers(5, 6));
+    for _ in 0..5 {
+        vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    }
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 5);
+    assert!(h.only_instance().await.failed);
+    assert_eq!(vast.live().len(), 0);
+}
+
+#[tokio::test]
 async fn a_cold_vllm_request_rents_the_cheapest_fitting_card_across_tiers() {
     let h = Harness::new().await;
     let salad = h.key(CloudKind::Salad).await;

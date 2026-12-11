@@ -7,7 +7,7 @@
 //! no step has to succeed for the loop to stay correct: it only has to be
 //! tried again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,8 +22,8 @@ use tokio::sync::{Mutex, Notify};
 use crate::bootstrap::{self, BootSpec};
 use crate::cloud::rank::{rank, rank_hedge};
 use crate::cloud::{
-    Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, RENT_ATTEMPTS, Rental,
-    RentalState, StockKey, caps_of, rents_hosts,
+    Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, OPTIONAL_QUOTE_WAIT, Offer,
+    RENT_ATTEMPTS, RankCandidates, Rental, RentalState, StockKey, caps_of, rents_hosts,
 };
 use crate::diagnose::LOG_TAIL_CHARS;
 use crate::driver;
@@ -61,6 +61,48 @@ const ERROR_COOLDOWN_SECS: u64 = 60;
 /// How long a rental that has ended may linger in a listing before it
 /// counts as a stray.
 const STRAY_GRACE_SECS: u64 = 180;
+
+/// Look for stock that appeared after the last available quote was taken.
+/// All working markets share one read deadline and the lost quote's price ceilings.
+async fn replacement_quotes(
+    clients: &HashMap<CloudKind, Arc<dyn Cloud>>,
+    need: &Need,
+    gpu_models: &[String],
+    lost: &Offer,
+    missed: &HashSet<StockKey>,
+    rank: &RankCandidates<'_>,
+    deadline: tokio::time::Instant,
+) -> Vec<Offer> {
+    let need = &Need {
+        max_hourly_usd: need.max_hourly_usd.min(lost.hourly_usd),
+        ..need.clone()
+    };
+    let affordable = &|mut offers: Vec<Offer>| {
+        offers.retain(|o| {
+            o.hourly_usd <= need.max_hourly_usd
+                && o.fixed_usd <= lost.fixed_usd
+                && !missed.contains(&o.stock_key(need))
+        });
+        rank(offers)
+    };
+    let batches = join_all(clients.iter().map(|(&cloud, client)| async move {
+        match client
+            .launch_offers(need, gpu_models, deadline, affordable)
+            .await
+        {
+            Ok(mut offers) => {
+                offers.retain(|o| o.cloud == cloud);
+                offers
+            }
+            Err(error) => {
+                tracing::debug!(%cloud, %error, "replacement quote lookup failed");
+                Vec::new()
+            }
+        }
+    }))
+    .await;
+    affordable(batches.into_iter().flatten().collect()).await
+}
 
 /// How the fleet is set up.
 #[derive(Debug, Clone)]
@@ -1318,15 +1360,18 @@ impl Fleet {
                 }
             }
         }
-        let mut ranked = rank(offers).await;
         // A machine rented beside a slow one goes to another cloud when one
         // has a machine at a like price: what slows one host of a cloud
         // often slows its neighbours.
-        if let Some(slow_cloud) = slow_cloud {
-            rank_hedge(&mut ranked, slow_cloud, spec.scaling.hedge_after_secs);
-        }
-        // A cloud set aside for this model is tried only after the others.
-        ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
+        let prioritize = |mut ranked: Vec<Offer>| {
+            if let Some(slow_cloud) = slow_cloud {
+                rank_hedge(&mut ranked, slow_cloud, spec.scaling.hedge_after_secs);
+            }
+            // A cloud set aside for this model is tried only after the others.
+            ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
+            VecDeque::from(ranked)
+        };
+        let mut ranked = prioritize(rank(offers).await);
         if ranked.is_empty() {
             let searched = clouds
                 .iter()
@@ -1414,41 +1459,48 @@ impl Fleet {
         })
         .await;
 
-        let history = if hedge_for.is_none() && ranked.len() > 1 {
+        // A refresh can introduce the first choice between two machines.
+        // Read startup history once, when there is a choice to make.
+        let mut read_history = Some(async {
             let inner = self.state.lock().await;
-            Some(StartupHistory::read(
-                inner.instances.values(),
-                &key,
-                &profile,
-                now,
-                (spec.scaling.min_instances == 0).then_some(spec.scaling.idle_timeout_secs),
-            ))
-        } else {
-            None
-        };
-        let hedge_history = if let Some(id) = &hedge_for
-            && ranked.len() > 1
-        {
-            let inner = self.state.lock().await;
-            inner
-                .instances
-                .get(id)
-                .filter(|r| {
-                    r.fingerprint == fingerprint
-                        && r.runtime == profile.runtime
-                        && r.image_request
-                            .as_ref()
-                            .is_none_or(|image| image == &profile.image_request)
-                })
-                .and_then(|primary| HedgeHistory::read(&inner.instances, primary, self.now()))
-        } else {
-            None
-        };
+            if let Some(id) = &hedge_for {
+                let backup = inner
+                    .instances
+                    .get(id)
+                    .filter(|r| {
+                        r.fingerprint == fingerprint
+                            && r.runtime == profile.runtime
+                            && r.image_request
+                                .as_ref()
+                                .is_none_or(|image| image == &profile.image_request)
+                    })
+                    .and_then(|primary| HedgeHistory::read(&inner.instances, primary, self.now()));
+                (None, backup)
+            } else {
+                (
+                    Some(StartupHistory::read(
+                        inner.instances.values(),
+                        &key,
+                        &profile,
+                        now,
+                        (spec.scaling.min_instances == 0).then_some(spec.scaling.idle_timeout_secs),
+                    )),
+                    None,
+                )
+            }
+        });
+        let (mut history, mut hedge_history) = (None, None);
         let explore = rand::random_ratio(1, 5);
-        let mut ranked = VecDeque::from(ranked);
         let mut last_error = "no offer could be rented".to_string();
-        for _ in 0..RENT_ATTEMPTS {
+        let mut missed = HashSet::new();
+        let mut refreshed = false;
+        for attempt in 1..=RENT_ATTEMPTS {
             let Some(front) = ranked.front() else { break };
+            if ranked.len() > 1
+                && let Some(read) = read_history.take()
+            {
+                (history, hedge_history) = read.await;
+            }
             let first_ranked_cloud = front.cloud;
             let first_ranked_hourly = front.hourly_usd;
             let first_ranked_fee = front.fixed_usd;
@@ -1535,6 +1587,7 @@ impl Fleet {
                     last_error = format!("{}: {detail}", offer.cloud.title());
                     let miss = offer.stock_key(&need);
                     ranked.retain(|remaining| remaining.stock_key(&need) != miss);
+                    missed.insert(miss.clone());
                     self.state
                         .lock()
                         .await
@@ -1542,10 +1595,36 @@ impl Fleet {
                         .entry(owner.clone())
                         .or_default()
                         .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
+                    if ranked.is_empty() && !refreshed && attempt < RENT_ATTEMPTS {
+                        refreshed = true;
+                        let wait = self
+                            .relay
+                            .remaining_wait(&key)
+                            .await
+                            .map_or(OPTIONAL_QUOTE_WAIT, |left| left.min(OPTIONAL_QUOTE_WAIT));
+                        if wait.is_zero() {
+                            break;
+                        }
+                        let fresh = replacement_quotes(
+                            &clients,
+                            &need,
+                            &spec.constraints.gpu_models,
+                            &offer,
+                            &missed,
+                            &rank,
+                            tokio::time::Instant::now() + wait,
+                        )
+                        .await;
+                        tracing::info!(%instance_id, model = %key.1, lost_cloud = %offer.cloud,
+                            hourly_limit = offer.hourly_usd, fee_limit = offer.fixed_usd,
+                            replacement_offers = fresh.len(), "virtual model stock refresh");
+                        ranked = prioritize(fresh);
+                    }
                 }
                 Err(error) => {
                     last_error = format!("{}: {error}", offer.cloud.title());
                     ranked.retain(|remaining| remaining.cloud != offer.cloud);
+                    clients.remove(&offer.cloud);
                     self.cloud_trouble(owner, offer.cloud, &error).await;
                 }
             }

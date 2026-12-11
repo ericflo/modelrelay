@@ -274,17 +274,18 @@ async fn first_launch(cloud: &MockCloud) -> (String, String) {
 }
 
 async fn launch_at(cloud: &MockCloud, index: usize) -> (String, String) {
-    let launch = timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some((_, launch)) = cloud.launches().into_iter().nth(index) {
-                return launch;
-            }
-            sleep(Duration::from_millis(20)).await;
+    timeout(Duration::from_secs(30), wait_for_launch(cloud, index))
+        .await
+        .expect("an instance is rented")
+}
+
+async fn wait_for_launch(cloud: &MockCloud, index: usize) -> (String, String) {
+    loop {
+        if let Some((_, launch)) = cloud.launches().into_iter().nth(index) {
+            return launch_fields(&launch.script);
         }
-    })
-    .await
-    .expect("an instance is rented");
-    launch_fields(&launch.script)
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn launch_fields(script: &str) -> (String, String) {
@@ -380,6 +381,44 @@ async fn benchmark_cold_stream_after_cancelled_market_previews() {
     assert!(futures_util::poll!(&mut previews).is_pending());
     drop(previews);
     time_cold_stream(&relay, &cloud, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with stock moving between providers"]
+async fn benchmark_cold_stream_when_the_last_offer_is_taken() {
+    tokio::join!(
+        time_stock_move(RuntimeKind::Vllm),
+        time_stock_move(RuntimeKind::Sglang)
+    );
+}
+
+async fn time_stock_move(runtime: RuntimeKind) {
+    let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
+    let runpod = relay.runpod().await;
+    let mut replacement = runpod.offer("3090", "RTX 3090", 24, 0.21);
+    replacement.trust = Some("community".into());
+    runpod.set_offers(vec![replacement.clone()]);
+    runpod.push_offers(vec![]);
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/vast",
+            Some(json!({"api_key": "vast-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let vast = relay.clouds.cloud(CloudKind::Vast);
+    vast.set_offers(vec![vast.offer("gone", "RTX 3090", 24, 0.21)]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("no_such_ask".into())));
+    register_benchmark_model(&relay, runtime).await;
+    // Allow the original planner's first backoff to elapse in a baseline run.
+    time_registered_cold_stream(&relay, runtime, wait_for_launch(&runpod, 0), 45).await;
+    assert_eq!(vast.launches().len(), 1);
+    assert_eq!(vast.live().len(), 0);
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0, replacement);
+    assert_eq!(runpod.live().len(), 1);
 }
 
 #[tokio::test]
@@ -801,8 +840,13 @@ async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, prev
         if previews > 0 {
             first_check.notified().await;
         }
-        time_registered_cold_stream(&relay, runtime, async { launches.recv().await.unwrap() })
-            .await;
+        time_registered_cold_stream(
+            &relay,
+            runtime,
+            async { launches.recv().await.unwrap() },
+            10,
+        )
+        .await;
     };
     let (quotes, ()) = tokio::join!(lookups, stream);
     for quote in quotes {
@@ -837,7 +881,7 @@ async fn time_cold_stream_with_launch(
     launch: impl Future<Output = (String, String)>,
 ) {
     register_benchmark_model(relay, runtime).await;
-    time_registered_cold_stream(relay, runtime, launch).await;
+    time_registered_cold_stream(relay, runtime, launch, 10).await;
 }
 
 async fn register_benchmark_model(relay: &Relay, runtime: RuntimeKind) {
@@ -857,6 +901,7 @@ async fn time_registered_cold_stream(
     relay: &Relay,
     runtime: RuntimeKind,
     launch: impl Future<Output = (String, String)>,
+    deadline_secs: u64,
 ) {
     let checkpoint = benchmark_checkpoint();
     let boot = async {
@@ -922,7 +967,11 @@ async fn time_registered_cold_stream(
         }
         panic!("the stream ended before generated output");
     };
-    let deadline = if checkpoint.is_some() { 120 } else { 10 };
+    let deadline = if checkpoint.is_some() {
+        120
+    } else {
+        deadline_secs
+    };
     let (worker, ttft) = timeout(Duration::from_secs(deadline), async {
         tokio::join!(boot, request)
     })

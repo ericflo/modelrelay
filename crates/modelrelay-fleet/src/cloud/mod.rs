@@ -42,7 +42,7 @@ pub const BOOT_ENV: &str = "MR_BOOT";
 pub(crate) const RENT_ATTEMPTS: usize = 5;
 
 /// Time to gather optional quotes once a usable machine is in hand.
-const OPTIONAL_QUOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const OPTIONAL_QUOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a machine must have.
 #[derive(Debug, Clone, PartialEq)]
