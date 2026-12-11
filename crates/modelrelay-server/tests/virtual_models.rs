@@ -694,13 +694,32 @@ async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str)
 #[tokio::test]
 #[ignore = "cold-stream placement replay across a change in requested host RAM"]
 async fn benchmark_cold_stream_after_host_ram_change() {
-    tokio::join!(
-        time_changed_ram(RuntimeKind::Vllm),
-        time_changed_ram(RuntimeKind::Sglang)
-    );
+    replay_changed_market(MarketChange::HostRam).await;
 }
 
-async fn seed_ram_history(store: &MemoryFleetStore, model: &Value) {
+#[tokio::test]
+#[ignore = "cold-stream placement replay after the cheaper machine recovers"]
+async fn benchmark_cold_stream_after_provider_recovery() {
+    replay_changed_market(MarketChange::ProviderRecovery).await;
+}
+
+#[derive(Clone, Copy)]
+enum MarketChange {
+    HostRam,
+    ProviderRecovery,
+}
+
+async fn replay_changed_market(change: MarketChange) {
+    let (vllm, sglang) = tokio::join!(
+        time_changed_market(RuntimeKind::Vllm, change),
+        time_changed_market(RuntimeKind::Sglang, change)
+    );
+    for selection in [vllm, sglang] {
+        assert_eq!(selection, (CloudKind::Vast, 0.20_f64.to_bits()));
+    }
+}
+
+async fn seed_market_history(store: &MemoryFleetStore, model: &Value, change: MarketChange) {
     use modelrelay_protocol::fleet_api::VirtualModelSpec;
     use std::time::{SystemTime, UNIX_EPOCH};
     let mut spec: VirtualModelSpec = serde_json::from_value(model.clone()).unwrap();
@@ -709,12 +728,18 @@ async fn seed_ram_history(store: &MemoryFleetStore, model: &Value) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    // Older 16 GB requests regularly took longer on the cheap card. The more
-    // recent 64 GB requests reversed that ordering at both providers.
+    // Five recent observations reverse the old speed advantage on both cards.
     for i in 0..25 {
         let old = i < 20;
-        spec.constraints.min_ram_gb = if old { 16 } else { 64 };
-        let at = now - (26 - i) * 900;
+        let mut at = now - (26 - i) * 900;
+        if old {
+            match change {
+                MarketChange::HostRam => spec.constraints.min_ram_gb = 16,
+                MarketChange::ProviderRecovery => at -= 2 * 86_400,
+            }
+        } else {
+            spec.constraints.min_ram_gb = 64;
+        }
         for (cloud, gpu, vram, rate, ready) in [
             (
                 CloudKind::Vast,
@@ -747,11 +772,11 @@ async fn seed_ram_history(store: &MemoryFleetStore, model: &Value) {
     }
 }
 
-async fn time_changed_ram(runtime: RuntimeKind) {
+async fn time_changed_market(runtime: RuntimeKind, change: MarketChange) -> (CloudKind, u64) {
     let store = Arc::new(MemoryFleetStore::new());
     let source = benchmark_checkpoint().unwrap_or_else(|| "org/model".into());
     let model = json!({"model_id":"acme/chat", "type":runtime, "source":source, "constraints":{"min_ram_gb":64}});
-    seed_ram_history(&store, &model).await;
+    seed_market_history(&store, &model, change).await;
     let relay = Relay::start_with_store(
         false,
         FleetConfig::default().tick,
@@ -783,7 +808,7 @@ async fn time_changed_ram(runtime: RuntimeKind) {
     assert_eq!(status, 201, "{body}");
     sleep(Duration::from_millis(650)).await;
     let boot = async {
-        // Replay the new allocation's startup seconds as milliseconds on loopback.
+        // Replay current startup seconds as milliseconds on loopback.
         let (launch, millis) = tokio::select! {
             l = first_launch(&vast) => (l, 75),
             l = first_launch(&runpod) => (l, 280),
@@ -800,14 +825,11 @@ async fn time_changed_ram(runtime: RuntimeKind) {
     assert_eq!(launches.len(), 1);
     let (offer, launch) = &launches[0];
     assert_eq!(launch.need.min_ram_gb, 64);
-    assert_eq!(
-        (offer.cloud, offer.hourly_usd.to_bits()),
-        (CloudKind::Vast, 0.20_f64.to_bits())
-    );
     eprintln!(
         "Selected {} {} at ${:.2}/hour ({runtime:?})",
         offer.cloud, offer.gpu, offer.hourly_usd
     );
+    (offer.cloud, offer.hourly_usd.to_bits())
 }
 
 #[tokio::test]

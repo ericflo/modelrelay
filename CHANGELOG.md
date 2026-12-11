@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cold placement recognizes a change in host or GPU startup speed, paid startup time or reliability after five comparable outcomes in the last day. Recovered low-cost machines can displace a pricier rental. Stable and infrequently rented machines keep up to a week of history.
+
 - Cold placement compares startup times from rentals with the same image and requested resources. Changing host RAM, for example, lets the fleet learn which affordable GPU now serves faster without carrying over a price premium earned on the old configuration.
 
 - A cold start and overlapping offer previews on the same RunPod account can share a live GPU catalog request for the same tier and hardware requirements. Each caller still compares prices and applies its own model constraints.

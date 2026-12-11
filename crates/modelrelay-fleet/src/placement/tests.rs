@@ -314,6 +314,98 @@ fn equivalent_runpod_allocations_keep_their_startup_history() {
 }
 
 #[test]
+fn recovered_cheap_host_displaces_a_premium_at_the_same_model_settings() {
+    let cheap = offer(CloudKind::Vast, "cheap", 24);
+    let mut premium = offer(CloudKind::Runpod, "premium", 48);
+    premium.hourly_usd += 0.02;
+    let quotes = VecDeque::from([cheap.clone(), premium.clone()]);
+    let ended = |offer: &Offer, ago, seconds| {
+        let mut row = boot(offer, ago, seconds);
+        row.ended_at = row.ready_at.map(|at| at + 600);
+        row
+    };
+    let mut rows: Vec<_> = (0..24)
+        .flat_map(|n| {
+            let ago = 2 * DAY + n * 900;
+            [ended(&cheap, ago, 600), ended(&premium, ago, 65)]
+        })
+        .collect();
+    for n in 1..=4 {
+        rows.extend([ended(&cheap, n * 900, 75), ended(&premium, n * 900, 280)]);
+    }
+    let mut pending = boot(&cheap, 120, 70);
+    pending.ready_at = None;
+    rows.push(pending);
+    assert_eq!(
+        read(&rows).choice(&quotes, &[], false, None),
+        (1, "observed_startup_savings"),
+        "with four outcomes the week's evidence still applies"
+    );
+    // rented_at is ten seconds after the request. The exact day boundary counts.
+    rows.extend([ended(&cheap, DAY + 10, 75), ended(&premium, DAY + 10, 280)]);
+    for _ in 0..2 {
+        let history = read(&rows);
+        for explore in [true, false] {
+            assert_eq!(history.peer(&quotes, &[], explore), 0);
+        }
+        let estimate = history.prediction(0, &cheap);
+        assert_eq!(estimate.ready_secs, 75);
+        assert_eq!(estimate.evidence.unwrap().billed_bounds, [63; 5]);
+        assert_eq!(history.prediction(1, &premium).ready_secs, 280);
+        rows.reverse(); // Rental IDs do not imply time order.
+    }
+}
+
+#[test]
+fn stable_boots_pool_the_week_until_the_paid_portion_changes() {
+    let machine = offer(CloudKind::Salad, "pooled", 24);
+    let mut rows = vec![boot(&machine, 2 * DAY, 200); 16];
+    for n in 0..5 {
+        rows.push(boot(&machine, 1000 + n * 600, 201 + n));
+    }
+    let samples = |rows: &[InstanceRecord]| {
+        let history = read(rows);
+        history
+            .prediction(0, &machine)
+            .evidence
+            .unwrap()
+            .billed_bounds
+            .clone()
+    };
+    assert_eq!(samples(&rows).len(), 21);
+    // Queue time grows while total time to readiness stays steady.
+    for row in &mut rows[16..] {
+        row.contact_at = row.ready_at.map(|at| at - 3);
+    }
+    assert_eq!(samples(&rows), [3; 5]);
+}
+
+#[test]
+fn recent_censored_boots_follow_the_card_while_sparse_hosts_keep_the_week() {
+    let old = offer(CloudKind::Vast, "old-host", 24);
+    let new = offer(CloudKind::Vast, "new-host", 24);
+    let mut rows = vec![boot(&old, 2 * DAY, 60); 12];
+    for n in 0..5 {
+        let host = offer(CloudKind::Vast, &format!("host-{n}"), 24);
+        let mut r = boot(&host, 900 + n * 500, 400);
+        r.ending_at = r.ready_at.take();
+        r.failed = n < 3;
+        if !r.failed {
+            r.end_reason = Some("another machine was ready first".into());
+        }
+        rows.push(r);
+    }
+    let history = read(&rows);
+    let card = history.prediction(0, &new);
+    let evidence = card.evidence.unwrap();
+    assert!(card.frequently_failed);
+    assert_eq!(evidence.timings.upper_quartile(), None);
+    assert_eq!(evidence.timings.bounds, [400; 5]);
+    assert_eq!(evidence.failures, 3);
+    assert_eq!(history.prediction(1, &old).ready_secs, 60);
+}
+
+#[test]
 fn a_higher_rate_has_to_pay_for_itself_through_the_serving_window() {
     let cheap = offer(CloudKind::Vast, "low", 16);
     let mut fast = offer(CloudKind::Salad, "fast", 16);

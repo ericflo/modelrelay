@@ -309,6 +309,16 @@ and machines stopped when another served first also contribute the time spent
 waiting as a lower bound. For an infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
+After five boot outcomes on a host in the past 24 hours, the relay compares
+that day with the preceding six. It uses the recent observations when the
+middle halves of startup times or observed paid times are separated by more
+than 10% and five seconds, when the share of failures crosses half, or when
+only one period has enough completed boots to estimate an upper quartile.
+It also uses the recent day when the earlier period has fewer than five
+outcomes. Stable and lightly used hosts keep up to seven days of evidence.
+The relay makes the same comparison separately for each provider, GPU, VRAM
+and tier group.
+
 Startup estimates use rentals with a matching image reference, GPU count,
 CPU, host RAM and disk request. RunPod requests that round to the same
 per-GPU CPU and RAM and allocated disk share observations. A changed CUDA
@@ -603,6 +613,11 @@ placement after host RAM increases from 16 to 64 GB. The simulated market's
 startup times reverse on a $0.20/hour Vast RTX 3090 and a $0.22/hour RunPod
 RTX A6000. The fixture replays each second of startup as one millisecond,
 then measures the real loopback stream through its first generated text.
+
+Run `benchmark_cold_stream_after_provider_recovery` for the same two offers
+with unchanged model and resource settings. Twenty older launches per
+provider favor the A6000. Five launches per provider in the last day favor
+the cheaper RTX 3090.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090

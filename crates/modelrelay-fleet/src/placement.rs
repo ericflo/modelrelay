@@ -81,6 +81,41 @@ struct Starts {
 }
 
 impl Starts {
+    fn sort(&mut self) {
+        self.timings.sort();
+        self.billed_bounds.sort_unstable();
+    }
+
+    fn billed_quartiles(&self) -> (u64, u64) {
+        let n = self.billed_bounds.len();
+        (
+            self.billed_bounds[(n - 1) / 4],
+            self.billed_bounds[n - 1 - n / 4],
+        )
+    }
+
+    fn frequently_failed(&self) -> bool {
+        let n = self.timings.bounds.len();
+        n >= 5 && self.failures * 2 >= n as u64
+    }
+
+    // Both windows are sorted and have at least five recorded outcomes.
+    fn differs_from(&self, other: &Self) -> bool {
+        let faster = |a: &Self, b: &Self| {
+            let (_, paid_high) = a.billed_quartiles();
+            let (paid_low, _) = b.billed_quartiles();
+            a.timings
+                .upper_quartile()
+                .zip(b.timings.lower_quartile())
+                .is_some_and(|(high, low)| low > comparable_startup(high))
+                || paid_low > comparable_startup(paid_high)
+        };
+        faster(self, other)
+            || faster(other, self)
+            || self.timings.upper_quartile().is_some() != other.timings.upper_quartile().is_some()
+            || self.frequently_failed() != other.frequently_failed()
+    }
+
     fn record(
         &mut self,
         at: u64,
@@ -240,10 +275,48 @@ impl CardTimings {
 
 type Card = (CloudKind, String, u32, Option<String>);
 
+fn comparable_startup(seconds: u64) -> u64 {
+    seconds.saturating_add((seconds / 10).max(5))
+}
+
 #[derive(Default)]
-pub(crate) struct StartupHistory {
+struct MachineStarts {
     hosts: HashMap<String, Starts>,
     cards: HashMap<Card, Starts>,
+}
+
+/// Prefer the last day after a change in speed, billing or reliability.
+/// Stable machines and infrequently rented machines keep their week.
+fn include_older<K: Eq + std::hash::Hash>(
+    recent: &mut HashMap<K, Starts>,
+    older: HashMap<K, Starts>,
+) {
+    for (key, mut earlier) in older {
+        let current = recent.entry(key).or_default();
+        if current.timings.bounds.len() >= 5 {
+            if earlier.timings.bounds.len() < 5 {
+                continue;
+            }
+            current.sort();
+            earlier.sort();
+            if current.differs_from(&earlier) {
+                continue;
+            }
+        }
+        earlier.last = earlier.last.max(current.last);
+        earlier.last_success = earlier.last_success.max(current.last_success);
+        earlier.last_observation = earlier.last_observation.max(current.last_observation);
+        earlier.failures += current.failures;
+        earlier.timings.seconds.append(&mut current.timings.seconds);
+        earlier.timings.bounds.append(&mut current.timings.bounds);
+        earlier.billed_bounds.append(&mut current.billed_bounds);
+        *current = earlier;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StartupHistory {
+    machines: MachineStarts,
     clouds: HashMap<CloudKind, CloudUse>,
     all: Starts,
     refresh_before: u64,
@@ -268,17 +341,20 @@ impl StartupHistory {
             service_secs: service_floor.map(|secs| secs.max(3600)),
             ..Self::default()
         };
+        let mut older = MachineStarts::default();
         for instance in instances {
-            history.record_instance(instance, key, profile);
+            history.record_instance(instance, key, profile, &mut older);
         }
+        include_older(&mut history.machines.hosts, older.hosts);
+        include_older(&mut history.machines.cards, older.cards);
         for starts in history
+            .machines
             .hosts
             .values_mut()
-            .chain(history.cards.values_mut())
+            .chain(history.machines.cards.values_mut())
             .chain([&mut history.all])
         {
-            starts.timings.sort();
-            starts.billed_bounds.sort_unstable();
+            starts.sort();
         }
         for card in history
             .contacts
@@ -295,6 +371,7 @@ impl StartupHistory {
         instance: &InstanceRecord,
         key: &ModelKey,
         profile: &StartupProfile<'_>,
+        older: &mut MachineStarts,
     ) {
         let now = self.now;
         let (Some(cloud), Some(rented)) = (instance.cloud, instance.rented_at) else {
@@ -396,9 +473,10 @@ impl StartupHistory {
             );
         };
         observe(&mut self.all);
-        observe(self.cards.entry(card).or_default());
+        let machines = if recent { &mut self.machines } else { older };
+        observe(machines.cards.entry(card).or_default());
         if let Some(host) = &instance.offer_key {
-            observe(self.hosts.entry(host.clone()).or_default());
+            observe(machines.hosts.entry(host.clone()).or_default());
         }
     }
 
@@ -419,14 +497,14 @@ impl StartupHistory {
 
     fn prediction<'a>(&'a self, index: usize, offer: &'a Offer) -> Peer<'a> {
         let host_id = offer.cooldown_key();
-        let host = self.hosts.get(&host_id);
+        let host = self.machines.hosts.get(&host_id);
         let card_key = (
             offer.cloud,
             offer.gpu.clone(),
             offer.vram_gb,
             offer.trust.clone(),
         );
-        let card = self.cards.get(&card_key);
+        let card = self.machines.cards.get(&card_key);
         let contacts = self.contacts.get(&card_key);
         let retry_secs = self
             .all
@@ -459,9 +537,7 @@ impl StartupHistory {
             recent_measurement: measured
                 .is_some_and(|(s, _)| s.last_observation >= self.refresh_before),
             frequently_failed: evidence.is_some_and(|s| {
-                s.timings.bounds.len() >= 5
-                    && s.last_observation >= self.refresh_before
-                    && s.failures * 2 >= s.timings.bounds.len() as u64
+                s.last_observation >= self.refresh_before && s.frequently_failed()
             }),
             last_cloud: self.clouds.get(&offer.cloud).copied().unwrap_or_default(),
             last_card: card.map_or(0, |s| s.last),
@@ -482,7 +558,7 @@ impl StartupHistory {
             .evidence
             .filter(|s| s.last_observation >= self.refresh_before)?;
         let low = reference.timings.lower_quartile()?;
-        let billed_low = reference.billed_bounds[(reference.billed_bounds.len() - 1) / 4];
+        let (billed_low, _) = reference.billed_quartiles();
         let hours = |s| Duration::from_secs(s).as_secs_f64() / 3600.0;
         // Only observed container runtime on the cheap machine can finance a higher quote.
         // Require savings for a short rental as well as for a full serving window.
@@ -558,7 +634,7 @@ impl StartupHistory {
             }
         });
         let fastest = priced.iter().map(|(p, _)| p.ready_secs).min().unwrap_or(0);
-        let close = fastest.saturating_add((fastest / 10).max(5));
+        let close = comparable_startup(fastest);
         let chosen = if explore || recovering {
             priced
                 .iter()
