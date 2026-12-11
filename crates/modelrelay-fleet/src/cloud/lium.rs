@@ -1,5 +1,6 @@
 //! Lium: GPUs rented from individual executors, started from a template.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +8,9 @@ use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::http::{Api, Reply, Throttle, encode_script, num, text, to_u32, valid_price};
+use super::http::{
+    Api, PendingReads, Reply, Throttle, encode_script, num, text, to_u32, valid_price,
+};
 use super::{
     Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
     RentalState, caps_of, short_gpu, throwaway_ssh_key,
@@ -33,7 +36,8 @@ const MIN_DOWNLOAD_MBPS: f64 = 800.0;
 /// A Lium account.
 #[derive(Debug)]
 pub struct Lium {
-    api: Api,
+    api: Arc<Api>,
+    executor_reads: PendingReads<(), Result<Arc<[Value]>, CloudError>>,
     rent_gate: Throttle,
 }
 
@@ -42,7 +46,14 @@ impl Lium {
     #[must_use]
     pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
         Self {
-            api: Api::new(client, CloudKind::Lium, base, "x-api-key", key.to_string()),
+            api: Arc::new(Api::new(
+                client,
+                CloudKind::Lium,
+                base,
+                "x-api-key",
+                key.to_string(),
+            )),
+            executor_reads: PendingReads::new(),
             rent_gate: Throttle::new(RENT_INTERVAL),
         }
     }
@@ -301,13 +312,23 @@ impl Cloud for Lium {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let body = self
-            .api
-            .get("/executors?view=summary&reliable_only=true")
+        let executors = self
+            .executor_reads
+            .get_or_start((), |()| {
+                let api = Arc::clone(&self.api);
+                async move {
+                    match api
+                        .get("/executors?view=summary&reliable_only=true")
+                        .await?
+                    {
+                        Value::Array(rows) => Ok(rows.into()),
+                        _ => Err(CloudError::Decode(
+                            "Lium executors is not a list".to_string(),
+                        )),
+                    }
+                }
+            })
             .await?;
-        let executors = body
-            .as_array()
-            .ok_or_else(|| CloudError::Decode("Lium executors is not a list".to_string()))?;
         Ok(executors
             .iter()
             .filter_map(|executor| offer_from(executor, need))
@@ -332,7 +353,7 @@ impl Cloud for Lium {
         });
         self.rent_gate.wait().await;
         let idempotency_key = random_hex(16);
-        let error = match self
+        let reply = self
             .api
             .send_once(
                 Method::POST,
@@ -340,8 +361,10 @@ impl Cloud for Lium {
                 Some(&body),
                 Some(("idempotency-key", &idempotency_key)),
             )
-            .await
-        {
+            .await;
+        // A rent can change stock or reveal a stale price or allocation.
+        self.executor_reads.clear();
+        let error = match reply {
             Ok(reply) if reply.ok() && reply.json.get("success") != Some(&Value::Bool(false)) => {
                 if let Some(pod_id) = text(&reply.json, "pod_id") {
                     return Ok(Rental {
@@ -382,9 +405,12 @@ impl Cloud for Lium {
     }
 
     async fn end(&self, rental_id: &str, aux: Option<&str>) -> Result<(), CloudError> {
-        self.api
+        let ended = self
+            .api
             .delete_idempotent(&format!("/pods/{rental_id}"))
-            .await?;
+            .await;
+        self.executor_reads.clear();
+        ended?;
         if let Some(template_id) = aux {
             self.delete_template(template_id).await;
         }

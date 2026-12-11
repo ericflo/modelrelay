@@ -681,6 +681,13 @@ SGLang with three Lium RTX 3090 listings sharing an inaccessible image and
 a $0.21/hour RunPod RTX 3090 fallback. It counts refused rents and checks
 whether the three Lium machines remain eligible for the next launch.
 
+Run `benchmark_cold_stream_during_lium_inventory_previews` to time a cold
+launch while four previews check Lium on the same account. The local fixture
+serves one executor list every 100 ms. All five callers share the in-flight
+read. Both runtimes compare the Lium quotes with RunPod and select a single
+$0.19/hour RunPod RTX 3090. After a rent response, the next search fetches
+fresh inventory even when an earlier preview is still waiting.
+
 Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.
 Both workloads use the same Community RTX 3090 offer at $0.22/hour.

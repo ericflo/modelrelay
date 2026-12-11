@@ -463,6 +463,74 @@ async fn relay_with_lium(api: Router) -> Relay {
 }
 
 #[tokio::test]
+#[ignore = "local cold-stream timing fixture with concurrent Lium inventory previews"]
+async fn benchmark_cold_stream_during_lium_inventory_previews() {
+    let reads = tokio::join!(
+        time_lium_previews(RuntimeKind::Vllm),
+        time_lium_previews(RuntimeKind::Sglang)
+    );
+    assert_eq!(reads, (1, 1));
+}
+
+async fn time_lium_previews(runtime: RuntimeKind) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let first_read = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&first_read);
+    // Model a busy inventory endpoint serving one 100 ms request at a time.
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let api = Router::new()
+        .route("/pods", get(async || Json(json!([]))))
+        .route(
+            "/executors",
+            get(move || {
+                let capacity = Arc::clone(&capacity);
+                let started = Arc::clone(&started);
+                count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let _slot = capacity.acquire().await.unwrap();
+                    started.notify_one();
+                    sleep(Duration::from_millis(100)).await;
+                    Json(lium_inventory(0.20))
+                }
+            }),
+        );
+    let relay = relay_with_lium(api).await;
+    let runpod = relay.runpod().await;
+    let cheapest = runpod.offer("3090", "RTX 3090", 24, 0.19);
+    runpod.set_offers(vec![cheapest.clone()]);
+    register_benchmark_model(&relay, runtime).await;
+    let owner = ACCOUNT.to_owned();
+    let constraints = ResourceConstraints {
+        clouds: vec![CloudKind::Lium],
+        ..Default::default()
+    };
+    let previews =
+        futures_util::future::join_all((0..4).map(|_| relay.fleet.offers(&owner, &constraints)));
+    let cold = async {
+        first_read.notified().await;
+        time_registered_cold_stream(&relay, runtime, first_launch(&runpod), 10).await;
+    };
+    let (quotes, ()) = tokio::join!(previews, cold);
+    for quote in quotes {
+        assert_eq!(quote.data.len(), 3);
+        assert!(
+            quote
+                .data
+                .iter()
+                .all(|offer| offer.cloud == CloudKind::Lium)
+        );
+    }
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0, cheapest);
+    let reads = reads.load(Ordering::Relaxed);
+    eprintln!("Lium inventory reads {reads} ({runtime:?})");
+    reads
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with a provider refusing the runtime image"]
 async fn benchmark_cold_stream_after_lium_image_refusal() {
     let (vllm, sglang) = tokio::join!(

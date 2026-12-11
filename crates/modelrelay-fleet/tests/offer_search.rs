@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use modelrelay_fleet::cloud::rank::rank;
-use modelrelay_fleet::cloud::{Clore, Cloud, CloudError, Launch, Need, RunPod, Salad, Vast};
+use modelrelay_fleet::cloud::{Clore, Cloud, CloudError, Launch, Lium, Need, RunPod, Salad, Vast};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -88,6 +88,114 @@ async fn clore_shares_only_in_flight_inventory_and_filters_for_each_reader() {
     assert_eq!(requests.count.load(Ordering::Relaxed), 1);
     assert_eq!(cloud.offers(&one).await.unwrap()[0].id, "1-1");
     assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+fn lium_executor(available: u32, rate: f64) -> Value {
+    json!([{"id":"host", "tier":"secure", "price_per_gpu":rate, "gpu_count":2,
+        "min_gpu_count_for_rental":1, "available_gpu_count":available,
+        "specs":{"gpu":{"details":[{"name":"RTX 3090","capacity":24576}]}}}])
+}
+
+#[tokio::test]
+async fn lium_overlapping_searches_share_inventory_but_keep_their_needs_and_deadlines() {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let (base, requests) = serve(Router::new().route(
+        "/executors",
+        get(move || {
+            let first = revision.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                Json(if first {
+                    lium_executor(2, 0.20)
+                } else {
+                    lium_executor(1, 0.25)
+                })
+            }
+        }),
+    ))
+    .await;
+    let cloud = Lium::new(reqwest::Client::new(), &base, "test");
+    let one = need();
+    let two = Need {
+        gpu_count: 2,
+        ..need()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+    let (expired, single, double) = tokio::join!(
+        cloud.offers_until(&one, &[], deadline),
+        cloud.offers(&one),
+        cloud.offers(&two),
+    );
+    assert!(matches!(expired, Err(CloudError::Transport(_))));
+    assert_eq!(single.unwrap()[0].hourly_usd.to_bits(), 0.20_f64.to_bits());
+    assert_eq!(double.unwrap()[0].hourly_usd.to_bits(), 0.40_f64.to_bits());
+    assert_eq!(requests.count.load(Ordering::Relaxed), 1);
+    let (single, double) = tokio::join!(cloud.offers(&one), cloud.offers(&two));
+    assert_eq!(single.unwrap()[0].hourly_usd.to_bits(), 0.25_f64.to_bits());
+    assert_eq!(double.unwrap(), []);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_flight() {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let preview_started = Arc::clone(&started);
+    let resume_preview = Arc::clone(&resume);
+    let inventory = move || {
+        let version = revision.fetch_add(1, Ordering::Relaxed);
+        let started = Arc::clone(&preview_started);
+        let resume = Arc::clone(&resume_preview);
+        async move {
+            if version == 1 {
+                started.notify_one();
+                resume.notified().await;
+            }
+            Json(lium_executor(1, if version < 2 { 0.20 } else { 0.25 }))
+        }
+    };
+    let api = Router::new()
+        .route("/executors", get(inventory))
+        .route("/templates", post(async || Json(json!({"id":"template"}))))
+        .route(
+            "/templates/{id}",
+            axum::routing::delete(async || StatusCode::NO_CONTENT),
+        )
+        .route(
+            "/executors/{id}/rent",
+            post(async || {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":{"code":"price_changed"}})),
+                )
+            }),
+        );
+    let (base, _) = serve(api).await;
+    let cloud = Lium::new(reqwest::Client::new(), &base, "test");
+    let launch = Launch {
+        name: "cold".into(),
+        image: "runtime".into(),
+        script: "true".into(),
+        env: BTreeMap::new(),
+        need: need(),
+    };
+    let offers = cloud.offers(&launch.need).await.unwrap();
+    let rerent_lookup = async {
+        started.notified().await;
+        assert!(matches!(
+            cloud.rent(&offers[0], &launch).await,
+            Err(CloudError::PriceChanged { .. })
+        ));
+        let fresh = cloud.offers(&launch.need).await.unwrap();
+        resume.notify_one();
+        assert_eq!(fresh[0].hourly_usd.to_bits(), 0.25_f64.to_bits());
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (old, ()) = tokio::join!(cloud.offers(&launch.need), rerent_lookup);
+        assert_eq!(old.unwrap()[0].hourly_usd.to_bits(), 0.20_f64.to_bits());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

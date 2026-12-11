@@ -35,6 +35,15 @@ impl<K: Eq + Hash + Clone, V: Clone> PendingReads<K, V> {
         Self(std::sync::Mutex::default())
     }
 
+    /// After a provider write, subsequent callers need a new read. Existing
+    /// callers still own their futures and can finish the old read.
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(super) fn get_or_start<F>(&self, key: K, start: impl FnOnce(K) -> F) -> SharedRead<V>
     where
         F: Future<Output = V> + Send + 'static,
