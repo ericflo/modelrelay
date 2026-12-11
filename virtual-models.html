@@ -1,0 +1,1357 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Virtual Models - ModelRelay</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Central HTTP LLM proxy that routes inference requests to authenticated remote workers over WebSocket.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="highlight.css">
+        <link rel="stylesheet" href="tomorrow-night.css">
+        <link rel="stylesheet" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "navy" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded affix "><a href="index.html">Introduction</a></li><li class="chapter-item expanded affix "><a href="api-reference.html">API Reference (api.modelrelay.io)</a></li><li class="chapter-item expanded affix "><a href="pi-setup.html">Pi Coding Agent Setup</a></li><li class="chapter-item expanded affix "><a href="virtual-models.html" class="active">Virtual Models</a></li><li class="chapter-item expanded affix "><a href="architecture.html">Architecture</a></li><li class="chapter-item expanded affix "><a href="protocol-walkthrough.html">Protocol Walkthrough</a></li><li class="chapter-item expanded affix "><a href="behavior-contract.html">Behavior Contract</a></li><li class="chapter-item expanded affix "><a href="verification.html">Verification</a></li><li class="chapter-item expanded affix "><a href="runbook.html">Operational Runbook</a></li><li class="chapter-item expanded affix "><a href="tls.html">TLS Setup</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">ModelRelay</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/ericflo/modelrelay" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/ericflo/modelrelay/edit/main/docs/virtual-models.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="virtual-models"><a class="header" href="#virtual-models">Virtual Models</a></h1>
+<p>A virtual model is a model ID with no machine behind it. When a request for
+it arrives, the relay rents a GPU from one of your cloud accounts, boots the
+model there, and starts a <code>modelrelay-worker</code> on that machine which connects
+back like any other worker. Requests then flow through the normal queue and
+load balancing. When the model has had nothing to do for a while, the relay
+gives the machine back.</p>
+<p>Nothing is rented, and nothing is spent, until a request names the model.</p>
+<ul>
+<li><a href="#turn-it-on">Turn it on</a></li>
+<li><a href="#five-minute-tour">Five-minute tour</a></li>
+<li><a href="#model-types">Model types</a></li>
+<li><a href="#machine-and-scaling">Machine and scaling</a></li>
+<li><a href="#what-a-request-sees">What a request sees</a></li>
+<li><a href="#measuring-cold-starts">Measuring cold starts</a></li>
+<li><a href="#spending-limits-and-the-off-switch">Spending limits and the off switch</a></li>
+<li><a href="#accounts">Accounts</a></li>
+<li><a href="#api">API</a></li>
+<li><a href="#dashboard">Dashboard</a></li>
+<li><a href="#how-the-fleet-is-kept-in-line">How the fleet is kept in line</a></li>
+<li><a href="#cloud-notes">Cloud notes</a></li>
+<li><a href="#limits">Limits</a></li>
+</ul>
+<h2 id="turn-it-on"><a class="header" href="#turn-it-on">Turn it on</a></h2>
+<p>Virtual models are part of <code>modelrelay-server</code>. Each account registers and
+pays for its own. Three settings on the relay matter:</p>
+<div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Environment</th><th>What it is for</th></tr></thead><tbody>
+<tr><td><code>--public-url</code></td><td><code>MODELRELAY_PUBLIC_URL</code></td><td>The URL rented machines use to reach this relay, such as <code>https://relay.example.com</code>. <strong>Nothing is rented without it.</strong></td></tr>
+<tr><td><code>--fleet-state</code></td><td><code>MODELRELAY_FLEET_STATE</code></td><td>A JSON file for the fleet's state (models, cloud keys, rentals) when <code>DATABASE_URL</code> is not set. With <code>DATABASE_URL</code>, the state lives in Postgres instead.</td></tr>
+<tr><td><code>--secrets-key</code></td><td><code>MODELRELAY_SECRETS_KEY</code></td><td>A passphrase that encrypts cloud keys at rest. Without it they are stored as given, and the relay says so at startup. Changing it makes stored keys unreadable.</td></tr>
+</tbody></table>
+</div>
+<p>With Docker Compose, set <code>PUBLIC_RELAY_URL</code> and <code>MODELRELAY_SECRETS_KEY</code> in
+<code>.env</code>; the relay there already has a database. Run by hand, the same
+settings are:</p>
+<pre><code class="language-bash">DATABASE_URL=postgres://modelrelay:&lt;password&gt;@localhost:5432/modelrelay_relay \
+modelrelay-server \
+  --internal-secret "$MODELRELAY_INTERNAL_SECRET" \
+  --public-url https://relay.example.com \
+  --secrets-key "$FLEET_PASSPHRASE"
+</code></pre>
+<p>With neither <code>DATABASE_URL</code> nor <code>--fleet-state</code>, the state is kept in memory.
+You can register models and look around, but the relay refuses to rent: after
+a restart it would no longer know which machines it is paying for. The models
+list says why under <code>fleet.reason</code>.</p>
+<p>The public URL must be reachable from the open internet over HTTP(S) and
+WebSocket, because the rented machine dials in. It makes no inbound
+connections to the machine.</p>
+<p>Two more settings choose where a rented machine gets its worker binary; see
+<a href="#limits">Limits</a>.</p>
+<h2 id="five-minute-tour"><a class="header" href="#five-minute-tour">Five-minute tour</a></h2>
+<p>Store a cloud key, register a model, send a request. All three can be done
+on the dashboard: <strong>GPU Clouds</strong> for the key, <strong>Models</strong> for the model. With an API key of your account
+they look like this:</p>
+<pre><code class="language-bash">RELAY=https://relay.example.com
+AUTH="Authorization: Bearer $MODELRELAY_API_KEY"
+
+# 1. A GPU cloud key. The relay checks it and never shows it again.
+curl -X PUT $RELAY/v1/fleet/credentials/runpod -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"api_key":"rpa_..."}'
+
+# 2. A virtual model.
+curl -X POST $RELAY/v1/virtual-models -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{
+    "model_id": "acme/chat",
+    "type": "vllm",
+    "source": "Qwen/Qwen2.5-7B-Instruct",
+    "constraints": {"min_vram_gb": 24}
+  }'
+
+# 3. Ask for it. The first request waits while a machine boots.
+curl $RELAY/v1/chat/completions -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{
+    "model": "acme/chat",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+</code></pre>
+<p>To see what would be rented before anything is, ask for offers:</p>
+<pre><code class="language-bash">curl -X POST $RELAY/v1/fleet/offers -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"min_vram_gb": 24}'
+</code></pre>
+<p>To try all of this without a cloud account, run the demo relay. It makes one
+account and prints an API key for it, and uses a pretend cloud whose machines
+are simulated in the same process:</p>
+<pre><code class="language-bash">cargo run -p modelrelay-server --example fleet_demo
+</code></pre>
+<h2 id="model-types"><a class="header" href="#model-types">Model types</a></h2>
+<p><code>type</code> says what serves the model on the rented machine. <code>source</code> is one
+field: if it parses as an <code>http://</code> or <code>https://</code> URL it is
+<a href="#a-model-at-a-url">a model at that URL</a>, and anything else is a Hugging Face
+path. A link copied from a Hugging Face page is turned back into its path.</p>
+<div class="table-wrapper"><table><thead><tr><th><code>type</code></th><th>Serves with</th><th><code>source</code></th></tr></thead><tbody>
+<tr><td><code>vllm</code></td><td><code>vllm/vllm-openai:latest</code></td><td>A repo, <code>org/model</code>, or <code>org/model@revision</code> to pin one; or a URL to a directory of model files or an archive of one.</td></tr>
+<tr><td><code>sglang</code></td><td><code>lmsysorg/sglang:latest</code></td><td>The same.</td></tr>
+<tr><td><code>llama_cpp</code></td><td><code>ghcr.io/ggml-org/llama.cpp:server-cuda</code></td><td>A GGUF repo with a quant, <code>org/model-GGUF:Q4_K_M</code>; a path to one file in a repo; or a URL to a <code>.gguf</code> file, or to a directory or archive that holds one.</td></tr>
+<tr><td><code>dockerfile</code></td><td>The image named by <code>FROM</code></td><td>Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as <code>$MR_MODEL_PATH</code>; a Hugging Face path is given as <code>$MR_MODEL_REPO</code> (with <code>$MR_MODEL_REVISION</code> or <code>$MR_MODEL_QUANT</code> when present).</td></tr>
+</tbody></table>
+</div>
+<p>The Dockerfile type is for everything else: an embeddings server, an image or
+audio model, your own inference code.</p>
+<pre><code class="language-json">{
+  "model_id": "acme/embed",
+  "type": "dockerfile",
+  "dockerfile": "FROM ghcr.io/huggingface/text-embeddings-inference:1.5\nEXPOSE 8080\nCMD [\"--model-id\", \"BAAI/bge-small-en-v1.5\", \"--port\", \"8080\"]"
+}
+</code></pre>
+<p>GPU clouds start a container from an image and a command; none of them runs
+<code>docker build</code>. So the Dockerfile is not built. Its <code>FROM</code> image is what gets
+rented, and the rest is replayed at boot inside that image, in order: <code>ENV</code>
+and <code>ARG</code> become exports, <code>WORKDIR</code> a <code>cd</code>, <code>RUN</code> a command, and
+<code>CMD</code>/<code>ENTRYPOINT</code> the server to start. <code>EXPOSE</code> names the port the worker
+talks to (8000 if absent). What needs a build context (<code>COPY</code> of local files)
+or a builder (several stages) is refused when the model is registered, with a
+message that says which line. Push an image and use <code>FROM</code> for those.</p>
+<p>Whatever the type, the model server listens on localhost on the rented
+machine. Only the worker talks to it.</p>
+<p>With the default SGLang image, the server loads a pinned Hugging Face repository
+using its native <code>--revision</code> flag and selects the files its loader needs.
+This also works with <code>--tool-call-parser</code>, <code>--reasoning-parser</code>,
+<code>--mem-fraction-static</code>, <code>--chunked-prefill-size</code>, <code>--context-length</code>,
+<code>--max-running-requests</code> and <code>--tensor-parallel-size</code> (aliases <code>--tp-size</code> and
+<code>--tp</code>). A full commit hash goes straight to the loader. For a branch or tag,
+the boot script uses the Hub's cached path for <code>config.json</code> to resolve one
+commit for both weights and tokenizer. Other arguments, a custom image or a
+ModelScope setting use a full local snapshot. Tuned launches also keep the
+local snapshot when the owner configures external SGLang packages, plugins
+or <code>PYTHONPATH</code>.
+<a href="https://docs.sglang.io/docs/advanced_features/server_arguments">SGLang server arguments</a></p>
+<h3 id="a-model-at-a-url"><a class="header" href="#a-model-at-a-url">A model at a URL</a></h3>
+<p>A URL can point at three things, and the rented machine works out which:</p>
+<ul>
+<li><strong>A file.</strong> A <code>.gguf</code> file is served as it is.</li>
+<li><strong>An archive.</strong> A tar file, compressed or not, or a zip of a model directory
+is unpacked.</li>
+<li><strong>A directory.</strong> The files under it are downloaded, keeping their layout:
+the checkpoint a training run wrote, served from where it was written. End
+the URL with <code>/</code>. A URL without one that has no file behind it is tried as
+a directory too.</li>
+</ul>
+<p>How a directory is read depends on what its host offers. These are tried in
+order:</p>
+<ol>
+<li>A web server's index page, such as one from nginx (<code>autoindex</code>), Apache
+or <code>python -m http.server</code>. The bootstrap reads up to six directory indexes
+at a time. File downloads begin after it has checked the directory layout.</li>
+<li>A site's index of all its files, as <a href="https://neuralcolumn.com">NeuralColumn</a>
+serves one at the root of a site that has no <code>index.html</code> of its own. The
+site's private link works as well as its public URL:
+<code>https://&lt;site&gt;.neuralcolumn.com/checkpoints/step-4000/</code>.</li>
+<li>An S3-style bucket listing, as Amazon S3 and Google Cloud Storage give one
+for a bucket anyone may list.</li>
+<li>When the host lists nothing, the files a model directory in the Hugging
+Face layout holds are fetched by name: <code>config.json</code>, the weights
+(<code>model.safetensors</code> or the parts its index names, or <code>pytorch_model.bin</code>),
+the tokenizer and chat template files, and the Python files <code>auto_map</code>
+names. That works on any host that serves files, such as a bucket or a CDN
+with listing turned off. It finds only those names, so a <code>.gguf</code> in such a
+directory has to be pointed at by its own URL.</li>
+</ol>
+<p>Listed checkpoints use up to six concurrent file transfers. When more files are
+queued, the bootstrap starts safetensors, GGUF and standard PyTorch weights,
+then tokenizer data, ahead of configuration and documentation files. It uses
+filenames already in the listing. Unrecognized payloads keep their queue positions.</p>
+<p>A query string on the URL, such as a signature, goes on every request. Hidden
+files are skipped, and so is the optimizer state a training run leaves beside
+its weights (<code>optimizer.pt</code>, <code>scheduler.pt</code>, <code>rng_state*.pth</code>,
+<code>training_args.bin</code>), which is as large as the model and never read. A
+directory that holds only other directories, such as a run's <code>checkpoint-500/</code>
+and <code>checkpoint-1000/</code>, is refused with their names: point the source at the
+one to serve. A directory that holds a single directory is taken to be that
+one.</p>
+<p>For a listed HTTP directory with a root <code>config.json</code> and an unsharded
+<code>model.safetensors</code>, the default vLLM and SGLang loaders also skip DeepSpeed
+ZeRO optimizer partitions under <code>global_step&lt;number&gt;/</code>. These files can hold
+several times the size of the exported weights. This applies with the stock
+image, an empty <code>env</code>, and default arguments. SGLang's serving options listed
+above also qualify. Training-only layouts and indexed safetensors checkpoints
+retain the partitions.</p>
+<p>With the same stock-loader settings and a root <code>config.json</code>, the bootstrap
+can also skip the root TensorFlow and Flax exports. This covers <code>tf_model.h5</code>,
+<code>flax_model.msgpack</code>, their numbered shards and their index files. A standalone
+<code>model.safetensors</code> or <code>pytorch_model.bin</code> qualifies immediately.
+For sharded weights, the bootstrap downloads the native indexes and shards
+first. Each listed native index must have a nonempty <code>weight_map</code> naming a
+complete numbered set of shards. Every shard must appear in the directory
+listing and contain data on disk. If verification fails, the bootstrap also
+downloads the TensorFlow and Flax files. Nested component files are retained.
+For an HTTP mirror of OPT-6.7B, this saves 26.6 GB of transfers per fresh
+download. <a href="https://huggingface.co/facebook/opt-6.7b/tree/f561903d9afcc5668d0379db402d1ebd189dd184">OPT-6.7B checkpoint files</a></p>
+<p>When curl reports a truncated HTTP checkpoint or a receive error after writing
+data, the worker can request the remaining bytes immediately. It sends
+<code>If-Range</code> when the origin supplied a strong ETag, so the origin can signal
+a changed file. A refused range starts a fresh download. Failures that
+transfer no data retain their retry backoff.</p>
+<p>A source with no model behind it (nothing at the URL, a directory with no
+weights, a file that is neither a GGUF nor an archive) stops the model as
+<code>blocked</code> with the reason, and nothing more is rented until it is saved again.</p>
+<p>Optional fields for any type:</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>image</code></td><td>A different container image. Not for <code>dockerfile</code>, where it comes from <code>FROM</code>.</td></tr>
+<tr><td><code>args</code>, <code>env</code>, <code>files</code></td><td>Options for the server itself; see <a href="#server-options">Server options</a>.</td></tr>
+<tr><td><code>port</code>, <code>health_path</code></td><td>Where the server listens and what answers when it is ready.</td></tr>
+<tr><td><code>context_length</code></td><td>Passed to the runtime as its context limit. Left unset with the default vLLM image, vLLM serves the longest context that fits in the GPU's memory (<code>--max-model-len auto</code>) instead of refusing to start when the model's whole context does not fit.</td></tr>
+<tr><td><code>metadata</code></td><td>Fields for the model's entry in <code>/v1/models</code>, as a JSON object; see <a href="#what-the-model-list-says">What the model list says</a>. Changing them restarts nothing.</td></tr>
+<tr><td><code>enabled</code></td><td><code>false</code> takes the model out of service; see <a href="#spending-limits-and-the-off-switch">the off switch</a>.</td></tr>
+</tbody></table>
+</div>
+<p>A Hugging Face token stored as the <code>huggingface</code> credential is given to
+instances as <code>HF_TOKEN</code>, for gated and private repos.</p>
+<h2 id="server-options"><a class="header" href="#server-options">Server options</a></h2>
+<p><code>args</code>, <code>env</code> and <code>files</code> reach the model server as they are given. Nothing is
+checked against a list of known options, so anything
+<a href="https://docs.vllm.ai/en/latest/cli/serve/">vLLM</a>,
+<a href="https://docs.sglang.io/docs/advanced_features/server_arguments">SGLang</a> or
+<a href="https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md">llama.cpp</a>
+accepts can be set, and a Dockerfile's own server is treated the same.</p>
+<pre><code class="language-json">{
+  "model_id": "acme/agent",
+  "type": "vllm",
+  "source": "Qwen/Qwen2.5-7B-Instruct",
+  "args": "--enable-auto-tool-choice --tool-call-parser hermes --chat-template /tmp/mr-files/chat.jinja",
+  "env": { "VLLM_LOGGING_LEVEL": "DEBUG" },
+  "files": { "chat.jinja": "{%- for message in messages %}..." }
+}
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>args</code></td><td>Arguments for the server command: a list of words, or one string typed as on a command line. A string is split the way a shell splits one: spaces and line breaks separate words, single and double quotes keep a word together, and a backslash at the end of a line joins it to the next, so a command pasted from a model card works as it is. Nothing else is interpreted; <code>$NAME</code>, <code>*</code> and <code>#</code> are ordinary characters. Stored and returned as a list.</td></tr>
+<tr><td><code>env</code></td><td>Environment variables for the server process. Names that begin with <code>MR_</code> are the relay's.</td></tr>
+<tr><td><code>files</code></td><td>Text files by name, for options that take a file: a chat template, a tool-parser plugin, a configuration file. Each is written to <code>/tmp/mr-files/&lt;name&gt;</code> on the machine before the server starts. Up to 16 files and 512 KiB together.</td></tr>
+</tbody></table>
+</div>
+<p>The relay starts each type with a few options of its own: the model, the name
+it is served under, a localhost address and port, and the context length and
+GPU count when they apply. An option you set in <code>args</code> is left out of the
+relay's part, so yours is the only one given. The relay depends on two of
+them, and a model that changes either is saved with a warning: the port (set
+<code>port</code> instead), and the served name, which has to include the model ID
+because that is the name requests arrive under.</p>
+<p>Every model shows the whole command: <code>command</code> in the API, <em>Server command</em> in
+the dashboard.</p>
+<p>A server that refuses its command line (an option it does not know, a parser
+it does not have) stops the model. It becomes <code>blocked</code> with the server's own
+message, and nothing more is rented for it until it is saved again. Changing
+<code>args</code>, <code>env</code> or <code>files</code> replaces the instances that are running: each
+serves on as it was started until its replacement serves (see
+<a href="#how-the-fleet-is-kept-in-line">How the fleet is kept in line</a>).</p>
+<h2 id="machine-and-scaling"><a class="header" href="#machine-and-scaling">Machine and scaling</a></h2>
+<p><code>constraints</code> says what to rent. Everything is a minimum except the price.</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>gpu_count</code></td><td>1</td><td>GPUs in the machine.</td></tr>
+<tr><td><code>min_vram_gb</code></td><td>24</td><td>VRAM per GPU.</td></tr>
+<tr><td><code>gpu_models</code></td><td>any</td><td>Only these GPUs, such as <code>["RTX 4090", "A6000"]</code>. Without it, cards that are too old are left out: GTX, Titan and Quadro cards, the RTX 20 series and small Tesla cards. Naming one here rents it anyway.</td></tr>
+<tr><td><code>min_cpu_cores</code></td><td>4</td><td>CPU cores.</td></tr>
+<tr><td><code>min_ram_gb</code></td><td>16</td><td>System memory.</td></tr>
+<tr><td><code>disk_gb</code></td><td>80</td><td>Disk. Model weights are downloaded onto it.</td></tr>
+<tr><td><code>max_hourly_usd</code></td><td>account limit</td><td>The most this model's machine may cost per hour.</td></tr>
+<tr><td><code>clouds</code></td><td>any</td><td>Only these clouds, such as <code>["runpod", "vast"]</code>.</td></tr>
+</tbody></table>
+</div>
+<p>Models configured with <code>min_vram_gb</code> of 16 or less can use the RTX 2000 Ada
+and RTX 2000E Ada workstation cards across providers. Both have 16 GB of VRAM.
+<a href="https://www.nvidia.com/en-us/products/workstations/rtx-2000/">NVIDIA RTX 2000 Ada specifications</a>,
+<a href="https://www.pny.com/rtx-2000e-ada-generation">PNY RTX 2000E Ada specifications</a></p>
+<p>The first request after a quiet period wakes the fleet immediately. Further
+wakes within 250 ms share a fleet pass. The relay asks every eligible cloud
+concurrently. For a regular launch it starts with the lowest quoted first-hour
+bill, including one-time fees. A smaller card wins when quotes and expected
+startup times are comparable. The relay learns from the last seven days of this
+account's launches of the same model configuration, including the runtime. It
+uses a host's observations for the offered GPU, VRAM and service tier first,
+then pools other machines in that same group. A new listing for the same
+hardware can reuse its host's history. Three completed boots give a median.
+With five outcomes, failed boots and machines stopped when another served
+first also contribute the time spent waiting as a lower bound. For an
+infrastructure failure, the relay also
+accounts for the time another boot typically takes before a request can run.</p>
+<p>When two untried physical hosts tie on provider, GPU model and count, VRAM,
+tier, hourly price and entry fee, the relay can use the reported download
+rates to choose where to pull the image and weights. It picks the fastest
+such host if its rate is at least twice the first host's rate. Both hosts
+must report a speed and have no matching host-specific rental or image-contact
+history in the comparison. A host with an unknown speed stays eligible.
+The <code>virtual model placement</code> event records the winning host's
+<code>reported_download_mbps</code> and gives <code>reported_host_download</code> as the reason
+when the speed comparison changes the selection.</p>
+<p>After five boot outcomes on a host in the past 24 hours, the relay compares
+that day with the preceding six. It uses the recent observations when the
+middle halves of startup times or observed paid times are separated by more
+than 10% and five seconds, when the share of failures crosses half, or when
+only one period has enough completed boots to estimate an upper quartile.
+It also uses the recent day when the earlier period has fewer than five
+outcomes. Stable and lightly used hosts keep up to seven days of evidence.
+The relay makes the same comparison separately for each provider, GPU, VRAM
+and tier group.</p>
+<p>Startup estimates use rentals with a matching image reference, GPU count,
+CPU, host RAM and disk request. RunPod requests that round to the same
+per-GPU CPU and RAM and allocated disk share observations. A changed CUDA
+driver minimum starts a separate comparison on RunPod, Vast, Clore and Lium. Backup
+selection checks both rentals in each past race against the current request.
+Older records without the resource request still count toward provider usage
+and the model's observed serving duration.</p>
+<p>On Vast.ai, <code>machine_id</code> identifies the machine and <code>host_id</code> identifies the
+seller. When a listing omits the machine ID, the relay tracks its startup
+and cooldown by listing ID. Other listings from the seller remain eligible.
+When deciding whether to search another page, the relay counts named machines,
+then sellers without a named machine on the page. It keeps individual quotes
+for listings that identify neither. Older records stored one untyped number. They can still
+match an explicit machine ID until that history expires. <a href="https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml">Vast.ai offer fields</a></p>
+<p>Vast.ai can return fewer listings than the fleet requests. The fleet sends its
+existing region exclusions with the search so eligible hosts can fill the
+price-sorted page. It also checks the region of each returned offer. If Vast
+refuses the filters on the first search, the fleet retries with the same
+resource and price constraints and applies the region check locally.
+The fleet remembers the GPU names it sees and asks Vast to exclude names
+that cannot serve the current model. If the first search reveals more names to exclude, the fleet
+can search once more. It does this when it has no eligible offer, or when a
+model asks for particular GPUs and fewer than five distinct hosts matched.
+If a full 200-listing page yields fewer than five eligible hosts, the fleet
+also checks beyond that page. A shorter response can hide affordable stock
+when the request's placement rules remove every matching offer, or remove at
+least five and leave fewer than five independent choices. The fleet can use
+the same two-second optional lookup window to check again.
+It keeps one quote per eligible host in the query for repricing. When each
+listing identifies its rental contract with the same ID, the fleet asks Vast
+to skip the other observed listings by <code>ask_contract_id</code>. Other listings on
+those machines stay eligible. Older responses use the <code>id</code> filter. If Vast
+refuses the contract field, the fleet tries <code>id</code>, then a wider price-sorted
+page if Vast refuses both.
+With a usable quote in hand, optional searching ends within two seconds of
+starting the lookup. Both pages contribute offers, and a repeated listing
+uses its latest quote. Partial names such as <code>4060</code> can match newly listed
+variants. Overlapping searches on one account share a page when their full
+Vast queries match, including price, resources and excluded listings. Each
+caller ranks the page for its own model and can request a different second
+page. A search after completion or a rental response fetches fresh stock.
+<a href="https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml">Vast.ai offer search filters</a></p>
+<p>After looking up prices and before each ordinary rental attempt, the relay
+checks how much time remains on the earliest live request for that account
+and model. If the selected machine missed that window on at least half of
+its recent observed boots, another machine can win at the same hourly rate
+and entry fee with an equal or shorter estimated startup. The relay compares
+the last 24 hours of boots for the model configuration, using at least five
+observations per host or hardware group. An infrastructure failure before
+readiness counts as a miss, even if it happened quickly. A rental that served
+before an infrastructure failure keeps its observed ready time. If the relay
+cancelled the rental or ended it at a boot, first-contact or reporting
+timeout, the observed wait is a lower bound.
+An interruption before the deadline counts as a possible on-time boot for
+the selected machine. The alternative needs confirmed on-time boots. The
+estimated ranges for the two on-time rates must be disjoint. Exploration
+continues to sample comparable offers.
+The rate estimates use <a href="https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm">Wilson score intervals</a>.</p>
+<p>A model on its first launch can borrow one timing from other models in the same
+account. The relay measures from the rental request to the container's first
+contact, before checkpoint preparation. It compares the same runtime, launch
+image reference, GPU count, and CPU, RAM and disk request over the past 24
+hours, using the host first and then the cloud, GPU, VRAM and service tier. Among identical hourly rates and
+fees, a host can win when its upper-quartile contact time beats the selected
+host's lower quartile by at least 30 seconds and 25%. Each side needs five
+outcomes. An interrupted launch contributes the time the caller actually waited.
+Fresh startup measurements for the target model take precedence. After three
+completed boots, exploratory launches can gather the model's own load times on
+other eligible machines.</p>
+<p>Within the selected provider, GPU, VRAM, service tier and quote, the relay
+can also recognize a physical host when its listing ID changes. Two starts
+on that host at different times in the past hour can break a tie. Every
+observed launch of the same image on that host in the past day must have
+reached first contact, and even the slowest must beat the selected host or
+hardware group's lower quartile by at least 30 seconds and 25%. Exploratory
+launches continue to sample other machines.</p>
+<p>A recent stall can stop a host from winning on its older fast times. A recent
+fast contact can return a recovering host to ordinary traffic. On exploration
+turns the relay can recheck slower hosts after one to six hours, with longer
+intervals for larger observed delays. These comparisons use ordinary rentals.</p>
+<p>A machine with a higher hourly rate can earn regular placements when its upper
+quartile startup time beats the cheaper machine's lower quartile by at least
+60 seconds and 25%. The projected bill must cover the higher rate for the
+longest of one hour, the idle timeout, and recent observed serving durations.
+Savings must also cover any higher entry fee even if the rental ends as soon
+as the machine starts serving. Models configured to keep a machine rented
+continuously keep the cheaper quote. The fleet credits the cheaper machine with
+elapsed compute time only after rental confirmation and the container's first
+contact with the relay. A cloud can accept a rental before its compute billing
+starts. <a href="https://cloud-support.salad.com/article/483-organizations-billing">Salad billing FAQ</a>.</p>
+<p>About one in five requested launches explores among comparable quotes and
+under-sampled providers or cards. A nearby rate becomes eligible for a trial
+after repeated slow starts on the cheaper machine. The trial must have the same
+or a lower entry fee, with at most a 10% higher hourly rate. Its projected
+premium must fit within a quarter of the cheaper machine's lower-quartile paid
+startup time, capped at two minutes of rent. When even the faster quarter
+of cheap boots takes five minutes, the relay can use successive requested
+launches to test alternatives. A slow cohort can be sampled again after a day.
+If an offer sells out, the relay tries the remaining offers with the same
+policy. For ten minutes it skips the rejected listing for that account in
+placement and in offer previews. A fresh Vast listing on the same physical
+host is eligible immediately. On RunPod the rejection applies to the GPU
+type, tier, GPU count, per-GPU CPU and RAM, disk, and requested CUDA minimum.
+Other accounts and requests for different capacity can still use that GPU.
+On Lium, a GPU-count refusal applies to that count on that executor. If Lium
+requires a whole-node rental, the relay skips partial allocations and can
+still try the advertised whole node. An offline executor is skipped at every
+GPU count. A price change retires only the refused per-GPU ask for that account.
+When the remaining machines cost more, the relay compares fresh quotes up to the
+cheapest remaining hourly rate. With no fallback, the updated rate from the
+rent response or the fresh listing sets the ceiling. If neither supplies a
+usable rate, the relay keeps the previous ceiling. The request's spending
+limit and the original entry-fee limit apply throughout.
+Clore reports <code>price_not_matching</code> when a server's daily rate rises above
+the submitted ask. The relay sets aside that daily ask for the account and
+reads the marketplace again when comparing replacement quotes. A new lookup
+after an order gets fresh inventory even if an older preview is still running.
+The relay compares the fee-inclusive hourly rate and submits the chosen daily
+price as the ceiling on the next order. <a href="https://clore.ai/api-docs">Clore order API</a></p>
+<p>If Lium refuses the image or its registry credentials, the relay tries the
+next provider for this launch. Other launches can still rent those Lium
+hosts. If Lium says the rent may already be in progress, the relay checks
+for its pod by name and waits for confirmation when the outcome is unclear. <a href="https://docs.lium.io/developers/error-codes">Lium rental errors</a>.
+Boot failures have their own <a href="#how-the-fleet-is-kept-in-line">host and cloud cooldowns</a>.</p>
+<p>When all remaining quotes cost more for any rental duration, an ordinary
+cold start can check the responding marketplaces once for new stock.
+After a stockout, a replacement can cost up to the lowest remaining hourly
+rate and the lowest remaining entry fee, even if those come from different
+offers. With no fallback, the lost quote sets both limits. The refresh includes
+providers that returned an incomplete catalog. For example, RunPod Community
+can supply a newly available GPU even if its Secure catalog failed on the
+initial lookup. On each participating cloud, the fleet can share a matching
+lookup that started after the refusal. An older preview can finish for its
+original caller while the rental checks current stock.
+Fresh quotes enter the normal ranking.
+The check takes up to two seconds and leaves the last two seconds of a known
+queue deadline for the fallback. With at least two rental attempts left,
+the fleet can try new stock and still give a previously listed fallback a turn.</p>
+<p><code>scaling</code> says how many and for how long.</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>min_instances</code></td><td>0</td><td>Machines kept rented with no requests. Above 0 costs money around the clock.</td></tr>
+<tr><td><code>max_instances</code></td><td>1</td><td>The most machines at once. A second rented beside a slow one (<code>hedge_after_secs</code>) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits.</td></tr>
+<tr><td><code>max_concurrency</code></td><td>16 for vLLM and SGLang, 4 otherwise</td><td>Requests one machine is sent at once. One more machine is wanted for each multiple of this.</td></tr>
+<tr><td><code>idle_timeout_secs</code></td><td>600</td><td>How long a machine with nothing to do is kept.</td></tr>
+<tr><td><code>cold_start_timeout_secs</code></td><td>900</td><td>How long a request waits for a machine to boot.</td></tr>
+<tr><td><code>boot_timeout_secs</code></td><td>2400</td><td>How long a machine may take to boot before it is ended as failed.</td></tr>
+<tr><td><code>hedge_after_secs</code></td><td>420</td><td>How long a machine may go without calling home before a second is rented beside it, while a request waits. <code>0</code> never rents a second.</td></tr>
+</tbody></table>
+</div>
+<h2 id="what-a-request-sees"><a class="header" href="#what-a-request-sees">What a request sees</a></h2>
+<p>A request for a virtual model that is already running is an ordinary request.</p>
+<p>A request for one that is cold is queued, and that is what starts a machine.
+It waits up to <code>cold_start_timeout_secs</code>. A cold start is as long as the
+cloud takes to hand over a machine plus the download and load of the weights:
+often a few minutes, more for large models.</p>
+<p>Many clients give up before that. Nothing is lost: the machine keeps booting,
+and stays for the idle timeout once it is up, so the retry is answered. When
+the relay itself gives up waiting it answers <code>503</code> with <code>Retry-After: 30</code> and
+says the model is still starting.</p>
+<p>A model that cannot start is refused at once rather than left in the queue,
+with the reason:</p>
+<pre><code class="language-json">{"error": {"type": "model_unavailable", "code": "virtual_model_unavailable",
+  "message": "Virtual model acme/chat is unavailable: no GPU cloud key is configured"}}
+</code></pre>
+<p>The reasons are the ones shown as the model's state in the dashboard: no
+usable cloud key, a spending limit reached, the model or the fleet switched
+off, three failed launches in a row, or a fault in the model's own settings
+(see <em>How the fleet is kept in line</em>).</p>
+<p>When another on-demand model occupies the last account instance slot, a cold
+request can queue until a slot opens or its cold-start timeout expires. The
+dashboard shows the slot wait. Other models keep their configured minimums and
+idle timeouts. An account whose other models reserve every slot still refuses
+the request immediately.</p>
+<p>Two things do not start a machine:</p>
+<ul>
+<li><strong>Listing models.</strong> <code>/v1/models</code> lists enabled virtual models whether or
+not anything is running, and says the same of each either way; see
+<a href="#what-the-model-list-says">What the model list says</a>.</li>
+<li><strong>Metadata probes.</strong> <code>/props</code>, <code>/api/show</code>, <code>/api/v1/models</code> and
+<code>/api/v0/models</code> for a cold model answer <code>503</code>. Tools that poll these in
+the background would otherwise keep a GPU rented.</li>
+</ul>
+<h3 id="what-the-model-list-says"><a class="header" href="#what-the-model-list-says">What the model list says</a></h3>
+<p>A client sets itself up from <code>/v1/models</code>: how long a context it may send,
+whether the model reasons, whether it takes images. Pi reads it through the
+<a href="pi-setup.html">hosted provider file</a>, and most clients read it when they
+start, which is most often while the model has no machine. So a virtual
+model's entry says the same cold as warm. It is put together from three
+things, the later over the earlier:</p>
+<ol>
+<li>
+<p><strong>What its server says.</strong> A rented machine's worker reads the server's
+own model list and passes on the model's entry: from vLLM <code>max_model_len</code>
+and <code>owned_by</code>, from llama.cpp <code>meta</code>. The relay lists it while the
+machine serves, and goes on listing what was last said once the machine
+has gone, less what belonged to that one run (<code>created</code>, <code>permission</code>,
+<code>status</code>, <code>state</code>). What a server said counts only for the configuration
+it ran under: change the source, the server options or the context
+length and it is dropped until a machine has served the model as it is
+now. A machine still serving the model <a href="#how-the-fleet-is-kept-in-line">as it was</a>
+is listed by what it says, since that is what a request sent now meets.</p>
+</li>
+<li>
+<p><strong>The context length the model is configured with</strong>, as <code>context_length</code>,
+when nothing above gives one: the <code>context_length</code> setting, or the
+server's own option for it in <code>args</code> (<code>--max-model-len</code>,
+<code>--context-length</code>, or llama.cpp's <code>--ctx-size</code> divided among its slots)
+when that is a plain number. This is all a model has to say before its
+first machine. A model left to find its own context has none to list
+until a machine has served it, and a client then falls back on its own
+guess: set <code>context_length</code> to have it listed from the start.</p>
+</li>
+<li>
+<p><strong><code>metadata</code>.</strong> Whatever the model's owner sets, each field as given, over
+the same field from anywhere else. It is for what no server says of
+itself:</p>
+<pre><code class="language-json">"metadata": {
+  "reasoning": true,
+  "input_modalities": ["text", "image"],
+  "max_output_tokens": 16384
+}
+</code></pre>
+<p>Any field may be set but <code>id</code>, <code>object</code> and <code>virtual_model</code>, up to 16 KiB
+in all. The relay does not read them: they are for the client, and which
+ones a client goes by is the client's to say. <a href="pi-setup.html">Pi's</a> are
+listed in its guide.</p>
+</li>
+</ol>
+<p>Beside what the model is, the entry says what the relay is doing for it, as
+<code>virtual_model</code>, so a client can tell someone what picking the model will
+meet before anything is sent:</p>
+<div class="table-wrapper"><table><thead><tr><th><code>virtual_model.state</code></th><th>A request now</th></tr></thead><tbody>
+<tr><td><code>ready</code></td><td>is answered at once: a worker serves the model.</td></tr>
+<tr><td><code>starting</code></td><td>waits for the rest of a cold start: a machine is rented or booting.</td></tr>
+<tr><td><code>cold</code></td><td>starts a machine and waits for the whole of a cold start.</td></tr>
+<tr><td><code>blocked</code></td><td>is refused with <code>503</code>. <code>virtual_model.reason</code> says why, in the words the refusal uses.</td></tr>
+</tbody></table>
+</div>
+<p>These are the states the <a href="#api">API</a> gives for a model, seen from the side of
+whoever asks: a model held back while a machine still serves it is <code>ready</code>.
+Only the relay sets the field, and only virtual models have it.</p>
+<p>A worker of your own serves a virtual model too, when it lists the model: by
+name among the models it advertises, or in its server's own model list. The
+model is then <code>ready</code> while that worker is connected, and its requests go to
+the worker. A worker that takes any model (<code>*</code>) and lists nothing by the
+model's name is not given the model's requests and does not make it <code>ready</code>:
+it has every other name, as it did, and the virtual model starts its own
+machine.</p>
+<pre><code class="language-bash">curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELAY_API_KEY"
+</code></pre>
+<pre><code class="language-json">{"object": "list", "data": [
+  {"id": "acme/chat", "object": "model", "owned_by": "vllm",
+   "root": "Qwen/Qwen3-8B", "max_model_len": 32768, "reasoning": true,
+   "virtual_model": {"state": "cold"}}
+]}
+</code></pre>
+<h2 id="measuring-cold-starts"><a class="header" href="#measuring-cold-starts">Measuring cold starts</a></h2>
+<p>For streaming requests to chat completions, completions, Responses and Messages,
+the relay logs <code>cold_ttft_ms</code> when the first event containing generated text,
+reasoning or tool output arrives. It starts the clock at request admission if
+the account has no connected worker serving that model. The same event gives
+<code>queue_ms</code>, <code>dispatch_to_token_ms</code>, the model, request ID and managed instance
+ID when available. Use the instance ID to join the sample to its cloud, GPU,
+rental price, contact and ready times in the fleet history.</p>
+<p>During a launch, the relay logs <code>offer_lookup_ms</code> for each cloud, with the
+same instance ID, the success flag, and the number of offers returned on
+success. The lookups run together. Use the longest lookup to estimate how
+much time the caller spent waiting for the price comparison. A search that
+finds no machine also logs its results under its own ID.</p>
+<p>Each attempted rental logs a <code>virtual model placement</code> event with the instance
+ID, the first ranked quote, the runtime, selected cloud, GPU, service tier, price, and selection reason.
+To replay placement locally, run
+<code>cargo test -p modelrelay-fleet --lib mixed_price_markets -- --nocapture</code>.
+It compares the previous policy, the cheapest first-hour quote, and the
+current selector across 240 synthetic launches each for vLLM and SGLang.
+It reports startup percentiles, modeled bills, and the distribution of rentals.</p>
+<p>To replay offers with a known queue deadline, run
+<code>cargo test -p modelrelay-fleet --lib replay_placement_with_queue_deadlines -- --nocapture</code>.
+It compares 192 launches per runtime, including a previously slow provider
+that recovers. Each policy learns only from the rentals it chooses. The replay
+reports missed readiness deadlines, total startup seconds, and rentals per
+provider. A live placement that changes because of the remaining queue wait
+logs <code>observed_deadline_readiness</code>.</p>
+<p>To replay first launches of previously unseen models, run
+<code>cargo test -p modelrelay-fleet --lib new_models_across_providers -- --nocapture</code>.
+The replay uses four equal-price providers, varying availability and one provider
+that recovers during the run. It reports time to ready and provider usage for
+vLLM and SGLang. The placement event records <code>observed_image_contact</code> when
+another model's image timings change the selection.</p>
+<p>To reproduce the offer lookup timings locally, run
+<code>cargo test -p modelrelay-fleet --test offer_search -- --nocapture</code>. The
+fixtures add 75 ms to each local API response and report the elapsed time
+for both RunPod catalogs and a six-class Salad stock check.</p>
+<p>To measure the whole relay path from a cold HTTP request to its first
+generated text, run the local streaming benchmark below. It starts a fresh
+relay for each of vLLM and SGLang, then starts a real worker after one mock
+rental, with 100 ms of simulated model loading.
+It exercises the queue, worker registration, dispatch and streaming on
+loopback. When work is already queued, the relay can send the first request
+in the same socket write as the worker's registration acknowledgment. The
+worker receives the acknowledgment first. Requests over 16 KiB use the
+regular dispatch path.</p>
+<pre><code class="language-bash">cargo test -p modelrelay-server --test virtual_models benchmark_cold_stream_first_output \
+  -- --ignored --nocapture
+</code></pre>
+<p>Run <code>benchmark_cold_stream_after_four_gpu_capacity_miss</code> in the same harness
+to time a one-GPU vLLM request immediately after the mock provider rejects
+a four-GPU SGLang request for the same GPU type and tier.</p>
+<p>Run <code>cold_stream_can_rent_a_16gb_rtx_2000_ada_from_the_first_page</code> with
+<code>-- --nocapture</code> to replay both runtimes against a short Vast catalog page.
+The first page offers a 16 GB RTX 2000 Ada at $0.21/hour and a legacy RTX 2080
+Ti. Excluding both requires a second lookup to find a 48 GB RTX A6000 at
+$0.34/hour. Each lookup takes 75 ms in the fixture.</p>
+<p>Run <code>benchmark_cold_stream_after_host_ram_change</code> to compare vLLM and SGLang
+placement after host RAM increases from 16 to 64 GB. The simulated market's
+startup times reverse on a $0.20/hour Vast RTX 3090 and a $0.22/hour RunPod
+RTX A6000. The fixture replays each second of startup as one millisecond,
+then measures the real loopback stream through its first generated text.</p>
+<p>Run <code>benchmark_cold_stream_after_provider_recovery</code> for the same two offers
+with unchanged model and resource settings. Twenty older launches per
+provider favor the A6000. Five launches per provider in the last day favor
+the cheaper RTX 3090.</p>
+<p>Run <code>benchmark_cold_stream_with_vast_seller_id</code> to replay a failed Vast
+machine alongside a $0.21/hour listing with only a seller ID and a
+$0.34/hour fallback. It uses the real relay and worker on loopback, with
+simulated startup delays of 95 ms and 265 ms, respectively.</p>
+<p>Run <code>benchmark_cold_stream_on_untried_vast_hosts</code> for a first launch on two
+$0.21/hour RTX 3090 hosts reporting 160 and 960 Mbps. The fixture models a
+12 MB transfer at the selected rate and measures the stream through its first
+text. A faster-link $0.34/hour RTX A6000 is also available.</p>
+<p>Run <code>benchmark_cold_stream_with_regional_vast_inventory</code> for the same transfer
+when Vast returns at most 64 listings. There are 63 cheaper listings in
+excluded regions, followed by the two equally priced RTX 3090s. The replay
+checks which host serves the stream and how many market reads it takes.</p>
+<p>Run <code>benchmark_cold_stream_after_vast_short_page_cooldowns</code> to compare vLLM
+and SGLang when five listings on a recently failed machine crowd a six-listing
+sample. The first page also offers a 48 GB RTX A6000. A second search can
+find a 24 GB RTX 3090 at the same hourly rate with free downloads. Each
+market read takes 750 ms in the fixture. The replay models a 64 MB transfer
+at the selected host's advertised rate and times the client through first text.</p>
+<p>Run <code>benchmark_cold_stream_when_the_last_offer_is_taken</code> to time both runtimes
+when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090
+becomes available at $0.21/hour. With rental attempts left, the fleet checks
+the responding markets once in parallel before entering backoff. The lookup
+has up to two seconds, shortened to the caller's remaining wait when known.
+Each replacement must fit both the lost quote's hourly rate and its one-time
+fee. The <code>virtual model stock refresh</code> event records those limits, the number
+of known fallbacks and replacement offers, and the elapsed <code>refresh_ms</code>.</p>
+<p>Run <code>cold_stream_recovers_a_partial_catalog_when_the_last_offer_is_taken</code>
+to replay a missing RunPod Secure catalog and an initially empty Community
+catalog. A Community RTX 3090 becomes available for $0.19/hour when Vast
+refuses its $0.21/hour listing. The fixture checks that the original launch
+serves the request for both runtimes.</p>
+<p>Run <code>cold_stream_refreshes_other_clouds_after_a_stockout_during_a_preview</code>
+to replay a $0.21/hour Vast rental refusal while a RunPod Community preview
+is in flight. The old preview sees no Community stock. A fresh lookup finds
+a 24 GB RTX 3090 at $0.19/hour alongside a 48 GB Secure RTX A6000 at
+$0.34/hour. Both cards use the same simulated service delay.</p>
+<p>Run <code>benchmark_cold_stream_with_stale_premium_fallbacks</code> for the same
+handoff with four sold-out $0.34/hour RTX A6000 listings still advertised.
+Run <code>cold_stream_rents_new_stock_below_the_remaining_fallback_rate</code> for a
+$0.24/hour Community RTX 3090 that appears after the $0.21/hour Vast offer
+is taken. Both fixtures time vLLM and SGLang through first text and check
+that each launch receives one refusal and rents one RTX 3090.</p>
+<p>Run <code>benchmark_cold_stream_after_lium_gpu_count_refusal</code> to time a single-GPU
+request after Lium refuses four GPUs on the same host. The replay offers one
+RTX 3090 there for $0.20/hour, two stale Lium listings, and a RunPod RTX A6000
+for $0.34/hour. Both runtimes use Lium's normal client-side rental throttle.</p>
+<p>Run <code>benchmark_cold_stream_after_lium_price_change</code> to time both runtimes when a
+Lium RTX 3090 moves from $0.18/hour to $0.20/hour. Two other Lium listings
+are stale, and RunPod offers an RTX A6000 at $0.34/hour. The replay verifies
+the price sent on the successful rental and counts the machines rented.</p>
+<p>Run <code>benchmark_cold_stream_after_lium_image_refusal</code> to time vLLM and
+SGLang with three Lium RTX 3090 listings sharing an inaccessible image and
+a $0.21/hour RunPod RTX 3090 fallback. It counts refused rents and checks
+whether the three Lium machines remain eligible for the next launch.</p>
+<p>Run <code>benchmark_cold_stream_during_lium_inventory_previews</code> to time a cold
+launch while four previews check Lium on the same account. The local fixture
+serves one executor list every 100 ms. All five callers share the in-flight
+read. Both runtimes compare the Lium quotes with RunPod and select a single
+$0.19/hour RunPod RTX 3090. After a rent response, the next search fetches
+fresh inventory even when an earlier preview is still waiting.</p>
+<p>Run <code>benchmark_cold_stream_after_unrelated_pool_failure</code> to time a cold vLLM
+stream after the mock provider accepts a SGLang rental and it fails to boot.
+Both workloads use the same Community RTX 3090 offer at $0.22/hour.</p>
+<p>Run <code>benchmark_cold_stream_after_vast_page_exclusions</code> to time cold vLLM
+and SGLang streams when the first 200 Vast listings are in excluded regions or on a
+machine with a recent boot failure. The next listings include a $0.21/hour
+RTX 3090 and a $0.34/hour RTX A6000.</p>
+<p>Run <code>benchmark_cold_stream_during_vast_search_previews</code> for four previews
+overlapping a cold launch. The local market serves one search page every
+75 ms. The benchmark checks that two reads serve all five callers and that
+both runtimes rent one $0.21/hour RTX 3090 from the second page.</p>
+<p>Run <code>benchmark_cold_stream_with_one_failed_runpod_catalog</code> to time a vLLM
+request when the Secure catalog returns an invalid response and Community
+offers one RTX 3090 at $0.19/hour.</p>
+<p>Run <code>benchmark_cold_stream_during_runpod_catalog_previews</code> to time vLLM and
+SGLang with four overlapping previews on the same account. The local catalog
+serves two reads at a time and takes 150 ms per read. Matching callers share
+one read per tier while it is in flight. Each keeps its own deadline, price
+cap and GPU model filter. A later search fetches fresh prices and stock.</p>
+<p>Run <code>benchmark_cold_stream_after_cancelled_market_previews</code> to time a cold
+request after four Clore previews are cancelled while waiting for the next
+API call. The fixture uses the real Clore adapter against a local HTTP server.
+Overlapping searches share the current marketplace read and filter the same
+response for each model. The next search after completion fetches fresh prices
+and availability. Clore limits authenticated calls to one per second per
+account. <a href="https://clore.ai/api-docs">Clore API rate limits</a></p>
+<p>Run <code>benchmark_cold_stream_on_clore_after_driver_failure</code> to time vLLM and
+SGLang after their serving image reported an old driver on Vast. The local
+Clore market offers two $0.21/hour RTX 3090s, one reporting CUDA 12.6 and
+one reporting 13.0. Each order carries a $0.10 entry fee. The replay uses the
+normal failure report, retry delay and client stream to count the orders
+needed for the first token.</p>
+<p>Run <code>benchmark_cold_stream_after_clore_price_change</code> to replay a 24 GB Clore
+RTX 3090 rising from $4.32 to $4.80 per day. A 48 GB Vast RTX A6000 is
+available at $0.315/hour. Both quotes carry $0.10 in estimated one-time
+costs. The replay uses Clore's normal order interval and models a 256 MB
+download at 960 Mbps on the 3090 and 160 Mbps on the A6000.</p>
+<p>Run <code>benchmark_cold_stream_after_salad_stockout</code> to replay a marketplace
+where only the 21st cheapest eligible Salad GPU class has stock. The local
+provider takes 75 ms per availability check and receives one $0.21/hour
+RTX 3090 rental. The replay counts stock checks and times the client through
+its first generated text for both vLLM and SGLang.</p>
+<p>Run <code>benchmark_cold_stream_with_slow_salad_group_stock</code> to replay a
+five-second delay in the combined stock check after the six cheapest classes
+sell out. Individual checks take 75 ms. Both runtimes can rent the seventh
+class, a $0.07/hour RTX 3090, while a $0.21/hour class is also available.</p>
+<p>Run <code>cold_stream_checks_resource_limited_salad_classes_together</code> to replay
+a cold start where the cheapest 20 classes advertise too little CPU, host
+RAM, or disk for the request. One live availability check can cover that
+whole group. The fixture gives each check a 75 ms round trip and measures
+both runtimes through first text on the same $0.21/hour RTX 3090.</p>
+<p>Run <code>benchmark_cold_stream_after_salad_class_failure</code> to replay a vLLM
+start with a recent failed boot on a class that still reports stock. Another
+class offers the same GPU for $0.21/hour, alongside a $0.24/hour alternative.</p>
+<p>Run <code>cold_stream_uses_boot_history_across_equally_priced_salad_batches</code>
+to replay a 16 GB request when the five cheapest classes are sold out. The
+RTX 4080 and RTX 5070 Ti each cost $0.27/hour. Five previous starts per card
+give the fleet model-specific readiness times. The fixture replays 480 s and
+60 s as 480 ms and 60 ms through the same client stream. <a href="https://salad.com/pricing/">Salad GPU pricing</a></p>
+<p>Run <code>benchmark_cold_stream_during_salad_stock_previews</code> to measure a cold
+request arriving while three offer previews search the same account. The
+fixture adds 75 ms to each stock check and reports the number of checks and
+client TTFT for both vLLM and SGLang. Each run rents one $0.21/hour RTX 3090.</p>
+<p>Run <code>benchmark_cold_stream_during_salad_catalog_preview</code> with
+<code>-- --ignored --nocapture</code> to replay a cold launch while another caller
+previews the RTX 4080. The fixture takes 200 ms to return the catalog and
+rate-limits concurrent catalog reads. Both the RTX 4080 and the RTX 5070 Ti
+cost $0.27/hour. The replay uses the same boot history as the equal-price
+benchmark and reports the catalog request count, chosen class and client TTFT.</p>
+<p>Run <code>benchmark_cold_stream_with_slow_salad_premium_stock</code> to time the same
+GPU when a $0.24/hour class takes five seconds to report that it is sold out.
+For a pending rental, Salad waits up to the caller’s deadline for outstanding
+checks on cheaper and equally priced classes. Once stock is confirmed and only
+pricier checks are outstanding, it can return the quotes already received
+after two seconds of lookup time.
+Offer previews keep collecting quotes until completion or their own deadline.</p>
+<p>To include a checkpoint transfer in client TTFT, set
+<code>MODELRELAY_BENCH_CHECKPOINT_URL</code> to the URL of a small checkpoint on a
+local HTTP server. Each mock rental runs the fleet's download script in a
+fresh directory before the simulated load. Run against the same origin and
+set <code>MODELRELAY_BENCH_BASELINE</code> to an older <code>bootstrap.rs</code> to compare the two.</p>
+<p>For a native Hub repository, set <code>MODELRELAY_BENCH_HUB_REPO</code> to its ID
+instead. The benchmark runs the installed Python <code>huggingface_hub</code> client
+against <code>HF_ENDPOINT</code>. Set <code>HF_HOME</code> to the prepared image cache's home
+directory to measure reuse. Each trial gets a fresh working cache.</p>
+<p>Several callers can wait on one boot. Use the earliest admission for each
+instance when comparing the full cold wait. Compare distinct rentals for the
+same model configuration, and count timed-out requests
+and failed rentals alongside successes. An interrupted stream with no output
+produces no TTFT sample. The relay examines up to 64 KiB of each cold stream's
+opening events. Role announcements, keepalives and HTTP headers leave the clock
+running.</p>
+<p>To compare checkpoint preparation locally, the fleet benchmark runs the actual
+boot script against a loopback HTTP server with fresh directories for each
+trial. It reports elapsed time and GET counts for listed shards, an
+eight-component checkpoint with nested indexes, a host with listing disabled,
+a compressed 128 MiB checkpoint, and a directory that redirects to its index.
+The <code>mixed/</code> fixture measures transfer order with twelve small configuration
+files, two slower weight files and a slower tokenizer.
+The component fixture retrieves 17 indexes and nine files. The redirect
+fixture includes two links to the tokenizer directory and a hidden cache tree.
+To compare your working tree to a particular commit, save that commit's
+bootstrap and pass its path to the test.</p>
+<pre><code class="language-bash">git show HEAD:crates/modelrelay-fleet/src/bootstrap.rs &gt; /tmp/baseline-bootstrap.rs
+MODELRELAY_BENCH_BASELINE=/tmp/baseline-bootstrap.rs cargo test -p modelrelay-fleet \
+  --lib benchmark_checkpoint_preparation -- --ignored --nocapture
+</code></pre>
+<p>Use <code>benchmark_interrupted_checkpoint</code> in the same command to exercise two
+mid-file disconnects. It reports the time to assemble the verified file,
+request count, and response body bytes with the real retry delays.</p>
+<p>For an image you already build, the worker can be installed on its <code>PATH</code>.
+A prepopulated Hugging Face Hub cache can be selected with <code>HF_HUB_CACHE</code> in
+the model's <code>env</code>. Pin the model revision to the commit used to populate it.
+<a href="https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables">Hugging Face cache settings</a></p>
+<p>With default cache settings, vLLM and SGLang can reuse completed files from
+the image's Hub cache when the payload and the fleet's working cache share
+a filesystem that supports cheap hard links, such as ext4 or XFS. The Hub
+client resolves the requested revision and fetches files whose hashes are
+missing. This also works when only some shards match a newer revision.
+Separate mounts and overlay filesystems use the normal download path.</p>
+<p>For llama.cpp and vLLM, a source such as
+<code>org/repo/weights.gguf@&lt;40-hex-commit&gt;</code> lets the bootstrap open the exact
+file in the Hub snapshot without a download or a working copy. With the
+default cache settings it also checks the image's original Hub cache.
+A missing file, broken link or invalid GGUF signature falls back to the
+source URL. <a href="https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache">Hub snapshot layout</a></p>
+<p>To measure this path, run the following benchmark. Each trial starts with a
+fresh working directory and a prepared 64 MiB file. The benchmark checks the
+bytes returned and reports elapsed time and transfer size. Set
+<code>MODELRELAY_BENCH_BASELINE</code> as above for a paired comparison.</p>
+<pre><code class="language-bash">cargo test -p modelrelay-fleet --lib benchmark_pinned_gguf_cache -- --ignored --nocapture
+</code></pre>
+<p>For a vLLM image, a compilation cache produced by an existing run with the
+same model, runtime, GPU and serving configuration can be packaged at its
+usual path, <code>~/.cache/vllm/torch_compile_cache</code>. Include the matching Triton
+cache if the image sets <code>TRITON_CACHE_DIR</code>. Check for a cache hit in the server
+log and include image-pull time and transfer charges in the comparison. A
+larger layer pays off only if it saves more than it costs to deliver.
+<a href="https://docs.vllm.ai/en/stable/design/torch_compile/#compilation-cache">vLLM compilation cache</a></p>
+<h2 id="spending-limits-and-the-off-switch"><a class="header" href="#spending-limits-and-the-off-switch">Spending limits and the off switch</a></h2>
+<p>Each account has limits, enforced before anything is rented:</p>
+<div class="table-wrapper"><table><thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>enabled</code></td><td><code>true</code></td><td>The off switch.</td></tr>
+<tr><td><code>max_instances</code></td><td>8</td><td>Machines at once, across all the account's models.</td></tr>
+<tr><td><code>max_hourly_usd</code></td><td>10</td><td>Total hourly price of everything rented.</td></tr>
+<tr><td><code>max_instance_hourly_usd</code></td><td>4</td><td>The most any one machine may cost per hour.</td></tr>
+<tr><td><code>daily_budget_usd</code></td><td>none</td><td>Spend per UTC day after which nothing new is rented.</td></tr>
+</tbody></table>
+</div>
+<pre><code class="language-bash">curl -X PUT $RELAY/v1/fleet/settings -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "max_instances": 2, "max_hourly_usd": 3, "max_instance_hourly_usd": 1.5, "daily_budget_usd": 20}'
+</code></pre>
+<p>Setting <code>enabled</code> to <code>false</code>, on the account or on one model, is a kill switch
+and not a pause: nothing new is rented, requests for the affected models are
+refused, and machines already running are ended right away rather than after
+their idle timeout.</p>
+<p>The costs the relay reports are each machine's hourly price for the time it
+was rented, plus any fixed fee the cloud charges per rental. They are an
+estimate. The cloud's bill is the final word.</p>
+<h2 id="accounts"><a class="header" href="#accounts">Accounts</a></h2>
+<p>Everything on a relay belongs to exactly one account: the workers that join
+it and the models they serve, virtual models, cloud keys, limits, rented
+machines and spend. A request reaches what its own account has and nothing
+else. No model, worker or cloud key is shared between accounts, and the
+relay has no account of its own.</p>
+<p>People make accounts and API keys on the dashboard. Every key of an account
+sees the same things. A worker that joins with one of those keys serves that
+account and no other.</p>
+<p>Each account manages its own virtual models, in either of two ways:</p>
+<div class="table-wrapper"><table><thead><tr><th>With</th><th>Where</th><th>Acts on</th></tr></thead><tbody>
+<tr><td>A sign-in</td><td>The dashboard's <strong>Models</strong>, <strong>Machines</strong>, <strong>Spend</strong> and <strong>GPU Clouds</strong> pages</td><td>The signed-in account.</td></tr>
+<tr><td>An API key</td><td><code>/v1/virtual-models</code> and <code>/v1/fleet/*</code> on the relay</td><td>The key's account.</td></tr>
+</tbody></table>
+</div>
+<p>These endpoints spend money and can run arbitrary code on your cloud account.
+They answer only to an API key. A request with no key, or with one that is
+unknown or revoked, gets <code>401</code>.</p>
+<p>The dashboard reaches the same things for the signed-in account over the
+relay's <code>/admin/*</code> routes, with the secret the two programs share. That is
+an interface between the two programs, not one for people or scripts: use an
+API key on <code>/v1/...</code> instead.</p>
+<p>Every answer names the account a thing belongs to in <code>account_id</code>.</p>
+<p>An account outlives its keys. When the last key of an account is revoked,
+nothing can ask for its models any more, so renting is turned off for it and
+its machines are ended; what it registered is kept, and renting stays off
+until <code>enabled</code> is set again.</p>
+<p>Cloud keys are never returned by any endpoint. Listings show the last four
+characters.</p>
+<h3 id="upgrading"><a class="header" href="#upgrading">Upgrading</a></h3>
+<p>A relay from 0.1.15 or earlier kept virtual models, cloud keys and limits
+before anyone had an account on a dashboard. The first account made on the
+dashboard takes them over, along with the API keys and routing settings.
+See
+<a href="https://github.com/ericflo/modelrelay#upgrading-from-0115-or-earlier">Upgrading from 0.1.15 or earlier</a>
+in the README.</p>
+<h2 id="api"><a class="header" href="#api">API</a></h2>
+<p>Every path takes an API key, as <code>Authorization: Bearer &lt;key&gt;</code>, and acts on
+that key's account.</p>
+<div class="table-wrapper"><table><thead><tr><th>Method</th><th>Path</th><th></th></tr></thead><tbody>
+<tr><td><code>GET</code></td><td><code>/v1/virtual-models</code></td><td>List models with their state. <code>fleet.enabled</code> and <code>fleet.reason</code> say whether anything can be rented.</td></tr>
+<tr><td><code>POST</code></td><td><code>/v1/virtual-models</code></td><td>Register a model. <code>409</code> if the ID is taken.</td></tr>
+<tr><td><code>GET</code></td><td><code>/v1/virtual-models/{id}</code></td><td>One model. The ID may contain slashes.</td></tr>
+<tr><td><code>PUT</code></td><td><code>/v1/virtual-models/{id}</code></td><td>Create or replace.</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/v1/virtual-models/{id}</code></td><td>Remove it and end its machines.</td></tr>
+<tr><td><code>GET</code></td><td><code>/v1/fleet/credentials</code></td><td>Which clouds have a key, and the result of the last check.</td></tr>
+<tr><td><code>PUT</code></td><td><code>/v1/fleet/credentials/{provider}</code></td><td>Store a key: <code>{"api_key": "...", "enabled": true}</code>. SaladCloud also takes <code>organization</code> and <code>project</code>.</td></tr>
+<tr><td><code>POST</code></td><td><code>/v1/fleet/credentials/{provider}/verify</code></td><td>Check the stored key against the cloud.</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/v1/fleet/credentials/{provider}</code></td><td>Remove it. <code>409</code> while a machine rented with it is alive.</td></tr>
+<tr><td><code>GET</code> <code>PUT</code></td><td><code>/v1/fleet/settings</code></td><td>The account's limits and off switch.</td></tr>
+<tr><td><code>GET</code></td><td><code>/v1/fleet/instances</code></td><td>Machines rented now. <code>?include_ended=true&amp;limit=N</code> adds history.</td></tr>
+<tr><td><code>DELETE</code></td><td><code>/v1/fleet/instances/{id}</code></td><td>End one machine now. Answers <code>202</code>.</td></tr>
+<tr><td><code>GET</code></td><td><code>/v1/fleet/events</code></td><td>What the fleet did and why, newest last. <code>?limit=N</code>.</td></tr>
+<tr><td><code>GET</code></td><td><code>/v1/fleet/spend</code></td><td>Spend today, over 7 and 30 days and in total, by cloud, by model and by day.</td></tr>
+<tr><td><code>POST</code></td><td><code>/v1/fleet/offers</code></td><td>Machines available right now for a <code>constraints</code> body, cheapest first. Rents nothing.</td></tr>
+</tbody></table>
+</div>
+<p><code>{provider}</code> is one of <code>runpod</code>, <code>vast</code>, <code>lium</code>, <code>salad</code>, <code>clore</code>, or
+<code>huggingface</code>.</p>
+<p>Registering a model is safe to automate. A training job that has just written
+a checkpoint to some URL can <code>PUT</code> a model that points at it and send its
+first request; the request is what brings up the machine.</p>
+<pre><code class="language-python">import requests
+
+relay, headers = "https://relay.example.com", {"Authorization": f"Bearer {API_KEY}"}
+requests.put(f"{relay}/v1/virtual-models/runs/step-4000", headers=headers, json={
+    "type": "llama_cpp",
+    "source": "https://storage.example.com/runs/step-4000.gguf",
+    "scaling": {"idle_timeout_secs": 300},
+}).raise_for_status()
+</code></pre>
+<p>For a checkpoint that is a directory, point <code>source</code> at the directory itself,
+as in <code>"type": "vllm", "source": "https://storage.example.com/runs/step-4000/"</code>.</p>
+<p>A model's <code>status.state</code> is one of:</p>
+<div class="table-wrapper"><table><thead><tr><th>State</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>cold</code></td><td>Nothing rented. The next request starts a machine.</td></tr>
+<tr><td><code>starting</code></td><td>A machine is renting or booting.</td></tr>
+<tr><td><code>ready</code></td><td>At least one machine is serving.</td></tr>
+<tr><td><code>blocked</code></td><td>It cannot start; <code>status.last_error</code> says why.</td></tr>
+<tr><td><code>disabled</code></td><td>Switched off.</td></tr>
+</tbody></table>
+</div>
+<h2 id="dashboard"><a class="header" href="#dashboard">Dashboard</a></h2>
+<p>Four pages of the dashboard are about virtual models, each at an address of
+its own:</p>
+<ul>
+<li><strong>Models</strong> (<code>/dashboard/models</code>) lists every model the account can call,
+virtual or on its own machines, with its state and routing. <em>New virtual
+model</em> opens the form: <em>Server options</em> takes any argument, environment
+variable or file for the model server, and <em>See what this would rent</em> shows
+what the current constraints would rent, and from where. An open model
+shows its machines and the command it runs.</li>
+<li><strong>Machines</strong> (<code>/dashboard/machines</code>) shows what is rented now and what each
+machine is doing (with the tail of its boot log), what was rented before,
+and a log of what the fleet did.</li>
+<li><strong>Spend</strong> (<code>/dashboard/spend</code>) shows what renting costs right now, spend by
+day, cloud and model, the spending limits, and the off switch.</li>
+<li><strong>GPU Clouds</strong> (<code>/dashboard/clouds</code>) stores and checks cloud keys.</li>
+</ul>
+<p><strong>Overview</strong> puts anything that needs attention first: a model that cannot
+start, a cloud key that stopped working, a limit that has been reached.</p>
+<p>Every account has these pages, and sees and changes only its own models, cloud
+keys, limits and machines. Where subscriptions are sold, an account has them
+while its subscription is active.</p>
+<h2 id="how-the-fleet-is-kept-in-line"><a class="header" href="#how-the-fleet-is-kept-in-line">How the fleet is kept in line</a></h2>
+<p>GPU clouds are unreliable in every way a remote machine can be: offers
+vanish between listing and renting, rentals come up without a GPU, hosts
+disappear, and an API call that timed out may or may not have rented
+something. The fleet does not trust its own memory of what it did. Every few
+seconds it runs one loop:</p>
+<ol>
+<li><strong>Observe.</strong> Read the relay (requests waiting, workers connected and how
+busy they are) and list what each cloud says is rented.</li>
+<li><strong>Decide.</strong> Compare that with what should exist. The decision is a pure
+function of what was observed, so it is the same after a restart.</li>
+<li><strong>Act.</strong> Rent, drain, or end, one step per instance per round.</li>
+</ol>
+<p>What follows from that:</p>
+<ul>
+<li><strong>Each machine gets its own token</strong>, which fetches its boot script, lets it
+report progress, and connects its worker. The worker it connects can serve
+only that machine's model. The token dies with the machine.</li>
+<li><strong>A rental the relay is unsure about is found again.</strong> Every machine is
+named after the relay and the instance, so a rental that succeeded after
+the call timed out is recognised in the next listing, or when it calls
+home. When the machine knows its provider rental ID, it sends it with
+the boot script request. That request also serves as the first boot report.</li>
+<li><strong>Strays are ended.</strong> A machine carrying this relay's name that the relay
+has no record of is ended. Machines without that name are never touched.</li>
+<li><strong>Nothing is rented where the fleet cannot look.</strong> While a cloud account's
+listing of rentals is failing, no new machine is rented on that account;
+the other clouds are used instead.</li>
+<li><strong>Failures back off.</strong> A machine that never calls home, stops reporting, or
+whose model server exits is ended and replaced after a pause that doubles
+from 30 seconds to 10 minutes. After three in a row the model is <code>blocked</code>
+for the length of the pause, so requests are refused instead of queued.</li>
+<li><strong>A host that starts badly is remembered.</strong> The host of a machine that
+failed is not rented again for an hour. A second bad start in a row costs
+it six hours, a third a day, and any more three days each, counted over a
+week and until a machine on it serves again. A machine that is let go
+before it ever called home, ten minutes or more after it was rented, counts
+the same: its host was too slow to pull the image, and would be again. This
+is read from the relay's stored history of machines, so a restart does not
+forget it. RunPod and Salad assign a machine from a GPU class. A failed
+start sets that class aside for an hour for the same account, model
+configuration, serving image, and requested GPU count, CPU, RAM and disk.
+On RunPod the comparison uses per-GPU CPU and RAM and the minimum CUDA
+driver requested. Other workloads can still rent from the class, and stock
+previews can still show it. The history records each cooldown as <code>host_set_aside</code>.</li>
+<li><strong>A model is not rented a driver its server found too old.</strong> A server
+built with a newer CUDA than a machine's NVIDIA driver supports exits when
+it first reaches for the GPU, which is after the image is pulled and the
+weights are down. The relay reads the driver the server names from the end
+of its log (<code>The NVIDIA driver on your system is too old (found version 12060)</code> is a driver for CUDA 12.6) and ends the machine as its host's
+failure, not the model's. On subsequent starts the relay requests the next
+CUDA major version or later for that model. Vast.ai filters hosts by their
+advertised driver. The relay checks Clore's <code>cuda_version</code> and Lium's
+<code>max_cuda_version</code> when it compares listings. Hosts with an unknown version
+stay eligible. RunPod applies the minimum to the stock lookup and to pod
+creation. The relay reads the minimum from failures with the
+same model configuration across restarts. Changing the serving image lets
+the model try previously excluded drivers again.</li>
+<li><strong>A machine that is starting is seen through.</strong> When whoever asked gives up
+and nobody asks again, a model with nothing serving keeps the machine it is
+furthest along with until that one serves, and for the idle timeout after.
+Starting is most of what a cold model costs, and a machine given up on is
+started again from nothing at the next request.</li>
+<li><strong>A slow start gets a second machine.</strong> A machine calls home once its
+image is pulled, a few minutes after it is rented on a host with a working
+link. One that has not after <code>hedge_after_secs</code> (seven minutes), while a
+request waits and nothing serves, gets a second machine on a different host.
+The relay prices each backup for the configured hedge interval, up to one
+hour, including its full one-time fee. It prefers another cloud within 50%
+of both the lowest backup quote for that interval and its hourly rate.
+When several backups have the same hourly price and entry fee, the relay
+learns from the past day's races for the same account and model configuration.
+It compares races where the same primary cloud, GPU and tier had already
+stalled for a similar length of time. A primary that recovers gives a lower
+bound on the backup's startup time. A backup that serves first gives a
+completed measurement. With five observations on each side, a consistently
+faster backup can win. A fast incumbent shares traffic with backups whose
+upper-quartile finish time is at least as good. When even the fast quarter
+stalls for another one to two minutes, ordinary backup requests can also try
+unmeasured providers and smaller cards. The original order applies when the backup rate exceeds
+the primary's serving rate.
+Whichever serves first is kept and the other is ended at once, as
+<code>another machine was ready first</code>. Two is the most, both count against the
+account's limits, and both accrue charges while rented.</li>
+<li><strong>A machine is checked against its listing.</strong> Before anything is
+downloaded, the machine's GPUs are counted and their memory read. A machine
+with fewer GPUs than it was rented for, or with a tenth or more less memory
+than the model asks for, is ended as the host's failure, not the model's:
+the next machine is another host, and the model is not blocked. Without
+this the model server would find the shortfall only after the weights were
+down, and say the model did not fit.</li>
+<li><strong>Weights are downloaded several files at a time.</strong> A model whose source is
+a directory at a URL has up to six files in flight. Each freed slot can
+start the next file immediately. A host gives
+one connection only so much, and the weights are most of what a cold start
+waits for.</li>
+<li><strong>A changed model is served as it was until its replacement serves.</strong>
+A machine is started with the model's source, type, image, server options,
+context length, GPU count and concurrency. When any of these changes, a
+machine that is still starting is ended, because it would come up as the
+model was. A machine that is serving serves on. At the next request its
+replacement is rented beside it, and when that one serves, the old one
+takes no new requests, finishes those it has, and is ended. Requests are
+answered throughout, by the model as it was until then; the instance list
+marks that machine <code>outdated</code>. For that time both machines are paid for.
+Where the account's limits leave no room for a second machine like it, the
+old one is ended first and the model waits for the new one. A change no
+machine can start with (see the next point) leaves the old machine
+serving, and the model shows the fault. To stop serving the model as it
+was at once, disable the model and enable it again.</li>
+<li><strong>A fault in the model's settings stops the renting.</strong> When the model
+server exits, the relay reads the end of its log. A repository that needs
+<code>--trust-remote-code</code>, a gated or missing Hugging Face repository, a model
+or a context too large for the GPU's memory, and a full disk are
+recognised: the model
+is <code>blocked</code> with what to change, and nothing more is rented for it until
+it is saved again, because another machine would fail the same way. (A
+machine started before the change that brought the fault goes on serving,
+and the model is then not blocked.) Any
+other exit is reported with the exception that caused it, or failing that
+the last line the server printed.</li>
+<li><strong>A cloud that keeps failing a model is tried last.</strong> When two rentals in a
+row on one cloud end before the machine has started, that cloud's offers go
+to the back of the line for that model for 30 minutes.</li>
+<li><strong>A machine ends itself</strong> if the relay tells it to, or if it has not been
+able to reach the relay for 30 minutes. A relay that is down or has lost
+its state does not leave machines running forever.</li>
+<li><strong>Ending is retried</strong> until the cloud confirms the machine is gone, and it
+keeps counting toward spend until then.</li>
+<li><strong>Idle machines drain first.</strong> The worker stops taking new requests,
+finishes the ones it has, and then the rental is ended.</li>
+</ul>
+<h2 id="cloud-notes"><a class="header" href="#cloud-notes">Cloud notes</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Cloud</th><th>Worth knowing</th></tr></thead><tbody>
+<tr><td>RunPod</td><td>Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares both tiers until they answer or the lookup deadline expires. If one tier fails, eligible quotes from the other enter the cross-provider comparison at the quoted per-GPU price multiplied by the requested count.</td></tr>
+<tr><td>Vast.ai</td><td>A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see <a href="#limits">Limits</a>.</td></tr>
+<tr><td>Lium</td><td>Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented.</td></tr>
+<tr><td>SaladCloud</td><td>Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay applies the request's cooldowns and excludes a stalled primary’s class when choosing a backup, then checks the six cheapest eligible classes. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. If a search batch ends inside the cheapest available price tier, the fleet also checks the remaining classes at that price. Only individually confirmed peers join the comparison. A pending rental uses the time left in its two-second optional lookup window for those checks. Each client runs up to three stock checks at once. <a href="https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability">GPU availability API</a></td></tr>
+<tr><td>Clore.ai</td><td>Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most.</td></tr>
+</tbody></table>
+</div>
+<p>After the six cheapest Salad classes sell out, the relay times how long
+it takes to check a full batch individually. It uses the most recent full
+batch to estimate how long a direct scan of the next group would take.
+The grouped query gets up to that estimate, capped at two seconds and half
+the remaining lookup time. If the query stalls, individual checks resume
+in price order.</p>
+<p>The search also reuses a positive group count within the current lookup.
+For example, if classes 7–24 have stock and classes 7–15 are sold out,
+the relay checks within classes 16–24 immediately. It still queries the
+individual classes to find the cheapest available GPU.</p>
+<p>When four or more consecutive classes at the start of Salad's price ranking
+advertise less CPU, RAM, or disk than the container requests, the relay checks
+them together. A live zero lets it move on. A positive count, missing answer,
+or timeout sends the classes through the usual individual stock checks.
+Missing or zero catalog limits leave a class eligible. <a href="https://github.com/SaladTechnologies/salad-cloud-sdk-python/blob/main/documentation/models/GpuClass.md">Salad GPU class fields</a></p>
+<p>Overlapping launches and offer previews using the same Salad credentials
+share an in-flight GPU class catalog read. Each caller applies its own
+GPU, resource and price constraints, checks live stock, and keeps its own
+deadline. Once the read finishes, the next lookup fetches current prices.
+A new lookup after a rental response or release also fetches fresh data.
+<a href="https://docs.salad.com/reference/saladcloud-api/organizations/list-gpu-classes">Salad GPU class catalog</a></p>
+<h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
+<ul>
+<li><strong>One relay process per state store.</strong> The loop has no leader election. Two
+relays pointed at the same database or file would each rent.</li>
+<li><strong>The model must be named exactly.</strong> A request starts a virtual model only
+when its <code>model</code> field is that model's ID. Aliases and pooled names route
+among workers that are already connected.</li>
+<li><strong>Linux x86-64 machines only.</strong> The worker binary and the servers the
+runtimes start are built for x86-64. Vast.ai also lists ARM machines, the
+GB10 among them; they are never offered or rented. A machine that turns
+out to have another CPU all the same ends as failed and says which.</li>
+<li><strong>The worker binary is downloaded at boot</strong> unless the image has one. The
+machine tries, in order, <code>--fleet-worker-url</code> (<code>MODELRELAY_FLEET_WORKER_URL</code>),
+a binary this relay serves itself when <code>--fleet-worker-binary</code>
+(<code>MODELRELAY_FLEET_WORKER_BINARY</code>) points at one, the statically linked
+<code>modelrelay-worker-linux-amd64-musl</code> from the GitHub release of this
+relay's own version and then from the latest release, and last
+<code>modelrelay-worker-linux-amd64</code> from the same two places, taking the first
+that runs. Set one of the two flags for a relay that should not depend on
+GitHub, or that is built from a version with no release of its own.</li>
+<li><strong>Dockerfiles are replayed, not built</strong>, as described under
+<a href="#model-types">Model types</a>.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="pi-setup.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="architecture.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="pi-setup.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="architecture.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+    </div>
+    </body>
+</html>
