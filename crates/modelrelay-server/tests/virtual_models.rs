@@ -1189,31 +1189,85 @@ async fn time_changed_market(runtime: RuntimeKind, change: MarketChange) -> (Clo
 #[ignore = "local cold-stream timing fixture with a full page of ineligible Vast listings"]
 async fn benchmark_cold_stream_after_vast_page_exclusions() {
     for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
-        assert_eq!(
-            time_vast_listings(runtime, VastListings::CrowdedPage).await,
-            201
-        );
+        let (ask, _) = time_vast_listings(runtime, VastListings::CrowdedPage).await;
+        assert_eq!(ask, 201);
     }
 }
 
 #[tokio::test]
 #[ignore = "local cold-stream replay with multiple Vast listings belonging to one host user"]
 async fn benchmark_cold_stream_with_vast_seller_id() {
-    let (vllm, sglang) = tokio::join!(
+    let ((vllm, _), (sglang, _)) = tokio::join!(
         time_vast_listings(RuntimeKind::Vllm, VastListings::SameSeller),
         time_vast_listings(RuntimeKind::Sglang, VastListings::SameSeller)
     );
     assert_eq!((vllm, sglang), (201, 201));
 }
 
-#[derive(Clone, Copy)]
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with overlapping two-page Vast searches"]
+async fn benchmark_cold_stream_during_vast_search_previews() {
+    let results = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::ConcurrentPreviews),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::ConcurrentPreviews)
+    );
+    assert_eq!(results, ((201, 2), (201, 2)));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VastListings {
     CrowdedPage,
     SameSeller,
+    ConcurrentPreviews,
 }
 
-async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> u64 {
+fn vast_page(market: VastListings, q: &Value) -> Value {
+    if market == VastListings::SameSeller {
+        // The first machine is cooling down. The second listing names only its seller.
+        return json!({"offers":[
+            {"id":200, "machine_id":700, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.18},
+            {"id":201, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.21},
+            {"id":202, "machine_id":800, "host_id":800, "gpu_name":"RTX A6000", "gpu_ram":49152, "dph_total":0.34}
+        ]});
+    }
+    let excluded = q["id"]["notin"].as_array();
+    let rows = (1..=202)
+        .filter(|id| !excluded.is_some_and(|ids| ids.contains(&json!(id))))
+        .take(q["limit"].as_u64().unwrap().try_into().unwrap())
+        .map(|id| json!({
+            "id": id, "machine_id": if id == 200 { 700 } else { id },
+            "gpu_name": if id == 202 { "RTX A6000" } else { "RTX 3090" },
+            "gpu_ram": if id == 202 { 49152 } else { 24576 },
+            "geolocation": if id < 200 || (id == 200 && market == VastListings::ConcurrentPreviews) { "CN" } else { "US" },
+            "dph_total": if id == 202 { 0.34 } else { 0.21 }
+        })).collect::<Vec<_>>();
+    json!({"offers":rows})
+}
+
+fn vast_search(
+    market: VastListings,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+) -> axum::routing::MethodRouter {
+    let busy = Arc::new(tokio::sync::Semaphore::new(1));
+    post(move |Json(q): Json<Value>| {
+        let busy = Arc::clone(&busy);
+        let started = Arc::clone(&started);
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            if market == VastListings::ConcurrentPreviews {
+                let _slot = busy.acquire().await.unwrap();
+                started.notify_one();
+                sleep(Duration::from_millis(75)).await;
+            }
+            Json(vast_page(market, &q))
+        }
+    })
+}
+
+async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64, usize) {
     use axum::{extract::Path, routing::put};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let store = Arc::new(MemoryFleetStore::new());
     seed_failed_gpu(&store, CloudKind::Vast, "700").await;
@@ -1221,29 +1275,10 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> u64 {
     let instances = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listed = Arc::clone(&instances);
     let rented = Arc::clone(&instances);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
     let api = Router::new()
-        .route("/api/v0/bundles/", post(async move |Json(q): Json<Value>| {
-            if matches!(market, VastListings::SameSeller) {
-                // The first machine is cooling down. The second listing names only its seller.
-                return Json(json!({"offers":[
-                    {"id":200, "machine_id":700, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.18},
-                    {"id":201, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.21},
-                    {"id":202, "machine_id":800, "host_id":800, "gpu_name":"RTX A6000", "gpu_ram":49152, "dph_total":0.34}
-                ]}));
-            }
-            let excluded = q["id"]["notin"].as_array();
-            let rows = (1..=202)
-                .filter(|id| !excluded.is_some_and(|ids| ids.contains(&json!(id))))
-                .take(q["limit"].as_u64().unwrap().try_into().unwrap())
-                .map(|id| json!({
-                    "id": id, "machine_id": if id == 200 { 700 } else { id },
-                    "gpu_name": if id == 202 { "RTX A6000" } else { "RTX 3090" },
-                    "gpu_ram": if id == 202 { 49152 } else { 24576 },
-                    "geolocation": if id < 200 { "CN" } else { "US" },
-                    "dph_total": if id == 202 { 0.34 } else { 0.21 }
-                })).collect::<Vec<_>>();
-            Json(json!({"offers":rows}))
-        }))
+        .route("/api/v0/bundles/", vast_search(market, Arc::clone(&reads), Arc::clone(&started)))
         .route("/api/v1/instances/", get(move || {
             let rows = Arc::clone(&listed);
             async move { Json(json!({"instances":*rows.lock().await})) }
@@ -1282,22 +1317,44 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> u64 {
         )
         .await;
     assert_eq!(status, 200);
-    time_cold_stream_with_launch(&relay, runtime, async {
+    register_benchmark_model(&relay, runtime).await;
+    let owner = ACCOUNT.to_owned();
+    let constraints = ResourceConstraints::default();
+    let previews = if market == VastListings::ConcurrentPreviews {
+        4
+    } else {
+        0
+    };
+    let lookups = futures_util::future::join_all(
+        (0..previews).map(|_| relay.fleet.offers(&owner, &constraints)),
+    );
+    let launch = async {
         let (id, launch) = launches.recv().await.unwrap();
-        if matches!(market, VastListings::SameSeller) {
+        if market == VastListings::SameSeller {
             sleep(Duration::from_millis(if id == 201 { 95 } else { 265 })).await;
         }
         launch
-    })
-    .await;
+    };
+    let cold = async {
+        if previews > 0 {
+            started.notified().await;
+        }
+        time_registered_cold_stream(&relay, runtime, launch, 10).await;
+    };
+    let (quotes, ()) = tokio::join!(lookups, cold);
+    for quote in quotes {
+        assert_eq!(quote.data.len(), 2);
+        assert_eq!(quote.data[0].hourly_usd.to_bits(), 0.21_f64.to_bits());
+    }
     let rows = instances.lock().await;
     assert_eq!(rows.len(), 1);
     let ask = rows[0]["id"].as_u64().unwrap() - 1000;
+    let reads = reads.load(Ordering::Relaxed);
     eprintln!(
-        "Vast ask {ask} at ${}/hour ({runtime:?})",
+        "Vast ask {ask} at ${}/hour, {reads} inventory reads ({runtime:?})",
         rows[0]["dph_total"]
     );
-    ask
+    (ask, reads)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

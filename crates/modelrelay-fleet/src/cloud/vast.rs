@@ -1,7 +1,7 @@
 //! Vast.ai: a marketplace of individual machines, each rented by its ask.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::time::{Instant, timeout_at};
 
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::http::{Api, Reply, encode_query, num, text, to_u32, valid_price};
+use super::http::{Api, PendingReads, SharedRead, encode_query, num, text, to_u32, valid_price};
 use super::rank::{gpu_name_reason, unfit_reason};
 use super::{
     Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, RankCandidates, Rental,
@@ -40,9 +40,10 @@ const LIST_COLUMNS: &str =
 /// A Vast.ai account.
 #[derive(Debug)]
 pub struct Vast {
-    api: Api,
-    // Only the spellings of GPU names are reused. Prices and inventory are fetched for each rental.
-    gpu_names: Mutex<BTreeSet<String>>,
+    api: Arc<Api>,
+    pages: PendingReads<Arc<Value>, Result<Arc<[Value]>, CloudError>>,
+    // Only GPU names survive a completed search.
+    gpu_names: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Vast {
@@ -50,14 +51,15 @@ impl Vast {
     #[must_use]
     pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
         Self {
-            api: Api::new(
+            api: Arc::new(Api::new(
                 client,
                 CloudKind::Vast,
                 base,
                 "authorization",
                 format!("Bearer {key}"),
-            ),
-            gpu_names: Mutex::default(),
+            )),
+            pages: PendingReads::new(),
+            gpu_names: Arc::default(),
         }
     }
 
@@ -71,13 +73,13 @@ impl Vast {
             .collect()
     }
 
-    async fn search(
+    fn search(
         &self,
         need: &Need,
         excluded: &[String],
         skip_asks: &[u64],
         limit: usize,
-    ) -> Result<Vec<Value>, CloudError> {
+    ) -> SharedRead<Result<Arc<[Value]>, CloudError>> {
         let mut filters = query(need);
         filters["limit"] = json!(limit);
         if !excluded.is_empty() {
@@ -86,32 +88,36 @@ impl Vast {
         if !skip_asks.is_empty() {
             filters["id"] = json!({"notin": skip_asks});
         }
-        let mut body = self
-            .api
-            .read(Method::POST, "/api/v0/bundles/", Some(&filters))
-            .await?;
-        if let Some(error) = envelope_error(&body) {
-            return Err(CloudError::Api {
-                status: 200,
-                detail: error,
-            });
-        }
-        let asks = body
-            .get_mut("offers")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| CloudError::Decode("Vast.ai search has no `offers`".to_string()))?;
-        {
-            let mut names = self
-                .gpu_names
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for name in asks.iter().filter_map(|ask| ask["gpu_name"].as_str()) {
-                if !name.is_empty() && !names.contains(name) {
-                    names.insert(name.to_owned());
+        self.pages.get_or_start(Arc::new(filters), |request| {
+            let api = Arc::clone(&self.api);
+            let gpu_names = Arc::clone(&self.gpu_names);
+            async move {
+                let mut body = api
+                    .read(Method::POST, "/api/v0/bundles/", Some(&request))
+                    .await?;
+                if let Some(error) = envelope_error(&body) {
+                    return Err(CloudError::Api {
+                        status: 200,
+                        detail: error,
+                    });
                 }
+                let asks = body
+                    .get_mut("offers")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| {
+                        CloudError::Decode("Vast.ai search has no `offers`".to_string())
+                    })?;
+                let mut names = gpu_names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for name in asks.iter().filter_map(|ask| ask["gpu_name"].as_str()) {
+                    if !name.is_empty() && !names.contains(name) {
+                        names.insert(name.to_owned());
+                    }
+                }
+                Ok(std::mem::take(asks).into())
             }
-        }
-        Ok(std::mem::take(asks))
+        })
     }
 
     async fn model_offers(
@@ -511,11 +517,13 @@ impl Cloud for Vast {
             "target_state": "running",
         });
         let path = format!("/api/v0/asks/{}/", offer.id);
-        let reply: Reply = match self
+        let result = self
             .api
             .send_once(Method::PUT, &path, Some(&body), None)
-            .await
-        {
+            .await;
+        // Subsequent searches need the stock after this rent or refusal.
+        self.pages.clear();
+        let reply = match result {
             Ok(reply) => reply,
             Err(failure) if failure.not_sent => {
                 return Err(CloudError::Rejected(failure.detail));
@@ -600,9 +608,12 @@ impl Cloud for Vast {
 
     async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
         // Destroy, never stop: a stopped instance keeps billing for its disk.
-        self.api
+        let result = self
+            .api
             .delete_idempotent(&format!("/api/v0/instances/{rental_id}/"))
-            .await
+            .await;
+        self.pages.clear();
+        result
     }
 
     async fn check(&self) -> Result<Account, CloudError> {

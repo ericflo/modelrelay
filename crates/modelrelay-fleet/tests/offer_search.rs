@@ -11,7 +11,10 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use modelrelay_fleet::cloud::rank::rank;
-use modelrelay_fleet::cloud::{Clore, Cloud, CloudError, Launch, Lium, Need, RunPod, Salad, Vast};
+use modelrelay_fleet::cloud::{
+    Clore, Cloud, CloudError, Launch, Lium, Need, Offer, RunPod, Salad, Vast,
+};
+use modelrelay_protocol::fleet_api::CloudKind;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -137,6 +140,15 @@ async fn lium_overlapping_searches_share_inventory_but_keep_their_needs_and_dead
 
 #[tokio::test]
 async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_flight() {
+    refresh_inventory_after_refusal(CloudKind::Lium).await;
+}
+
+#[tokio::test]
+async fn vast_refreshes_after_an_ask_disappears_even_with_an_older_preview_in_flight() {
+    refresh_inventory_after_refusal(CloudKind::Vast).await;
+}
+
+async fn refresh_inventory_after_refusal(kind: CloudKind) {
     let revision = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
@@ -151,11 +163,24 @@ async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_fligh
                 started.notify_one();
                 resume.notified().await;
             }
-            Json(lium_executor(1, if version < 2 { 0.20 } else { 0.25 }))
+            let price = if version < 2 { 0.20 } else { 0.25 };
+            Json(match kind {
+                CloudKind::Lium => lium_executor(1, price),
+                CloudKind::Vast => json!({"offers":[{
+                    "id": if version < 2 { 101 } else { 102 },
+                    "gpu_name":"RTX 3090", "dph_total":price
+                }]}),
+                _ => unreachable!(),
+            })
         }
     };
     let api = Router::new()
-        .route("/executors", get(inventory))
+        .route("/executors", get(inventory.clone()))
+        .route("/api/v0/bundles/", post(inventory))
+        .route(
+            "/api/v0/asks/{id}/",
+            axum::routing::put(async || StatusCode::GONE),
+        )
         .route("/templates", post(async || Json(json!({"id":"template"}))))
         .route(
             "/templates/{id}",
@@ -171,7 +196,11 @@ async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_fligh
             }),
         );
     let (base, _) = serve(api).await;
-    let cloud = Lium::new(reqwest::Client::new(), &base, "test");
+    let cloud: Box<dyn Cloud> = match kind {
+        CloudKind::Lium => Box::new(Lium::new(reqwest::Client::new(), &base, "test")),
+        CloudKind::Vast => Box::new(Vast::new(reqwest::Client::new(), &base, "test")),
+        _ => unreachable!(),
+    };
     let launch = Launch {
         name: "cold".into(),
         image: "runtime".into(),
@@ -183,8 +212,9 @@ async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_fligh
     let rerent_lookup = async {
         started.notified().await;
         assert!(matches!(
-            cloud.rent(&offers[0], &launch).await,
-            Err(CloudError::PriceChanged { .. })
+            (kind, cloud.rent(&offers[0], &launch).await),
+            (CloudKind::Lium, Err(CloudError::PriceChanged { .. }))
+                | (CloudKind::Vast, Err(CloudError::NoRoom(_)))
         ));
         let fresh = cloud.offers(&launch.need).await.unwrap();
         resume.notify_one();
@@ -196,6 +226,92 @@ async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_fligh
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn vast_shares_the_first_page_but_refines_for_each_callers_eligible_hosts() {
+    use futures_util::FutureExt as _;
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            let ask = |id| {
+                json!({"id":id, "machine_id":id, "gpu_name":"RTX 4060 Ti",
+            "gpu_ram":16384, "dph_total":0.19})
+            };
+            let rows: Vec<_> = if let Some(skip) = q["id"]["notin"].as_array() {
+                assert_eq!(skip.len(), 199);
+                let kept = if skip.contains(&json!(1)) { 2 } else { 1 };
+                assert!(!skip.contains(&json!(kept)));
+                vec![ask(200 + kept)]
+            } else {
+                (1..=200).map(ask).collect()
+            };
+            Json(json!({"offers":rows}))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let wanted = need();
+    let keep = |ids: [&'static str; 2]| {
+        move |mut offers: Vec<Offer>| {
+            offers.retain(|offer| ids.contains(&offer.id.as_str()));
+            std::future::ready(offers).boxed()
+        }
+    };
+    let a = keep(["1", "201"]);
+    let b = keep(["2", "202"]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (a, b) = tokio::join!(
+        cloud.placement_offers(&wanted, &[], deadline, &a),
+        cloud.placement_offers(&wanted, &[], deadline, &b),
+    );
+    let ids = |rows: Vec<Offer>| rows.into_iter().map(|offer| offer.id).collect::<Vec<_>>();
+    assert_eq!(ids(a.unwrap()), ["1", "201"]);
+    assert_eq!(ids(b.unwrap()), ["2", "202"]);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn vast_shares_only_matching_search_caps_and_fetches_new_prices_after_completion() {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(move |Json(q): Json<Value>| {
+            let read = revision.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let price = if q["dph_total"]["lte"] == 0.30 {
+                    0.18
+                } else if read < 2 {
+                    0.21
+                } else {
+                    0.25
+                };
+                Json(json!({"offers":[{"id":1,"gpu_name":"RTX 3090","dph_total":price}]}))
+            }
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let broad = need();
+    let capped = Need {
+        max_hourly_usd: 0.30,
+        ..need()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+    let (expired, normal, cheap) = tokio::join!(
+        cloud.offers_until(&broad, &[], deadline),
+        cloud.offers(&broad),
+        cloud.offers(&capped),
+    );
+    assert!(matches!(expired, Err(CloudError::Transport(_))));
+    assert_eq!(normal.unwrap()[0].hourly_usd.to_bits(), 0.21_f64.to_bits());
+    assert_eq!(cheap.unwrap()[0].hourly_usd.to_bits(), 0.18_f64.to_bits());
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        cloud.offers(&broad).await.unwrap()[0].hourly_usd.to_bits(),
+        0.25_f64.to_bits()
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

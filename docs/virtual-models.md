@@ -350,7 +350,11 @@ listing-ID filter, the fleet requests up to 400 price-sorted rows.
 With a usable quote in hand, optional searching ends within two seconds of
 starting the lookup. Both pages contribute offers, and a repeated listing
 uses its latest quote. Partial names such as `4060` can match newly listed
-variants. Each lookup gets fresh prices and availability. [Vast.ai offer search filters](https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml)
+variants. Overlapping searches on one account share a page when their full
+Vast queries match, including price, resources and excluded listings. Each
+caller ranks the page for its own model and can request a different second
+page. A search after completion or a rental response fetches fresh stock.
+[Vast.ai offer search filters](https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml)
 
 After looking up prices and before each ordinary rental attempt, the relay
 checks how much time remains on the earliest live request for that account
@@ -696,6 +700,11 @@ Run `benchmark_cold_stream_after_vast_page_exclusions` to time cold vLLM
 and SGLang streams when the first 200 Vast listings are in excluded regions or on a
 machine with a recent boot failure. The next listings include a $0.21/hour
 RTX 3090 and a $0.34/hour RTX A6000.
+
+Run `benchmark_cold_stream_during_vast_search_previews` for four previews
+overlapping a cold launch. The local market serves one search page every
+75 ms. The benchmark checks that two reads serve all five callers and that
+both runtimes rent one $0.21/hour RTX 3090 from the second page.
 
 Run `benchmark_cold_stream_with_one_failed_runpod_catalog` to time a vLLM
 request when the Secure catalog returns an invalid response and Community
