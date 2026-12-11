@@ -62,6 +62,29 @@ const ERROR_COOLDOWN_SECS: u64 = 60;
 /// counts as a stray.
 const STRAY_GRACE_SECS: u64 = 180;
 
+/// Which allocations a provider actually refused on a listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CapacityMiss {
+    Listing,
+    Count(u32),
+    PartialNode { refused_as_whole: Option<u32> },
+}
+
+impl CapacityMiss {
+    fn excludes(self, offer: &Offer) -> bool {
+        match self {
+            Self::Listing => true,
+            Self::Count(count) => offer.gpu_count == count,
+            Self::PartialNode { refused_as_whole } => {
+                offer.host_gpu_count != Some(offer.gpu_count)
+                    || refused_as_whole == Some(offer.gpu_count)
+            }
+        }
+    }
+}
+
+type StockCooldowns = HashMap<StockKey, HashMap<CapacityMiss, u64>>;
+
 /// Look for stock that appeared after an affordable quote was taken.
 /// All working markets share one read deadline and the lost quote's price ceilings.
 async fn replacement_quotes(
@@ -284,7 +307,7 @@ pub(crate) struct Inner {
     pub(crate) notes: HashMap<ModelKey, ModelNote>,
     pub(crate) outlooks: HashMap<ModelKey, Outlook>,
     pub(crate) queued: HashMap<ModelKey, u32>,
-    stock_cooldowns: HashMap<Scope, HashMap<StockKey, u64>>,
+    stock_cooldowns: HashMap<Scope, StockCooldowns>,
     pub(crate) cloud_cooldowns: HashMap<(Scope, CloudKind), u64>,
     /// Per model and cloud: rentals in a row that ended before the instance
     /// ever called home, and the time until which the cloud is set aside.
@@ -667,7 +690,10 @@ impl Fleet {
         let (mut avoid, misses) = {
             let mut inner = self.state.lock().await;
             inner.stock_cooldowns.retain(|_, misses| {
-                misses.retain(|_, until| now < *until);
+                misses.retain(|_, allocations| {
+                    allocations.retain(|_, until| now < *until);
+                    !allocations.is_empty()
+                });
                 !misses.is_empty()
             });
             let hosts = hosts::track_for(inner.instances.values(), workload, now)
@@ -682,7 +708,8 @@ impl Fleet {
             (!avoid.is_empty() && avoid.contains(&offer.cooldown_key()))
                 || misses
                     .as_ref()
-                    .is_some_and(|keys| keys.contains_key(&offer.stock_key(need)))
+                    .and_then(|keys| keys.get(&offer.stock_key(need)))
+                    .is_some_and(|allocations| allocations.keys().any(|miss| miss.excludes(offer)))
         })
     }
 
@@ -1591,7 +1618,12 @@ impl Fleet {
                     .await;
                     return;
                 }
-                Err(error @ (CloudError::NoRoom(_) | CloudError::ImageRejected(_))) => {
+                Err(
+                    error @ (CloudError::NoRoom(_)
+                    | CloudError::GpuCountUnavailable(_)
+                    | CloudError::WholeNodeOnly(_)
+                    | CloudError::ImageRejected(_)),
+                ) => {
                     last_error = format!("{}: {error}", offer.cloud.title());
                     if matches!(error, CloudError::ImageRejected(_)) {
                         // Another executor would refuse the same image. Refresh other
@@ -1602,13 +1634,27 @@ impl Fleet {
                         let miss = offer.stock_key(&need);
                         ranked.retain(|remaining| remaining.stock_key(&need) != miss);
                         missed.insert(miss.clone());
+                        let allocation = match error {
+                            CloudError::GpuCountUnavailable(_) => {
+                                CapacityMiss::Count(need.gpu_count)
+                            }
+                            CloudError::WholeNodeOnly(_) => CapacityMiss::PartialNode {
+                                // Inventory can misreport even the refused allocation as whole.
+                                refused_as_whole: offer
+                                    .host_gpu_count
+                                    .filter(|&n| n == need.gpu_count),
+                            },
+                            _ => CapacityMiss::Listing,
+                        };
                         self.state
                             .lock()
                             .await
                             .stock_cooldowns
                             .entry(owner.clone())
                             .or_default()
-                            .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
+                            .entry(miss)
+                            .or_default()
+                            .insert(allocation, rented_at + OFFER_COOLDOWN_SECS);
                     }
                     if attempt == RENT_ATTEMPTS || clients.is_empty() {
                         break;

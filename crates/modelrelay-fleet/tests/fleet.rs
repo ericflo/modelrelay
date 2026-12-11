@@ -481,6 +481,95 @@ async fn a_refused_image_skips_the_provider_only_for_that_launch() {
 }
 
 #[tokio::test]
+async fn lium_capacity_refusals_exclude_only_the_allocations_the_account_lost() {
+    // The request for two GPUs can be refused even if stale inventory claims only two
+    // are installed. Keep that exact misreported allocation off the next launch too.
+    for (error, installed, one, whole, corrected_whole) in [
+        (
+            CloudError::GpuCountUnavailable("count".into()),
+            4,
+            true,
+            true,
+            false,
+        ),
+        (
+            CloudError::WholeNodeOnly("split".into()),
+            4,
+            false,
+            true,
+            true,
+        ),
+        (
+            CloudError::WholeNodeOnly("split".into()),
+            2,
+            false,
+            true,
+            false,
+        ),
+        (
+            CloudError::NoRoom("node offline".into()),
+            4,
+            false,
+            false,
+            false,
+        ),
+    ] {
+        let h = Harness::new().await;
+        let lium = h.key(CloudKind::Lium).await;
+        let other = "other".to_string();
+        h.key_for(&other, CloudKind::Lium).await;
+        let allocation = |id: &str, count, total| {
+            let mut offer = lium.offer(id, "RTX 3090", 24, 0.20 * f64::from(count));
+            offer.gpu_count = count;
+            offer.host_gpu_count = total;
+            offer
+        };
+        let mut model = spec("two");
+        model.constraints.gpu_count = 2;
+        h.fleet.put_model(&home(), model, true).await.unwrap();
+        let two = allocation("shared", 2, Some(installed));
+        lium.set_offers(vec![two.clone(), two]);
+        lium.push_rent(MockRent::Fail(error));
+        h.relay.queue("two", 1);
+        h.fleet.tick().await;
+        assert_eq!(
+            lium.launches().len(),
+            1,
+            "duplicate and refreshed quotes are skipped"
+        );
+
+        for (count, total, eligible) in [
+            (1, Some(4), one),
+            (1, None, one),
+            (2, Some(4), false),
+            (4, Some(4), whole),
+            (2, Some(2), corrected_whole),
+        ] {
+            let constraints = ResourceConstraints {
+                gpu_count: count,
+                ..ResourceConstraints::default()
+            };
+            lium.set_offers(vec![
+                allocation("shared", count, total),
+                allocation("other-node", count, total),
+            ]);
+            assert_eq!(
+                h.fleet.offers(&home(), &constraints).await.data.len(),
+                1 + usize::from(eligible)
+            );
+            assert_eq!(h.fleet.offers(&other, &constraints).await.data.len(), 2);
+        }
+        h.advance(600);
+        lium.set_offers(vec![allocation("shared", 2, Some(4))]);
+        let constraints = ResourceConstraints {
+            gpu_count: 2,
+            ..ResourceConstraints::default()
+        };
+        assert_eq!(h.fleet.offers(&home(), &constraints).await.data.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_runpod_capacity_miss_is_specific_to_account_tier_and_requested_resources() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;

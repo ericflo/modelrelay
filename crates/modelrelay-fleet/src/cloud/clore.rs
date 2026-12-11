@@ -237,6 +237,7 @@ fn offer_from(server: &Value, need: &Need) -> Option<Offer> {
         gpu,
         gpu_count,
         // `gpuram` is the memory of one card.
+        host_gpu_count: None,
         vram_gb: to_u32(num(specs, "gpuram").unwrap_or(0.0)),
         cpu_cores: threads,
         ram_gb: ram.map(to_u32),

@@ -153,6 +153,7 @@ mod tests {
             id: format!("{cloud}-{gpu}-{price}"),
             gpu: gpu.to_string(),
             gpu_count: 1,
+            host_gpu_count: None,
             vram_gb: vram,
             cpu_cores: Some(8),
             ram_gb: Some(32),

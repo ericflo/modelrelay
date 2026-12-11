@@ -338,6 +338,7 @@ impl Salad {
                     cloud: CloudKind::Salad,
                     gpu: short_gpu(&card),
                     gpu_count: 1,
+                    host_gpu_count: None,
                     vram_gb,
                     cpu_cores: Some(need.min_cpu_cores.clamp(1, MAX_CPU)),
                     ram_gb: Some(need.min_ram_gb.clamp(1, MAX_RAM_GB)),

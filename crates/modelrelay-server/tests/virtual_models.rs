@@ -439,6 +439,29 @@ async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize) {
     assert_eq!(runpod.live().len(), 1);
 }
 
+async fn relay_with_lium(api: Router) -> Relay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |clouds| {
+        Arc::new(Markets(
+            clouds.clone(),
+            Arc::new(Lium::new(reqwest::Client::new(), &base, "test")),
+        ))
+    })
+    .await;
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/lium",
+            Some(json!({"api_key":"lium-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    relay
+}
+
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with a provider refusing the runtime image"]
 async fn benchmark_cold_stream_after_lium_image_refusal() {
@@ -475,25 +498,7 @@ async fn time_lium_image_refusal(runtime: RuntimeKind) -> (usize, usize) {
                              "message":"Registry needs a login"})))
             }
         }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |clouds| {
-        Arc::new(Markets(
-            clouds.clone(),
-            Arc::new(Lium::new(reqwest::Client::new(), &base, "test")),
-        ))
-    })
-    .await;
-    let (status, body) = relay
-        .admin_for(
-            ACCOUNT,
-            reqwest::Method::PUT,
-            "/admin/fleet/credentials/lium",
-            Some(json!({"api_key":"lium-test-0123456789"})),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
+    let relay = relay_with_lium(api).await;
     let runpod = relay.runpod().await;
     let fallback = runpod.offer("3090", "RTX 3090", 24, 0.21);
     runpod.set_offers(vec![fallback.clone()]);
@@ -512,6 +517,158 @@ async fn time_lium_image_refusal(runtime: RuntimeKind) -> (usize, usize) {
     let attempts = attempts.load(Ordering::Relaxed);
     eprintln!("Lium rental refusals {attempts}, available executors {available} ({runtime:?})");
     (attempts, available)
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture after a four-GPU Lium refusal"]
+async fn benchmark_cold_stream_after_lium_gpu_count_refusal() {
+    let (vllm, sglang) = tokio::join!(
+        time_lium_gpu_count_refusal(RuntimeKind::Vllm),
+        time_lium_gpu_count_refusal(RuntimeKind::Sglang)
+    );
+    assert_eq!((vllm, sglang), (CloudKind::Lium, CloudKind::Lium));
+}
+
+fn lium_count_market(
+    attempts: Arc<Mutex<Vec<(String, u64)>>>,
+    pods: Arc<Mutex<Vec<Value>>>,
+    accepted: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    refusal: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Router {
+    use axum::{extract::Path, http::StatusCode};
+    use base64::Engine as _;
+
+    let templates = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let created = Arc::clone(&templates);
+    let rented = Arc::clone(&pods);
+    let executor = |id: &str, total, rate| {
+        json!({
+            "id": id, "tier": "secure", "price_per_gpu": rate, "gpu_count": total,
+            "min_gpu_count_for_rental": 1, "available_gpu_count": total,
+            "specs": {"gpu": {"details": [{"name": "RTX 3090", "capacity": 24576}]}}
+        })
+    };
+    let inventory = [
+        executor("shared", 4, 0.20),
+        executor("stale-a", 1, 0.21),
+        executor("stale-b", 1, 0.22),
+    ];
+    let template = move |Json(body): Json<Value>| {
+        let created = Arc::clone(&created);
+        async move {
+            let id = body["name"].as_str().unwrap();
+            let script = base64::engine::general_purpose::STANDARD
+                .decode(body["environment"]["MR_BOOT"].as_str().unwrap())
+                .unwrap();
+            let launch = launch_fields(std::str::from_utf8(&script).unwrap());
+            created.lock().await.insert(id.to_owned(), launch);
+            Json(json!({"id": id}))
+        }
+    };
+    let rent = move |Path(id): Path<String>, Json(body): Json<Value>| {
+        let templates = Arc::clone(&templates);
+        let attempts = Arc::clone(&attempts);
+        let pods = Arc::clone(&rented);
+        let accepted = accepted.clone();
+        let refusal = refusal.clone();
+        async move {
+            let count = body["gpu_count"].as_u64().unwrap();
+            attempts.lock().await.push((id.clone(), count));
+            let code = if count == 4 {
+                assert_eq!(id, "shared");
+                refusal.send(()).unwrap();
+                "gpu_count_invalid"
+            } else if id == "shared" {
+                assert_eq!(count, 1);
+                assert_eq!(body["expected_price_per_gpu_hour"], json!(0.20));
+                let template_id = body["template_id"].as_str().unwrap();
+                let launch = templates.lock().await.remove(template_id).unwrap();
+                pods.lock().await.push(json!({
+                    "id": "p", "pod_name": body["pod_name"], "status": "RUNNING", "price": 0.20
+                }));
+                accepted.send(launch).unwrap();
+                return (
+                    StatusCode::OK,
+                    Json(json!({"success": true, "pod_id": "p"})),
+                );
+            } else {
+                "node_unavailable"
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"success": false, "error": {"code": code}})),
+            )
+        }
+    };
+    Router::new()
+        .route(
+            "/pods",
+            get(move || {
+                let pods = Arc::clone(&pods);
+                async move { Json(pods.lock().await.clone()) }
+            }),
+        )
+        .route(
+            "/executors",
+            get(move || std::future::ready(Json(inventory.clone()))),
+        )
+        .route("/templates", post(template))
+        .route(
+            "/templates/{id}",
+            axum::routing::delete(async || StatusCode::NO_CONTENT),
+        )
+        .route("/executors/{id}/rent", post(rent))
+}
+
+async fn time_lium_gpu_count_refusal(runtime: RuntimeKind) -> CloudKind {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let pods = Arc::new(Mutex::new(Vec::new()));
+    let (accepted, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let (refusal, mut refused) = tokio::sync::mpsc::unbounded_channel();
+    let api = lium_count_market(Arc::clone(&attempts), Arc::clone(&pods), accepted, refusal);
+    let relay = relay_with_lium(api).await;
+    let runpod = relay.runpod().await;
+    let fallback = runpod.offer("fallback", "RTX A6000", 48, 0.34);
+    runpod.set_offers(vec![fallback]);
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(
+                json!({"model_id":"large","source":"org/large","type":runtime,
+                    "constraints":{"gpu_count":4},"scaling":{"min_instances":1}}),
+            ),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    timeout(Duration::from_secs(10), refused.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    register_benchmark_model(&relay, runtime).await;
+    // Allow the preparation request's two-second rent interval to elapse before timing.
+    sleep(Duration::from_secs(2)).await;
+    let mut selected = CloudKind::Lium;
+    let boot = async {
+        tokio::select! {
+            launch = launches.recv() => launch.unwrap(),
+            launch = first_launch(&runpod) => { selected = CloudKind::Runpod; launch }
+        }
+    };
+    time_registered_cold_stream(&relay, runtime, boot, 10).await;
+    let attempts = attempts.lock().await;
+    let runpod_rents = runpod.live().len();
+    let lium_rents = pods.lock().await.len();
+    assert_eq!(lium_rents + runpod_rents, 1);
+    if selected == CloudKind::Lium {
+        assert_eq!(
+            attempts.as_slice(),
+            [("shared".into(), 4), ("shared".into(), 1)]
+        );
+    }
+    eprintln!("Selected {selected}, Lium rent calls {attempts:?} ({runtime:?})");
+    selected
 }
 
 #[tokio::test]

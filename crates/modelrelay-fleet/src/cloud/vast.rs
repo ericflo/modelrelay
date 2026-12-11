@@ -387,6 +387,7 @@ fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
         cloud: CloudKind::Vast,
         gpu: short_gpu(&text(ask, "gpu_name").unwrap_or_default()),
         gpu_count: to_u32(num(ask, "num_gpus").unwrap_or(1.0)).max(1),
+        host_gpu_count: None,
         vram_gb: to_u32(num(ask, "gpu_ram").unwrap_or(0.0) / 1024.0),
         cpu_cores: num(ask, "cpu_cores_effective").map(to_u32),
         ram_gb: num(ask, "cpu_ram").map(|megabytes| to_u32(megabytes / 1024.0)),

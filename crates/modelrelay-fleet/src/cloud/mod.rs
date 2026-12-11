@@ -81,6 +81,8 @@ pub struct Offer {
     pub gpu: String,
     /// GPUs in the instance.
     pub gpu_count: u32,
+    /// Installed GPUs on this host, when the provider distinguishes a partial rental.
+    pub host_gpu_count: Option<u32>,
     /// Memory of each GPU, in GB.
     pub vram_gb: u32,
     /// CPU cores, where the cloud says.
@@ -243,6 +245,10 @@ pub struct CloudCaps {
 pub enum CloudError {
     /// That offer is gone. The next offer may do.
     NoRoom(String),
+    /// The executor refused this GPU count. A different count may still fit.
+    GpuCountUnavailable(String),
+    /// The executor allows rentals of the whole node only.
+    WholeNodeOnly(String),
     /// This cloud cannot start the requested image. Its other machines would refuse it too.
     ImageRejected(String),
     /// The cloud refused the rental outright. Skip this cloud for now.
@@ -272,6 +278,8 @@ impl fmt::Display for CloudError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom(detail) => write!(f, "no room: {detail}"),
+            Self::GpuCountUnavailable(detail) => write!(f, "GPU count unavailable: {detail}"),
+            Self::WholeNodeOnly(detail) => write!(f, "whole node required: {detail}"),
             Self::ImageRejected(detail) => write!(f, "image rejected: {detail}"),
             Self::Rejected(detail) => write!(f, "rejected: {detail}"),
             Self::Ambiguous(detail) => write!(f, "outcome unknown: {detail}"),

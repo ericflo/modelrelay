@@ -212,6 +212,7 @@ impl Cloud for RunPod {
                     cloud: CloudKind::Runpod,
                     gpu: short_gpu(&name),
                     gpu_count: gpu_requirements.count,
+                    host_gpu_count: None,
                     vram_gb: to_u32(num(gpu, "memory").unwrap_or(0.0)),
                     // The catalog checks the requested minima across hosts.
                     // The concrete allocation is known only after rental.

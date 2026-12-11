@@ -151,6 +151,8 @@ fn rent_error(reply: &Reply) -> CloudError {
         | (409, Some("idempotency_in_progress" | "idempotency_outcome_unknown")) => {
             CloudError::Ambiguous(detail)
         }
+        (400, Some("gpu_count_invalid")) => CloudError::GpuCountUnavailable(detail),
+        (400, Some("gpu_split_not_allowed")) => CloudError::WholeNodeOnly(detail),
         _ if image_refused(reply) => CloudError::ImageRejected(detail),
         (401 | 403, _) => CloudError::Auth(detail),
         (400 | 404 | 409 | 410, _) => CloudError::NoRoom(detail),
@@ -216,7 +218,8 @@ fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
     if num(executor, "effective_download_speed_mbps").is_some_and(|mbps| mbps < MIN_DOWNLOAD_MBPS) {
         return None;
     }
-    let total = to_u32(num(executor, "gpu_count").unwrap_or(1.0)).max(1);
+    let host_gpu_count = num(executor, "gpu_count").map(to_u32).filter(|&n| n > 0);
+    let total = host_gpu_count.unwrap_or(1);
     let available = to_u32(num(executor, "available_gpu_count").unwrap_or(0.0));
     if available < need.gpu_count {
         return None;
@@ -259,6 +262,7 @@ fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
                 .unwrap_or_default(),
         ),
         gpu_count: need.gpu_count,
+        host_gpu_count,
         vram_gb: to_u32(num(gpu, "capacity").unwrap_or(0.0) / 1024.0),
         cpu_cores: cores,
         ram_gb: ram,
@@ -449,11 +453,31 @@ mod tests {
         let offer = offer_from(&executor(4, 3, &json!(1)), &need(2)).expect("offer");
         assert_eq!(offer.gpu, "RTX 4090");
         assert_eq!(offer.gpu_count, 2);
+        assert_eq!(offer.host_gpu_count, Some(4));
         assert_eq!(offer.cpu_cores, Some(32));
         assert_eq!(offer.ram_gb, Some(128));
         assert!((offer.hourly_usd - 1.0).abs() < 1e-9);
         assert_eq!(offer.region.as_deref(), Some("US"));
         assert!(offer_from(&executor(4, 1, &json!(1)), &need(2)).is_none());
+    }
+
+    #[test]
+    fn distinguishes_gpu_count_and_whole_node_refusals_from_node_outages() {
+        let error = |code| {
+            rent_error(&Reply {
+                status: 400,
+                json: json!({"success": false, "error": {"code": code}}),
+            })
+        };
+        assert!(matches!(
+            error("gpu_count_invalid"),
+            CloudError::GpuCountUnavailable(_)
+        ));
+        assert!(matches!(
+            error("gpu_split_not_allowed"),
+            CloudError::WholeNodeOnly(_)
+        ));
+        assert!(matches!(error("node_unavailable"), CloudError::NoRoom(_)));
     }
 
     #[test]

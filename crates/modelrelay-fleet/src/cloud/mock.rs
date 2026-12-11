@@ -67,6 +67,7 @@ impl MockCloud {
             id: id.to_string(),
             gpu: gpu.to_string(),
             gpu_count: 1,
+            host_gpu_count: None,
             vram_gb,
             cpu_cores: Some(16),
             ram_gb: Some(64),
