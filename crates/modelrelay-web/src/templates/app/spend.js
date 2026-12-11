@@ -209,8 +209,15 @@
           sub: fmt.plural(sp.total_launches || 0, 'rental') + (sp.failed_launches ? ' · ' + sp.failed_launches + ' failed' : '') }
       ];
     }
+    // Until the figures arrive their tiles hold their places, so that what
+    // is below does not jump down when they do.
+    if (!sp && !MR.failure('spend')) {
+      tiles = ['Renting now', 'Today', 'Last 7 days', 'Last 30 days', 'All time'].map(function(label) {
+        return { label: label, value: '—' };
+      });
+    }
     L.draw(stats, [tiles, !!sp, !!MR.failure('spend')], function() {
-      if (!sp) return MR.failure('spend') ? L.callout('err', null, 'Could not load spend just now.') : null;
+      if (!sp && MR.failure('spend')) return L.callout('err', null, 'Could not load spend just now.');
       return tiles.map(L.stat);
     });
 

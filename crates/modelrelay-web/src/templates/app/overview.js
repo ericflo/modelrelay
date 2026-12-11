@@ -226,7 +226,7 @@
     var tiles = [
       { label: 'Machines online', value: workers ? String(ws.length) : '—', href: paths.machines,
         sub: !workers ? '' : !ws.length ? 'none connected' : own.length + ' yours' + (ws.length > own.length ? ' · ' + (ws.length - own.length) + ' rented' : '') },
-      { label: 'In use', value: workers ? used + ' / ' + cap : '—', unit: 'slots', href: paths.machines,
+      { label: 'In use', value: workers ? used + ' / ' + cap : '—', unit: workers ? 'slots' : '', href: paths.machines,
         meter: workers ? pct : null, tone: pct >= 100 ? 'warn' : null, sub: !workers ? '' : cap ? pct + '% busy' : 'no capacity yet' },
       { label: 'Queued', value: st ? String(queued) : '—', href: paths.models,
         sub: !st ? '' : queued ? (waiting >= queued ? 'waiting for a machine to start' : 'waiting for a free slot') : 'nothing waiting' }

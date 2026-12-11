@@ -217,6 +217,8 @@ body.app a:hover { text-decoration: none; }
 .panel-link:hover { color: var(--accent-bright); }
 .panel-body { padding: 16px; min-width: 0; }
 .panel-body.flush { padding: 0; }
+/* A placeholder drawn inside a body that is already padded is not padded twice. */
+.panel-body:not(.flush) > .panel-body { padding: 0; }
 .panel-foot {
   padding: 10px 16px; border-top: 1px solid var(--hairline);
   font-size: 12.5px; color: var(--muted);
