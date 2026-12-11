@@ -1,14 +1,16 @@
 //! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared, join_all};
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use super::http::{Api, encode_script, num, text, valid_price};
 use super::{
@@ -26,6 +28,33 @@ const STOCK_BATCH: usize = 6;
 const STOCK_CONCURRENCY: usize = 3;
 
 type StockRead = BoxFuture<'static, Option<u32>>;
+
+#[derive(Clone, Copy)]
+struct StockDeadlines {
+    required: Option<Instant>,
+    pricier: Option<Instant>,
+}
+
+impl StockDeadlines {
+    fn full(deadline: Option<Instant>) -> Self {
+        Self {
+            required: deadline,
+            pricier: deadline,
+        }
+    }
+}
+
+async fn stock_before<F: Future>(
+    deadline: Option<Instant>,
+    read: F,
+) -> Result<F::Output, CloudError> {
+    match deadline {
+        Some(until) => tokio::time::timeout_at(until, read).await.map_err(|_| {
+            CloudError::IncompleteCatalog("Salad GPU availability did not answer in time".into())
+        }),
+        None => Ok(read.await),
+    }
+}
 
 /// A `SaladCloud` organization and project.
 #[derive(Debug)]
@@ -112,32 +141,86 @@ impl Salad {
         read
     }
 
-    async fn check_classes(&self, classes: &[Offer], need: &Need) -> Vec<Offer> {
-        let checks = classes.iter().map(|offer| async {
-            let availability = match self.stock(std::slice::from_ref(offer), need).await {
-                Some(0) => return None,
-                Some(free) => format!("{free} free"),
-                None => "unknown".to_string(),
+    async fn check_classes(
+        &self,
+        classes: &[Offer],
+        need: &Need,
+        deadlines: StockDeadlines,
+    ) -> Result<Vec<Offer>, CloudError> {
+        let mut checks: FuturesUnordered<_> =
+            classes
+                .iter()
+                .enumerate()
+                .map(|(i, offer)| async move {
+                    (i, self.stock(std::slice::from_ref(offer), need).await)
+                })
+                .collect();
+        let mut replies = BTreeMap::new();
+        let mut cheapest_confirmed = f64::INFINITY;
+        while !checks.is_empty() {
+            // Keep comparing every unresolved class that can match or beat
+            // the cheapest confirmed price. Give pricier alternatives time
+            // to join the comparison, including ones with fast boot history.
+            let only_pricier = classes.iter().enumerate().all(|(i, offer)| {
+                replies.contains_key(&i) || offer.hourly_usd > cheapest_confirmed
+            });
+            let until = if only_pricier {
+                deadlines.pricier
+            } else {
+                deadlines.required
             };
-            Some(Offer {
-                availability: Some(availability),
-                ..offer.clone()
+            match stock_before(until, checks.select_next_some()).await {
+                Ok((i, stock)) => {
+                    if stock.is_some_and(|count| count > 0) {
+                        cheapest_confirmed = cheapest_confirmed.min(classes[i].hourly_usd);
+                    }
+                    replies.insert(i, stock);
+                }
+                Err(_) if cheapest_confirmed.is_finite() => {
+                    tracing::debug!(
+                        confirmed_hourly_usd = cheapest_confirmed,
+                        completed = replies.len(),
+                        pending = checks.len(),
+                        only_pricier,
+                        "returning partial Salad stock results"
+                    );
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(replies
+            .into_iter()
+            .filter_map(|(i, stock)| {
+                let availability = match stock {
+                    Some(0) => return None,
+                    Some(free) => format!("{free} free"),
+                    None => "unknown".to_string(),
+                };
+                Some(Offer {
+                    availability: Some(availability),
+                    ..classes[i].clone()
+                })
             })
-        });
-        join_all(checks).await.into_iter().flatten().collect()
+            .collect())
     }
 
-    async fn find_stock(&self, sorted: &[Offer], need: &Need) -> Vec<Offer> {
+    async fn find_stock(
+        &self,
+        sorted: &[Offer],
+        need: &Need,
+        deadlines: StockDeadlines,
+    ) -> Result<Vec<Offer>, CloudError> {
         let (cheapest, rest) = sorted.split_at(sorted.len().min(STOCK_BATCH));
-        let offers = self.check_classes(cheapest, need).await;
+        let offers = self.check_classes(cheapest, need, deadlines).await?;
         if !offers.is_empty() || rest.is_empty() {
-            return offers;
+            return Ok(offers);
         }
 
         let mut ranges = vec![rest];
         while let Some(range) = ranges.pop() {
             if range.len() > STOCK_BATCH {
-                match self.stock(range, need).await {
+                match stock_before(deadlines.required, self.stock(range, need)).await? {
                     Some(0) => continue,
                     Some(_) => {
                         // The aggregate identifies no particular card. Inspect
@@ -151,13 +234,13 @@ impl Salad {
                 }
             }
             for batch in range.chunks(STOCK_BATCH) {
-                let offers = self.check_classes(batch, need).await;
+                let offers = self.check_classes(batch, need, deadlines).await?;
                 if !offers.is_empty() {
-                    return offers;
+                    return Ok(offers);
                 }
             }
         }
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
@@ -227,6 +310,21 @@ impl Salad {
         need: &Need,
         gpu_models: Option<&[String]>,
         rank: Option<&RankCandidates<'_>>,
+        deadlines: StockDeadlines,
+    ) -> Result<Vec<Offer>, CloudError> {
+        let read = self.candidates(need, gpu_models, rank);
+        let candidates = match deadlines.required {
+            Some(until) => super::by_quote_deadline(until, read).await?,
+            None => read.await?,
+        };
+        self.find_stock(&candidates, need, deadlines).await
+    }
+
+    async fn candidates(
+        &self,
+        need: &Need,
+        gpu_models: Option<&[String]>,
+        rank: Option<&RankCandidates<'_>>,
     ) -> Result<Vec<Offer>, CloudError> {
         // A Salad container holds one GPU and has fixed ceilings.
         if need.gpu_count != 1
@@ -282,7 +380,7 @@ impl Salad {
         } else {
             candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
         }
-        Ok(self.find_stock(&candidates, need).await)
+        Ok(candidates)
     }
 }
 
@@ -297,7 +395,8 @@ impl Cloud for Salad {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        self.available_offers(need, None, None).await
+        self.available_offers(need, None, None, StockDeadlines::full(None))
+            .await
     }
 
     async fn offers_for_model(
@@ -305,21 +404,54 @@ impl Cloud for Salad {
         need: &Need,
         gpu_models: &[String],
     ) -> Result<Vec<Offer>, CloudError> {
-        self.available_offers(need, Some(gpu_models), None).await
+        self.available_offers(need, Some(gpu_models), None, StockDeadlines::full(None))
+            .await
+    }
+
+    async fn offers_until(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: Instant,
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.available_offers(
+            need,
+            Some(gpu_models),
+            None,
+            StockDeadlines::full(Some(deadline)),
+        )
+        .await
     }
 
     async fn placement_offers(
         &self,
         need: &Need,
         gpu_models: &[String],
-        deadline: tokio::time::Instant,
+        deadline: Instant,
         rank: &RankCandidates<'_>,
     ) -> Result<Vec<Offer>, CloudError> {
-        super::by_quote_deadline(
-            deadline,
-            self.available_offers(need, Some(gpu_models), Some(rank)),
+        self.available_offers(
+            need,
+            Some(gpu_models),
+            Some(rank),
+            StockDeadlines::full(Some(deadline)),
         )
         .await
+    }
+
+    async fn launch_offers(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: Instant,
+        rank: &RankCandidates<'_>,
+    ) -> Result<Vec<Offer>, CloudError> {
+        let deadlines = StockDeadlines {
+            required: Some(deadline),
+            pricier: Some(deadline.min(Instant::now() + super::OPTIONAL_QUOTE_WAIT)),
+        };
+        self.available_offers(need, Some(gpu_models), Some(rank), deadlines)
+            .await
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {

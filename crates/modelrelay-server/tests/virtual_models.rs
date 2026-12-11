@@ -518,20 +518,28 @@ async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
-    time_salad_stock_search(RuntimeKind::Vllm, None, 0).await;
+    time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::Sparse, 0).await;
 }
 
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with an available Salad class on cooldown"]
 async fn benchmark_cold_stream_after_salad_class_failure() {
-    time_salad_stock_search(RuntimeKind::Vllm, Some("class-1"), 0).await;
+    time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::FailedClass, 0).await;
 }
 
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with simultaneous Salad offer previews"]
 async fn benchmark_cold_stream_during_salad_stock_previews() {
     for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
-        time_salad_stock_search(runtime, None, 3).await;
+        time_salad_stock_search(runtime, SaladMarket::Sparse, 3).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with one slow premium GPU stock check"]
+async fn benchmark_cold_stream_with_slow_salad_premium_stock() {
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        time_salad_stock_search(runtime, SaladMarket::SlowPremium, 0).await;
     }
 }
 
@@ -640,10 +648,17 @@ async fn time_vast_page_exclusions(runtime: RuntimeKind) {
     assert_eq!(instances.lock().await.len(), 1);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaladMarket {
+    Sparse,
+    FailedClass,
+    SlowPremium,
+}
+
 fn salad_stock_market(
     groups: Arc<Mutex<Vec<Value>>>,
     created: tokio::sync::mpsc::UnboundedSender<(String, String)>,
-    failed_class: Option<&'static str>,
+    market: SaladMarket,
     delay: Duration,
     checks: Arc<std::sync::atomic::AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
@@ -657,7 +672,11 @@ fn salad_stock_market(
             get(move || async move {
                 let items: Vec<_> = (1..=24)
                     .map(|i| {
-                        let cents = if failed_class.is_some() { i.max(21) } else { i };
+                        let cents = if market == SaladMarket::FailedClass {
+                            i.max(21)
+                        } else {
+                            i
+                        };
                         json!({
                             "id": format!("class-{i}"), "name": "RTX 3090 (24 GB)",
                             "prices":[{"priority":"high","price":f64::from(cents)/100.0}]
@@ -678,10 +697,15 @@ fn salad_stock_market(
                         sleep(delay).await;
                     }
                     let classes = q["gpu_classes"].as_array().unwrap();
+                    if market == SaladMarket::SlowPremium
+                        && classes.as_slice() == [json!("class-24")]
+                    {
+                        sleep(Duration::from_secs(5)).await;
+                    }
                     let free = classes.contains(&json!("class-21"))
-                        || failed_class.is_some_and(|class| {
-                            classes.contains(&json!(class)) || classes.contains(&json!("class-24"))
-                        });
+                        || (market == SaladMarket::FailedClass
+                            && (classes.contains(&json!("class-1"))
+                                || classes.contains(&json!("class-24"))));
                     Json(json!({"available_gpu_high":u32::from(free)}))
                 }
             }),
@@ -719,16 +743,12 @@ fn salad_stock_market(
         )
 }
 
-async fn time_salad_stock_search(
-    runtime: RuntimeKind,
-    failed_class: Option<&'static str>,
-    previews: usize,
-) {
+async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, previews: usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let store = Arc::new(MemoryFleetStore::new());
-    if let Some(class) = failed_class {
-        seed_failed_gpu(&store, CloudKind::Salad, class).await;
+    if market == SaladMarket::FailedClass {
+        seed_failed_gpu(&store, CloudKind::Salad, "class-1").await;
     }
     let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -742,7 +762,7 @@ async fn time_salad_stock_search(
     let api = salad_stock_market(
         Arc::clone(&groups),
         created,
-        failed_class,
+        market,
         delay,
         Arc::clone(&checks),
         Arc::clone(&first_check),

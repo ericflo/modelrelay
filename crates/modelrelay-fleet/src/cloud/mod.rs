@@ -41,6 +41,9 @@ pub const BOOT_ENV: &str = "MR_BOOT";
 /// How many offers a launch can try before leaving the next attempt to the fleet.
 pub(crate) const RENT_ATTEMPTS: usize = 5;
 
+/// Time to gather optional quotes once a usable machine is in hand.
+const OPTIONAL_QUOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What a machine must have.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Need {
@@ -331,6 +334,19 @@ pub trait Cloud: Send + Sync {
         _rank: &RankCandidates<'_>,
     ) -> Result<Vec<Offer>, CloudError> {
         self.offers_until(need, gpu_models, deadline).await
+    }
+
+    /// Quotes for a pending rental. A provider may finish early once only
+    /// costlier stock checks remain. Previews can keep collecting alternatives.
+    async fn launch_offers(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: tokio::time::Instant,
+        rank: &RankCandidates<'_>,
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.placement_offers(need, gpu_models, deadline, rank)
+            .await
     }
 
     /// Rents one machine. This call spends money and is never retried here.

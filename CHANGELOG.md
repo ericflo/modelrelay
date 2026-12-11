@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A pending SaladCloud rental can use confirmed stock while a more expensive class is slow to answer. Cheaper and equally priced classes get the full lookup deadline, and offer previews continue collecting higher-priced alternatives.
+
 - Overlapping SaladCloud offer previews and cold starts share in-flight stock checks for identical GPU classes, CPU, RAM and disk on the same account. Each search still compares its own live prices and eligible machines.
 
 - RunPod checks both Community and Secure stock for the GPU count, host CPU and memory that a cold start will actually request. RunPod and Vast apply a learned minimum CUDA version only to the model configuration that failed on the older driver.

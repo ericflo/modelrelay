@@ -1283,7 +1283,7 @@ impl Fleet {
         let answers = join_all(clouds.iter().map(|cloud| async move {
             let answer = match self.client(owner, *cloud).await {
                 Ok(client) => client
-                    .placement_offers(
+                    .launch_offers(
                         need_ref,
                         &spec.constraints.gpu_models,
                         tokio::time::Instant::now() + CLOUD_TIMEOUT,

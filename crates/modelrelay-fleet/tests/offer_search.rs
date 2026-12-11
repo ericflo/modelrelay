@@ -687,6 +687,118 @@ fn salad_catalog() -> Router {
         )
 }
 
+/// One Salad class per row, with its price, stock response delay and high-priority count.
+fn timed_salad_catalog(rows: &'static [(&str, f64, u64, Option<u32>)]) -> Router {
+    let items = rows.iter().map(|&(id, price, _, _)| json!({
+        "id": id, "name": "RTX 4060 Ti (16 GB)", "prices": [{"priority":"high","price":price}]
+    })).collect::<Vec<_>>();
+    Router::new()
+        .route(
+            "/organizations/org/gpu-classes",
+            get(async move || Json(json!({"items":items}))),
+        )
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(move |Json(q): Json<Value>| async move {
+                let classes = q["gpu_classes"].as_array().unwrap();
+                assert_eq!(classes.len(), 1);
+                let (_, _, delay, free) = rows.iter().find(|row| classes[0] == row.0).unwrap();
+                tokio::time::sleep(Duration::from_millis(*delay)).await;
+                Json(json!({"available_gpu_high":free}))
+            }),
+        )
+}
+
+#[tokio::test]
+async fn salad_waits_for_cheaper_and_equal_quotes_while_a_premium_check_stalls() {
+    use futures_util::FutureExt as _;
+    let (base, _) = serve(timed_salad_catalog(&[
+        ("cheap", 0.18, 2300, Some(1)),
+        ("peer", 0.18, 2600, Some(3)),
+        ("fast", 0.21, 0, Some(2)),
+        ("premium", 0.34, 4500, Some(1)),
+    ]))
+    .await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = need();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let rank = |candidates| std::future::ready(rank(candidates, &need, &[], &|_| false)).boxed();
+    let (offers, preview) = tokio::join!(
+        cloud.launch_offers(&need, &[], deadline, &rank),
+        cloud.placement_offers(&need, &[], deadline, &rank),
+    );
+    assert_eq!(
+        offers
+            .unwrap()
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cheap", "peer", "fast"]
+    );
+    assert_eq!(
+        preview
+            .unwrap()
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cheap", "peer", "fast", "premium"]
+    );
+}
+
+#[tokio::test]
+async fn salad_keeps_confirmed_quotes_when_a_cheaper_check_misses_the_callers_deadline() {
+    use futures_util::FutureExt as _;
+    let (base, _) = serve(timed_salad_catalog(&[
+        ("stalled", 0.12, 30_000, Some(4)),
+        ("sold-out", 0.14, 0, Some(0)),
+        ("cheap", 0.18, 30, Some(3)),
+        ("premium", 0.34, 0, Some(2)),
+    ]))
+    .await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = need();
+    let rank = |candidates| std::future::ready(rank(candidates, &need, &[], &|_| false)).boxed();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    let offers = cloud
+        .launch_offers(&need, &[], deadline, &rank)
+        .await
+        .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|o| (o.id.as_str(), o.availability.as_deref()))
+            .collect::<Vec<_>>(),
+        [("cheap", Some("3 free")), ("premium", Some("2 free"))]
+    );
+}
+
+#[tokio::test]
+async fn salad_needs_positive_stock_to_cut_a_lookup_short() {
+    use futures_util::FutureExt as _;
+    let (base, _) = serve(timed_salad_catalog(&[
+        ("unknown", 0.12, 0, None),
+        ("confirmed", 0.18, 2500, Some(1)),
+    ]))
+    .await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = need();
+    let start = tokio::time::Instant::now();
+    let rank = |candidates| std::future::ready(rank(candidates, &need, &[], &|_| false)).boxed();
+    let (short, long) = tokio::join!(
+        cloud.offers_until(&need, &[], start + Duration::from_millis(900)),
+        cloud.launch_offers(&need, &[], start + Duration::from_secs(6), &rank),
+    );
+    assert!(matches!(short, Err(CloudError::IncompleteCatalog(_))));
+    let offers = long.unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|o| o.availability.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("unknown"), Some("1 free")]
+    );
+}
+
 #[tokio::test]
 async fn salad_checks_six_classes_and_keeps_unknown_stock() {
     let (base, requests) = serve(salad_catalog()).await;

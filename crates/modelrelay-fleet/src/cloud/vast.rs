@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Mutex;
-use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 use async_trait::async_trait;
@@ -434,8 +433,13 @@ impl Cloud for Vast {
         need: &Need,
         wanted: &[String],
     ) -> Result<Vec<Offer>, CloudError> {
-        self.model_offers(need, wanted, None, Instant::now() + Duration::from_secs(2))
-            .await
+        self.model_offers(
+            need,
+            wanted,
+            None,
+            Instant::now() + super::OPTIONAL_QUOTE_WAIT,
+        )
+        .await
     }
 
     async fn placement_offers(
@@ -445,7 +449,7 @@ impl Cloud for Vast {
         deadline: Instant,
         rank: &RankCandidates<'_>,
     ) -> Result<Vec<Offer>, CloudError> {
-        let optional_until = deadline.min(Instant::now() + Duration::from_secs(2));
+        let optional_until = deadline.min(Instant::now() + super::OPTIONAL_QUOTE_WAIT);
         super::by_quote_deadline(
             deadline,
             self.model_offers(need, wanted, Some(rank), optional_until),

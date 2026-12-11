@@ -618,6 +618,14 @@ request arriving while three offer previews search the same account. The
 fixture adds 75 ms to each stock check and reports the number of checks and
 client TTFT for both vLLM and SGLang. Each run rents one $0.21/hour RTX 3090.
 
+Run `benchmark_cold_stream_with_slow_salad_premium_stock` to time the same
+GPU when a $0.24/hour class takes five seconds to report that it is sold out.
+For a pending rental, Salad waits up to the caller’s deadline for outstanding
+checks on cheaper and equally priced classes. Once stock is confirmed and only
+pricier checks are outstanding, it can return the quotes already received
+after two seconds of lookup time.
+Offer previews keep collecting quotes until completion or their own deadline.
+
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
 local HTTP server. Each mock rental runs the fleet's download script in a
