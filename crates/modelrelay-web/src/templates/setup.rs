@@ -125,7 +125,7 @@ pub fn setup_wizard_page_with_urls(
     }
     .agent-oneliners-label {
       font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
-      color: var(--text-muted); margin-bottom: 10px;
+      color: var(--code-muted); margin-bottom: 10px;
     }
     .oneliner-list { display: flex; flex-direction: column; gap: 8px; }
     .oneliner-row {

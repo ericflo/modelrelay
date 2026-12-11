@@ -88,7 +88,7 @@ const LANDING_CSS: &str = r"
     background: var(--bg-code-head); font-size: 0.78rem; color: var(--code-muted);
   }
   .term-foot a { color: #a5b4fc; font-weight: 600; }
-  .tk-c { color: #64748b; }
+  .tk-c { color: #7d8aa0; }
   .tk-k { color: #818cf8; }
   .tk-s { color: #38bdf8; }
   .tk-g { color: #34d399; }
@@ -253,7 +253,7 @@ const LANDING_CSS: &str = r"
   }
   .agent-oneliners-label {
     font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--text-muted); margin-bottom: 10px;
+    color: var(--code-muted); margin-bottom: 10px;
   }
   .oneliner-list { display: flex; flex-direction: column; gap: 8px; }
   .oneliner-row {
@@ -305,6 +305,7 @@ const LANDING_CSS: &str = r"
   .dl-card.recommended { border-color: var(--accent); background: var(--accent-soft); }
   .dl-card strong { font-size: 0.94rem; color: var(--text-strong); }
   .dl-card span { font-size: 0.78rem; color: var(--text-muted); }
+  .dl-card.recommended span { color: var(--text-secondary); }
 
   /* Bottom CTA */
   .cta-banner {
@@ -959,7 +960,7 @@ curl -N {relay_url}/v1/chat/completions \
       <div class="window-frame">
         <div class="window-bar">
           <span>ModelRelay Desktop</span>
-          <span style="color:var(--success);">&#9679; Connected &middot; api.modelrelay.io</span>
+          <span style="color:var(--success-fg);">&#9679; Connected &middot; api.modelrelay.io</span>
         </div>
         <img src="/assets/desktop-dashboard.png" alt="ModelRelay Desktop dashboard showing connected status, active relay server, and live models" width="1200" height="900" loading="lazy">
       </div>

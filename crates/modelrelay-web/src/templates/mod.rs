@@ -114,7 +114,7 @@ const BASE_CSS: &str = r#"
       --text-strong: #ffffff;
       --text-primary: #f1f5f9;
       --text-secondary: #94a3b8;
-      --text-muted: #64748b;
+      --text-muted: #7d8aa0;
       --accent: #6366f1;
       --accent-hover: #5254e8;
       --accent-bright: #818cf8;
@@ -171,7 +171,7 @@ const BASE_CSS: &str = r#"
         --text-strong: #0f172a;
         --text-primary: #1e293b;
         --text-secondary: #475569;
-        --text-muted: #64748b;
+        --text-muted: #5d6b80;
         --accent: #4338ca;
         --accent-hover: #3730a3;
         --accent-bright: #4338ca;
@@ -222,7 +222,7 @@ const BASE_CSS: &str = r#"
       --text-strong: #0f172a;
       --text-primary: #1e293b;
       --text-secondary: #475569;
-      --text-muted: #64748b;
+      --text-muted: #5d6b80;
       --accent: #4338ca;
       --accent-hover: #3730a3;
       --accent-bright: #4338ca;
