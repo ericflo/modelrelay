@@ -364,6 +364,8 @@
     if (!got && err) {
       if (err.status === 404) return { missing: true, text: 'This relay does not have virtual models. Update modelrelay-server to use them.' };
       if (err.status === 401 || err.status === 403) return { missing: true, text: 'This account may not manage virtual models here.' };
+      // The line above every page already says the relay is not answering.
+      if (MR.down()) return null;
       return { text: 'Could not reach the relay just now.' };
     }
     if (got && got.fleet && got.fleet.enabled === false) {
