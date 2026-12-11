@@ -834,6 +834,13 @@ request arriving while three offer previews search the same account. The
 fixture adds 75 ms to each stock check and reports the number of checks and
 client TTFT for both vLLM and SGLang. Each run rents one $0.21/hour RTX 3090.
 
+Run `benchmark_cold_stream_during_salad_catalog_preview` with
+`-- --ignored --nocapture` to replay a cold launch while another caller
+previews the RTX 4080. The fixture takes 200 ms to return the catalog and
+rate-limits concurrent catalog reads. Both the RTX 4080 and the RTX 5070 Ti
+cost $0.27/hour. The replay uses the same boot history as the equal-price
+benchmark and reports the catalog request count, chosen class and client TTFT.
+
 Run `benchmark_cold_stream_with_slow_salad_premium_stock` to time the same
 GPU when a $0.24/hour class takes five seconds to report that it is sold out.
 For a pending rental, Salad waits up to the caller’s deadline for outstanding
@@ -1213,6 +1220,13 @@ advertise less CPU, RAM, or disk than the container requests, the relay checks
 them together. A live zero lets it move on. A positive count, missing answer,
 or timeout sends the classes through the usual individual stock checks.
 Missing or zero catalog limits leave a class eligible. [Salad GPU class fields](https://github.com/SaladTechnologies/salad-cloud-sdk-python/blob/main/documentation/models/GpuClass.md)
+
+Overlapping launches and offer previews using the same Salad credentials
+share an in-flight GPU class catalog read. Each caller applies its own
+GPU, resource and price constraints, checks live stock, and keeps its own
+deadline. Once the read finishes, the next lookup fetches current prices.
+A new lookup after a rental response or release also fetches fresh data.
+[Salad GPU class catalog](https://docs.salad.com/reference/saladcloud-api/organizations/list-gpu-classes)
 
 ## Limits
 

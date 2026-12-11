@@ -1474,11 +1474,88 @@ async fn salad_shares_live_stock_only_for_the_same_account_and_resources() {
             expected
         );
     }
-    assert_eq!(requests.count.load(Ordering::Relaxed), 6 + 5);
+    // One catalog per account, then one live check per distinct stock request.
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2 + 5);
     revision.store(7, Ordering::Relaxed);
     let fresh = salad.offers(&base_need).await.unwrap();
     assert_eq!(fresh[0].availability.as_deref(), Some("7 free"));
-    assert_eq!(requests.count.load(Ordering::Relaxed), 6 + 5 + 2);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2 + 5 + 2);
+}
+
+#[tokio::test]
+async fn salad_refreshes_in_flight_prices_after_an_inventory_change() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let entered = Arc::clone(&started);
+    let catalog = get(move || {
+        let n = reads.fetch_add(1, Ordering::Relaxed);
+        let gate = Arc::clone(&gate);
+        let entered = Arc::clone(&entered);
+        async move {
+            if n % 2 == 1 {
+                entered.notify_one();
+                gate.notified().await;
+            }
+            Json(json!({"items":[{"id":"card","name":"RTX 4060 Ti (16 GB)",
+                "prices":[{"priority":"high","price":format!("0.{}", 14+n)}]}]}))
+        }
+    });
+    let api = Router::new()
+        .route("/organizations/org/gpu-classes", catalog)
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(async || Json(json!({"available_gpu_high":3}))),
+        )
+        .route(
+            "/organizations/org/projects/test/containers",
+            post(async || StatusCode::CONFLICT),
+        )
+        .route(
+            "/organizations/org/projects/test/containers/cold",
+            axum::routing::delete(async || StatusCode::NO_CONTENT),
+        );
+    let (base, _) = serve(api).await;
+    let salad = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let launch = Launch {
+        name: "cold".into(),
+        image: "runtime".into(),
+        script: "true".into(),
+        env: BTreeMap::new(),
+        need: need(),
+    };
+    let initial = salad.offers(&launch.need).await.unwrap().remove(0);
+    for (action, old_price, new_price) in [
+        ("rent", 0.15_f64, 0.16_f64),
+        ("end", 0.17, 0.18),
+        ("refresh", 0.19, 0.20),
+    ] {
+        let refresh = async {
+            started.notified().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+            let expired = salad.offers_until(&launch.need, &[], deadline).await;
+            assert!(matches!(expired, Err(CloudError::Transport(_))));
+            match action {
+                "rent" => assert!(matches!(
+                    salad.rent(&initial, &launch).await,
+                    Err(CloudError::Rejected(_))
+                )),
+                "end" => salad.end(&launch.name, None).await.unwrap(),
+                _ => salad.discard_offer_reads_before(tokio::time::Instant::now()),
+            }
+            let offers = salad.offers(&launch.need).await.unwrap();
+            release.notify_one();
+            offers
+        };
+        let (old, new) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(salad.offers(&launch.need), refresh)
+        })
+        .await
+        .unwrap();
+        assert_eq!(old.unwrap()[0].hourly_usd.to_bits(), old_price.to_bits());
+        assert_eq!(new[0].hourly_usd.to_bits(), new_price.to_bits());
+    }
 }
 
 #[tokio::test]

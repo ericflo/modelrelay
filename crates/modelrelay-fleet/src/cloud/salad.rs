@@ -68,6 +68,7 @@ pub struct Salad {
     api: Arc<Api>,
     organization: String,
     project: String,
+    class_catalog: PendingReads<(), Result<Arc<[Value]>, CloudError>>,
     stock_slots: Arc<Semaphore>,
     stock_reads: PendingReads<Arc<Value>, Option<u32>>,
 }
@@ -93,6 +94,7 @@ impl Salad {
             )),
             organization: organization.to_string(),
             project: project.to_string(),
+            class_catalog: PendingReads::new(),
             stock_slots: Arc::new(Semaphore::new(STOCK_CONCURRENCY)),
             stock_reads: PendingReads::new(),
         }
@@ -103,6 +105,22 @@ impl Salad {
             "/organizations/{}/projects/{}/containers",
             self.organization, self.project
         )
+    }
+
+    /// All requests using this client read the same organization's class prices.
+    /// Each caller filters those rows and checks stock for its own resources.
+    fn classes(&self) -> SharedRead<Result<Arc<[Value]>, CloudError>> {
+        self.class_catalog.get_or_start((), |()| {
+            let api = Arc::clone(&self.api);
+            let path = format!("/organizations/{}/gpu-classes", self.organization);
+            async move {
+                let mut body = api.get(&path).await?;
+                body.get_mut("items")
+                    .and_then(Value::as_array_mut)
+                    .map(|items| std::mem::take(items).into())
+                    .ok_or_else(|| CloudError::Decode("Salad GPU classes has no `items`".into()))
+            }
+        })
     }
 
     /// How many machines could take this request with any of the listed classes.
@@ -374,14 +392,7 @@ impl Salad {
         {
             return Ok((Vec::new(), 0));
         }
-        let body = self
-            .api
-            .get(&format!("/organizations/{}/gpu-classes", self.organization))
-            .await?;
-        let classes = body
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| CloudError::Decode("Salad GPU classes has no `items`".to_string()))?;
+        let classes = self.classes().await?;
 
         let mut limited_classes = HashSet::new();
         let mut candidates = classes
@@ -445,6 +456,7 @@ impl Cloud for Salad {
     }
 
     fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.class_catalog.discard_before(since);
         self.stock_reads.discard_before(since);
     }
 
@@ -547,11 +559,13 @@ impl Cloud for Salad {
             aux: None,
         };
         let lookup = format!("{}/{}", self.containers_path(), launch.name);
-        let reply = match self
+        let result = self
             .api
             .send_once(Method::POST, &self.containers_path(), Some(&body), None)
-            .await
-        {
+            .await;
+        self.class_catalog.clear();
+        self.stock_reads.clear();
+        let reply = match result {
             Ok(reply) => reply,
             Err(failure) if failure.not_sent => {
                 return Err(CloudError::Rejected(failure.detail));
@@ -588,9 +602,13 @@ impl Cloud for Salad {
     }
 
     async fn end(&self, rental_id: &str, _aux: Option<&str>) -> Result<(), CloudError> {
-        self.api
+        let result = self
+            .api
             .delete_idempotent(&format!("{}/{rental_id}", self.containers_path()))
-            .await
+            .await;
+        self.class_catalog.clear();
+        self.stock_reads.clear();
+        result
     }
 
     async fn check(&self) -> Result<Account, CloudError> {

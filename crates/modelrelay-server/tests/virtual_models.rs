@@ -1389,6 +1389,87 @@ async fn benchmark_cold_stream_during_salad_stock_previews() {
 }
 
 #[tokio::test]
+#[ignore = "cold stream during a rate-limited Salad price catalog read"]
+async fn benchmark_cold_stream_during_salad_catalog_preview() {
+    let (vllm, sglang) = tokio::join!(
+        time_salad_catalog_preview(RuntimeKind::Vllm),
+        time_salad_catalog_preview(RuntimeKind::Sglang)
+    );
+    for result in [vllm, sglang] {
+        assert_eq!(result, (1, "class-7".into()));
+    }
+}
+
+async fn time_salad_catalog_preview(runtime: RuntimeKind) -> (usize, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let first_read = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&first_read);
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let market = SaladMarket::TiedClasses;
+    let catalog = get(move || {
+        let capacity = Arc::clone(&capacity);
+        let started = Arc::clone(&started);
+        count.fetch_add(1, Ordering::Relaxed);
+        async move {
+            use axum::http::StatusCode;
+            let Ok(_slot) = capacity.try_acquire() else {
+                return (StatusCode::TOO_MANY_REQUESTS, Json(json!({})));
+            };
+            started.notify_one();
+            sleep(Duration::from_millis(200)).await;
+            (
+                StatusCode::OK,
+                Json(json!({"items":salad_market_classes(market)})),
+            )
+        }
+    });
+    let store = Arc::new(MemoryFleetStore::new());
+    let model = seed_salad_timings(&store, runtime).await;
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let api = salad_stock_market(
+        Arc::clone(&groups),
+        created,
+        market,
+        Duration::ZERO,
+        Arc::default(),
+        Arc::default(),
+        catalog,
+    );
+    let relay = relay_with_salad(api, store).await;
+    register_stream_model(&relay, model).await;
+    let owner = ACCOUNT.to_owned();
+    let only_4080 = ResourceConstraints {
+        gpu_models: vec!["RTX 4080".into()],
+        min_vram_gb: 16,
+        ..Default::default()
+    };
+    let cold = async {
+        first_read.notified().await;
+        time_registered_cold_stream(
+            &relay,
+            runtime,
+            salad_launch(&mut launches, &groups, market),
+            10,
+        )
+        .await;
+    };
+    let (quotes, ()) = tokio::join!(relay.fleet.offers(&owner, &only_4080), cold);
+    assert_eq!(quotes.data.len(), 1);
+    assert_eq!(quotes.data[0].gpu, "RTX 4080");
+    let groups = groups.lock().await;
+    assert_eq!(groups.len(), 1);
+    let class = groups[0]["container"]["resources"]["gpu_classes"][0]
+        .as_str()
+        .unwrap();
+    let reads = reads.load(Ordering::Relaxed);
+    eprintln!("Salad catalog GETs {reads}, selected {class} at $0.27/hour ({runtime:?})");
+    (reads, class.to_owned())
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with one slow premium GPU stock check"]
 async fn benchmark_cold_stream_with_slow_salad_premium_stock() {
     for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
@@ -1971,15 +2052,13 @@ fn salad_stock_market(
     delay: Duration,
     checks: Arc<std::sync::atomic::AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
+    catalog: axum::routing::MethodRouter,
 ) -> Router {
     use base64::Engine as _;
 
     let listed = Arc::clone(&groups);
     Router::new()
-        .route(
-            "/organizations/org/gpu-classes",
-            get(move || async move { Json(json!({"items":salad_market_classes(market)})) }),
-        )
+        .route("/organizations/org/gpu-classes", catalog)
         .route(
             "/organizations/org/availability/sce-gpu-availability",
             post(move |Json(q): Json<Value>| {
@@ -2137,6 +2216,7 @@ async fn time_salad_stock_search(
         delay,
         Arc::clone(&checks),
         Arc::clone(&first_check),
+        get(move || async move { Json(json!({"items":salad_market_classes(market)})) }),
     );
     let relay = relay_with_salad(api, store).await;
     if let Some(model) = model {
@@ -2156,21 +2236,7 @@ async fn time_salad_stock_search(
         time_registered_cold_stream(
             &relay,
             runtime,
-            async {
-                let launch = launches.recv().await.unwrap();
-                if market == SaladMarket::TiedClasses {
-                    let millis =
-                        match groups.lock().await[0]["container"]["resources"]["gpu_classes"][0]
-                            .as_str()
-                        {
-                            Some("class-6") => 480,
-                            Some("class-7") => 60,
-                            class => panic!("unexpected Salad class {class:?}"),
-                        };
-                    sleep(Duration::from_millis(millis)).await;
-                }
-                launch
-            },
+            salad_launch(&mut launches, &groups, market),
             10,
         )
         .await;
@@ -2193,6 +2259,24 @@ async fn time_salad_stock_search(
         assert_eq!(class, "class-21");
     }
     (class.to_owned(), checks)
+}
+
+async fn salad_launch(
+    launches: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    groups: &Mutex<Vec<Value>>,
+    market: SaladMarket,
+) -> (String, String) {
+    let launch = launches.recv().await.unwrap();
+    if market == SaladMarket::TiedClasses {
+        let millis =
+            match groups.lock().await[0]["container"]["resources"]["gpu_classes"][0].as_str() {
+                Some("class-6") => 480,
+                Some("class-7") => 60,
+                class => panic!("unexpected Salad class {class:?}"),
+            };
+        sleep(Duration::from_millis(millis)).await;
+    }
+    launch
 }
 
 async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {
