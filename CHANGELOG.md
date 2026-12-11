@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Overlapping SaladCloud offer previews and cold starts share in-flight stock checks for identical GPU classes, CPU, RAM and disk on the same account. Each search still compares its own live prices and eligible machines.
+
 - RunPod checks both Community and Secure stock for the GPU count, host CPU and memory that a cold start will actually request. RunPod and Vast apply a learned minimum CUDA version only to the model configuration that failed on the older driver.
 
 - Vast.ai offer searches can recover machines hidden behind lower-priced listings for incompatible GPUs. The fleet learns the catalog's GPU names from searches and reapplies each model's own constraints before requesting the next set of live quotes.

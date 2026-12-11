@@ -712,6 +712,166 @@ async fn salad_checks_six_classes_and_keeps_unknown_stock() {
 }
 
 #[tokio::test]
+async fn salad_shares_live_stock_only_for_the_same_account_and_resources() {
+    use axum::http::HeaderMap;
+    use futures_util::FutureExt as _;
+
+    let revision = Arc::new(AtomicUsize::new(1));
+    let current = Arc::clone(&revision);
+    let app = Router::new()
+        .route(
+            "/organizations/org/gpu-classes",
+            get(async || {
+                Json(json!({"items": [{"id":"3090", "name":"RTX 3090 (24 GB)",
+                "prices":[{"priority":"high","price":0.21}]}]}))
+            }),
+        )
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(move |headers: HeaderMap, Json(q): Json<Value>| {
+                let stock = if headers["salad-api-key"] == "other" {
+                    9
+                } else if q["cpu"] == 8 {
+                    0
+                } else if q["memory"] == 32 * 1024 {
+                    2
+                } else if q["storage_amount"] == 160_u64 << 30 {
+                    3
+                } else {
+                    current.load(Ordering::Relaxed)
+                };
+                async move { Json(json!({"available_gpu_high":stock})) }
+            }),
+        );
+    let (base, requests) = serve(app).await;
+    let client = |key: &str| Salad::new(reqwest::Client::new(), &base, key, "org", "project");
+    let salad = client("key");
+    let other = client("other");
+    let base_need = need();
+    let readers = [
+        (&salad, base_need.clone()),
+        (
+            &salad,
+            Need {
+                max_hourly_usd: 0.22,
+                ..need()
+            },
+        ),
+        (
+            &salad,
+            Need {
+                min_cpu_cores: 8,
+                ..need()
+            },
+        ),
+        (
+            &salad,
+            Need {
+                min_ram_gb: 32,
+                ..need()
+            },
+        ),
+        (
+            &salad,
+            Need {
+                disk_gb: 160,
+                ..need()
+            },
+        ),
+        (&other, base_need.clone()),
+    ];
+    let together = tokio::sync::Barrier::new(readers.len());
+    let rank = |offers| {
+        async {
+            together.wait().await;
+            offers
+        }
+        .boxed()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let offers = futures_util::future::join_all(
+        readers
+            .iter()
+            .map(|(cloud, need)| cloud.placement_offers(need, &[], deadline, &rank)),
+    )
+    .await;
+    for (result, expected) in offers.into_iter().zip([
+        Some("1 free"),
+        Some("1 free"),
+        None,
+        Some("2 free"),
+        Some("3 free"),
+        Some("9 free"),
+    ]) {
+        let offers = result.unwrap();
+        assert_eq!(
+            offers.first().and_then(|o| o.availability.as_deref()),
+            expected
+        );
+    }
+    assert_eq!(requests.count.load(Ordering::Relaxed), 6 + 5);
+    revision.store(7, Ordering::Relaxed);
+    let fresh = salad.offers(&base_need).await.unwrap();
+    assert_eq!(fresh[0].availability.as_deref(), Some("7 free"));
+    assert_eq!(requests.count.load(Ordering::Relaxed), 6 + 5 + 2);
+}
+
+#[tokio::test]
+async fn cancelling_a_salad_preview_preserves_an_overlapping_read() {
+    use futures_util::FutureExt as _;
+
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::clone(&release);
+    let app = Router::new()
+        .route(
+            "/organizations/org/gpu-classes",
+            get(async || {
+                Json(json!({"items":[{"id":"card-7", "name":"RTX 5090 (32 GB)",
+                "prices":[{"priority":"high","price":0.8}]}]}))
+            }),
+        )
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(move || {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.acquire().await.unwrap().forget();
+                    Json(json!({"available_gpu_high":3}))
+                }
+            }),
+        );
+    let (base, requests) = serve(app).await;
+    let salad = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    // Both callers reach the stock check in the same poll that runs their
+    // rank callback. Drop the preview while the provider is still answering.
+    let need = need();
+    let requested = ["5090".to_string()];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let joined = tokio::sync::Notify::new();
+    let rank = |offers| {
+        joined.notify_one();
+        std::future::ready(offers).boxed()
+    };
+    let mut preview = Box::pin(salad.placement_offers(&need, &requested, deadline, &rank));
+    tokio::select! {
+        biased;
+        _ = &mut preview => panic!("preview finished before the stock request"),
+        () = joined.notified() => {}
+    }
+    let mut placement = Box::pin(salad.placement_offers(&need, &requested, deadline, &rank));
+    tokio::select! {
+        biased;
+        _ = &mut placement => panic!("placement finished before the stock request"),
+        () = joined.notified() => {}
+    }
+    drop(preview);
+    release.add_permits(2);
+    let offers = placement.await.unwrap();
+    assert_eq!(offers[0].id, "card-7");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn salad_uses_its_first_stock_checks_on_classes_the_fleet_can_rent() {
     use futures_util::FutureExt as _;
 

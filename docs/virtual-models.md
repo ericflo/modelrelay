@@ -613,6 +613,11 @@ Run `benchmark_cold_stream_after_salad_class_failure` to replay a vLLM
 start with a recent failed boot on a class that still reports stock. Another
 class offers the same GPU for $0.21/hour, alongside a $0.24/hour alternative.
 
+Run `benchmark_cold_stream_during_salad_stock_previews` to measure a cold
+request arriving while three offer previews search the same account. The
+fixture adds 75 ms to each stock check and reports the number of checks and
+client TTFT for both vLLM and SGLang. Each run rents one $0.21/hour RTX 3090.
+
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
 local HTTP server. Each mock rental runs the fleet's download script in a

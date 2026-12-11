@@ -518,13 +518,21 @@ async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
-    time_salad_stock_search(None).await;
+    time_salad_stock_search(RuntimeKind::Vllm, None, 0).await;
 }
 
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with an available Salad class on cooldown"]
 async fn benchmark_cold_stream_after_salad_class_failure() {
-    time_salad_stock_search(Some("class-1")).await;
+    time_salad_stock_search(RuntimeKind::Vllm, Some("class-1"), 0).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with simultaneous Salad offer previews"]
+async fn benchmark_cold_stream_during_salad_stock_previews() {
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        time_salad_stock_search(runtime, None, 3).await;
+    }
 }
 
 async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str) {
@@ -632,18 +640,18 @@ async fn time_vast_page_exclusions(runtime: RuntimeKind) {
     assert_eq!(instances.lock().await.len(), 1);
 }
 
-async fn time_salad_stock_search(failed_class: Option<&'static str>) {
+fn salad_stock_market(
+    groups: Arc<Mutex<Vec<Value>>>,
+    created: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    failed_class: Option<&'static str>,
+    delay: Duration,
+    checks: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+) -> Router {
     use base64::Engine as _;
 
-    let store = Arc::new(MemoryFleetStore::new());
-    if let Some(class) = failed_class {
-        seed_failed_gpu(&store, CloudKind::Salad, class).await;
-    }
-    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
-    let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listed = Arc::clone(&groups);
-    let rented = Arc::clone(&groups);
-    let api = Router::new()
+    Router::new()
         .route(
             "/organizations/org/gpu-classes",
             get(move || async move {
@@ -661,13 +669,21 @@ async fn time_salad_stock_search(failed_class: Option<&'static str>) {
         )
         .route(
             "/organizations/org/availability/sce-gpu-availability",
-            post(move |Json(q): Json<Value>| async move {
-                let classes = q["gpu_classes"].as_array().unwrap();
-                let free = classes.contains(&json!("class-21"))
-                    || failed_class.is_some_and(|class| {
-                        classes.contains(&json!(class)) || classes.contains(&json!("class-24"))
-                    });
-                Json(json!({"available_gpu_high":u32::from(free)}))
+            post(move |Json(q): Json<Value>| {
+                if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    started.notify_one();
+                }
+                async move {
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    let classes = q["gpu_classes"].as_array().unwrap();
+                    let free = classes.contains(&json!("class-21"))
+                        || failed_class.is_some_and(|class| {
+                            classes.contains(&json!(class)) || classes.contains(&json!("class-24"))
+                        });
+                    Json(json!({"available_gpu_high":u32::from(free)}))
+                }
             }),
         )
         .route(
@@ -677,7 +693,7 @@ async fn time_salad_stock_search(failed_class: Option<&'static str>) {
                 async move { Json(json!({"items":*rows.lock().await})) }
             })
             .post(move |Json(body): Json<Value>| {
-                let rows = Arc::clone(&rented);
+                let rows = Arc::clone(&groups);
                 let created = created.clone();
                 async move {
                     assert_eq!(
@@ -700,7 +716,37 @@ async fn time_salad_stock_search(failed_class: Option<&'static str>) {
                     Json(group)
                 }
             }),
-        );
+        )
+}
+
+async fn time_salad_stock_search(
+    runtime: RuntimeKind,
+    failed_class: Option<&'static str>,
+    previews: usize,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = Arc::new(MemoryFleetStore::new());
+    if let Some(class) = failed_class {
+        seed_failed_gpu(&store, CloudKind::Salad, class).await;
+    }
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let first_check = Arc::new(tokio::sync::Notify::new());
+    let delay = if previews > 0 {
+        Duration::from_millis(75)
+    } else {
+        Duration::ZERO
+    };
+    let api = salad_stock_market(
+        Arc::clone(&groups),
+        created,
+        failed_class,
+        delay,
+        Arc::clone(&checks),
+        Arc::clone(&first_check),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
@@ -725,10 +771,28 @@ async fn time_salad_stock_search(failed_class: Option<&'static str>) {
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    time_cold_stream_with_launch(&relay, RuntimeKind::Vllm, async {
-        launches.recv().await.unwrap()
-    })
-    .await;
+    register_benchmark_model(&relay, runtime).await;
+    let owner = ACCOUNT.to_string();
+    let constraints = ResourceConstraints::default();
+    let lookups = futures_util::future::join_all(
+        (0..previews).map(|_| relay.fleet.offers(&owner, &constraints)),
+    );
+    let stream = async {
+        if previews > 0 {
+            first_check.notified().await;
+        }
+        time_registered_cold_stream(&relay, runtime, async { launches.recv().await.unwrap() })
+            .await;
+    };
+    let (quotes, ()) = tokio::join!(lookups, stream);
+    for quote in quotes {
+        assert_eq!(quote.data.len(), 1);
+        assert_eq!(quote.data[0].hourly_usd.to_bits(), 0.21_f64.to_bits());
+    }
+    eprintln!(
+        "Salad stock checks: {} ({runtime:?})",
+        checks.load(Ordering::Relaxed)
+    );
     assert_eq!(groups.lock().await.len(), 1);
 }
 
@@ -752,18 +816,29 @@ async fn time_cold_stream_with_launch(
     runtime: RuntimeKind,
     launch: impl Future<Output = (String, String)>,
 ) {
-    let checkpoint = benchmark_checkpoint();
+    register_benchmark_model(relay, runtime).await;
+    time_registered_cold_stream(relay, runtime, launch).await;
+}
+
+async fn register_benchmark_model(relay: &Relay, runtime: RuntimeKind) {
     relay
         .register_source(
             ACCOUNT,
             "acme/chat",
-            checkpoint.as_deref().unwrap_or("org/model"),
+            benchmark_checkpoint().as_deref().unwrap_or("org/model"),
             runtime,
         )
         .await;
     // Let the configuration wakes settle before admitting a cold request.
     sleep(Duration::from_millis(650)).await;
+}
 
+async fn time_registered_cold_stream(
+    relay: &Relay,
+    runtime: RuntimeKind,
+    launch: impl Future<Output = (String, String)>,
+) {
+    let checkpoint = benchmark_checkpoint();
     let boot = async {
         let (instance, token) = launch.await;
         if let Some(url) = &checkpoint {

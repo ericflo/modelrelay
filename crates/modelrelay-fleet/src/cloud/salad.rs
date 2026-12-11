@@ -1,7 +1,10 @@
 //! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared, join_all};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -22,13 +25,16 @@ const MAX_DISK_GB: u32 = 250;
 const STOCK_BATCH: usize = 6;
 const STOCK_CONCURRENCY: usize = 3;
 
+type StockRead = BoxFuture<'static, Option<u32>>;
+
 /// A `SaladCloud` organization and project.
 #[derive(Debug)]
 pub struct Salad {
-    api: Api,
+    api: Arc<Api>,
     organization: String,
     project: String,
-    stock_slots: Semaphore,
+    stock_slots: Arc<Semaphore>,
+    stock_reads: Mutex<HashMap<Arc<Value>, WeakShared<StockRead>>>,
 }
 
 impl Salad {
@@ -43,16 +49,17 @@ impl Salad {
         project: &str,
     ) -> Self {
         Self {
-            api: Api::new(
+            api: Arc::new(Api::new(
                 client,
                 CloudKind::Salad,
                 base,
                 "salad-api-key",
                 key.to_string(),
-            ),
+            )),
             organization: organization.to_string(),
             project: project.to_string(),
-            stock_slots: Semaphore::new(STOCK_CONCURRENCY),
+            stock_slots: Arc::new(Semaphore::new(STOCK_CONCURRENCY)),
+            stock_reads: Mutex::default(),
         }
     }
 
@@ -64,22 +71,45 @@ impl Salad {
     }
 
     /// How many machines could take this request with any of the listed classes.
-    async fn stock(&self, classes: &[Offer], need: &Need) -> Option<u32> {
-        let _slot = self.stock_slots.acquire().await.ok()?;
-        let body = json!({
+    fn stock(&self, classes: &[Offer], need: &Need) -> Shared<StockRead> {
+        let body = Arc::new(json!({
             "gpu_classes": classes.iter().map(|offer| &offer.id).collect::<Vec<_>>(),
             "cpu": need.min_cpu_cores.clamp(1, MAX_CPU),
             "memory": need.min_ram_gb.clamp(1, MAX_RAM_GB) * 1024,
             "storage_amount": u64::from(need.disk_gb.clamp(1, MAX_DISK_GB)) << 30,
-        });
+        }));
+        // Join a matching read even while it waits for a permit. Only its
+        // callers own the future, so the last cancellation also frees its slot.
+        let mut pending = self
+            .stock_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(read) = pending.get(&body).and_then(WeakShared::upgrade)
+            && read.peek().is_none()
+        {
+            return read;
+        }
+        pending.retain(|_, entry| entry.upgrade().is_some_and(|read| read.peek().is_none()));
+        let api = Arc::clone(&self.api);
+        let slots = Arc::clone(&self.stock_slots);
+        let request = Arc::clone(&body);
         let path = format!(
             "/organizations/{}/availability/sce-gpu-availability",
             self.organization
         );
-        let reply = self.api.read(Method::POST, &path, Some(&body)).await.ok()?;
-        num(&reply, "available_gpu_high")
-            .filter(|count| (0.0..=f64::from(u32::MAX)).contains(count) && count.fract() == 0.0)
-            .map(super::http::to_u32)
+        let read = async move {
+            let _slot = slots.acquire().await.ok()?;
+            let reply = api.read(Method::POST, &path, Some(&request)).await.ok()?;
+            num(&reply, "available_gpu_high")
+                .filter(|count| (0.0..=f64::from(u32::MAX)).contains(count) && count.fract() == 0.0)
+                .map(super::http::to_u32)
+        }
+        .boxed()
+        .shared();
+        if let Some(weak) = read.downgrade() {
+            pending.insert(body, weak);
+        }
+        read
     }
 
     async fn check_classes(&self, classes: &[Offer], need: &Need) -> Vec<Offer> {
