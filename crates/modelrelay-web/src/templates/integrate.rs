@@ -893,7 +893,7 @@ pi --list-models modelrelay</code></pre>
           <label class="pg-toggle"><input type="checkbox" id="pg-stream" checked> Stream</label>
         </div>
         <div class="pg-input-row">
-          <input id="pg-prompt" type="text" value="Say hello from my local GPU in one crisp sentence." placeholder="Enter a test prompt…">
+          <input id="pg-prompt" type="text" aria-label="Test prompt" value="Say hello from my local GPU in one crisp sentence." placeholder="Enter a test prompt…">
           <button type="button" id="pg-send" class="btn">Send request</button>
           <button type="button" id="pg-stop" class="btn btn-danger" style="display:none;">Cancel</button>
         </div>

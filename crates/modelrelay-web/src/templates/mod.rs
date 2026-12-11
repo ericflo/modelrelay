@@ -59,6 +59,36 @@ pub(crate) fn cloud_config_script(config: Option<&CloudWizardConfig>) -> String 
 }
 
 fn meta_description_for(title: &str, path: &str) -> &'static str {
+    // What a search result or a pasted link shows under the title. A page
+    // with an address of its own says what it is, not what the site is.
+    match path.trim_end_matches('/') {
+        "/docs/api" => {
+            return "The ModelRelay API at api.modelrelay.io: OpenAI Chat Completions and Responses and Anthropic Messages, API keys, routing, virtual models, and curl to copy.";
+        }
+        "/docs/virtual-models" => {
+            return "Virtual models rent a GPU from your own cloud account when a request arrives and give it back when idle: runtimes, scaling, spending limits and clouds.";
+        }
+        "/docs/workers" => {
+            return "Connect a machine with ModelRelay Desktop or the modelrelay-worker command: its settings, the model servers it works with, and starting it at boot.";
+        }
+        "/docs/self-hosting" => {
+            return "Run the ModelRelay relay and dashboard yourself with Docker Compose: the settings, accounts, TLS and a reverse proxy.";
+        }
+        "/docs/pi" => {
+            return "Set up the Pi coding agent with ModelRelay: add the provider, sign in from Pi, and get each model's context length and reasoning settings from the relay.";
+        }
+        "/docs/architecture" => {
+            return "How ModelRelay works: machines connect out, requests queue and are routed to one, answers stream back, and what the model-checked design guarantees.";
+        }
+        "/signup" => {
+            return "Create your ModelRelay account: one OpenAI- and Anthropic-compatible endpoint for the models on your own machines and on GPUs rented on demand.";
+        }
+        "/terms" => return "The terms of service for ModelRelay's hosted relay.",
+        "/privacy" => {
+            return "The privacy policy for ModelRelay's hosted relay: what it keeps about your account and your requests.";
+        }
+        _ => {}
+    }
     let t = title.to_lowercase();
     if t.contains("sign up") {
         "Create your ModelRelay account: one OpenAI- and Anthropic-compatible endpoint for the models on your own machines and on GPUs rented on demand."
@@ -633,7 +663,7 @@ const BASE_CSS: &str = r#"
     .footer-brand p {
       color: var(--text-muted); font-size: 0.88rem; margin-top: 12px; max-width: 300px; line-height: 1.6;
     }
-    .footer-col h4 {
+    .footer-col h2 {
       font-size: 0.74rem; font-weight: 700; text-transform: uppercase;
       letter-spacing: 0.08em; color: var(--text-muted); margin-bottom: 14px;
     }
@@ -884,7 +914,7 @@ pub fn page_shell_full(
           <p>One endpoint for every GPU you own or rent. Machines connect out; requests come in through one address.</p>
         </div>
         <div class="footer-col">
-          <h4>Product</h4>
+          <h2>Product</h2>
           <ul>
             <li><a href="/setup">Connect a machine</a></li>
             <li><a href="/integrate">Call your models</a></li>
@@ -893,7 +923,7 @@ pub fn page_shell_full(
           </ul>
         </div>
         <div class="footer-col">
-          <h4>Documentation</h4>
+          <h2>Documentation</h2>
           <ul>
             <li><a href="/docs">Quickstart</a></li>
             <li><a href="/docs/api">api.modelrelay.io</a></li>
@@ -905,7 +935,7 @@ pub fn page_shell_full(
           </ul>
         </div>
         <div class="footer-col">
-          <h4>Project</h4>
+          <h2>Project</h2>
           <ul>
             <li><a href="https://github.com/ericflo/modelrelay" target="_blank" rel="noopener">GitHub</a></li>
             <li><a href="https://github.com/ericflo/modelrelay/releases/latest" target="_blank" rel="noopener">Releases</a></li>
@@ -987,6 +1017,32 @@ mod tests {
     fn page_shell_uses_default_description_for_unknown_title() {
         let html = page_shell("Random Page", "/random", "<p>body</p>", false);
         assert!(html.contains("for every GPU you own or rent"));
+    }
+
+    #[test]
+    fn each_docs_page_describes_itself() {
+        let paths = [
+            "/docs",
+            "/docs/api",
+            "/docs/virtual-models",
+            "/docs/workers",
+            "/docs/self-hosting",
+            "/docs/pi",
+            "/docs/architecture",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let description = meta_description_for("Documentation", path);
+            assert!(
+                seen.insert(description),
+                "{path} repeats another docs page's description"
+            );
+            assert!(
+                description.len() <= 170,
+                "{path}: {} characters is cut short in a search result",
+                description.len()
+            );
+        }
     }
 
     #[test]

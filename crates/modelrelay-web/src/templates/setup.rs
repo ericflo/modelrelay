@@ -1037,7 +1037,7 @@ pub fn setup_wizard_page_with_urls(
           <div class="discover-chips" id="setup-discover-chips"></div>
 
           <div class="test-row">
-            <input id="test-model" type="text" placeholder="Model ID (e.g. qwen3.5-27b)">
+            <input id="test-model" type="text" aria-label="Model ID" placeholder="Model ID (e.g. qwen3.5-27b)">
             <button type="button" class="btn" id="test-btn">Send a test request</button>
           </div>
 

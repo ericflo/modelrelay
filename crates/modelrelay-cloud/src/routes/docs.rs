@@ -90,7 +90,7 @@ const DOCS_CSS: &str = r"
     box-shadow: var(--shadow-card);
   }
   .doc-card:hover { border-color: var(--accent-border); transform: translateY(-2px); text-decoration: none; }
-  .doc-card h3 { margin: 0 0 6px; font-size: 1rem; color: var(--text-strong); }
+  .doc-card-title { display: block; margin: 0 0 6px; font-size: 1rem; font-weight: 700; color: var(--text-strong); }
   .doc-card p { margin: 0; font-size: 0.85rem; color: var(--text-secondary); }
 
   .docs-pager {
@@ -359,27 +359,27 @@ const DOC_OVERVIEW: &str = r#"
 
 <div class="doc-cards">
   <a href="/docs/workers" class="doc-card">
-    <h3>Desktop app and workers &rarr;</h3>
+    <span class="doc-card-title">Desktop app and workers &rarr;</span>
     <p>Connect a macOS, Linux or Windows machine running llama.cpp, Ollama, vLLM, SGLang or LM Studio.</p>
   </a>
   <a href="/docs/virtual-models" class="doc-card">
-    <h3>Virtual models &rarr;</h3>
+    <span class="doc-card-title">Virtual models &rarr;</span>
     <p>Models that rent a GPU from your own cloud account when a request arrives, and give it back when idle.</p>
   </a>
   <a href="/docs/api" class="doc-card">
-    <h3>The API &rarr;</h3>
+    <span class="doc-card-title">The API &rarr;</span>
     <p>The endpoints, how to send a key, routing headers, streaming, and <code>curl</code> to copy.</p>
   </a>
   <a href="/docs/pi" class="doc-card">
-    <h3>Pi coding agent &rarr;</h3>
+    <span class="doc-card-title">Pi coding agent &rarr;</span>
     <p>Add ModelRelay as a provider that finds your models itself, with the key kept in <code>~/.pi/agent/auth.json</code>.</p>
   </a>
   <a href="/docs/self-hosting" class="doc-card">
-    <h3>Self-hosting &rarr;</h3>
+    <span class="doc-card-title">Self-hosting &rarr;</span>
     <p>Run the relay and this dashboard yourself with Docker Compose, with TLS in front.</p>
   </a>
   <a href="/docs/architecture" class="doc-card">
-    <h3>Architecture and protocol &rarr;</h3>
+    <span class="doc-card-title">Architecture and protocol &rarr;</span>
     <p>How a request is queued, routed, streamed and cancelled, and what the model-checked design guarantees.</p>
   </a>
 </div>
