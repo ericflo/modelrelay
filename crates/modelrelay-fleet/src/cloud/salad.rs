@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -38,15 +39,6 @@ impl StockDeadlines {
             required: deadline,
             pricier: deadline,
         }
-    }
-
-    /// Leave at least half the remaining lookup time for individual checks.
-    fn group_probe_deadline(self, now: Instant) -> Instant {
-        let mut until = now + super::OPTIONAL_QUOTE_WAIT;
-        if let Some(required) = self.required {
-            until = until.min(now + required.saturating_duration_since(now) / 2);
-        }
-        self.pricier.map_or(until, |optional| until.min(optional))
     }
 }
 
@@ -150,6 +142,32 @@ impl Salad {
         })
     }
 
+    /// Group counts can save individual reads. Reserve at least half the
+    /// caller's remaining time for checking the classes if the count stalls.
+    async fn group_stock(
+        &self,
+        classes: &[Offer],
+        need: &Need,
+        deadlines: StockDeadlines,
+        budget: Duration,
+    ) -> Option<u32> {
+        let now = Instant::now();
+        let mut until = now + budget.min(super::OPTIONAL_QUOTE_WAIT);
+        if let Some(required) = deadlines.required {
+            until = until.min(now + required.saturating_duration_since(now) / 2);
+        }
+        if let Some(optional) = deadlines.pricier {
+            until = until.min(optional);
+        }
+        if until <= now {
+            return None;
+        }
+        tokio::time::timeout_at(until, self.stock(classes, need))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn check_classes(
         &self,
         classes: &[Offer],
@@ -225,10 +243,22 @@ impl Salad {
         let first_end = sorted.len().min(STOCK_BATCH);
         let mut ranges = vec![first_end..sorted.len(), 0..first_end];
         let mut offers = Vec::new();
+        let mut batch_time = super::OPTIONAL_QUOTE_WAIT;
         while let Some(range) = ranges.pop() {
             if range.len() > STOCK_BATCH {
-                match stock_before(deadlines.required, self.stock(&sorted[range.clone()], need))
-                    .await?
+                // Wait at most the observed cost of scanning this range in full.
+                // It still contains the cheapest candidates, so individual checks
+                // get the request deadline even after the premium quote window.
+                let batches = u32::try_from(range.len().div_ceil(STOCK_BATCH)).unwrap_or(u32::MAX);
+                let budget = batch_time.saturating_mul(batches);
+                match self
+                    .group_stock(
+                        &sorted[range.clone()],
+                        need,
+                        StockDeadlines::full(deadlines.required),
+                        budget,
+                    )
+                    .await
                 {
                     Some(0) => continue,
                     Some(_) => {
@@ -242,6 +272,7 @@ impl Salad {
             }
             for start in (range.start..range.end).step_by(STOCK_BATCH) {
                 let end = (start + STOCK_BATCH).min(range.end);
+                let started = Instant::now();
                 self.check_classes(&sorted[start..end], need, deadlines, &mut offers)
                     .await?;
                 if let Some(cheapest) = offers.first() {
@@ -262,6 +293,9 @@ impl Salad {
                         .await?;
                     }
                     return Ok(offers);
+                }
+                if end - start == STOCK_BATCH {
+                    batch_time = started.elapsed();
                 }
             }
         }
@@ -363,14 +397,11 @@ impl Salad {
         // check stalls, and never skip a class on the catalog hint alone.
         let mut remaining = candidates.as_slice();
         if limited_prefix > STOCK_CONCURRENCY {
-            let now = Instant::now();
-            let until = deadlines.group_probe_deadline(now);
             let (limited, rest) = remaining.split_at(limited_prefix);
-            if until > now
-                && matches!(
-                    stock_before(Some(until), self.stock(limited, need)).await,
-                    Ok(Some(0))
-                )
+            if self
+                .group_stock(limited, need, deadlines, super::OPTIONAL_QUOTE_WAIT)
+                .await
+                == Some(0)
             {
                 remaining = rest;
             }

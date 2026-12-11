@@ -826,6 +826,11 @@ where only the 21st cheapest eligible Salad GPU class has stock. The local
 provider receives a single-replica rental and hands its bootstrap token to
 the worker. The benchmark times the client through its first generated text.
 
+Run `benchmark_cold_stream_with_slow_salad_group_stock` to replay a
+five-second delay in the combined stock check after the six cheapest classes
+sell out. Individual checks take 75 ms. Both runtimes can rent the seventh
+class, a $0.07/hour RTX 3090, while a $0.21/hour class is also available.
+
 Run `cold_stream_checks_resource_limited_salad_classes_together` to replay
 a cold start where the cheapest 20 classes advertise too little CPU, host
 RAM, or disk for the request. One live availability check can cover that
@@ -1227,6 +1232,13 @@ What follows from that:
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay applies the request's cooldowns and excludes a stalled primary’s class when choosing a backup, then checks the six cheapest eligible classes. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. If a search batch ends inside the cheapest available price tier, the fleet also checks the remaining classes at that price. Only individually confirmed peers join the comparison. A pending rental uses the time left in its two-second optional lookup window for those checks. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
+
+After the six cheapest Salad classes sell out, the relay times how long
+it takes to check a full batch individually. It uses the most recent full
+batch to estimate how long a direct scan of the next group would take.
+The grouped query gets up to that estimate, capped at two seconds and half
+the remaining lookup time. If the query stalls, individual checks resume
+in price order.
 
 When four or more consecutive classes at the start of Salad's price ranking
 advertise less CPU, RAM, or disk than the container requests, the relay checks

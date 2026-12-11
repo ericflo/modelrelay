@@ -1687,6 +1687,7 @@ enum SaladInventory {
     Sparse,
     SoldOut,
     NoGroupCounts,
+    StalledGroup,
     StockMoved,
 }
 
@@ -1774,14 +1775,11 @@ async fn salad_uses_live_stock_to_resolve_catalog_resource_limits() {
     }
 }
 
-#[tokio::test]
-async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
-    use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StockMoved};
-    let revision = Arc::new(std::sync::Mutex::new(Sparse));
-    let stock = Arc::clone(&revision);
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let calls = Arc::clone(&seen);
-    let app = Router::new()
+fn salad_inventory_market(
+    stock: Arc<std::sync::Mutex<SaladInventory>>,
+    calls: Arc<std::sync::Mutex<Vec<Vec<u32>>>>,
+) -> Router {
+    Router::new()
         .route(
             "/organizations/org/gpu-classes",
             get(async || {
@@ -1819,11 +1817,32 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
                     (Some(4), Some(16 * 1024), Some(80 << 30))
                 );
                 let response = inventory.response(&ids);
+                let grouped = ids.len() > 1;
+                let first_batch = ids[0] <= 6;
                 calls.lock().unwrap().push(ids);
-                async move { Json(response) }
+                async move {
+                    if inventory == SaladInventory::StalledGroup && grouped {
+                        return std::future::pending().await;
+                    }
+                    if inventory == SaladInventory::StalledGroup && first_batch {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Json(response)
+                }
             }),
-        );
-    let (base, requests) = serve(app).await;
+        )
+}
+
+#[tokio::test]
+async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
+    use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StalledGroup, StockMoved};
+    let revision = Arc::new(std::sync::Mutex::new(Sparse));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (base, requests) = serve(salad_inventory_market(
+        Arc::clone(&revision),
+        Arc::clone(&seen),
+    ))
+    .await;
     let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
     let need = Need {
         max_hourly_usd: 0.30,
@@ -1843,7 +1862,7 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
         match inventory {
             SoldOut => assert_eq!(found.len(), 0),
             StockMoved => assert_eq!(found, [("29", Some("8 free"))], "cheaper stock moved"),
-            Sparse | NoGroupCounts => {
+            Sparse | NoGroupCounts | StalledGroup => {
                 assert_eq!(found, [("21", Some("2 free")), ("23", Some("3 free"))]);
             }
         }
@@ -1864,4 +1883,27 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
         }
     }
     assert_eq!(requests.peak.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn salad_checks_individual_classes_before_a_stalled_group_exhausts_the_deadline() {
+    let inventory = Arc::new(std::sync::Mutex::new(SaladInventory::StalledGroup));
+    let (base, _) = serve(salad_inventory_market(inventory, Arc::default())).await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = Need {
+        max_hourly_usd: 0.30,
+        ..need()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let offers = cloud
+        .offers_until(&need, &["4060".into()], deadline)
+        .await
+        .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|o| (o.id.as_str(), o.availability.as_deref()))
+            .collect::<Vec<_>>(),
+        [("21", Some("2 free")), ("23", Some("3 free"))]
+    );
 }

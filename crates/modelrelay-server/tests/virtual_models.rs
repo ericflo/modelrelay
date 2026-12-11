@@ -1457,6 +1457,15 @@ async fn benchmark_cold_stream_after_salad_stockout() {
 }
 
 #[tokio::test]
+#[ignore = "cold stream while a grouped availability check takes five seconds"]
+async fn benchmark_cold_stream_with_slow_salad_group_stock() {
+    tokio::join!(
+        time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::SlowGroup, 0),
+        time_salad_stock_search(RuntimeKind::Sglang, SaladMarket::SlowGroup, 0)
+    );
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with an available Salad class on cooldown"]
 async fn benchmark_cold_stream_after_salad_class_failure() {
     time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::FailedClass, 0).await;
@@ -2079,6 +2088,7 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaladMarket {
     Sparse,
+    SlowGroup,
     FailedClass,
     SlowPremium,
     TiedClasses,
@@ -2152,12 +2162,17 @@ fn salad_stock_market(
                         sleep(delay).await;
                     }
                     let classes = q["gpu_classes"].as_array().unwrap();
+                    if market == SaladMarket::SlowGroup && classes.len() == 18 {
+                        sleep(Duration::from_secs(5)).await;
+                    }
                     if market == SaladMarket::SlowPremium
                         && classes.as_slice() == [json!("class-24")]
                     {
                         sleep(Duration::from_secs(5)).await;
                     }
                     let free = classes.contains(&json!("class-21"))
+                        || (market == SaladMarket::SlowGroup
+                            && classes.contains(&json!("class-7")))
                         || (market == SaladMarket::TiedClasses
                             && (classes.contains(&json!("class-6"))
                                 || classes.contains(&json!("class-7"))))
@@ -2286,11 +2301,12 @@ async fn time_salad_stock_search(
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
     let checks = Arc::new(AtomicUsize::new(0));
     let first_check = Arc::new(tokio::sync::Notify::new());
-    let delay = if previews > 0 || market == SaladMarket::ResourceLimits {
-        Duration::from_millis(75)
-    } else {
-        Duration::ZERO
-    };
+    let delay =
+        if previews > 0 || matches!(market, SaladMarket::ResourceLimits | SaladMarket::SlowGroup) {
+            Duration::from_millis(75)
+        } else {
+            Duration::ZERO
+        };
     let api = salad_stock_market(
         Arc::clone(&groups),
         created,
@@ -2337,6 +2353,8 @@ async fn time_salad_stock_search(
         .unwrap();
     if market == SaladMarket::TiedClasses {
         eprintln!("Selected Salad {class} at $0.27/hour ({runtime:?})");
+    } else if market == SaladMarket::SlowGroup {
+        assert_eq!(class, "class-7");
     } else {
         assert_eq!(class, "class-21");
     }
