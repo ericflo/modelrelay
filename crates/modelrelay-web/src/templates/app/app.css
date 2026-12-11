@@ -800,9 +800,17 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .page-title { font-size: 20px; }
   .page-actions { width: 100%; }
   .page-actions .btn { flex: 1 1 auto; }
+  /* Overview's heading is one word, so its action sits beside it rather than
+     taking a row of its own above what needs attention. */
+  .view[data-view="overview"] .page-head { flex-wrap: nowrap; align-items: center; }
+  .view[data-view="overview"] .page-head-text { flex: 1 1 auto; }
+  .view[data-view="overview"] .page-actions { width: auto; flex: none; }
+  .view[data-view="overview"] .page-actions .btn { flex: none; }
   .grid-even { grid-template-columns: minmax(0, 1fr); }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .stat { padding: 10px 12px 11px; }
+  /* Two tiles to a row leaves a line too short for some hints: let them wrap. */
+  .stat-sub { white-space: normal; }
   .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   .stat-value { font-size: 20px; }
   .panel-head { padding: 10px 14px; }

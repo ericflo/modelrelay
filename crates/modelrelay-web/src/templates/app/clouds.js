@@ -35,7 +35,7 @@
   function state(c) {
     if (!c.configured) return ['off', 'Not connected'];
     if (!c.enabled) return ['warn', 'Paused'];
-    if (c.last_check && !c.last_check.ok) return ['err', 'Key refused'];
+    if (c.last_check && !c.last_check.ok) return ['err', 'Key not working'];
     if (c.last_check) return ['ok', isCloud(c) ? 'Connected' : 'Working'];
     return ['busy', 'Not checked yet'];
   }
@@ -111,8 +111,8 @@
       }).then(function() {
         var now = find(c.provider);
         if (now && now.last_check && !now.last_check.ok) {
-          // Stored, and refused by the cloud: stay here so it can be fixed.
-          dlg.error('The key was stored, but ' + c.title + ' refused it: ' + now.last_check.message);
+          // Stored, and its check failed: stay here so it can be fixed.
+          dlg.error('The key was stored, but it is not working: ' + now.last_check.message);
           c = now;
           button.disabled = false;
           button.textContent = 'Save and check';
@@ -154,7 +154,7 @@
       return MR.refresh(SOURCES).then(function() {
         var now = find(c.provider);
         if (got && got.failed && !(now && now.last_check)) { MR.toast(got.failed.message, true); return; }
-        if (now && now.last_check && !now.last_check.ok) MR.toast(c.title + ' refused the key: ' + now.last_check.message, true);
+        if (now && now.last_check && !now.last_check.ok) MR.toast(c.title + '’s key is not working: ' + now.last_check.message, true);
         else MR.toast(c.title + ' accepted the key.', false);
       });
     });
@@ -192,7 +192,7 @@
       }
       if (c.last_check) facts.push('checked ' + fmt.ago(c.last_check.checked_at));
       if (facts.length) main.appendChild(el('div', 'cloud-line', facts.join(' · ')));
-      if (c.last_check && !c.last_check.ok) main.appendChild(el('div', 'cloud-line err', c.last_check.message));
+      if (c.last_check && !c.last_check.ok) main.appendChild(el('div', 'cloud-line err', L.sentence(c.last_check.message)));
     }
     if (c.note) main.appendChild(el('div', 'cloud-line note', c.note));
     node.appendChild(main);

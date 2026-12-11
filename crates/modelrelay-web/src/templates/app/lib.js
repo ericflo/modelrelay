@@ -26,6 +26,15 @@
     });
     return function(w) { return !!(ids[w.worker_id] || names[w.worker_name]); };
   };
+  // A message from the relay as a sentence of its own: "the cloud did not
+  // answer in time" reads "The cloud did not answer in time."
+  L.sentence = function(text) {
+    text = String(text || '').trim();
+    if (!text) return '';
+    text = text.charAt(0).toUpperCase() + text.slice(1);
+    return /[.!?]$/.test(text) ? text : text + '.';
+  };
+
   // A worker's provider is "local" unless someone chose another: only a
   // chosen one is worth showing.
   L.provider = function(name) { return name && name !== 'local' ? name : ''; };
@@ -718,6 +727,6 @@
   MR.on('creds', function(creds) {
     var refused = (creds || []).filter(function(c) { return c.configured && c.enabled && c.last_check && !c.last_check.ok; }).length;
     var working = (creds || []).filter(function(c) { return c.provider !== 'huggingface' && c.configured && c.enabled; }).length;
-    count('clouds', refused ? refused + ' refused' : working ? String(working) : '', refused > 0);
+    count('clouds', refused ? refused + ' failing' : working ? String(working) : '', refused > 0);
   });
 })();

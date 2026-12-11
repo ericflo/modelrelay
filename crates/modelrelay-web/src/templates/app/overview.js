@@ -57,7 +57,9 @@
     var creds = ctx.creds || [];
     creds.forEach(function(c) {
       if (c.configured && c.enabled && c.last_check && !c.last_check.ok) {
-        out.push({ tone: 'err', strong: c.title + ' refused its key.', text: c.last_check.message || '', href: paths.clouds, go: 'GPU Clouds' });
+        // A check fails when the cloud refuses the key, and also when the cloud
+        // does not answer: the message says which.
+        out.push({ tone: 'err', strong: c.title + '’s key is not working.', text: L.sentence(c.last_check.message), href: paths.clouds, go: 'GPU Clouds' });
       }
     });
     var working = creds.filter(function(c) { return c.provider !== 'huggingface' && c.configured && c.enabled; });
