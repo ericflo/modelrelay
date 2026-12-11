@@ -121,7 +121,7 @@ const PAGES: &[DocPage] = &[
     DocPage {
         slug: "",
         path: "/docs",
-        nav_label: "Overview & Quickstart",
+        nav_label: "Overview and quickstart",
         title: "Documentation",
         body: DOC_OVERVIEW,
     },
@@ -135,28 +135,35 @@ const PAGES: &[DocPage] = &[
     DocPage {
         slug: "pi",
         path: "/docs/pi",
-        nav_label: "Pi Coding Agent",
+        nav_label: "Pi coding agent",
         title: "Pi Coding Agent Setup",
         body: DOC_PI,
     },
     DocPage {
         slug: "workers",
         path: "/docs/workers",
-        nav_label: "Desktop & Workers",
+        nav_label: "Desktop app and workers",
         title: "Desktop App & Workers",
         body: DOC_WORKERS,
     },
     DocPage {
+        slug: "virtual-models",
+        path: "/docs/virtual-models",
+        nav_label: "Virtual models",
+        title: "Virtual Models",
+        body: DOC_VIRTUAL,
+    },
+    DocPage {
         slug: "self-hosting",
         path: "/docs/self-hosting",
-        nav_label: "Self-Hosting",
+        nav_label: "Self-hosting",
         title: "Self-Hosting ModelRelay",
         body: DOC_SELF_HOST,
     },
     DocPage {
         slug: "architecture",
         path: "/docs/architecture",
-        nav_label: "Architecture & Protocol",
+        nav_label: "Architecture and protocol",
         title: "Architecture & Protocol",
         body: DOC_ARCHITECTURE,
     },
@@ -275,31 +282,39 @@ pub async fn page(OptionalSession(session): OptionalSession, Path(slug): Path<St
 const DOC_OVERVIEW: &str = r#"
 <div class="docs-eyebrow">Documentation</div>
 <h1>ModelRelay Overview &amp; Quickstart</h1>
-<p class="docs-lead">ModelRelay puts one authenticated HTTPS endpoint &mdash; <code>https://api.modelrelay.io</code> &mdash; in front of your local GPU machines. Workers connect <em>out</em> over WebSocket, so you never open firewall ports or update client URLs again.</p>
+<p class="docs-lead">ModelRelay puts one address, <code>https://api.modelrelay.io</code>, in front of every model you can run: on machines you own, which connect <em>out</em> to the relay so nothing of yours is exposed, and on GPUs the relay rents for you only while a model is in use.</p>
 
 <div class="doc-cards">
+  <a href="/docs/workers" class="doc-card">
+    <h3>Desktop app and workers &rarr;</h3>
+    <p>Connect a macOS, Linux or Windows machine running llama.cpp, Ollama, vLLM, SGLang or LM Studio.</p>
+  </a>
+  <a href="/docs/virtual-models" class="doc-card">
+    <h3>Virtual models &rarr;</h3>
+    <p>Models that rent a GPU from your own cloud account when a request arrives, and give it back when idle.</p>
+  </a>
   <a href="/docs/api" class="doc-card">
-    <h3>api.modelrelay.io Reference &rarr;</h3>
-    <p>Endpoints, Bearer / x-api-key auth, routing headers, streaming SSE, and copy-paste <code>curl</code> commands.</p>
+    <h3>The API &rarr;</h3>
+    <p>The endpoints, how to send a key, routing headers, streaming, and <code>curl</code> to copy.</p>
   </a>
   <a href="/docs/pi" class="doc-card">
-    <h3>Pi Coding Agent Setup &rarr;</h3>
-    <p>Register ModelRelay as a live-discovering provider extension and store your token in <code>~/.pi/agent/auth.json</code>.</p>
-  </a>
-  <a href="/docs/workers" class="doc-card">
-    <h3>Desktop App &amp; Workers &rarr;</h3>
-    <p>Connect macOS, Linux, or Windows machines running llama.cpp, Ollama, vLLM, or LM Studio.</p>
+    <h3>Pi coding agent &rarr;</h3>
+    <p>Add ModelRelay as a provider that finds your models itself, with the key kept in <code>~/.pi/agent/auth.json</code>.</p>
   </a>
   <a href="/docs/self-hosting" class="doc-card">
-    <h3>Self-Hosting &rarr;</h3>
+    <h3>Self-hosting &rarr;</h3>
     <p>Run the relay and this dashboard yourself with Docker Compose, with TLS in front.</p>
+  </a>
+  <a href="/docs/architecture" class="doc-card">
+    <h3>Architecture and protocol &rarr;</h3>
+    <p>How a request is queued, routed, streamed and cancelled, and what the model-checked design guarantees.</p>
   </a>
 </div>
 
-<h2>3-Minute Quickstart</h2>
+<h2>Quickstart: a machine you own</h2>
 
-<h3>1. Connect a GPU worker</h3>
-<p>Copy an API key from the <strong>API Keys</strong> tab of your <a href="/dashboard">Dashboard</a> and export it as <code>MODELRELAY_API_KEY</code>. Then install <a href="/downloads">ModelRelay Desktop</a> (tray app) or run <code>modelrelay-worker</code> alongside your local backend (<code>llama-server</code>, Ollama, vLLM, or LM Studio):</p>
+<h3>1. Connect the machine</h3>
+<p>Make an API key on <a href="/dashboard/keys">API Keys</a> in your dashboard and export it as <code>MODELRELAY_API_KEY</code>. Then install <a href="/downloads">ModelRelay Desktop</a>, or run <code>modelrelay-worker</code> beside your model server (<code>llama-server</code>, Ollama, vLLM, SGLang or LM Studio):</p>
 <div class="code-shell">
   <div class="code-shell-header"><span>start a worker</span><button type="button" class="copy-btn" data-copy-target="doc-qs-1">Copy</button></div>
   <pre><code id="doc-qs-1">./modelrelay-worker \
@@ -308,17 +323,26 @@ const DOC_OVERVIEW: &str = r#"
   --backend-url http://127.0.0.1:8000 \
   --models "*"</code></pre>
 </div>
+<p><a href="/setup">Connect a machine</a> has the same steps with your key filled in, for each system and model server, and can hand the whole job to your coding agent.</p>
 
-<h3>2. Verify your endpoint with <code>curl</code></h3>
-<p>Check that your worker&rsquo;s models are live on <code>api.modelrelay.io</code>:</p>
+<h3>2. Check it with <code>curl</code></h3>
+<p>The machine&rsquo;s models should now be in your model list:</p>
 <div class="code-shell">
-  <div class="code-shell-header"><span>list live models</span><button type="button" class="copy-btn" data-copy-target="doc-qs-2">Copy</button></div>
+  <div class="code-shell-header"><span>list models</span><button type="button" class="copy-btn" data-copy-target="doc-qs-2">Copy</button></div>
   <pre><code id="doc-qs-2">curl https://api.modelrelay.io/v1/models \
   -H "Authorization: Bearer $MODELRELAY_API_KEY"</code></pre>
 </div>
 
-<h3>3. Register ModelRelay as a provider in Pi</h3>
-<p>Follow the <a href="/docs/pi">Pi Coding Agent Setup</a> (or <a href="/integrate#pi">Call your models</a>, which fills in your API key) to drop <code>~/.pi/agent/extensions/modelrelay.ts</code> and add your token to <code>~/.pi/agent/auth.json</code>. Every model loaded on your workers then appears automatically in <code>/model</code>.</p>
+<h3>3. Point a client at it</h3>
+<p>Anything that speaks the OpenAI or Anthropic API works with the address and key above. <a href="/integrate">Call your models</a> sets up Pi, Claude Code and Codex with your key filled in; <a href="/docs/pi">Pi coding agent</a> explains the Pi provider.</p>
+
+<h2>Quickstart: a GPU rented on demand</h2>
+<ol>
+  <li>Store a key for RunPod, Vast.ai, Lium, SaladCloud or Clore.ai on <a href="/dashboard/clouds">GPU Clouds</a>.</li>
+  <li>On <a href="/dashboard/models">Models</a>, choose <strong>New virtual model</strong>: give it an ID, say what serves it and where its weights are.</li>
+  <li>Send a request that names the model. The first one waits while a machine starts; after that it answers like any other.</li>
+</ol>
+<p><a href="/docs/virtual-models">Virtual models</a> has the details: what a waiting request sees, scaling, and the spending limits.</p>
 "#;
 
 const DOC_API: &str = r#"
@@ -327,7 +351,7 @@ const DOC_API: &str = r#"
 <p class="docs-lead"><code>https://api.modelrelay.io</code> exposes standard OpenAI and Anthropic HTTP endpoints backed by your connected WebSocket workers.</p>
 
 <h2>Authentication</h2>
-<p>Every request to <code>/v1/*</code> requires a ModelRelay API key. Make one on the <strong>API Keys</strong> tab of your <a href="/dashboard">Dashboard</a>. A request reaches only the workers and models of the key&rsquo;s account, and the key is never passed on to a worker or its backend. ModelRelay accepts either header format:</p>
+<p>Every request to <code>/v1/*</code> requires a ModelRelay API key. Make one on <a href="/dashboard/keys">API Keys</a> in your dashboard. A request reaches only the workers and models of the key&rsquo;s account, and the key is never passed on to a worker or its backend. ModelRelay accepts either header format:</p>
 <ul>
   <li><code>Authorization: Bearer mr_live_...</code> &mdash; standard for OpenAI Chat Completions, Responses, and <code>/v1/models</code>.</li>
   <li><code>x-api-key: mr_live_...</code> &mdash; standard for Anthropic Messages (<code>/v1/messages</code>).</li>
@@ -546,7 +570,7 @@ const DOC_WORKERS: &str = r#"
 <ul>
   <li><strong>Backend URL:</strong> e.g. <code>http://127.0.0.1:8000</code> (llama.cpp / vLLM), <code>http://127.0.0.1:11434</code> (Ollama), or <code>http://127.0.0.1:1234</code> (LM Studio).</li>
   <li><strong>Relay Server URL:</strong> <code>https://api.modelrelay.io</code> (or your self-hosted relay URL).</li>
-  <li><strong>API Key:</strong> a ModelRelay API key from the <a href="/dashboard">Dashboard</a>.</li>
+  <li><strong>API Key:</strong> a ModelRelay API key from <a href="/dashboard/keys">API Keys</a> in your dashboard.</li>
   <li><strong>Models:</strong> leave as <code>*</code> to automatically advertise every model served by your local backend.</li>
 </ul>
 <p>The desktop app checks for signed updates automatically on startup and via <strong>Check for Updates&hellip;</strong>.</p>
@@ -592,6 +616,106 @@ max_concurrency = 4</code></pre>
 <p>Sending <code>SIGTERM</code> (or stopping via <code>systemctl stop</code> / <code>Stop-Service</code>) puts the worker into graceful drain: the relay stops dispatching new requests to it while letting in-flight streams finish cleanly before disconnecting. Use the <a href="/setup">Setup Wizard</a> for copy-paste <code>systemd</code>, <code>launchd</code>, and Windows Service configs.</p>
 "#;
 
+const DOC_VIRTUAL: &str = r#"
+<div class="docs-eyebrow">GPUs rented on demand</div>
+<h1>Virtual models</h1>
+<p class="docs-lead">A virtual model is a model ID with no machine behind it. When a request for it arrives, the relay rents a GPU from one of your own cloud accounts, starts the model there, and gives the machine back once it has been idle. Nothing is rented, and nothing is spent, until a request names the model.</p>
+
+<h2>What you need</h2>
+<ul>
+  <li>An account with a GPU cloud: <strong>RunPod</strong>, <strong>Vast.ai</strong>, <strong>Lium</strong>, <strong>SaladCloud</strong> or <strong>Clore.ai</strong>. The cloud bills you directly, and ModelRelay adds nothing to it.</li>
+  <li>That cloud&rsquo;s API key, stored on <a href="/dashboard/clouds">GPU Clouds</a> in your dashboard. The relay checks the key when you save it and never shows it again. With several clouds, each launch goes to whichever offers the cheapest machine that fits.</li>
+</ul>
+
+<h2>Make one</h2>
+<p>On <a href="/dashboard/models">Models</a>, choose <strong>New virtual model</strong>. Three things are needed; everything else has a default.</p>
+<div class="doc-table-wrap"><table class="doc-table">
+  <thead><tr><th>Field</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Model ID</strong></td><td>The name clients send as <code>model</code>, such as <code>acme/chat</code>.</td></tr>
+    <tr><td><strong>Served&nbsp;by</strong></td><td>vLLM, SGLang, llama.cpp, or a Dockerfile of your own.</td></tr>
+    <tr><td><strong>Weights</strong></td><td>A Hugging Face path (<code>org/model</code>, or <code>org/model-GGUF:Q4_K_M</code> for llama.cpp), or a URL to the files. A Dockerfile need not have any.</td></tr>
+  </tbody>
+</table></div>
+<p><strong>See what this would rent</strong> lists the machines that match right now, cheapest first, without renting anything. <strong>Server options</strong> takes any argument, environment variable or file for the model server, exactly as you type it.</p>
+<p>The same with an API key:</p>
+<div class="code-shell">
+  <div class="code-shell-header"><span>register a model</span><button type="button" class="copy-btn" data-copy-target="doc-vm-1">Copy</button></div>
+  <pre><code id="doc-vm-1">curl -X POST https://api.modelrelay.io/v1/virtual-models \
+  -H "Authorization: Bearer $MODELRELAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model_id": "acme/chat",
+    "type": "vllm",
+    "source": "Qwen/Qwen2.5-7B-Instruct",
+    "constraints": {"min_vram_gb": 24}
+  }'</code></pre>
+</div>
+
+<h2>What a request sees</h2>
+<p>A request for a model that is already running is an ordinary request.</p>
+<p>A request for one that is cold waits in the queue, and that is what starts a machine. A cold start takes as long as the cloud needs to hand over a machine, plus downloading and loading the weights: often a few minutes, more for a large model. The request waits for up to 15 minutes unless you change that on the model.</p>
+<p>Many clients give up sooner. Nothing is lost: the machine keeps starting, and stays for its idle time once it is up, so a retry is answered. When the relay itself stops waiting it answers <code>503</code> with <code>Retry-After: 30</code>.</p>
+<p>A model that cannot start is refused at once, with the reason: no usable cloud key, a spending limit reached, the model or renting turned off, or three failed launches in a row. The same reason is beside the model in the dashboard.</p>
+<div class="callout"><strong>Listing models rents nothing.</strong> <code>/v1/models</code> lists every virtual model that is turned on, whether or not a machine is running, so a client that polls the list never keeps a GPU rented.</div>
+
+<h2>The machine, and how many</h2>
+<p>These are the fields of the form, with what each does when left alone.</p>
+<div class="doc-table-wrap"><table class="doc-table">
+  <thead><tr><th>Field</th><th>Default</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><strong>GPUs</strong></td><td>1</td><td>GPUs in the machine.</td></tr>
+    <tr><td><strong>Memory on each GPU</strong></td><td>24 GB</td><td>The least VRAM each GPU must have.</td></tr>
+    <tr><td><strong>Pay at most</strong></td><td>The account&rsquo;s limit</td><td>The most this model&rsquo;s machine may cost per hour.</td></tr>
+    <tr><td><strong>Always keep</strong></td><td>0</td><td>Machines kept rented with no requests. Above 0 costs money around the clock.</td></tr>
+    <tr><td><strong>Rent at most</strong></td><td>1</td><td>The most machines at once. Another is wanted each time the waiting requests exceed what the running machines take.</td></tr>
+    <tr><td><strong>Give back after idle for</strong></td><td>10 minutes</td><td>How long a machine with nothing to do is kept.</td></tr>
+    <tr><td><strong>Requests at once on a machine</strong></td><td>16 for vLLM and SGLang, 4 otherwise</td><td>How many requests one machine is sent at a time.</td></tr>
+  </tbody>
+</table></div>
+<p>CPU, system memory, disk, particular GPU models and particular clouds can be set too. Everything is a minimum except the price.</p>
+
+<h2>Spending limits, and the off switch</h2>
+<p><a href="/dashboard/spend">Spend</a> shows what is rented now, what it costs per hour, and spend by day, by cloud and by model. Its limits apply before anything is rented:</p>
+<div class="doc-table-wrap"><table class="doc-table">
+  <thead><tr><th>Limit</th><th>Default</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Machines at once</strong></td><td>8</td><td>Across every virtual model of the account.</td></tr>
+    <tr><td><strong>Total per hour</strong></td><td>$10</td><td>The hourly price of everything rented, added up.</td></tr>
+    <tr><td><strong>One machine</strong></td><td>$4 an hour</td><td>A dearer machine is never rented.</td></tr>
+    <tr><td><strong>Per day</strong></td><td>None</td><td>Spend in a UTC day after which nothing new is rented.</td></tr>
+  </tbody>
+</table></div>
+<div class="callout callout-warn"><strong>Turning renting off is a stop, not a pause.</strong> Nothing new is rented, requests for the affected models are refused, and machines already running are given back straight away. The same goes for turning off one model.</div>
+<p>The costs shown are each machine&rsquo;s hourly price for the time it was rented, plus any fixed fee the cloud charges per rental. They are an estimate, and the cloud&rsquo;s own bill is the final word.</p>
+
+<h2>Where to look</h2>
+<ul>
+  <li><a href="/dashboard/models">Models</a>: every model in one list, with its state, its machines and the command it runs.</li>
+  <li><a href="/dashboard/machines">Machines</a>: what is rented now and what each machine is doing, with the end of its boot log, and what was rented before.</li>
+  <li><a href="/dashboard/spend">Spend</a>: cost, limits and the off switch.</li>
+  <li><a href="/dashboard/clouds">GPU Clouds</a>: the cloud keys and whether each still works.</li>
+</ul>
+
+<h2>API</h2>
+<p>Everything the dashboard does can be scripted with an API key of the account.</p>
+<div class="doc-table-wrap"><table class="doc-table">
+  <thead><tr><th>Method</th><th>Path</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>GET</code> <code>POST</code></td><td><code>/v1/virtual-models</code></td><td>List the models with their state, or register one.</td></tr>
+    <tr><td><code>GET</code> <code>PUT</code> <code>DELETE</code></td><td><code>/v1/virtual-models/{id}</code></td><td>Read, create or replace, or remove one. Removing it ends its machines.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/v1/fleet/credentials</code></td><td>Which clouds have a key, and how the last check went.</td></tr>
+    <tr><td><code>PUT</code> <code>DELETE</code></td><td><code>/v1/fleet/credentials/{cloud}</code></td><td>Store or remove a cloud key.</td></tr>
+    <tr><td><code>GET</code> <code>PUT</code></td><td><code>/v1/fleet/settings</code></td><td>The limits and the off switch.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/v1/fleet/instances</code></td><td>Machines rented now; <code>?include_ended=true</code> adds history.</td></tr>
+    <tr><td><code>DELETE</code></td><td><code>/v1/fleet/instances/{id}</code></td><td>Give one machine back now.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/v1/fleet/spend</code></td><td>Spend today, over 7 and 30 days and in total, by cloud, model and day.</td></tr>
+    <tr><td><code>POST</code></td><td><code>/v1/fleet/offers</code></td><td>The machines available now for a set of requirements, cheapest first. Rents nothing.</td></tr>
+  </tbody>
+</table></div>
+<p>The <a href="https://github.com/ericflo/modelrelay/blob/main/docs/virtual-models.md" target="_blank" rel="noopener">full reference on GitHub</a> covers every field, serving a model from a URL or a Dockerfile, measuring cold starts, and what each cloud is like.</p>
+"#;
+
 const DOC_SELF_HOST: &str = r#"
 <div class="docs-eyebrow">Open Source</div>
 <h1>Self-Hosting ModelRelay</h1>
@@ -612,7 +736,7 @@ docker compose up -d   # relay on :8080, dashboard on :8081</code></pre>
 <p>Accounts differ only in being an administrator or not. Everything on the relay belongs to exactly one account: API keys, connected workers and their models, routing settings, and virtual models. No account sees another&rsquo;s.</p>
 
 <h2>API Keys, Workers &amp; Requests</h2>
-<p>Each account makes its own keys on the dashboard&rsquo;s <strong>API Keys</strong> tab and can revoke any of them. One kind of key does everything for its account: a worker joins with it, and a client sends it.</p>
+<p>Each account makes its own keys on the dashboard&rsquo;s <strong>API Keys</strong> page and can revoke any of them. One kind of key does everything for its account: a worker joins with it, and a client sends it.</p>
 <div class="code-shell">
   <div class="code-shell-header"><span>start a worker, then send a request</span><button type="button" class="copy-btn" data-copy-target="doc-sh-key">Copy</button></div>
   <pre><code id="doc-sh-key">export MODELRELAY_API_KEY=mr_live_...

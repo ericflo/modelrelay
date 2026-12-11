@@ -995,6 +995,10 @@ async fn docs_hub_and_all_sections_render_cleanly() {
         ("/docs/api", "api.modelrelay.io"),
         ("/docs/pi", "/pi/modelrelay.ts"),
         ("/docs/workers", "Desktop App"),
+        (
+            "/docs/virtual-models",
+            "A virtual model is a model ID with no machine behind it",
+        ),
         ("/docs/self-hosting", "Self-Hosting ModelRelay"),
         ("/docs/architecture", "Architecture"),
     ] {

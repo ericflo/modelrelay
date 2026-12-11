@@ -390,6 +390,7 @@ async fn sitemap_xml() -> impl IntoResponse {
   <url><loc>https://modelrelay.io/docs/api</loc></url>
   <url><loc>https://modelrelay.io/docs/pi</loc></url>
   <url><loc>https://modelrelay.io/docs/workers</loc></url>
+  <url><loc>https://modelrelay.io/docs/virtual-models</loc></url>
   <url><loc>https://modelrelay.io/docs/self-hosting</loc></url>
   <url><loc>https://modelrelay.io/docs/architecture</loc></url>
   <url><loc>https://modelrelay.io/login</loc></url>

@@ -882,8 +882,9 @@ pub fn page_shell_full(
           <ul>
             <li><a href="/docs">Quickstart</a></li>
             <li><a href="/docs/api">api.modelrelay.io</a></li>
-            <li><a href="/docs/pi">Pi Coding Agent</a></li>
+            <li><a href="/docs/pi">Pi coding agent</a></li>
             <li><a href="/docs/workers">Desktop and workers</a></li>
+            <li><a href="/docs/virtual-models">Virtual models</a></li>
             <li><a href="/docs/self-hosting">Self-hosting</a></li>
             <li><a href="/AGENTS.md">AGENTS.md</a></li>
           </ul>

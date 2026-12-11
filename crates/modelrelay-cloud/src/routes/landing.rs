@@ -656,7 +656,7 @@ curl -N {relay_url}/v1/chat/completions \
             <li>The cheapest machine that fits, and more of them under load</li>
             <li>Hourly and daily spending limits, and one switch to stop renting</li>
           </ul>
-          <a href="https://github.com/ericflo/modelrelay/blob/main/docs/virtual-models.md" target="_blank" rel="noopener">How virtual models work &rarr;</a>
+          <a href="/docs/virtual-models">How virtual models work &rarr;</a>
         </div>
       </div>
     </div>
