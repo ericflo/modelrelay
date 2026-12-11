@@ -374,17 +374,19 @@
         if (!list.length) {
           offers.appendChild(L.callout('warn', 'No cloud has a machine like this right now.', 'Ask for less, or raise what you will pay.'));
         } else {
-          var box = el('div', 'inset');
-          box.appendChild(L.table([
-            { label: 'GPU', lead: true }, { label: 'Cloud' }, { label: 'Where' }, { label: 'Price', r: true }
-          ], list.slice(0, 6).map(function(o) {
-            return [
-              (o.gpu_count > 1 ? o.gpu_count + '× ' : '') + o.gpu + ' ' + o.vram_gb + ' GB',
-              L.cloud(o.cloud),
-              [o.region, o.trust].filter(Boolean).join(' · ') || '—',
-              fmt.rate(o.hourly_usd) + (o.fixed_usd ? ' + ' + fmt.money(o.fixed_usd) : '')
-            ];
-          })));
+          // Two lines an offer: the machine and its price, then where it is.
+          var box = el('div', 'inset rows offers');
+          list.slice(0, 6).forEach(function(o) {
+            var row = el('div', 'row');
+            var main = el('div', 'row-main');
+            main.appendChild(el('div', 'row-title', (o.gpu_count > 1 ? o.gpu_count + '× ' : '') + o.gpu + ' ' + o.vram_gb + ' GB'));
+            main.appendChild(el('div', 'row-sub', [L.cloud(o.cloud), o.region, o.trust].filter(Boolean).join(' · ')));
+            row.appendChild(main);
+            var side = el('div', 'row-side');
+            side.appendChild(el('span', 'offer-price', fmt.rate(o.hourly_usd) + (o.fixed_usd ? ' + ' + fmt.money(o.fixed_usd) : '')));
+            row.appendChild(side);
+            box.appendChild(row);
+          });
           offers.appendChild(box);
           offers.appendChild(el('div', 'field-help', 'Cheapest first, as of now. The first that can actually be rented is taken.'));
         }

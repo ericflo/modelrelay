@@ -674,6 +674,8 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 .subhead { font-size: 12px; font-weight: 650; color: var(--text-secondary); margin: 0 0 6px; }
 .inset { border: 1px solid var(--hairline); border-radius: 10px; overflow: hidden; background: var(--well); }
 .inset .dtable th { background: transparent; }
+.offers .row { padding: 8px 12px; }
+.offer-price { font-weight: 600; color: var(--text-strong); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .code-block {
   margin: 0; padding: 10px 12px; border-radius: 8px; overflow-x: auto;
   background: var(--bg-input); border: 1px solid var(--hairline); color: var(--text-secondary);
@@ -800,6 +802,8 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .page-title { font-size: 20px; }
   .page-actions { width: 100%; }
   .page-actions .btn { flex: 1 1 auto; }
+  /* A field left alone on the last row of a form takes the whole row. */
+  .form-grid > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   /* Overview's heading is one word, so its action sits beside it rather than
      taking a row of its own above what needs attention. */
   .view[data-view="overview"] .page-head { flex-wrap: nowrap; align-items: center; }
