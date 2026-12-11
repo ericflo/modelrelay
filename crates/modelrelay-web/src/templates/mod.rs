@@ -824,11 +824,10 @@ pub fn page_shell_full(
         <span>Model<span class="brand-accent">Relay</span></span>
       </a>
       <div class="nav-center">
-        <a href="/" class="nav-item{act_home}">Overview</a>
-        <a href="/integrate" class="nav-item{act_integrate}">Pi &amp; API</a>
+        <a href="/setup" class="nav-item{act_setup}">Connect a machine</a>
+        <a href="/integrate" class="nav-item{act_integrate}">Call your models</a>
         <a href="/downloads" class="nav-item{act_downloads}">Downloads</a>
         <a href="/docs" class="nav-item{act_docs}">Docs</a>
-        <a href="/setup" class="nav-item{act_setup}">Worker Setup</a>
       </div>
       <div class="nav-right">
         {right_actions}
@@ -841,11 +840,11 @@ pub fn page_shell_full(
       </div>
     </nav>
     <div class="nav-mobile-drawer" id="nav-mobile-drawer">
-      <a href="/" class="nav-item{act_home}">Overview</a>
-      <a href="/integrate" class="nav-item{act_integrate}">Pi &amp; API</a>
+      <a href="/" class="nav-item{act_home}">Home</a>
+      <a href="/setup" class="nav-item{act_setup}">Connect a machine</a>
+      <a href="/integrate" class="nav-item{act_integrate}">Call your models</a>
       <a href="/downloads" class="nav-item{act_downloads}">Downloads</a>
       <a href="/docs" class="nav-item{act_docs}">Docs</a>
-      <a href="/setup" class="nav-item{act_setup}">Worker Setup</a>
       <a href="https://github.com/ericflo/modelrelay" target="_blank" rel="noopener" class="nav-item">GitHub</a>
       <div class="nav-mobile-actions">
         {mobile_actions}
@@ -865,15 +864,14 @@ pub fn page_shell_full(
             <img src="/favicon-32.png" alt="" width="26" height="26" class="brand-icon">
             <span>Model<span class="brand-accent">Relay</span></span>
           </a>
-          <p>Stop configuring clients for every GPU box. Workers connect out over WebSocket; requests route in through one stable endpoint.</p>
+          <p>One endpoint for every GPU you own or rent. Machines connect out; requests come in through one address.</p>
         </div>
         <div class="footer-col">
           <h4>Product</h4>
           <ul>
-            <li><a href="/">Overview</a></li>
-            <li><a href="/integrate">Pi &amp; API Setup</a></li>
+            <li><a href="/setup">Connect a machine</a></li>
+            <li><a href="/integrate">Call your models</a></li>
             <li><a href="/downloads">Downloads</a></li>
-            <li><a href="/setup">Worker Setup</a></li>
             <li><a href="/dashboard">Dashboard</a></li>
           </ul>
         </div>
@@ -883,8 +881,8 @@ pub fn page_shell_full(
             <li><a href="/docs">Quickstart</a></li>
             <li><a href="/docs/api">api.modelrelay.io</a></li>
             <li><a href="/docs/pi">Pi Coding Agent</a></li>
-            <li><a href="/docs/workers">Desktop &amp; Workers</a></li>
-            <li><a href="/docs/self-hosting">Self-Hosting</a></li>
+            <li><a href="/docs/workers">Desktop and workers</a></li>
+            <li><a href="/docs/self-hosting">Self-hosting</a></li>
             <li><a href="/AGENTS.md">AGENTS.md</a></li>
           </ul>
         </div>
@@ -900,7 +898,7 @@ pub fn page_shell_full(
         </div>
       </div>
       <div class="footer-bottom">
-        <span>&copy; 2026 ModelRelay &middot; MIT Licensed Open Source</span>
+        <span>&copy; 2026 ModelRelay &middot; MIT licensed open source</span>
         <span>Endpoint: <code>https://api.modelrelay.io</code></span>
       </div>
     </div>

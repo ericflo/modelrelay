@@ -9,6 +9,7 @@ use crate::state::CloudState;
 use super::csrf;
 
 const PRICING_CSS: &str = r"
+  .plans-note { max-width: 860px; margin: 22px auto 72px; text-align: center; font-size: 0.9rem; color: var(--text-secondary); line-height: 1.6; }
   .pricing-hero {
     text-align: center; padding: 64px 0 40px; position: relative; overflow: hidden;
   }
@@ -67,44 +68,44 @@ pub async fn page(session: Session, State(state): State<Arc<CloudState>>) -> Res
         r#"
   <section class="pricing-hero">
     <div class="container">
-      <h1>Simple, Transparent Pricing</h1>
-      <p>Run ModelRelay yourself for free (MIT), or use the managed hosted relay at a flat rate.</p>
+      <h1>Pricing</h1>
+      <p>The relay is free to run yourself. The hosted one is a flat monthly rate, however many machines, models and requests.</p>
     </div>
   </section>
 
   <section class="container">
     <div class="plans-grid">
-      <div class="plan-card">
-        <div><span class="badge">MIT Open Source</span></div>
-        <div class="plan-amount">$0<span>/forever</span></div>
-        <p class="plan-desc">Self-host <code>modelrelay-server</code> and <code>modelrelay-worker</code> on your own machine or VPS.</p>
-        <ul class="plan-list">
-          <li>Unlimited workers, models, and requests</li>
-          <li>Desktop tray app &amp; pre-built CLI binaries</li>
-          <li>Full OpenAI, Responses &amp; Anthropic APIs</li>
-          <li>First-class Pi Coding Agent provider setup</li>
-          <li>Docker images &amp; TLS reverse proxy examples</li>
-        </ul>
-        <a href="/docs/self-hosting" class="btn btn-secondary" style="width:100%;">Self-Hosting Guide &rarr;</a>
-      </div>
-
       <div class="plan-card featured">
-        <div><span class="badge badge-accent">Managed Relay</span></div>
-        <div class="plan-amount">$20<span>/mo</span></div>
-        <p class="plan-desc">Flat rate on <code>api.modelrelay.io</code> with zero per-request or bandwidth fees.</p>
+        <div><span class="badge badge-accent">Hosted</span></div>
+        <div class="plan-amount">$20<span>/month</span></div>
+        <p class="plan-desc">We run the relay at <code>api.modelrelay.io</code>. You connect machines and call models.</p>
         <ul class="plan-list">
-          <li>Managed TLS relay at <code>api.modelrelay.io</code></li>
-          <li>Unlimited GPU workers &amp; unlimited requests</li>
-          <li>Unbuffered SSE streaming &amp; cancellation</li>
-          <li>Live dashboard &amp; API key management</li>
-          <li>Cancel anytime from the billing portal</li>
+          <li>Any number of machines, models and requests</li>
+          <li>Virtual models that rent GPUs from your own cloud accounts</li>
+          <li>Dashboard for models, machines, spend and API keys</li>
+          <li>No fee per request or per token</li>
+          <li>Cancel whenever you like from the billing page</li>
         </ul>
         <form action="/checkout" method="post">
           {csrf_field}
-          <button type="submit" class="btn" style="width:100%;">Subscribe Now &rarr;</button>
+          <button type="submit" class="btn" style="width:100%;">Subscribe &rarr;</button>
         </form>
       </div>
+
+      <div class="plan-card">
+        <div><span class="badge">Self-hosted</span></div>
+        <div class="plan-amount">$0<span>/forever</span></div>
+        <p class="plan-desc">Run <code>modelrelay-server</code> and this dashboard on a machine of your own. MIT licensed.</p>
+        <ul class="plan-list">
+          <li>Everything the hosted relay does, the same code</li>
+          <li>Accounts of your own, with registration open or closed</li>
+          <li>Docker Compose stack and TLS examples</li>
+          <li>Desktop app and worker binaries for every platform</li>
+        </ul>
+        <a href="/docs/self-hosting" class="btn btn-secondary" style="width:100%;">Self-hosting guide &rarr;</a>
+      </div>
     </div>
+    <p class="plans-note">A GPU rented for a virtual model is billed by the cloud it is rented from, to your account there. ModelRelay adds nothing to it, and never holds your payment details for a cloud.</p>
   </section>"#
     );
 

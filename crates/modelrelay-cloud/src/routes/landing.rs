@@ -97,6 +97,24 @@ const LANDING_CSS: &str = r"
   .section { padding: 76px 0; border-bottom: 1px solid var(--border); }
   .section-alt { background: var(--bg-section-alt); }
   .section-head { max-width: 680px; margin-bottom: 40px; }
+  .cap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  .cap-card {
+    padding: 26px 26px 24px; border-radius: var(--radius-lg, 16px); border: 1px solid var(--border);
+    background: var(--bg-card); display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  }
+  .cap-tag {
+    align-self: flex-start; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--accent-fg, var(--accent)); background: var(--accent-soft); padding: 4px 9px; border-radius: 999px;
+  }
+  .cap-card h3 { font-size: 1.25rem; font-weight: 750; letter-spacing: -0.02em; color: var(--text-strong); margin: 4px 0 0; }
+  .cap-card p { color: var(--text-secondary); font-size: 0.96rem; line-height: 1.6; margin: 0; }
+  .cap-card ul { list-style: none; margin: 4px 0 6px; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+  .cap-card li { position: relative; padding-left: 20px; font-size: 0.92rem; color: var(--text); line-height: 1.5; }
+  .cap-card li::before {
+    content: ''; position: absolute; left: 3px; top: 0.62em; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--success, #34d399);
+  }
+  .cap-card > a { margin-top: auto; font-weight: 650; font-size: 0.94rem; }
   .section-head.center { text-align: center; margin-left: auto; margin-right: auto; }
   .eyebrow {
     font-size: 0.74rem; font-weight: 700; text-transform: uppercase;
@@ -350,6 +368,8 @@ const LANDING_CSS: &str = r"
     .hero { padding: 48px 0; }
     .section { padding: 52px 0; }
     .section-head h2 { font-size: 1.55rem; }
+    .cap-grid { grid-template-columns: minmax(0, 1fr); }
+    .cap-card { padding: 20px; }
     .dl-cards { grid-template-columns: 1fr; }
     .agent-banner { padding: 20px 16px; }
     .agent-top h2 { font-size: 1.5rem; }
@@ -515,21 +535,27 @@ pub async fn page(
         .unwrap_or(site_url);
 
     let account_cta = if logged_in {
-        r#"<h2>Your Relay Is Ready</h2>
-        <p>Open your dashboard to copy your API key, inspect connected workers, or configure Pi Coding Agent with your pre-filled credentials.</p>
+        r#"<h2>Your relay is ready</h2>
+        <p>Your dashboard has your API key, the machines you have connected and the models they serve.</p>
         <div class="cta-actions">
-          <a href="/dashboard" class="btn btn-lg">Open Dashboard &rarr;</a>
-          <a href="/integrate#pi" class="btn btn-lg btn-secondary">Pi &amp; API Setup</a>
+          <a href="/dashboard" class="btn btn-lg">Open your dashboard &rarr;</a>
+          <a href="/setup" class="btn btn-lg btn-secondary">Connect a machine</a>
         </div>"#
     } else {
-        r#"<h2>Use Hosted Access or Self-Host Free</h2>
-        <p>Existing hosted accounts can log in anytime to manage keys and workers. Or deploy the MIT-licensed relay server on your own VPS in two minutes.</p>
+        r#"<h2>Use ours, or run your own</h2>
+        <p>The hosted relay is a flat monthly rate. The same code is MIT licensed and runs on a machine of yours with Docker Compose.</p>
         <div class="cta-actions">
-          <a href="/login" class="btn btn-lg">Log In to Account &rarr;</a>
-          <a href="/docs/self-hosting" class="btn btn-lg btn-secondary">Self-Hosting Guide</a>
+          <a href="/pricing" class="btn btn-lg">See pricing &rarr;</a>
+          <a href="/docs/self-hosting" class="btn btn-lg btn-secondary">Self-hosting guide</a>
+          <a href="/login" class="btn btn-lg btn-secondary">Log in</a>
         </div>"#
     };
 
+    let hero_primary = if logged_in {
+        r#"<a href="/dashboard" class="btn btn-lg">Open your dashboard &rarr;</a>"#
+    } else {
+        r#"<a href="/pricing" class="btn btn-lg">Get started &rarr;</a>"#
+    };
     let explainer = EXPLAINER_ORIGIN;
 
     let main_html = format!(
@@ -537,22 +563,19 @@ pub async fn page(
   <section class="hero">
     <div class="container hero-grid">
       <div>
-        <div class="eyebrow-pill"><span class="eyebrow-dot"></span> Open-source LLM relay &middot; Built for Pi Coding Agent</div>
-        <h1>One endpoint for all your <span class="hl">GPU boxes</span>.</h1>
-        <p class="hero-sub">Stop exposing ports or rewriting configs for every machine. Workers connect <em>out</em> over WebSocket to <code>{relay_host}</code>, and Pi Coding Agent or <code>curl</code> routes straight to your live local models.</p>
+        <div class="eyebrow-pill"><span class="eyebrow-dot"></span> Open source &middot; MIT licensed</div>
+        <h1>One endpoint for every GPU you <span class="hl">own or rent</span>.</h1>
+        <p class="hero-sub">ModelRelay puts the models on your own machines, and models that rent a cloud GPU only while they are in use, behind one OpenAI- and Anthropic-compatible API at <code>{relay_host}</code>. Machines connect <em>out</em>, so nothing of yours is exposed.</p>
         <div class="hero-cta">
-          <a href="#agents" class="btn btn-lg">Bootstrap With Your Agent &rarr;</a>
-          <a href="/integrate#pi" class="btn btn-lg btn-secondary">Pi &amp; API Setup</a>
-          <a href="/downloads" class="btn btn-lg btn-secondary">Download Desktop</a>
+          {hero_primary}
+          <a href="/setup" class="btn btn-lg btn-secondary">Connect a machine</a>
         </div>
         <div class="hero-meta">
-          <span>MIT Open Source</span>
-          <span>&middot;</span>
           <span>No inbound ports</span>
           <span>&middot;</span>
-          <span><a href="/AGENTS.md">AGENTS.md</a></span>
+          <span><a href="#agents">Let your coding agent set it up</a></span>
           <span>&middot;</span>
-          <span><a href="/docs">Read Docs &rarr;</a></span>
+          <span><a href="/docs">Read the docs &rarr;</a></span>
         </div>
       </div>
 
@@ -560,11 +583,11 @@ pub async fn page(
         <div class="term-top">
           <div class="term-dots"><i></i><i></i><i></i></div>
           <div class="term-tabs">
-            <button type="button" class="term-tab active" data-tab-btn="hero-pi">Pi Provider + OAuth</button>
-            <button type="button" class="term-tab" data-tab-btn="hero-curl">curl {relay_host}</button>
+            <button type="button" class="term-tab active" data-tab-btn="hero-curl">curl</button>
+            <button type="button" class="term-tab" data-tab-btn="hero-pi">Pi coding agent</button>
           </div>
         </div>
-        <div class="term-pane active" data-tab-pane="hero-pi">
+        <div class="term-pane" data-tab-pane="hero-pi">
 <pre><span class="tk-c"># 1. Install live /v1/models discovery for Pi (1 command)</span>
 curl -fsSL {site_url}/pi/modelrelay.ts \
   --create-dirs -o ~/.pi/agent/extensions/modelrelay.ts
@@ -574,20 +597,55 @@ pi
 <span class="tk-k">/login</span> <span class="tk-s">modelrelay</span>
 <span class="tk-c"># Context length &amp; reasoning efforts auto-populate from /v1/models</span></pre>
         </div>
-        <div class="term-pane" data-tab-pane="hero-curl">
-<pre><span class="tk-c"># List live models across your connected GPU workers</span>
+        <div class="term-pane active" data-tab-pane="hero-curl">
+<pre><span class="tk-c"># Every model you can call, on your machines or rented</span>
 curl {relay_url}/v1/models \
   -H <span class="tk-s">"Authorization: Bearer $MODELRELAY_API_KEY"</span>
 
-<span class="tk-c"># Stream chat completions directly from your home rig</span>
+<span class="tk-c"># Stream a chat completion from one of them</span>
 curl -N {relay_url}/v1/chat/completions \
   -H <span class="tk-s">"Content-Type: application/json"</span> \
   -H <span class="tk-s">"Authorization: Bearer $MODELRELAY_API_KEY"</span> \
   -d <span class="tk-g">'{{"model":"qwen3.5-27b","stream":true,"messages":[{{"role":"user","content":"Hi!"}}]}}'</span></pre>
         </div>
         <div class="term-foot">
-          <span>Works with llama.cpp, Ollama, vLLM &amp; LM Studio</span>
-          <a href="/integrate">Interactive setup &amp; live tester &rarr;</a>
+          <span>OpenAI Chat Completions and Responses, Anthropic Messages</span>
+          <a href="/integrate">Set up a client &rarr;</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ What is behind the endpoint ═══ -->
+  <section class="section" id="capacity">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow">What is behind it</div>
+        <h2>Your machines first. Rented GPUs when you need more.</h2>
+        <p>Both kinds of model are in the same <code>/v1/models</code> list, behind the same API key. A client cannot tell them apart.</p>
+      </div>
+      <div class="cap-grid">
+        <div class="cap-card">
+          <div class="cap-tag">Machines you own</div>
+          <h3>Serve what is already running</h3>
+          <p>Run the desktop app or the worker beside llama.cpp, Ollama, vLLM, LM Studio or SGLang. It dials out to the relay and offers whatever models that server has, as they change.</p>
+          <ul>
+            <li>Works behind NAT, at home or in a rack: no ports to open</li>
+            <li>Several machines with one model share its requests</li>
+            <li>Each conversation goes back to the machine that has it cached</li>
+          </ul>
+          <a href="/setup">Connect a machine &rarr;</a>
+        </div>
+        <div class="cap-card">
+          <div class="cap-tag">GPUs rented on demand</div>
+          <h3>Virtual models</h3>
+          <p>Give a model an ID and say what it needs. The first request rents a GPU from your own RunPod, Vast.ai, Lium, SaladCloud or Clore.ai account, starts vLLM, SGLang, llama.cpp or your Dockerfile on it, and gives the machine back when it has been idle.</p>
+          <ul>
+            <li>Nothing is rented, and nothing is spent, until a request arrives</li>
+            <li>The cheapest machine that fits, and more of them under load</li>
+            <li>Hourly and daily spending limits, and one switch to stop renting</li>
+          </ul>
+          <a href="https://github.com/ericflo/modelrelay/blob/main/docs/virtual-models.md" target="_blank" rel="noopener">How virtual models work &rarr;</a>
         </div>
       </div>
     </div>
@@ -683,7 +741,7 @@ curl -N {relay_url}/v1/chat/completions \
     <div class="container">
       <div class="video-head">
         <div class="section-head">
-          <div class="eyebrow">Explainer</div>
+          <div class="eyebrow">The long version</div>
           <h2>Watch the explainer</h2>
           <p>What one endpoint gets you, how the relay routes each conversation to the box that already has it cached, what happens when a box dies, and how the design is model-checked.</p>
         </div>
@@ -709,17 +767,17 @@ curl -N {relay_url}/v1/chat/completions \
   <section class="section" id="how">
     <div class="container">
       <div class="section-head">
-        <div class="eyebrow">How It Works</div>
-        <h2>Workers connect out. Requests route in.</h2>
-        <p>Run the ModelRelay Desktop app or worker binary next to your local model server. Your machines stay safely behind NAT while every client talks to one stable TLS endpoint.</p>
+        <div class="eyebrow">How it works</div>
+        <h2>Machines connect out. Requests come in.</h2>
+        <p>A machine of yours, or one the relay has rented, runs a worker beside its model server and dials the relay. Every client talks to one address over TLS, and the relay finds the machine.</p>
       </div>
 
       <div class="topo-card">
         <div class="topo-grid">
           <div class="topo-node">
             <div class="topo-tag">Clients</div>
-            <h3>Pi &amp; curl</h3>
-            <p>One endpoint, one API key in <code>auth.json</code>. Zero per-machine URLs or port juggling.</p>
+            <h3>Anything that speaks the API</h3>
+            <p>One address and one API key for Pi, Claude Code, Codex, an SDK or <code>curl</code>. No URL per machine.</p>
           </div>
           <div class="topo-arrow">
             <span>HTTPS / SSE</span>
@@ -727,9 +785,9 @@ curl -N {relay_url}/v1/chat/completions \
             <span>/v1/*</span>
           </div>
           <div class="topo-node relay">
-            <div class="topo-tag">Central Relay</div>
+            <div class="topo-tag">The relay</div>
             <h3>api.modelrelay.io</h3>
-            <p>Load-aware routing, per-provider FIFO queue, unbuffered SSE pass-through, and automatic requeue.</p>
+            <p>Routes each request to a machine that can take it, queues when all are busy, and streams the answer straight through.</p>
           </div>
           <div class="topo-arrow">
             <span>Outbound WSS</span>
@@ -737,9 +795,9 @@ curl -N {relay_url}/v1/chat/completions \
             <span>No open ports</span>
           </div>
           <div class="topo-node">
-            <div class="topo-tag">Your GPU Boxes</div>
-            <h3>Desktop App / Workers</h3>
-            <p>Talks to local <code>llama-server</code>, Ollama, vLLM, or LM Studio and refreshes models live.</p>
+            <div class="topo-tag">Your GPUs, owned or rented</div>
+            <h3>Desktop app or worker</h3>
+            <p>Talks to the local <code>llama-server</code>, Ollama, vLLM, SGLang or LM Studio and keeps its model list current.</p>
           </div>
         </div>
       </div>
@@ -749,21 +807,21 @@ curl -N {relay_url}/v1/chat/completions \
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
           </div>
-          <h3>Zero Inbound Firewall Holes</h3>
+          <h3>Nothing to open in a firewall</h3>
           <p>Workers initiate outbound WebSocket connections with exponential backoff, heartbeats, and graceful drain &mdash; ideal for home networks, WSL, or cloud GPUs behind NAT.</p>
         </div>
         <div class="pillar">
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           </div>
-          <h3>Streaming &amp; Instant Cancellation</h3>
+          <h3>Streaming, and cancelling that reaches the GPU</h3>
           <p>SSE tokens stream straight through without buffering. Hit Escape in Pi or <code>Ctrl+C</code> in <code>curl</code> and cancellation propagates immediately to stop GPU generation.</p>
         </div>
         <div class="pillar">
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </div>
-          <h3>Live Model Discovery</h3>
+          <h3>The model list keeps itself current</h3>
           <p>Workers poll your backend&rsquo;s <code>/v1/models</code> and publish changes dynamically. Swap a GGUF on your workstation and Pi picks it up automatically.</p>
         </div>
       </div>
