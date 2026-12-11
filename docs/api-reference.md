@@ -4,7 +4,7 @@ ModelRelay exposes a single OpenAI- and Anthropic-compatible HTTPS endpoint — 
 
 ## Authentication
 
-Every request needs an API key. Make one on the dashboard's **API Keys** tab, and send it in either header format:
+Every request needs an API key. Make one on the dashboard's **API Keys** page, and send it in either header format:
 
 - `Authorization: Bearer <MODELRELAY_API_KEY>` (OpenAI Chat Completions, Responses, `/v1/models`)
 - `x-api-key: <MODELRELAY_API_KEY>` (Anthropic Messages `/v1/messages`)

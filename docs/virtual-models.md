@@ -61,7 +61,7 @@ Two more settings choose where a rented machine gets its worker binary; see
 ## Five-minute tour
 
 Store a cloud key, register a model, send a request. All three can be done
-on the dashboard's **Virtual Models** tab. With an API key of your account
+on the dashboard: **GPU Clouds** for the key, **Models** for the model. With an API key of your account
 they look like this:
 
 ```bash
@@ -988,7 +988,7 @@ Each account manages its own virtual models, in either of two ways:
 
 | With | Where | Acts on |
 |---|---|---|
-| A sign-in | The dashboard's **Virtual Models** tab | The signed-in account. |
+| A sign-in | The dashboard's **Models**, **Machines**, **Spend** and **GPU Clouds** pages | The signed-in account. |
 | An API key | `/v1/virtual-models` and `/v1/fleet/*` on the relay | The key's account. |
 
 These endpoints spend money and can run arbitrary code on your cloud account.
@@ -1075,19 +1075,27 @@ A model's `status.state` is one of:
 
 ## Dashboard
 
-The dashboard has a **Virtual Models** tab with three views:
+Four pages of the dashboard are about virtual models, each at an address of
+its own:
 
-- **Models** registers and edits models. *Server options* in the form takes
-  any argument, environment variable or file for the model server, and each
-  model shows the command it runs. *Preview machines* shows what the current
-  constraints would rent, and from where.
-- **GPU Clouds** stores and checks cloud keys, and sets the spending limits.
-- **Fleet & Spend** shows what is rented now and what each machine is doing
-  (with the tail of its boot log), spend by day, cloud and model, the launch
-  history, and a log of what the fleet did.
+- **Models** (`/dashboard/models`) lists every model the account can call,
+  virtual or on its own machines, with its state and routing. *New virtual
+  model* opens the form: *Server options* takes any argument, environment
+  variable or file for the model server, and *See what this would rent* shows
+  what the current constraints would rent, and from where. An open model
+  shows its machines and the command it runs.
+- **Machines** (`/dashboard/machines`) shows what is rented now and what each
+  machine is doing (with the tail of its boot log), what was rented before,
+  and a log of what the fleet did.
+- **Spend** (`/dashboard/spend`) shows what renting costs right now, spend by
+  day, cloud and model, the spending limits, and the off switch.
+- **GPU Clouds** (`/dashboard/clouds`) stores and checks cloud keys.
 
-Every account has the tab, and sees and changes only its own models, cloud
-keys, limits and machines. Where subscriptions are sold, an account has it
+**Overview** puts anything that needs attention first: a model that cannot
+start, a cloud key that stopped working, a limit that has been reached.
+
+Every account has these pages, and sees and changes only its own models, cloud
+keys, limits and machines. Where subscriptions are sold, an account has them
 while its subscription is active.
 
 ## How the fleet is kept in line

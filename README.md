@@ -141,7 +141,7 @@ docker compose up -d   # relay on :8080, dashboard on :8081
 
 **2. Make the first account.** Open `http://localhost:8081` and sign up. The first account made is the administrator. After that, registration is closed until an administrator opens it or makes accounts for people on the dashboard's **Accounts** tab.
 
-**3. Copy an API key** from the dashboard's **API Keys** tab.
+**3. Make an API key** on the dashboard's **API Keys** page.
 
 **4. Start a worker** with that key, next to `llama-server`, Ollama, vLLM, or any OpenAI-compatible backend. On the same machine, put the key in `.env` as `MODELRELAY_API_KEY`, set `WORKER_BACKEND_URL` and `WORKER_MODELS` there to your backend and its models, and run:
 
@@ -425,13 +425,13 @@ The dashboard is set with environment variables only.
 
 A relay has accounts. Everything on it belongs to exactly one account: API keys, connected workers, the models those workers serve, routing settings, virtual models, GPU cloud keys and spending limits. Nothing is shared across accounts, and no account sees another's.
 
-People make an account and sign in on the dashboard. On a new install nobody has an account, and the first one made on the dashboard's `/signup` is the administrator. After that registration is closed. An administrator either opens it, so that anyone who reaches the site can sign up, or makes accounts for people (an email and a first password) on the dashboard's **Accounts** tab. An administrator can also make another account an administrator and set an account's password.
+People make an account and sign in on the dashboard. On a new install nobody has an account, and the first one made on the dashboard's `/signup` is the administrator. After that registration is closed. An administrator either opens it, so that anyone who reaches the site can sign up, or makes accounts for people (an email and a first password) on the dashboard's **Accounts** page. An administrator can also make another account an administrator and set an account's password.
 
-Accounts differ only in being an administrator or not. An administrator's dashboard has the extra **Accounts** tab; everything else is the same for every account. Every account can change its own password on the **Account** tab.
+Accounts differ only in being an administrator or not. An administrator's dashboard has the extra **Accounts** page; everything else is the same for every account. Every account can change its own password on the **Settings** page.
 
 ### API keys
 
-Each account makes as many API keys as it wants on the dashboard's **API Keys** tab and can revoke any of them. One kind of key does everything for its account:
+Each account makes as many API keys as it wants on the dashboard's **API Keys** page and can revoke any of them. One kind of key does everything for its account:
 
 - **Clients** send it as `Authorization: Bearer <key>` or `x-api-key: <key>`. Without a valid key the relay answers `401`. A request reaches only the workers and models of the key's account. The key is never passed on to a worker or its backend.
 - **Workers** join with it (`--api-key`, `MODELRELAY_API_KEY`, or `api_key` in the config file) and serve the key's account.
@@ -463,14 +463,18 @@ To script what the dashboard does for an account, use that account's API key on 
 
 The dashboard is the only UI. Signed in, an account sees:
 
-- **Overview** — its connected workers with live load, queue depth and routing settings
+- **Overview** — what needs attention, what is running and what it costs right now
+- **Models** — every model in one list, on your own machines or rented on demand, with its routing; make and edit virtual models
+- **Machines** — your connected machines with their load, and the GPUs rented now and before
+- **Spend** — what renting costs, by day, cloud and model, with the spending limits and the off switch
 - **API Keys** — make and revoke keys
-- **Virtual Models** — models that rent a GPU when a request arrives
-- **Quick Connect** — copy-paste setup for clients
-- **Account** — change the password
+- **GPU Clouds** — the cloud keys virtual models rent with
+- **Settings** — the account, its password and the theme
 - **Accounts** (administrators only) — open or close registration, make accounts, make an account an administrator, set an account's password
 
-The **Setup Wizard** at `/setup` walks through connecting a worker: installing `modelrelay-worker`, writing its config file with your key filled in, starting it on boot, and verifying the connection. Use it whenever you add a GPU box.
+Each has an address of its own (`/dashboard/models`, `/dashboard/spend` and so on), so a page can be reloaded, bookmarked or linked to.
+
+**Connect a machine** at `/setup` walks through connecting a worker: installing `modelrelay-worker`, writing its config file with your key filled in, starting it on boot, and checking the connection. It can also hand the whole job to your coding agent. Use it whenever you add a machine.
 
 ## Production deployment
 

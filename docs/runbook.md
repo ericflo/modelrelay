@@ -73,7 +73,7 @@ curl -s -H "Authorization: Bearer $MODELRELAY_API_KEY" \
 If expected models are missing, the worker is either down, failed to
 register, or joined a different account.  Check worker logs for
 connection errors or authentication failures.  The dashboard's
-**Overview** tab lists the account's connected workers with their load.
+**Machines** page lists the account's connected workers with their load.
 
 ---
 
@@ -86,7 +86,7 @@ dashboard.  There is no operator's API on the relay.
 
 On a new install nobody has an account.  The first account made on the
 dashboard's `/signup` is the administrator.  After that registration is
-closed.  On the **Accounts** tab an administrator can:
+closed.  On the **Accounts** page an administrator can:
 
 - open registration, so that anyone who reaches the site can sign up, or
   close it again
@@ -95,12 +95,12 @@ closed.  On the **Accounts** tab an administrator can:
 - set an account's password
 
 Accounts differ only in being an administrator or not.  Every account can
-change its own password on the **Account** tab.  `ADMIN_EMAILS` on the
+change its own password on the **Settings** page.  `ADMIN_EMAILS` on the
 dashboard makes the accounts with those emails administrators at start.
 
 ### API Keys
 
-Each account makes its own keys on the **API Keys** tab and can revoke any
+Each account makes its own keys on the **API Keys** page and can revoke any
 of them.  One kind of key does everything for its account: clients send
 it, and workers join with it.
 
@@ -117,8 +117,8 @@ connects.
 
 ### Watching Workers and Queues
 
-The dashboard's **Overview** tab shows the signed-in account's connected
-workers with live load, queue depth, and routing settings.  For scripts,
+The dashboard's **Machines** page shows the signed-in account's connected
+workers with their load, and **Models** shows each model's queue and routing.  For scripts,
 use the account's API key on the relay:
 
 ```bash
@@ -149,7 +149,7 @@ whenever you add another GPU box.
 
 **Requests return 401:**
 The client sent no API key, or the key is unknown or revoked.  Every
-request needs one.  Make a key on the dashboard's **API Keys** tab and
+request needs one.  Make a key on the dashboard's **API Keys** page and
 send it as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
 **A valid API key gets `503` while workers are connected:**
