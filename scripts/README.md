@@ -1,5 +1,9 @@
 # Scripts
 
+## ux/ — Dashboard and site checks
+
+A local stack to look at the dashboard and the public site in, with scripts that take screenshots at desktop and phone sizes and check behaviour, layout, contrast and page structure in a browser. See [ux/README.md](ux/README.md).
+
 ## loadtest.py — Load Testing Tool
 
 A Python load testing tool for benchmarking modelrelay-server performance. Sends concurrent OpenAI-compatible chat/completions requests and reports latency percentiles, throughput, and error rates.
