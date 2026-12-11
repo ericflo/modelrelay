@@ -586,6 +586,11 @@ response for each model. The next search after completion fetches fresh prices
 and availability. Clore limits authenticated calls to one per second per
 account. [Clore API rate limits](https://clore.ai/api-docs)
 
+Run `benchmark_cold_stream_after_salad_stockout` to replay a marketplace
+where only the 21st cheapest eligible Salad GPU class has stock. The local
+provider receives a single-replica rental and hands its bootstrap token to
+the worker. The benchmark times the client through its first generated text.
+
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
 local HTTP server. Each mock rental runs the fleet's download script in a
@@ -944,7 +949,7 @@ What follows from that:
 | RunPod | Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares each available tier's per-GPU quote multiplied by the requested count. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
-| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. For a model or an offers preview, the relay checks stock on the six cheapest eligible GPU classes, up to three at once per client. |
+| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay checks the six cheapest eligible classes first. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
 
 ## Limits

@@ -37,6 +37,7 @@ modelrelay-protocol = { workspace = true, features = ["admin-api"] }
 modelrelay-fleet.workspace = true
 
 [dev-dependencies]
+base64 = "0.22"
 futures-util.workspace = true
 http.workspace = true
 proptest = { version = "1", default-features = false, features = ["std"] }

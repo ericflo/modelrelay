@@ -11,7 +11,9 @@ use axum::{
     routing::{get, post},
 };
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
-use modelrelay_fleet::cloud::{Clore, Cloud, CloudConnector, CloudError, CloudSecret};
+use modelrelay_fleet::cloud::{
+    Clore, Cloud, CloudConnector, CloudEndpoints, CloudError, CloudSecret, HttpConnector,
+};
 use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
 use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints};
 use modelrelay_server::{
@@ -260,9 +262,12 @@ async fn launch_at(cloud: &MockCloud, index: usize) -> (String, String) {
     })
     .await
     .expect("an instance is rented");
+    launch_fields(&launch.script)
+}
+
+fn launch_fields(script: &str) -> (String, String) {
     let field = |name: &str| {
-        launch
-            .script
+        script
             .lines()
             .find_map(|line| line.strip_prefix(&format!("{name}='")))
             .and_then(|rest| rest.strip_suffix('\''))
@@ -383,7 +388,107 @@ async fn benchmark_cold_stream_after_four_gpu_capacity_miss() {
     time_cold_stream(&relay, &cloud, 1).await;
 }
 
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
+async fn benchmark_cold_stream_after_salad_stockout() {
+    use base64::Engine as _;
+
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = Arc::clone(&groups);
+    let rented = Arc::clone(&groups);
+    let api = Router::new()
+        .route(
+            "/organizations/org/gpu-classes",
+            get(async || {
+                let items: Vec<_> = (1..=24)
+                    .map(|i| {
+                        json!({
+                            "id": format!("class-{i}"), "name": "RTX 3090 (24 GB)",
+                            "prices":[{"priority":"high","price":f64::from(i)/100.0}]
+                        })
+                    })
+                    .collect();
+                Json(json!({"items":items}))
+            }),
+        )
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(async |Json(q): Json<Value>| {
+                let free = q["gpu_classes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("class-21"));
+                Json(json!({"available_gpu_high":u32::from(free)}))
+            }),
+        )
+        .route(
+            "/organizations/org/projects/test/containers",
+            get(move || {
+                let rows = Arc::clone(&listed);
+                async move { Json(json!({"items":*rows.lock().await})) }
+            })
+            .post(move |Json(body): Json<Value>| {
+                let rows = Arc::clone(&rented);
+                let created = created.clone();
+                async move {
+                    assert_eq!(
+                        body["container"]["resources"]["gpu_classes"],
+                        json!(["class-21"])
+                    );
+                    assert_eq!(body["replicas"], 1);
+                    let script = base64::engine::general_purpose::STANDARD
+                        .decode(
+                            body["container"]["environment_variables"]["MR_BOOT"]
+                                .as_str()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let group = json!({"name":body["name"], "current_state":{"status":"running"}});
+                    rows.lock().await.push(group.clone());
+                    created
+                        .send(launch_fields(std::str::from_utf8(&script).unwrap()))
+                        .unwrap();
+                    Json(group)
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |_| {
+        Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
+            salad: base,
+            ..CloudEndpoints::default()
+        }))
+    })
+    .await;
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/salad",
+            Some(json!({"api_key":"salad-test-0123456789","organization":"org","project":"test"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    time_cold_stream_with_launch(&relay, async { launches.recv().await.unwrap() }).await;
+    assert_eq!(groups.lock().await.len(), 1);
+}
+
 async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {
+    time_cold_stream_with_launch(relay, async {
+        assert_eq!(cloud.launches().len(), prior_attempts);
+        launch_at(cloud, prior_attempts).await
+    })
+    .await;
+    assert_eq!(cloud.launches().len(), prior_attempts + 1);
+}
+
+async fn time_cold_stream_with_launch(
+    relay: &Relay,
+    launch: impl Future<Output = (String, String)>,
+) {
     let checkpoint = std::env::var("MODELRELAY_BENCH_CHECKPOINT_URL")
         .or_else(|_| std::env::var("MODELRELAY_BENCH_HUB_REPO"))
         .ok();
@@ -396,10 +501,9 @@ async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usiz
         .await;
     // Let the configuration wakes settle before admitting a cold request.
     sleep(Duration::from_millis(650)).await;
-    assert_eq!(cloud.launches().len(), prior_attempts);
 
     let boot = async {
-        let (instance, token) = launch_at(cloud, prior_attempts).await;
+        let (instance, token) = launch.await;
         if let Some(url) = &checkpoint {
             let (status, script) = relay
                 .call(
@@ -468,7 +572,6 @@ async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usiz
     .await
     .unwrap();
     worker.abort();
-    assert_eq!(cloud.launches().len(), prior_attempts + 1);
     eprintln!("Client cold TTFT {ttft:?}");
 }
 

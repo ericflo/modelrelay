@@ -488,3 +488,123 @@ async fn salad_uses_its_stock_checks_on_requested_gpu_models() {
     assert_eq!(missing.len(), 0);
     assert_eq!(requests.count.load(Ordering::Relaxed), 3);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaladInventory {
+    Sparse,
+    SoldOut,
+    NoGroupCounts,
+    StockMoved,
+}
+
+impl SaladInventory {
+    fn response(self, ids: &[u32]) -> Value {
+        if self == Self::NoGroupCounts && ids.len() > 1 {
+            return json!({});
+        }
+        let count = ids
+            .iter()
+            .map(|id| match id {
+                _ if self == Self::SoldOut => 0,
+                21 | 23 if self == Self::StockMoved && ids.len() == 1 => 0,
+                21 => 2,
+                23 => 3,
+                29 => 8,
+                _ => 0,
+            })
+            .sum::<u32>();
+        json!({"available_gpu_high": count})
+    }
+}
+
+#[tokio::test]
+async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
+    use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StockMoved};
+    let revision = Arc::new(std::sync::Mutex::new(Sparse));
+    let stock = Arc::clone(&revision);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = Arc::clone(&seen);
+    let app = Router::new()
+        .route(
+            "/organizations/org/gpu-classes",
+            get(async || {
+                let mut items: Vec<_> = (1..=32)
+                    .rev()
+                    .map(|i| {
+                        json!({
+                            "id": i.to_string(), "name": "RTX 4060 Ti (16 GB)",
+                            "prices":[{"priority":"high", "price":f64::from(i)/100.0}]
+                        })
+                    })
+                    .collect();
+                items.push(json!({"id":"excluded","name":"RTX 3080 (10 GB)",
+                "prices":[{"priority":"high", "price":0.01}]}));
+                Json(json!({"items":items}))
+            }),
+        )
+        .route(
+            "/organizations/org/availability/sce-gpu-availability",
+            post(move |Json(q): Json<Value>| {
+                let inventory = *stock.lock().unwrap();
+                let ids: Vec<u32> = q["gpu_classes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.as_str().unwrap().parse().unwrap())
+                    .collect();
+                assert!(ids.iter().all(|&id| id <= 30), "over-budget class");
+                assert_eq!(
+                    (
+                        q["cpu"].as_u64(),
+                        q["memory"].as_u64(),
+                        q["storage_amount"].as_u64()
+                    ),
+                    (Some(4), Some(16 * 1024), Some(80 << 30))
+                );
+                let response = inventory.response(&ids);
+                calls.lock().unwrap().push(ids);
+                async move { Json(response) }
+            }),
+        );
+    let (base, requests) = serve(app).await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = Need {
+        max_hourly_usd: 0.30,
+        ..need()
+    };
+    for inventory in [Sparse, SoldOut, NoGroupCounts, StockMoved] {
+        *revision.lock().unwrap() = inventory;
+        seen.lock().unwrap().clear();
+        let offers = cloud
+            .offers_for_model(&need, &["4060".into()])
+            .await
+            .unwrap();
+        let found: Vec<_> = offers
+            .iter()
+            .map(|o| (o.id.as_str(), o.availability.as_deref()))
+            .collect();
+        match inventory {
+            SoldOut => assert_eq!(found.len(), 0),
+            StockMoved => assert_eq!(found, [("29", Some("8 free"))], "cheaper stock moved"),
+            Sparse | NoGroupCounts => {
+                assert_eq!(found, [("21", Some("2 free")), ("23", Some("3 free"))]);
+            }
+        }
+        let calls = seen.lock().unwrap();
+        assert!(calls.contains(&(7..=30).collect()));
+        if inventory == Sparse {
+            assert!(
+                !calls
+                    .iter()
+                    .any(|ids| ids.len() == 1 && (7..=18).contains(&ids[0]))
+            );
+        } else if inventory == SoldOut {
+            assert_eq!(
+                calls.len(),
+                7,
+                "six singles and one check for the entire remainder"
+            );
+        }
+    }
+    assert_eq!(requests.peak.load(Ordering::Relaxed), 3);
+}

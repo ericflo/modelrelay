@@ -18,9 +18,8 @@ const MAX_CPU: u32 = 16;
 const MAX_RAM_GB: u32 = 60;
 const MAX_DISK_GB: u32 = 250;
 
-/// Availability is reported per class. Limit both the number of checks
-/// and the number of simultaneous requests to the organization.
-const MAX_STOCK_CHECKS: usize = 6;
+/// Check this many cheap candidates individually before widening the search.
+const STOCK_BATCH: usize = 6;
 const STOCK_CONCURRENCY: usize = 3;
 
 /// A `SaladCloud` organization and project.
@@ -64,12 +63,11 @@ impl Salad {
         )
     }
 
-    /// How many machines of a class are free right now, or `None` when Salad
-    /// will not say.
-    async fn stock(&self, class_id: &str, need: &Need) -> Option<u32> {
+    /// How many machines could take this request with any of the listed classes.
+    async fn stock(&self, classes: &[Offer], need: &Need) -> Option<u32> {
         let _slot = self.stock_slots.acquire().await.ok()?;
         let body = json!({
-            "gpu_classes": [class_id],
+            "gpu_classes": classes.iter().map(|offer| &offer.id).collect::<Vec<_>>(),
             "cpu": need.min_cpu_cores.clamp(1, MAX_CPU),
             "memory": need.min_ram_gb.clamp(1, MAX_RAM_GB) * 1024,
             "storage_amount": u64::from(need.disk_gb.clamp(1, MAX_DISK_GB)) << 30,
@@ -79,7 +77,57 @@ impl Salad {
             self.organization
         );
         let reply = self.api.read(Method::POST, &path, Some(&body)).await.ok()?;
-        num(&reply, "available_gpu_high").map(super::http::to_u32)
+        num(&reply, "available_gpu_high")
+            .filter(|count| (0.0..=f64::from(u32::MAX)).contains(count) && count.fract() == 0.0)
+            .map(super::http::to_u32)
+    }
+
+    async fn check_classes(&self, classes: &[Offer], need: &Need) -> Vec<Offer> {
+        let checks = classes.iter().map(|offer| async {
+            let availability = match self.stock(std::slice::from_ref(offer), need).await {
+                Some(0) => return None,
+                Some(free) => format!("{free} free"),
+                None => "unknown".to_string(),
+            };
+            Some(Offer {
+                availability: Some(availability),
+                ..offer.clone()
+            })
+        });
+        join_all(checks).await.into_iter().flatten().collect()
+    }
+
+    async fn find_stock(&self, sorted: &[Offer], need: &Need) -> Vec<Offer> {
+        let (cheapest, rest) = sorted.split_at(sorted.len().min(STOCK_BATCH));
+        let offers = self.check_classes(cheapest, need).await;
+        if !offers.is_empty() || rest.is_empty() {
+            return offers;
+        }
+
+        let mut ranges = vec![rest];
+        while let Some(range) = ranges.pop() {
+            if range.len() > STOCK_BATCH {
+                match self.stock(range, need).await {
+                    Some(0) => continue,
+                    Some(_) => {
+                        // The aggregate identifies no particular card. Inspect
+                        // cheaper halves first and confirm individual quotes.
+                        let (lower, higher) = range.split_at(range.len().div_ceil(2));
+                        ranges.extend([higher, lower]);
+                        continue;
+                    }
+                    // If a group lookup fails, use ordinary per-class checks.
+                    None => {}
+                }
+            }
+            for batch in range.chunks(STOCK_BATCH) {
+                let offers = self.check_classes(batch, need).await;
+                if !offers.is_empty() {
+                    return offers;
+                }
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -199,17 +247,7 @@ impl Salad {
             })
             .collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
-        candidates.truncate(MAX_STOCK_CHECKS);
-
-        let checks = candidates.into_iter().map(|mut offer| async move {
-            offer.availability = Some(match self.stock(&offer.id, need).await {
-                Some(0) => return None,
-                Some(free) => format!("{free} free"),
-                None => "unknown".to_string(),
-            });
-            Some(offer)
-        });
-        Ok(join_all(checks).await.into_iter().flatten().collect())
+        Ok(self.find_stock(&candidates, need).await)
     }
 }
 
