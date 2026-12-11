@@ -71,6 +71,7 @@ impl MockCloud {
             vram_gb,
             cpu_cores: Some(16),
             ram_gb: Some(64),
+            download_mbps: None,
             hourly_usd,
             fixed_usd: 0.0,
             region: Some("US".to_string()),

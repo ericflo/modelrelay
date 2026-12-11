@@ -311,6 +311,16 @@ first also contribute the time spent waiting as a lower bound. For an
 infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
+When two untried physical hosts tie on provider, GPU model and count, VRAM,
+tier, hourly price and entry fee, the relay can use the reported download
+rates to choose where to pull the image and weights. It picks the fastest
+such host if its rate is at least twice the first host's rate. Both hosts
+must report a speed and have no matching host-specific rental or image-contact
+history in the comparison. A host with an unknown speed stays eligible.
+The `virtual model placement` event records the winning host's
+`reported_download_mbps` and gives `reported_host_download` as the reason
+when the speed comparison changes the selection.
+
 After five boot outcomes on a host in the past 24 hours, the relay compares
 that day with the preceding six. It uses the recent observations when the
 middle halves of startup times or observed paid times are separated by more
@@ -655,6 +665,11 @@ Run `benchmark_cold_stream_with_vast_seller_id` to replay a failed Vast
 machine alongside a $0.21/hour listing with only a seller ID and a
 $0.34/hour fallback. It uses the real relay and worker on loopback, with
 simulated startup delays of 95 ms and 265 ms, respectively.
+
+Run `benchmark_cold_stream_on_untried_vast_hosts` for a first launch on two
+$0.21/hour RTX 3090 hosts reporting 160 and 960 Mbps. The fixture models a
+12 MB transfer at the selected rate and measures the stream through its first
+text. A faster-link $0.34/hour RTX A6000 is also available.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090

@@ -241,6 +241,7 @@ fn offer_from(server: &Value, need: &Need) -> Option<Offer> {
         vram_gb: to_u32(num(specs, "gpuram").unwrap_or(0.0)),
         cpu_cores: threads,
         ram_gb: ram.map(to_u32),
+        download_mbps: down.is_finite().then(|| to_u32(down)),
         hourly_usd: per_day / 24.0 * (1.0 + RENTER_FEE),
         fixed_usd: ORDER_FEE_USD,
         region: net
@@ -517,6 +518,7 @@ mod tests {
         assert_eq!(offer.id, "4242");
         assert_eq!(offer.gpu, "RTX 4090");
         assert_eq!(offer.cpu_cores, Some(32));
+        assert_eq!(offer.download_mbps, Some(940));
         assert_eq!(offer.region.as_deref(), Some("DE"));
         // 4.8 a day is 0.20 an hour; with the 5% fee, 0.21.
         assert!((offer.hourly_usd - 0.21).abs() < 1e-9);

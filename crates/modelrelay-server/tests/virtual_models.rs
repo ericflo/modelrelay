@@ -1219,9 +1219,40 @@ enum VastListings {
     CrowdedPage,
     SameSeller,
     ConcurrentPreviews,
+    UntriedHosts,
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with a bandwidth-limited transfer on untried hosts"]
+async fn benchmark_cold_stream_on_untried_vast_hosts() {
+    let runs = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::UntriedHosts),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::UntriedHosts)
+    );
+    assert_eq!(runs, ((204, 1), (204, 1)));
+}
+
+fn host_mbps(id: u64) -> u64 {
+    match id {
+        203 => 160,
+        204 => 960,
+        202 => 2000,
+        _ => panic!("unexpected host {id}"),
+    }
 }
 
 fn vast_page(market: VastListings, q: &Value) -> Value {
+    if market == VastListings::UntriedHosts {
+        let rows = [203, 204, 202].map(|id| {
+            json!({
+                "id":id, "machine_id":id, "inet_down":host_mbps(id),
+                "gpu_name":if id == 202 { "RTX A6000" } else { "RTX 3090" },
+                "gpu_ram":if id == 202 { 49152 } else { 24576 },
+                "dph_total":if id == 202 { 0.34 } else { 0.21 }
+            })
+        });
+        return json!({"offers":rows});
+    }
     if market == VastListings::SameSeller {
         // The first machine is cooling down. The second listing names only its seller.
         return json!({"offers":[
@@ -1287,7 +1318,7 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
             let rows = Arc::clone(&rented);
             let created = created.clone();
             async move {
-                let rate = match id { 200 => 0.18, 201 => 0.21, 202 => 0.34, _ => panic!("unexpected ask {id}") };
+                let rate = match id { 200 => 0.18, 201 | 203 | 204 => 0.21, 202 => 0.34, _ => panic!("unexpected ask {id}") };
                 rows.lock().await.push(json!({"id":1000+id, "label":body["label"], "actual_status":"running", "dph_total":rate}));
                 created.send((id, launch_fields(body["onstart"].as_str().unwrap()))).unwrap();
                 Json(json!({"success":true,"new_contract":1000+id}))
@@ -1330,6 +1361,10 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
     );
     let launch = async {
         let (id, launch) = launches.recv().await.unwrap();
+        if market == VastListings::UntriedHosts {
+            // Model a 12 MB cold download at the selected host's advertised rate.
+            sleep(Duration::from_millis(12 * 8 * 1000 / host_mbps(id))).await;
+        }
         if market == VastListings::SameSeller {
             sleep(Duration::from_millis(if id == 201 { 95 } else { 265 })).await;
         }

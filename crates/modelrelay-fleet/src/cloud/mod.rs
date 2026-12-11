@@ -89,6 +89,8 @@ pub struct Offer {
     pub cpu_cores: Option<u32>,
     /// System memory in GB, where the cloud says.
     pub ram_gb: Option<u32>,
+    /// The physical host's reported internet download rate in megabits per second.
+    pub download_mbps: Option<u32>,
     /// Dollars an hour for the whole instance, fees included.
     pub hourly_usd: f64,
     /// One-time dollars charged at rental.

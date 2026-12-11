@@ -157,6 +157,7 @@ mod tests {
             vram_gb: vram,
             cpu_cores: Some(8),
             ram_gb: Some(32),
+            download_mbps: None,
             hourly_usd: price,
             fixed_usd: 0.0,
             region: Some("US".to_string()),

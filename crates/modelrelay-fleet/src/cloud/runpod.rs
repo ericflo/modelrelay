@@ -218,6 +218,7 @@ impl Cloud for RunPod {
                     // The concrete allocation is known only after rental.
                     cpu_cores: None,
                     ram_gb: None,
+                    download_mbps: None,
                     hourly_usd: price * f64::from(gpu_requirements.count),
                     fixed_usd: 0.0,
                     region: None,

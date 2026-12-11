@@ -235,7 +235,8 @@ fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
     {
         return None;
     }
-    if num(executor, "effective_download_speed_mbps").is_some_and(|mbps| mbps < MIN_DOWNLOAD_MBPS) {
+    let download_mbps = num(executor, "effective_download_speed_mbps");
+    if download_mbps.is_some_and(|mbps| mbps < MIN_DOWNLOAD_MBPS) {
         return None;
     }
     let host_gpu_count = num(executor, "gpu_count").map(to_u32).filter(|&n| n > 0);
@@ -286,6 +287,7 @@ fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
         vram_gb: to_u32(num(gpu, "capacity").unwrap_or(0.0) / 1024.0),
         cpu_cores: cores,
         ram_gb: ram,
+        download_mbps: download_mbps.map(to_u32).filter(|&rate| rate > 0),
         hourly_usd: per_gpu * f64::from(need.gpu_count),
         fixed_usd: 0.0,
         region: executor
@@ -476,11 +478,14 @@ mod tests {
         assert!(offer_from(&slow, &need(1)).is_none());
         let mut fast = executor(1, 1, &Value::Null);
         fast["effective_download_speed_mbps"] = json!(1503.0);
-        assert!(offer_from(&fast, &need(1)).is_some());
+        assert_eq!(
+            offer_from(&fast, &need(1)).unwrap().download_mbps,
+            Some(1503)
+        );
         // A host that does not say how fast it is stays on offer.
         let mut unknown = executor(1, 1, &Value::Null);
         unknown["effective_download_speed_mbps"] = Value::Null;
-        assert!(offer_from(&unknown, &need(1)).is_some());
+        assert_eq!(offer_from(&unknown, &need(1)).unwrap().download_mbps, None);
     }
 
     #[test]

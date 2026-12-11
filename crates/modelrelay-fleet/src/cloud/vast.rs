@@ -397,6 +397,7 @@ fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
         vram_gb: to_u32(num(ask, "gpu_ram").unwrap_or(0.0) / 1024.0),
         cpu_cores: num(ask, "cpu_cores_effective").map(to_u32),
         ram_gb: num(ask, "cpu_ram").map(|megabytes| to_u32(megabytes / 1024.0)),
+        download_mbps: num(ask, "inet_down").map(to_u32).filter(|&rate| rate > 0),
         hourly_usd: hourly.max(with_disk),
         fixed_usd: ESTIMATED_DOWNLOAD_GB * num(ask, "inet_down_cost").unwrap_or(0.0).max(0.0),
         region: country,

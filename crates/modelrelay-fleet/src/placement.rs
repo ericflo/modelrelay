@@ -212,6 +212,40 @@ struct Peer<'a> {
     last_host: u64,
 }
 
+fn same_hardware(a: &Offer, b: &Offer) -> bool {
+    a.cloud == b.cloud
+        && a.gpu == b.gpu
+        && a.gpu_count == b.gpu_count
+        && a.vram_gb == b.vram_gb
+        && a.trust == b.trust
+}
+
+// With no boot or image-contact observations for either host, prefer a
+// materially faster advertised link over breaking the tie by listing ID.
+fn faster_untried_host(chosen: &Peer<'_>, priced: &[(&Peer<'_>, PriceFit)]) -> Option<usize> {
+    let untried =
+        |p: &Peer<'_>| p.last_host == 0 && p.host_contact.is_none() && p.offer.host.is_some();
+    if !untried(chosen) || !crate::cloud::rents_hosts(chosen.offer.cloud) {
+        return None;
+    }
+    let baseline = chosen.offer.download_mbps.filter(|&rate| rate > 0)?;
+    priced
+        .iter()
+        .filter_map(|&(p, fit)| {
+            if fit != PriceFit::SameQuote
+                || !untried(p)
+                || !same_hardware(chosen.offer, p.offer)
+                || p.offer.host == chosen.offer.host
+            {
+                return None;
+            }
+            let rate = p.offer.download_mbps?;
+            (rate / 2 >= baseline).then_some((std::cmp::Reverse(rate), p.index))
+        })
+        .min()
+        .map(|(_, i)| i)
+}
+
 #[derive(Default)]
 struct RecentTimings {
     timings: Timings,
@@ -684,22 +718,22 @@ impl StartupHistory {
         let Some((chosen, fit)) = chosen else {
             return (0, "quoted_price");
         };
-        if *fit == PriceFit::SameQuote
-            && !explore
-            && let Some(index) = remaining.and_then(|secs| deadline::prefer(chosen, &priced, secs))
-        {
-            return (index, "observed_deadline_readiness");
-        }
-        if *fit == PriceFit::SameQuote
-            && let Some(index) = self.faster_image_contact(chosen, &priced, close, explore)
-        {
-            return (index, "observed_image_contact");
-        }
-        if *fit == PriceFit::SameQuote
-            && !explore
-            && let Some(index) = self.faster_equivalent_host(chosen, &priced, close)
-        {
-            return (index, "observed_host_contact");
+        if *fit == PriceFit::SameQuote {
+            if !explore
+                && let Some(index) =
+                    remaining.and_then(|secs| deadline::prefer(chosen, &priced, secs))
+            {
+                return (index, "observed_deadline_readiness");
+            }
+            if let Some(index) = self.faster_image_contact(chosen, &priced, close, explore) {
+                return (index, "observed_image_contact");
+            }
+            if !explore && let Some(index) = self.faster_equivalent_host(chosen, &priced, close) {
+                return (index, "observed_host_contact");
+            }
+            if let Some(index) = faster_untried_host(chosen, &priced) {
+                return (index, "reported_host_download");
+            }
         }
         let reason = match fit {
             PriceFit::RepaidByStartup => "observed_startup_savings",
@@ -732,11 +766,7 @@ impl StartupHistory {
                     || p.frequently_failed
                     || p.ready_secs > close
                     || p.offer.host.is_none()
-                    || p.offer.cloud != offer.cloud
-                    || p.offer.gpu != offer.gpu
-                    || p.offer.gpu_count != offer.gpu_count
-                    || p.offer.vram_gb != offer.vram_gb
-                    || p.offer.trust != offer.trust
+                    || !same_hardware(offer, p.offer)
                 {
                     return None;
                 }

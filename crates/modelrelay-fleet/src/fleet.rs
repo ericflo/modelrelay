@@ -1572,7 +1572,7 @@ impl Fleet {
             tracing::info!(
                 %instance_id, model = %key.1, runtime = ?spec.runtime, %first_ranked_cloud, first_ranked_hourly, first_ranked_fee, remaining_wait_secs,
                 cloud = %offer.cloud, gpu = %offer.gpu, vram_gb = offer.vram_gb,
-                tier = offer.trust.as_deref(),
+                tier = offer.trust.as_deref(), reported_download_mbps = offer.download_mbps,
                 hourly_usd = offer.hourly_usd, fixed_usd = offer.fixed_usd,
                 placement_reason, hedge = hedge_for.is_some(),
                 "virtual model placement"

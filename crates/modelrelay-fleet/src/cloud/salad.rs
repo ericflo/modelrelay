@@ -342,6 +342,7 @@ impl Salad {
                     vram_gb,
                     cpu_cores: Some(need.min_cpu_cores.clamp(1, MAX_CPU)),
                     ram_gb: Some(need.min_ram_gb.clamp(1, MAX_RAM_GB)),
+                    download_mbps: None,
                     hourly_usd: price,
                     fixed_usd: 0.0,
                     region: None,

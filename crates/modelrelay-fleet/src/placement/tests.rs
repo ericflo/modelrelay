@@ -53,6 +53,57 @@ fn read(records: &[InstanceRecord]) -> StartupHistory {
 }
 
 #[test]
+fn an_untried_host_can_win_on_download_speed_within_the_selected_quote_and_hardware() {
+    for cloud in [CloudKind::Vast, CloudKind::Clore, CloudKind::Lium] {
+        let mut slower = offer(cloud, "a", 16);
+        slower.download_mbps = Some(500);
+        let mut faster = offer(cloud, "b", 16);
+        faster.download_mbps = Some(1000);
+        let choices = |a: &Offer, b: &Offer| VecDeque::from([a.clone(), b.clone()]);
+        let eligible = choices(&slower, &faster);
+        for explore in [false, true] {
+            assert_eq!(
+                read(&[]).choice(&eligible, &[], explore, None),
+                (1, "reported_host_download")
+            );
+            let measured = read(&[boot(&faster, 900, 80)]);
+            assert_eq!(measured.peer(&eligible, &[], explore), 0);
+            let mut rotate = eligible.clone();
+            rotate.push_back(offer(CloudKind::Runpod, "elsewhere", 16));
+            assert_eq!(measured.peer(&rotate, &[], explore), 2);
+        }
+        for rate in [None, Some(0), Some(999)] {
+            let mut candidate = faster.clone();
+            candidate.download_mbps = rate;
+            assert_eq!(read(&[]).peer(&choices(&slower, &candidate), &[], false), 0);
+        }
+        for field in [
+            "price", "fee", "gpu", "count", "vram", "tier", "host", "cloud",
+        ] {
+            let mut candidate = faster.clone();
+            match field {
+                "price" => candidate.hourly_usd += 0.01,
+                "fee" => candidate.fixed_usd += 0.01,
+                "gpu" => candidate.gpu = "another GPU".into(),
+                "count" => candidate.gpu_count += 1,
+                "vram" => candidate.vram_gb += 8,
+                "tier" => candidate.trust = Some("another tier".into()),
+                "host" => candidate.host = None,
+                "cloud" => candidate.cloud = CloudKind::Runpod,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                read(&[]).peer(&choices(&slower, &candidate), &[], false),
+                0,
+                "{field}"
+            );
+        }
+        slower.download_mbps = None;
+        assert_eq!(read(&[]).peer(&choices(&slower, &faster), &[], false), 0);
+    }
+}
+
+#[test]
 fn placement_balances_providers_and_right_sizes_inside_the_price_ceiling() {
     let a = offer(CloudKind::Vast, "large", 48);
     let b = offer(CloudKind::Runpod, "small", 16);
