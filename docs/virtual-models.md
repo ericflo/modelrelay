@@ -303,6 +303,11 @@ serves on as it was started until its replacement serves (see
 | `max_hourly_usd` | account limit | The most this model's machine may cost per hour. |
 | `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
 
+Models configured with `min_vram_gb` of 16 or less can use the RTX 2000 Ada
+and RTX 2000E Ada workstation cards across providers. Both have 16 GB of VRAM.
+[NVIDIA RTX 2000 Ada specifications](https://www.nvidia.com/en-us/products/workstations/rtx-2000/),
+[PNY RTX 2000E Ada specifications](https://www.pny.com/rtx-2000e-ada-generation)
+
 The first request after a quiet period wakes the fleet immediately. Further
 wakes within 250 ms share a fleet pass. The relay asks every eligible cloud
 concurrently. For a regular launch it starts with the lowest quoted first-hour
@@ -676,6 +681,12 @@ cargo test -p modelrelay-server --test virtual_models benchmark_cold_stream_firs
 Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
 to time a one-GPU vLLM request immediately after the mock provider rejects
 a four-GPU SGLang request for the same GPU type and tier.
+
+Run `cold_stream_can_rent_a_16gb_rtx_2000_ada_from_the_first_page` with
+`-- --nocapture` to replay both runtimes against a short Vast catalog page.
+The first page offers a 16 GB RTX 2000 Ada at $0.21/hour and a legacy RTX 2080
+Ti. Excluding both requires a second lookup to find a 48 GB RTX A6000 at
+$0.34/hour. Each lookup takes 75 ms in the fixture.
 
 Run `benchmark_cold_stream_after_host_ram_change` to compare vLLM and SGLang
 placement after host RAM increases from 16 to 64 GB. The simulated market's

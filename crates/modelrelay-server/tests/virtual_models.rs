@@ -1624,6 +1624,16 @@ enum VastListings {
     UntriedHosts,
     RegionalPage,
     ShortCooldownPage,
+    AdaWorkstation,
+}
+
+#[tokio::test]
+async fn cold_stream_can_rent_a_16gb_rtx_2000_ada_from_the_first_page() {
+    let runs = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::AdaWorkstation),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::AdaWorkstation)
+    );
+    assert_eq!(runs, ((201, 1), (201, 1)));
 }
 
 #[tokio::test]
@@ -1665,7 +1675,36 @@ fn host_mbps(id: u64) -> u64 {
     }
 }
 
+fn vast_boot_ms(market: VastListings, id: u64) -> u64 {
+    let transfer_ms = |mb: u64| mb * 8 * 1000 / host_mbps(id);
+    match market {
+        VastListings::ShortCooldownPage => transfer_ms(64),
+        VastListings::UntriedHosts | VastListings::RegionalPage => transfer_ms(12),
+        VastListings::SameSeller if id == 201 => 95,
+        VastListings::SameSeller => 265,
+        _ => 0,
+    }
+}
+
 fn vast_page(market: VastListings, q: &Value) -> Value {
+    if market == VastListings::AdaWorkstation {
+        let excluded = q["gpu_name"]["notin"].as_array();
+        let rows: Vec<_> = [
+            (200, "RTX 2080 Ti", 22528, 0.18),
+            (201, "RTX 2000 Ada", 16384, 0.21),
+            (202, "RTX A6000", 49152, 0.34),
+        ]
+        .into_iter()
+        .filter(|(_, name, _, _)| !excluded.is_some_and(|names| names.contains(&json!(name))))
+        .take(2)
+        .map(|(id, name, ram, price)| {
+            json!({
+                "id":id, "machine_id":id, "gpu_name":name, "gpu_ram":ram, "dph_total":price
+            })
+        })
+        .collect();
+        return json!({"offers":rows});
+    }
     if market == VastListings::ShortCooldownPage {
         // The endpoint honors the ask contract filter before sampling its page.
         let skip = q["ask_contract_id"]["notin"].as_array();
@@ -1760,6 +1799,9 @@ fn vast_search(
             if market == VastListings::ShortCooldownPage {
                 sleep(Duration::from_millis(750)).await;
             }
+            if market == VastListings::AdaWorkstation {
+                sleep(Duration::from_millis(75)).await;
+            }
             Json(vast_page(market, &q))
         }
     })
@@ -1817,9 +1859,12 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
         )
         .await;
     assert_eq!(status, 200);
-    register_benchmark_model(&relay, runtime).await;
     let owner = ACCOUNT.to_owned();
-    let constraints = ResourceConstraints::default();
+    let mut constraints = ResourceConstraints::default();
+    if market == VastListings::AdaWorkstation {
+        constraints.min_vram_gb = 16;
+    }
+    register_stream_model(&relay, benchmark_model(runtime, &constraints)).await;
     let previews = if market == VastListings::ConcurrentPreviews {
         4
     } else {
@@ -1830,16 +1875,9 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
     );
     let launch = async {
         let (id, launch) = launches.recv().await.unwrap();
-        let megabytes = match market {
-            VastListings::ShortCooldownPage => 64,
-            VastListings::UntriedHosts | VastListings::RegionalPage => 12,
-            _ => 0,
-        };
-        if megabytes > 0 {
-            sleep(Duration::from_millis(megabytes * 8 * 1000 / host_mbps(id))).await;
-        }
-        if market == VastListings::SameSeller {
-            sleep(Duration::from_millis(if id == 201 { 95 } else { 265 })).await;
+        let delay_ms = vast_boot_ms(market, id);
+        if delay_ms > 0 {
+            sleep(Duration::from_millis(delay_ms)).await;
         }
         launch
     };
@@ -1986,9 +2024,13 @@ fn salad_stock_market(
 async fn seed_salad_timings(store: &MemoryFleetStore, runtime: RuntimeKind) -> Value {
     use modelrelay_protocol::fleet_api::VirtualModelSpec;
     use std::time::{SystemTime, UNIX_EPOCH};
-    let model = json!({"model_id":"acme/chat", "type":runtime,
-        "source":benchmark_checkpoint().as_deref().unwrap_or("org/model"),
-        "constraints":{"min_vram_gb":16}});
+    let model = benchmark_model(
+        runtime,
+        &ResourceConstraints {
+            min_vram_gb: 16,
+            ..Default::default()
+        },
+    );
     let spec: VirtualModelSpec = serde_json::from_value(model.clone()).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2078,16 +2120,7 @@ async fn time_salad_stock_search(
     );
     let relay = relay_with_salad(api, store).await;
     if let Some(model) = model {
-        let (status, body) = relay
-            .admin_for(
-                ACCOUNT,
-                reqwest::Method::POST,
-                "/admin/virtual-models",
-                Some(model),
-            )
-            .await;
-        assert_eq!(status, 201, "{body}");
-        sleep(Duration::from_millis(650)).await;
+        register_stream_model(&relay, model).await;
     } else {
         register_benchmark_model(&relay, runtime).await;
     }
@@ -2169,14 +2202,29 @@ async fn time_cold_stream_with_launch(
 }
 
 async fn register_benchmark_model(relay: &Relay, runtime: RuntimeKind) {
-    relay
-        .register_source(
+    register_stream_model(
+        relay,
+        benchmark_model(runtime, &ResourceConstraints::default()),
+    )
+    .await;
+}
+
+fn benchmark_model(runtime: RuntimeKind, constraints: &ResourceConstraints) -> Value {
+    json!({"model_id":"acme/chat","type":runtime,
+        "source":benchmark_checkpoint().as_deref().unwrap_or("org/model"), "constraints":constraints})
+}
+
+async fn register_stream_model(relay: &Relay, model: Value) {
+    let (status, body) = relay
+        .admin_for(
             ACCOUNT,
-            "acme/chat",
-            benchmark_checkpoint().as_deref().unwrap_or("org/model"),
-            runtime,
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(model),
         )
         .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["account_id"], ACCOUNT, "{body}");
     // Let the configuration wakes settle before admitting a cold request.
     sleep(Duration::from_millis(650)).await;
 }

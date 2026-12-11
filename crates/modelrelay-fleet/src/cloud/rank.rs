@@ -80,10 +80,12 @@ fn is_unfit_gpu(normalized: &str) -> bool {
     if UNFIT_GPU_WORDS.iter().any(|word| normalized.contains(word)) {
         return true;
     }
-    // The 20-series and the workstation cards of its generation, which
-    // Vast.ai lists as "Q RTX 8000" and the like; and the small Tesla cards,
-    // by exact model.
-    normalized.contains("RTX20")
+    // RTX 2000 Ada and 2000E Ada are workstation GPUs with the same
+    // numeric prefix as the older GeForce 20-series.
+    let legacy_rtx = normalized.contains("RTX20")
+        && !normalized.contains("RTX2000ADA")
+        && !normalized.contains("RTX2000EADA");
+    legacy_rtx
         || normalized.starts_with("QRTX")
         || matches!(normalized, "T4" | "TESLAT4" | "P4" | "TESLAP4")
 }
@@ -270,6 +272,34 @@ mod tests {
             unfit_reason(&offer(CloudKind::Vast, "RTX 4000 Ada", 20, 0.1), &low, &[]),
             None
         );
+    }
+
+    #[test]
+    fn desktop_rtx_2000_ada_can_compete_at_its_reported_capacity() {
+        let small = Need {
+            min_vram_gb: 16,
+            ..need()
+        };
+        for name in [
+            "RTX 2000Ada",
+            "NVIDIA RTX 2000 Ada Generation",
+            "RTX_2000E-Ada",
+        ] {
+            let ada = offer(CloudKind::Vast, name, 16, 0.21);
+            assert_eq!(unfit_reason(&ada, &small, &[]), None, "{name}");
+            assert_eq!(
+                unfit_reason(&ada, &need(), &[]),
+                Some("too little GPU memory")
+            );
+        }
+        for name in [
+            "RTX 2060 SUPER",
+            "RTX 2080 Ti",
+            "RTX 2000",
+            "RTX 2000 Ada Laptop GPU",
+        ] {
+            assert_eq!(gpu_name_reason(name, &[]), Some("unfit GPU"), "{name}");
+        }
     }
 
     #[test]
