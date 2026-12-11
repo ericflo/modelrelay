@@ -480,9 +480,12 @@ When all remaining quotes cost more for any rental duration, an ordinary
 cold start can check the responding marketplaces once for new stock.
 After a stockout, a replacement can cost up to the lowest remaining hourly
 rate and the lowest remaining entry fee, even if those come from different
-offers. With no fallback, the lost quote sets both limits. On each responding
-cloud, the fleet can share a matching lookup that started after the refusal. An older preview
-can finish for its original caller while the rental checks current stock.
+offers. With no fallback, the lost quote sets both limits. The refresh includes
+providers that returned an incomplete catalog. For example, RunPod Community
+can supply a newly available GPU even if its Secure catalog failed on the
+initial lookup. On each participating cloud, the fleet can share a matching
+lookup that started after the refusal. An older preview can finish for its
+original caller while the rental checks current stock.
 Fresh quotes enter the normal ranking.
 The check takes up to two seconds and leaves the last two seconds of a known
 queue deadline for the fallback. With at least two rental attempts left,
@@ -731,6 +734,12 @@ has up to two seconds, shortened to the caller's remaining wait when known.
 Each replacement must fit both the lost quote's hourly rate and its one-time
 fee. The `virtual model stock refresh` event records those limits, the number
 of known fallbacks and replacement offers, and the elapsed `refresh_ms`.
+
+Run `cold_stream_recovers_a_partial_catalog_when_the_last_offer_is_taken`
+to replay a missing RunPod Secure catalog and an initially empty Community
+catalog. A Community RTX 3090 becomes available for $0.19/hour when Vast
+refuses its $0.21/hour listing. The fixture checks that the original launch
+serves the request for both runtimes.
 
 Run `cold_stream_refreshes_other_clouds_after_a_stockout_during_a_preview`
 to replay a $0.21/hour Vast rental refusal while a RunPod Community preview

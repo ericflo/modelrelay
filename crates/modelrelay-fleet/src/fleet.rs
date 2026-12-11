@@ -1354,35 +1354,42 @@ impl Fleet {
         let instance_id = random_hex(6);
         let lookup_start = std::time::Instant::now();
         let answers = join_all(clouds.iter().map(|cloud| async move {
-            let answer = match self.client(owner, *cloud).await {
-                Ok(client) => client
-                    .launch_offers(
-                        need_ref,
-                        &spec.constraints.gpu_models,
-                        tokio::time::Instant::now() + CLOUD_TIMEOUT,
-                        &rank,
-                    )
-                    .await
-                    .map(|offers| (client, offers)),
-                Err(error) => Err(CloudError::Rejected(error)),
+            let (answer, client) = match self.client(owner, *cloud).await {
+                Ok(client) => {
+                    let answer = client
+                        .launch_offers(
+                            need_ref,
+                            &spec.constraints.gpu_models,
+                            tokio::time::Instant::now() + CLOUD_TIMEOUT,
+                            &rank,
+                        )
+                        .await;
+                    // A partial catalog can supply a fresh quote if another rental is refused.
+                    let can_refresh =
+                        matches!(answer, Ok(_) | Err(CloudError::IncompleteCatalog(_)));
+                    (answer, can_refresh.then_some(client))
+                }
+                Err(error) => (Err(CloudError::Rejected(error)), None),
             };
-            (*cloud, answer, lookup_start.elapsed())
+            (*cloud, answer, client, lookup_start.elapsed())
         }))
         .await;
         let mut clients: HashMap<CloudKind, Arc<dyn Cloud>> = HashMap::new();
         let mut offers = Vec::new();
         let mut problems = Vec::new();
-        for (cloud, answer, elapsed) in answers {
+        for (cloud, answer, client, elapsed) in answers {
             tracing::info!(
                 %instance_id, model = %key.1, %cloud,
                 offer_lookup_ms = elapsed.as_millis(),
-                returned_offers = answer.as_ref().ok().map(|(_, offers)| offers.len()),
+                returned_offers = answer.as_ref().ok().map(Vec::len),
                 success = answer.is_ok(),
                 "virtual model offer lookup"
             );
+            if let Some(client) = client {
+                clients.insert(cloud, client);
+            }
             match answer {
-                Ok((client, found)) => {
-                    clients.insert(cloud, client);
+                Ok(found) => {
                     offers.extend(found.into_iter().filter(|offer| offer.cloud == cloud));
                 }
                 Err(error) => {

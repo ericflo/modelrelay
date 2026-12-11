@@ -1271,13 +1271,7 @@ struct MovingStock {
     community_reads: std::sync::atomic::AtomicUsize,
 }
 
-fn moving_stock_market(market: &Arc<MovingStock>) -> Router {
-    use axum::extract::Query;
-    use std::collections::HashMap;
-    use std::sync::atomic::Ordering;
-
-    let vast = Arc::clone(market);
-    let runpod = Arc::clone(market);
+fn vast_single_3090() -> Router {
     Router::new()
         .route(
             "/api/v1/instances/",
@@ -1291,6 +1285,16 @@ fn moving_stock_market(market: &Arc<MovingStock>) -> Router {
                 }]}))
             }),
         )
+}
+
+fn moving_stock_market(market: &Arc<MovingStock>) -> Router {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    let vast = Arc::clone(market);
+    let runpod = Arc::clone(market);
+    vast_single_3090()
         .route(
             "/api/v0/asks/1/",
             axum::routing::put(move || {
@@ -1335,11 +1339,7 @@ async fn cold_stream_refreshes_other_clouds_after_a_stockout_during_a_preview() 
     assert_eq!([vllm.as_str(), sglang.as_str()], ["3090"; 2]);
 }
 
-async fn time_cross_cloud_refresh(runtime: RuntimeKind) -> String {
-    let market = Arc::new(MovingStock::default());
-    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
-    let pods = Arc::new(Mutex::new(Vec::new()));
-    let api = moving_stock_market(&market).route("/pods", benchmark_runpod_pods(&pods, created));
+async fn relay_with_vast_and_runpod(api: Router) -> Relay {
     let relay = relay_with_runpod_market(api).await;
     let (status, _) = relay
         .admin_for(
@@ -1350,6 +1350,15 @@ async fn time_cross_cloud_refresh(runtime: RuntimeKind) -> String {
         )
         .await;
     assert_eq!(status, 200);
+    relay
+}
+
+async fn time_cross_cloud_refresh(runtime: RuntimeKind) -> String {
+    let market = Arc::new(MovingStock::default());
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let pods = Arc::new(Mutex::new(Vec::new()));
+    let api = moving_stock_market(&market).route("/pods", benchmark_runpod_pods(&pods, created));
+    let relay = relay_with_vast_and_runpod(api).await;
     register_benchmark_model(&relay, runtime).await;
     let preview = async {
         market.vast_rent.notified().await;
@@ -1377,6 +1386,68 @@ async fn time_cross_cloud_refresh(runtime: RuntimeKind) -> String {
         pods[0]["gpu"], pods[0]["cost"]
     );
     pods[0]["gpu"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn cold_stream_recovers_a_partial_catalog_when_the_last_offer_is_taken() {
+    let same_launch = tokio::join!(
+        time_partial_catalog_refresh(RuntimeKind::Vllm),
+        time_partial_catalog_refresh(RuntimeKind::Sglang)
+    );
+    assert_eq!(
+        same_launch,
+        (true, true),
+        "the original launch should serve"
+    );
+}
+
+async fn time_partial_catalog_refresh(runtime: RuntimeKind) -> bool {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    let refused_name = Arc::new(OnceLock::<String>::new());
+    let vast = Arc::clone(&refused_name);
+    let community = Arc::clone(&refused_name);
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let pods = Arc::new(Mutex::new(Vec::new()));
+    let api = vast_single_3090()
+        .route(
+            "/api/v0/asks/1/",
+            axum::routing::put(move |Json(body): Json<Value>| async move {
+                vast.set(body["label"].as_str().unwrap().to_owned())
+                    .unwrap();
+                axum::http::StatusCode::GONE
+            }),
+        )
+        .route(
+            "/catalog/gpus",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                if q["cloud"] == "SECURE" {
+                    return Json(json!({"message":"catalog unavailable"}));
+                }
+                if community.get().is_none() {
+                    return Json(json!({"gpus":[]}));
+                }
+                Json(json!({"gpus":[{"id":"3090","name":"RTX 3090","memory":24,
+                "availability":"HIGH","price":{"community":0.19}}]}))
+            }),
+        )
+        .route("/pods", benchmark_runpod_pods(&pods, created));
+    let relay = relay_with_vast_and_runpod(api).await;
+    register_benchmark_model(&relay, runtime).await;
+    time_registered_cold_stream(
+        &relay,
+        runtime,
+        async { launches.recv().await.unwrap() },
+        45,
+    )
+    .await;
+    let pods = pods.lock().await;
+    assert_eq!(pods.len(), 1);
+    assert_eq!(pods[0]["gpu"], "3090");
+    assert_eq!(pods[0]["cost"], 0.19);
+    pods[0]["name"].as_str() == Some(refused_name.get().unwrap().as_str())
 }
 
 #[tokio::test]
