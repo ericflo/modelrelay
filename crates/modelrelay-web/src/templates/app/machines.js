@@ -50,10 +50,10 @@
     ((routing && routing.workers) || []).forEach(function(w) { known[w.worker_id] = w; });
     return L.table([
       { label: 'Machine', lead: true },
-      { label: 'Status' },
+      { label: 'Status', cls: 'pin' },
       { label: 'In use' },
       { label: 'First token', r: true },
-      { label: 'Models', cls: 'clip' }
+      { label: 'Models', cls: 'clip bare' }
     ], workers.map(function(w) {
       var k = known[w.worker_id] || {};
       var busy = Number(w.in_flight_count) || 0;

@@ -132,7 +132,7 @@ body.app a:hover { text-decoration: none; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .app-account-role { font-size: 11px; color: var(--muted); }
-.app-account .badge { padding: 0 6px; font-size: 10.5px; line-height: 16px; align-self: flex-start; margin-top: 2px; }
+.app-account-who .badge { padding: 0 6px; font-size: 10.5px; line-height: 16px; align-self: flex-start; margin-top: 2px; }
 .app-icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 30px; height: 30px; border-radius: 8px; flex: none;
@@ -873,6 +873,15 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .dtable.cards td[data-label] .cell { display: flex; flex-direction: column; align-items: flex-end; min-width: 0; }
   .dtable.cards td.clip { max-width: none; }
   .dtable.cards .chips { justify-content: flex-end; }
+  /* A cell pinned to the card's first line, beside its heading: a status. */
+  .dtable.cards td.pin { position: absolute; top: 10px; right: 14px; width: auto; padding: 0; }
+  .dtable.cards td.pin::before { display: none; }
+  .dtable.cards tr:has(td.pin) td.lead { padding-right: 120px; }
+  /* A cell that needs no name beside it: chips say what they are. */
+  .dtable.cards td.bare { justify-content: flex-start; padding-top: 5px; }
+  .dtable.cards td.bare::before { display: none; }
+  .dtable.cards td.bare > * { text-align: left; }
+  .dtable.cards td.bare .chips { justify-content: flex-start; }
   /* Figures next to each other sit side by side, each under its name. One
      figure on its own is a line like any other. */
   .dtable.cards td.r[data-label]:has(+ td.r[data-label]),
