@@ -383,7 +383,7 @@ fn oauth_error_page(status: StatusCode, title: &str, message: &str, logged_in: b
   <p style="margin-bottom:18px;">{msg_esc}</p>
   <div style="display:flex;gap:10px;flex-wrap:wrap;">
     <a href="/" class="btn btn-sm">Back to ModelRelay</a>
-    <a href="/docs/api" class="btn btn-sm btn-secondary">OAuth &amp; API Docs</a>
+    <a href="/docs/api" class="btn btn-sm btn-secondary">API docs</a>
   </div>
 </div>"#
     );
@@ -982,11 +982,12 @@ const CONSENT_CSS: &str = r"<style>
   }
   .oauth-card h1 { font-size: 1.65rem; font-weight: 800; letter-spacing: -0.025em; margin-bottom: 8px; color: var(--text-strong); }
   .oauth-origin {
-    font-family: var(--font-mono); font-size: 0.84rem; color: var(--cyan-fg);
+    font-size: 0.84rem; color: var(--cyan-fg);
     background: var(--cyan-soft); border: 1px solid rgba(2, 132, 199, 0.28);
-    padding: 3px 9px; border-radius: 6px; display: inline-block; margin-bottom: 16px;
-    word-break: break-all;
+    padding: 4px 10px; border-radius: 6px; display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin-bottom: 16px;
+    max-width: 100%;
   }
+  .oauth-origin code { font-family: var(--font-mono); background: none; border: 0; padding: 0; color: inherit; overflow-wrap: anywhere; min-width: 0; }
   .oauth-sub { color: var(--text-secondary); font-size: 0.94rem; margin-bottom: 20px; line-height: 1.6; overflow-wrap: break-word; }
   .oauth-sub code, .oauth-perms code { overflow-wrap: anywhere; word-break: break-word; }
   .oauth-perms {
@@ -1019,8 +1020,9 @@ const CONSENT_CSS: &str = r"<style>
     font-size: 0.9rem; font-weight: 600; color: var(--text-strong);
     display: block; overflow-wrap: anywhere;
   }
+  .oauth-key-meta code { font-family: var(--font-mono); background: none; border: 0; padding: 0; color: inherit; font-size: 0.78rem; }
   .oauth-key-meta {
-    font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-muted);
+    font-size: 0.8rem; color: var(--text-muted);
     display: block; margin-top: 2px; line-height: 1.45; overflow-wrap: break-word;
   }
   .oauth-actions { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -1066,28 +1068,26 @@ fn render_consent_html(
         if active_keys.is_empty() {
             key_picker.push_str(
                 r#"<input type="hidden" name="selected_key_id" value="new">
-                <p style="font-size:0.86rem;color:var(--text-secondary);margin-bottom:18px;">Approving will provision a new API key on your account and return it securely via PKCE.</p>"#,
+                <p style="font-size:0.86rem;color:var(--text-secondary);margin-bottom:18px;">Approving makes a new API key for your account and hands it over.</p>"#,
             );
         } else {
             key_picker.push_str(
-                "<div class=\"oauth-keys-title\">API Key to Share</div><div class=\"oauth-key-list\">",
+                "<div class=\"oauth-keys-title\">Which key to give it</div><div class=\"oauth-key-list\">",
             );
             for (idx, k) in active_keys.iter().enumerate() {
                 let checked = if idx == 0 { " checked" } else { "" };
                 let name_esc = esc(&k.name);
                 let masked = esc(&mask_key(&k.raw_key));
-                let note = if idx == 0 {
-                    "Recommended — routes to GPU workers connected with this key"
-                } else {
-                    "Active key"
-                };
+                // Every key of an account reaches the same machines and
+                // models; what differs is what else stops when it is revoked.
+                let note = "a key you already have";
                 let _ = write!(
                     key_picker,
                     r#"<label class="oauth-key-opt">
                       <input type="radio" name="selected_key_id" value="{}"{checked}>
                       <span>
                         <span class="oauth-key-name">{name_esc}</span>
-                        <span class="oauth-key-meta">{masked} &middot; {note}</span>
+                        <span class="oauth-key-meta"><code>{masked}</code> &middot; {note}</span>
                       </span>
                     </label>"#,
                     k.id
@@ -1098,8 +1098,8 @@ fn render_consent_html(
                     r#"<label class="oauth-key-opt">
                       <input type="radio" name="selected_key_id" value="new">
                       <span>
-                        <span class="oauth-key-name">Create a new dedicated API key</span>
-                        <span class="oauth-key-meta">Revocable separately; reaches the machines and models of your account</span>
+                        <span class="oauth-key-name">Make a new key for it</span>
+                        <span class="oauth-key-meta">Can be revoked on its own, without stopping anything else</span>
                       </span>
                     </label>"#,
                 );
@@ -1108,12 +1108,12 @@ fn render_consent_html(
         }
     } else {
         key_picker.push_str(
-            r#"<div class="error-msg">Your account does not have an active API key or subscription yet. Visit your <a href="/dashboard">Dashboard</a> to set up access first.</div>"#,
+            r#"<div class="error-msg">Your account has no API key and cannot make one yet. <a href="/dashboard">Open your dashboard</a> to set that up first.</div>"#,
         );
     }
 
     let approve_btn = if eligible {
-        r#"<button type="submit" name="decision" value="approve" class="btn">Approve &amp; Connect</button>"#
+        r#"<button type="submit" name="decision" value="approve" class="btn">Approve</button>"#
     } else {
         ""
     };
@@ -1121,15 +1121,15 @@ fn render_consent_html(
     format!(
         r#"<div class="oauth-wrap">
   <div class="oauth-card">
-    <div class="oauth-app-badge">OAuth PKCE Connection</div>
+    <div class="oauth-app-badge">Sign-in request</div>
     <h1>Connect {app_label}</h1>
-    <div class="oauth-origin">{origin_esc}</div>
-    <p class="oauth-sub"><strong>{app_label}</strong> wants an API key for your ModelRelay account so it can list live models and run chat completions through <code>{relay_esc}</code>.</p>
+    <div class="oauth-origin"><span>The key goes to</span><code>{origin_esc}</code></div>
+    <p class="oauth-sub"><strong>{app_label}</strong> is asking for an API key of your ModelRelay account, so that it can use your models through <code>{relay_esc}</code>.</p>
 
     <ul class="oauth-perms">
-      <li>List live models advertised by your connected GPU workers (<code>GET /v1/models</code>)</li>
-      <li>Send inference requests to <code>{relay_esc}</code> (Chat, Responses, Messages)</li>
-      <li>Never receives your ModelRelay password; you can revoke keys anytime in your Dashboard</li>
+      <li>It can list your models and send requests to them. A request to a virtual model can rent a GPU, within your spending limits.</li>
+      <li>An API key does everything for its account: it can also connect machines and change your models, routing and limits.</li>
+      <li>It never sees your password, and you can revoke the key at any time on API Keys.</li>
     </ul>
 
     <form method="POST" action="/oauth/authorize">
@@ -1148,7 +1148,7 @@ fn render_consent_html(
 
     <div class="oauth-foot">
       <span>Signed in as <strong>{email_esc}</strong></span>
-      <a href="/dashboard">Manage keys &rarr;</a>
+      <a href="/dashboard/keys">Your API keys &rarr;</a>
     </div>
   </div>
 </div>"#

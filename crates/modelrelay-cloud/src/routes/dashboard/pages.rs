@@ -616,6 +616,8 @@ pub(super) fn dashboard_css() -> &'static str {
     .qc-pane .code-shell { margin: 0; }
     .qc-pane .code-shell-header > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .qc-pane .code-shell pre { font-size: 12.5px; padding: 14px 16px; line-height: 1.6; }
+    /* On a phone a command wraps rather than running off the side. */
+    @media (max-width: 767px) { .qc-pane .code-shell pre, .qc-pane .code-shell code { white-space: pre-wrap; overflow-wrap: anywhere; } }
     .qc-note { margin: 0; font-size: 12px; color: var(--muted); }
     .empty-msg { color: var(--muted); font-size: 13px; margin: 0; }
 

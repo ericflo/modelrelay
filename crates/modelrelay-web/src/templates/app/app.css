@@ -657,7 +657,9 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   padding: 11px 8px 11px 12px; background: none; border: 0; cursor: pointer; text-align: left;
   font: inherit; color: inherit; border-radius: 8px;
 }
-.mrow-toggle:hover { background: var(--well); }
+/* Only where a pointer hovers: on a touch screen the highlight would stay on
+   the row that was last tapped. */
+@media (hover: hover) { .mrow-toggle:hover { background: var(--well); } }
 .mrow-toggle > svg { width: 14px; height: 14px; flex: none; color: var(--muted); transition: transform 0.15s ease; }
 .mrow.is-open .mrow-toggle > svg { transform: rotate(90deg); }
 .mrow-toggle .status { flex: none; }

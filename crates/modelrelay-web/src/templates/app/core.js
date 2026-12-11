@@ -74,10 +74,20 @@
     secs = Math.max(0, Math.floor(Number(secs) || 0));
     if (secs < 60) return secs + 's';
     if (secs < 3600) return Math.floor(secs / 60) + 'm';
-    if (secs < 86400) return Math.floor(secs / 3600) + 'h ' + Math.floor((secs % 3600) / 60) + 'm';
-    return Math.floor(secs / 86400) + 'd ' + Math.floor((secs % 86400) / 3600) + 'h';
+    // The smaller unit is left off when there is none of it: "2h", not "2h 0m".
+    function two(big, bigUnit, small, smallUnit) { return big + bigUnit + (small ? ' ' + small + smallUnit : ''); }
+    if (secs < 86400) return two(Math.floor(secs / 3600), 'h', Math.floor((secs % 3600) / 60), 'm');
+    return two(Math.floor(secs / 86400), 'd', Math.floor((secs % 86400) / 3600), 'h');
   }
-  function ago(ts) { return ts ? duration(nowSecs() - ts) + ' ago' : 'never'; }
+  // How long ago, to one unit: "3d ago" says as much as "3d 4h ago".
+  function ago(ts) {
+    if (!ts) return 'never';
+    var secs = Math.max(0, nowSecs() - ts);
+    if (secs < 60) return 'just now';
+    if (secs < 3600) return Math.floor(secs / 60) + 'm ago';
+    if (secs < 86400) return Math.floor(secs / 3600) + 'h ago';
+    return Math.floor(secs / 86400) + 'd ago';
+  }
   function clock(ts) {
     if (!ts) return '—';
     var d = new Date(ts * 1000);
