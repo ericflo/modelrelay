@@ -466,6 +466,100 @@ async fn vast_stops_after_a_usable_offer_or_one_unsuccessful_refinement() {
 }
 
 #[tokio::test]
+async fn vast_recovers_another_host_when_cooldowns_empty_a_short_page() {
+    use futures_util::FutureExt as _;
+
+    for (contract_id, refuses_contract) in [(11, false), (11, true), (911, false)] {
+        let app = Router::new().route(
+            "/api/v0/bundles/",
+            post(async move |Json(q): Json<Value>| {
+                assert_eq!(q["dph_total"]["lte"], 1.0);
+                assert_eq!(q["limit"], 200);
+                let cooled = json!({"id":11,"ask_contract_id":contract_id,"machine_id":1,
+                "gpu_name":"RTX 3090","gpu_ram":24576,"dph_total":0.18});
+                let fresh = json!({"id":12,"ask_contract_id":12,"machine_id":2,
+                "gpu_name":"RTX 3090","gpu_ram":24576,"dph_total":0.19});
+                if let Some(skip) = q.get("ask_contract_id") {
+                    assert_eq!(contract_id, 11);
+                    assert_eq!(skip["notin"], json!([11]));
+                    if refuses_contract {
+                        return Json(json!({"success":false,"msg":"unknown ask_contract_id"}));
+                    }
+                } else if let Some(skip) = q.get("id") {
+                    assert!(refuses_contract || contract_id != 11);
+                    assert_eq!(skip["notin"], json!([11]));
+                } else {
+                    return Json(json!({"offers":[cooled],"truncated":false}));
+                }
+                Json(json!({"offers":[cooled,fresh],"truncated":false}))
+            }),
+        );
+        let (base, requests) = serve(app).await;
+        let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+        let wanted = need();
+        let eligible =
+            |offers| std::future::ready(rank(offers, &wanted, &[], &|o| o.id == "11")).boxed();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let quotes = cloud
+            .placement_offers(&wanted, &[], deadline, &eligible)
+            .await
+            .unwrap();
+        assert_eq!(
+            quotes.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["12"]
+        );
+        assert_eq!(
+            requests.count.load(Ordering::Relaxed),
+            2 + usize::from(refuses_contract)
+        );
+        // A request that can use the first host needs only the original read.
+        let open = |offers| std::future::ready(offers).boxed();
+        let quotes = cloud
+            .placement_offers(&wanted, &[], deadline, &open)
+            .await
+            .unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].id, "11");
+        assert_eq!(
+            requests.count.load(Ordering::Relaxed),
+            3 + usize::from(refuses_contract)
+        );
+    }
+}
+
+#[tokio::test]
+async fn vast_bounds_speculative_reads_when_another_cloud_could_serve() {
+    use futures_util::FutureExt as _;
+
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            if q.get("ask_contract_id").is_some() {
+                std::future::pending::<()>().await;
+            }
+            Json(
+                json!({"offers":[{"id":11,"ask_contract_id":11,"machine_id":1,
+            "gpu_name":"RTX 3090","gpu_ram":24576,"dph_total":0.18}]}),
+            )
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let wanted = need();
+    let cooled = |_| std::future::ready(Vec::new()).boxed();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        cloud.placement_offers(&wanted, &[], deadline, &cooled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, Vec::<Offer>::new());
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn vast_refines_a_crowded_page_by_ask_and_refreshes_the_retained_quotes() {
     use futures_util::FutureExt as _;
 

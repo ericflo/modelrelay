@@ -1392,6 +1392,7 @@ enum VastListings {
     ConcurrentPreviews,
     UntriedHosts,
     RegionalPage,
+    ShortCooldownPage,
 }
 
 #[tokio::test]
@@ -1414,6 +1415,16 @@ async fn benchmark_cold_stream_with_regional_vast_inventory() {
     assert_eq!(runs, ((204, 1), (204, 1)));
 }
 
+#[tokio::test]
+#[ignore = "cold stream after host cooldowns leave a single choice on a short Vast page"]
+async fn benchmark_cold_stream_after_vast_short_page_cooldowns() {
+    let runs = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::ShortCooldownPage),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::ShortCooldownPage)
+    );
+    assert_eq!(runs, ((204, 2), (204, 2)));
+}
+
 fn host_mbps(id: u64) -> u64 {
     match id {
         203 => 160,
@@ -1424,6 +1435,26 @@ fn host_mbps(id: u64) -> u64 {
 }
 
 fn vast_page(market: VastListings, q: &Value) -> Value {
+    if market == VastListings::ShortCooldownPage {
+        // The endpoint honors the ask contract filter before sampling its page.
+        let skip = q["ask_contract_id"]["notin"].as_array();
+        let rows: Vec<_> = (195..200)
+            .chain([203, 204])
+            .filter(|id| !skip.is_some_and(|ids| ids.contains(&json!(id))))
+            .take(6)
+            .map(|id| {
+                json!({
+                    "id": id, "ask_contract_id": id, "machine_id": if id < 200 { 700 } else { id },
+                    "gpu_name": if id == 203 { "RTX A6000" } else { "RTX 3090" },
+                    "gpu_ram": if id == 203 { 49152 } else { 24576 },
+                    "dph_total": if id < 200 { 0.18 } else { 0.21 },
+                    "inet_down_cost": if id == 203 { 0.005 } else { 0.0 },
+                    "inet_down": if id < 200 { 500 } else { host_mbps(id) }
+                })
+            })
+            .collect();
+        return json!({"offers":rows,"truncated":false});
+    }
     if matches!(
         market,
         VastListings::UntriedHosts | VastListings::RegionalPage
@@ -1495,6 +1526,9 @@ fn vast_search(
                 started.notify_one();
                 sleep(Duration::from_millis(75)).await;
             }
+            if market == VastListings::ShortCooldownPage {
+                sleep(Duration::from_millis(750)).await;
+            }
             Json(vast_page(market, &q))
         }
     })
@@ -1565,12 +1599,13 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
     );
     let launch = async {
         let (id, launch) = launches.recv().await.unwrap();
-        if matches!(
-            market,
-            VastListings::UntriedHosts | VastListings::RegionalPage
-        ) {
-            // Model a 12 MB cold download at the selected host's advertised rate.
-            sleep(Duration::from_millis(12 * 8 * 1000 / host_mbps(id))).await;
+        let megabytes = match market {
+            VastListings::ShortCooldownPage => 64,
+            VastListings::UntriedHosts | VastListings::RegionalPage => 12,
+            _ => 0,
+        };
+        if megabytes > 0 {
+            sleep(Duration::from_millis(megabytes * 8 * 1000 / host_mbps(id))).await;
         }
         if market == VastListings::SameSeller {
             sleep(Duration::from_millis(if id == 201 { 95 } else { 265 })).await;

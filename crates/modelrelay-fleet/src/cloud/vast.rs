@@ -77,7 +77,7 @@ impl Vast {
         &self,
         need: &Need,
         excluded: &[String],
-        skip_asks: &[u64],
+        skip_asks: Option<(&str, &[u64])>,
         limit: usize,
         filter_regions: bool,
     ) -> SharedRead<Result<Arc<[Value]>, CloudError>> {
@@ -89,8 +89,8 @@ impl Vast {
         if !excluded.is_empty() {
             filters["gpu_name"] = json!({"notin": excluded});
         }
-        if !skip_asks.is_empty() {
-            filters["id"] = json!({"notin": skip_asks});
+        if let Some((field, ids)) = skip_asks {
+            filters[field] = json!({"notin": ids});
         }
         self.pages.get_or_start(Arc::new(filters), |request| {
             let api = Arc::clone(&self.api);
@@ -131,13 +131,13 @@ impl Vast {
         filter_regions: &mut bool,
     ) -> Result<Arc<[Value]>, CloudError> {
         match self
-            .search(need, excluded, &[], SEARCH_LIMIT, *filter_regions)
+            .search(need, excluded, None, SEARCH_LIMIT, *filter_regions)
             .await
         {
             Err(error) if *filter_regions && refused_region_filter(&error, excluded.is_empty()) => {
                 // Keep a supported GPU-name filter if only the region predicate was refused.
                 *filter_regions = false;
-                self.search(need, excluded, &[], SEARCH_LIMIT, false).await
+                self.search(need, excluded, None, SEARCH_LIMIT, false).await
             }
             result => result,
         }
@@ -167,30 +167,36 @@ impl Vast {
         };
         let mut offers = matching(&first);
         let full = first.len() >= SEARCH_LIMIT;
+        let matching_count = offers.len();
+        if !offers.is_empty()
+            && let Some(rank) = rank
+        {
+            offers = rank(offers).await;
+        }
+        // A short sample can still hide stock. Probe when local exclusions
+        // removed every option or consumed a full rental attempt budget.
+        let removed = matching_count.saturating_sub(offers.len());
+        let depleted = removed > 0 && (offers.is_empty() || removed >= super::RENT_ATTEMPTS);
+        let check_asks = full || depleted;
         let new_names: HashSet<_> = expanded
             .iter()
             .filter(|name| excluded.binary_search(name).is_err())
             .map(String::as_str)
             .collect();
-        if !full && new_names.is_empty() {
-            // This complete page cannot benefit from another search. The fleet
-            // will apply current cooldowns when it ranks all providers together.
+        if !check_asks && new_names.is_empty() {
             return Ok(offers);
-        }
-        if let Some(rank) = rank {
-            offers = rank(offers).await;
         }
         let representatives = representative_asks(&offers, &first);
         let sparse = representatives.len() < super::RENT_ATTEMPTS;
         if !offers.is_empty()
-            && (!sparse || (!full && wanted.is_empty()) || Instant::now() >= optional_until)
+            && (!sparse || (!check_asks && wanted.is_empty()) || Instant::now() >= optional_until)
         {
             return Ok(offers);
         }
 
         // Keep one live ask per eligible host in the query so it can be repriced.
         // Skip only observed listing IDs. New asks on those machines can still fit.
-        let skip_asks: Vec<u64> = if full {
+        let skip_asks: Vec<u64> = if check_asks {
             first
                 .iter()
                 .filter(|row| !new_names.contains(row["gpu_name"].as_str().unwrap_or_default()))
@@ -206,24 +212,16 @@ impl Vast {
         }
         tracing::debug!(
             page_size = first.len(),
+            removed_by_placement = removed,
             eligible_hosts = representatives.len(),
             skipped_asks = skip_asks.len(),
             "refining Vast offer search"
         );
-        let refine = async {
-            let result = self
-                .search(need, &expanded, &skip_asks, SEARCH_LIMIT, filter_regions)
-                .await;
-            if !skip_asks.is_empty() && result.as_ref().is_err_and(refused_filter) {
-                // Recover the next page's worth of rows even if the endpoint
-                // refuses listing-ID exclusions. Keep price order and caps.
-                return self
-                    .search(need, &expanded, &[], 2 * SEARCH_LIMIT, filter_regions)
-                    .await;
-            }
-            result
-        };
-        let next = if offers.is_empty() {
+        let refine = self.refined_page(need, &expanded, &first, &skip_asks, filter_regions);
+        // A speculative second read on a short page gets the optional lookup
+        // budget even if this provider has no surviving quote.
+        let optional_probe = !full && depleted && new_names.is_empty();
+        let next = if offers.is_empty() && !optional_probe {
             refine.await
         } else if let Ok(result) = timeout_at(optional_until, refine).await {
             result
@@ -240,10 +238,52 @@ impl Vast {
                 }
             }
             Err(error @ CloudError::Auth(_)) => return Err(error),
-            Err(error) if offers.is_empty() && !refused_filter(&error) => return Err(error),
+            Err(error) if offers.is_empty() && !optional_probe && !refused_filter(&error) => {
+                return Err(error);
+            }
             Err(_) => {}
         }
         Ok(offers)
+    }
+
+    async fn refined_page(
+        &self,
+        need: &Need,
+        excluded: &[String],
+        rows: &[Value],
+        skip_asks: &[u64],
+        filter_regions: bool,
+    ) -> Result<Arc<[Value]>, CloudError> {
+        let read = |field: Option<&str>, limit| {
+            self.search(
+                need,
+                excluded,
+                field.map(|key| (key, skip_asks)),
+                limit,
+                filter_regions,
+            )
+        };
+        if skip_asks.is_empty() {
+            return read(None, SEARCH_LIMIT).await;
+        }
+
+        // Vast can accept an id filter and still return the same asks. Use
+        // the contract field when the inventory confirms it names those asks.
+        let contract_ids_match = rows.iter().all(|row| {
+            row.get("ask_contract_id")
+                .is_some_and(|id| !id.is_null() && Some(id) == row.get("id"))
+        });
+        if contract_ids_match {
+            let result = read(Some("ask_contract_id"), SEARCH_LIMIT).await;
+            if !result.as_ref().is_err_and(refused_filter) {
+                return result;
+            }
+        }
+        let result = read(Some("id"), SEARCH_LIMIT).await;
+        if result.as_ref().is_err_and(refused_filter) {
+            return read(None, 2 * SEARCH_LIMIT).await;
+        }
+        result
     }
 
     async fn find_by_label(&self, label: &str) -> Result<Option<Rental>, CloudError> {
@@ -344,6 +384,7 @@ fn refused_filter(error: &CloudError) -> bool {
             detail.contains("gpu_name")
                 || detail.contains("notin")
                 || detail.contains("id filter")
+                || detail.contains("ask_contract_id")
                 || detail.contains("geolocation")
         }
         _ => false,

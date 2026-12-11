@@ -357,10 +357,16 @@ that cannot serve the current model. If the first search reveals more names to e
 can search once more. It does this when it has no eligible offer, or when a
 model asks for particular GPUs and fewer than five distinct hosts matched.
 If a full 200-listing page yields fewer than five eligible hosts, the fleet
-also checks beyond that page. It sets aside individual listing IDs for that
-search and keeps one quote per eligible host in the query for a price update.
-Other listings on the same machines remain eligible. If Vast refuses the
-listing-ID filter, the fleet requests up to 400 price-sorted rows.
+also checks beyond that page. A shorter response can hide affordable stock
+when the request's placement rules remove every matching offer, or remove at
+least five and leave fewer than five independent choices. The fleet can use
+the same two-second optional lookup window to check again.
+It keeps one quote per eligible host in the query for repricing. When each
+listing identifies its rental contract with the same ID, the fleet asks Vast
+to skip the other observed listings by `ask_contract_id`. Other listings on
+those machines stay eligible. Older responses use the `id` filter. If Vast
+refuses the contract field, the fleet tries `id`, then a wider price-sorted
+page if Vast refuses both.
 With a usable quote in hand, optional searching ends within two seconds of
 starting the lookup. Both pages contribute offers, and a repeated listing
 uses its latest quote. Partial names such as `4060` can match newly listed
@@ -679,6 +685,13 @@ Run `benchmark_cold_stream_with_regional_vast_inventory` for the same transfer
 when Vast returns at most 64 listings. There are 63 cheaper listings in
 excluded regions, followed by the two equally priced RTX 3090s. The replay
 checks which host serves the stream and how many market reads it takes.
+
+Run `benchmark_cold_stream_after_vast_short_page_cooldowns` to compare vLLM
+and SGLang when five listings on a recently failed machine crowd a six-listing
+sample. The first page also offers a 48 GB RTX A6000. A second search can
+find a 24 GB RTX 3090 at the same hourly rate with free downloads. Each
+market read takes 750 ms in the fixture. The replay models a 64 MB transfer
+at the selected host's advertised rate and times the client through first text.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090
