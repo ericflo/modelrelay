@@ -811,8 +811,19 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   body.app { --side-w: 60px; --pad: 22px; }
   .app-side { padding: 14px 8px; align-items: center; }
   .app-side .app-brand { padding: 2px 0 6px; }
-  .app-side .app-brand span, .app-side .app-nav-label, .app-side .app-nav-count, .app-side .app-nav-ext,
+  .app-side .app-brand span, .app-side .app-nav-ext,
   .app-side .app-endpoint-k, .app-side .app-endpoint-v, .app-side .app-account-who { display: none; }
+  /* A section is only its icon here, but it keeps its name: read out, and
+     shown beside the icon when it is pointed at or focused. */
+  .app-side .app-nav-label, .app-side .app-nav-count {
+    position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  .app-side .app-nav-item { position: relative; }
+  /* A count that is a warning stays in sight, as a dot on the icon. */
+  .app-side .app-nav-count.is-warn:not(:empty) {
+    top: 6px; right: 9px; width: 8px; height: 8px; clip-path: none; border-radius: 50%;
+    background: var(--warning-fg); box-shadow: 0 0 0 2px var(--side-bg); font-size: 0; color: transparent;
+  }
   .app-side .app-nav { width: 100%; }
   .app-side .app-nav-item { justify-content: center; padding: 0; height: 38px; }
   .app-side .app-nav-icon { width: 18px; height: 18px; }

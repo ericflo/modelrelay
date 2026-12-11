@@ -686,10 +686,11 @@
     return b;
   };
 
-  // ── A tooltip for marks on a chart ──
+  // ── A tooltip: for marks on a chart, and for icons that stand alone ──
+  // It sits above what it names, or beside it when `beside` is set.
   var tipNode = null;
   MR.tip = {
-    show: function(target, value, lines) {
+    show: function(target, value, lines, beside) {
       if (!tipNode) {
         tipNode = el('div', 'tip');
         tipNode.setAttribute('role', 'tooltip');
@@ -704,12 +705,50 @@
       var left = Math.min(Math.max(8, box.left + box.width / 2 - mine.width / 2), window.innerWidth - mine.width - 8);
       var top = box.top - mine.height - 8;
       if (top < 8) top = box.bottom + 8;
+      if (beside) {
+        left = box.right + 10;
+        top = Math.min(Math.max(8, box.top + box.height / 2 - mine.height / 2), window.innerHeight - mine.height - 8);
+      }
       tipNode.style.left = left + 'px';
       tipNode.style.top = top + 'px';
     },
     hide: function() { if (tipNode) tipNode.hidden = true; }
   };
   window.addEventListener('scroll', MR.tip.hide, true);
+
+  // On the icon rail a section is only its icon. Its name, and what it
+  // counts, show beside it for a mouse over it or the keyboard on it.
+  (function() {
+    var side = document.querySelector('.app-side');
+    var rail = window.matchMedia ? window.matchMedia('(min-width: 768px) and (max-width: 1099px)') : null;
+    if (!side || !rail) return;
+    var over = null;
+    function item(node) { return node && node.closest ? node.closest('.app-nav-item') : null; }
+    function name(a) {
+      var label = a.querySelector('.app-nav-label');
+      var count = a.querySelector('.app-nav-count');
+      var lines = count && count.textContent ? [count.textContent] : [];
+      if (a.target === '_blank') lines.push('Opens in a new tab');
+      MR.tip.show(a, label ? label.textContent : '', lines, true);
+    }
+    function leave() { if (over) { over = null; MR.tip.hide(); } }
+    side.addEventListener('pointerover', function(e) {
+      if (!rail.matches || e.pointerType !== 'mouse') return;
+      var a = item(e.target);
+      if (a === over) return;
+      over = a;
+      if (a) name(a); else MR.tip.hide();
+    });
+    side.addEventListener('pointerleave', leave);
+    side.addEventListener('click', leave);
+    side.addEventListener('focusin', function(e) {
+      var a = item(e.target);
+      if (!rail.matches || !a || !a.matches(':focus-visible')) return;
+      over = a;
+      name(a);
+    });
+    side.addEventListener('focusout', leave);
+  })();
 
   // ── Keeping it fresh ──
   document.addEventListener('visibilitychange', function() { if (!document.hidden) tick(false); });

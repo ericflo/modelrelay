@@ -365,8 +365,8 @@ pub fn app_shell(shell: &AppShell<'_>) -> String {
       </nav>
       <div class="app-side-foot">
         <nav class="app-nav" aria-label="Help">
-          <a href="/docs" class="app-nav-item" target="_blank" rel="noopener" title="Documentation">{docs_icon}<span class="app-nav-label">Docs</span>{ext_icon}</a>
-          <a href="/downloads" class="app-nav-item" target="_blank" rel="noopener" title="Downloads">{download_icon}<span class="app-nav-label">Downloads</span>{ext_icon}</a>
+          <a href="/docs" class="app-nav-item" target="_blank" rel="noopener">{docs_icon}<span class="app-nav-label">Docs</span>{ext_icon}</a>
+          <a href="/downloads" class="app-nav-item" target="_blank" rel="noopener">{download_icon}<span class="app-nav-label">Downloads</span>{ext_icon}</a>
         </nav>
         <button type="button" class="app-endpoint" data-copy-text="{relay}" data-copy-what="Copied the relay URL" title="Copy the relay URL: {relay}">
           <span class="app-endpoint-k">Relay URL</span>
