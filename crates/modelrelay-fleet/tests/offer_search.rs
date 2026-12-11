@@ -200,6 +200,131 @@ async fn vast_stops_after_a_usable_offer_or_one_unsuccessful_refinement() {
 }
 
 #[tokio::test]
+async fn vast_refines_a_crowded_page_by_ask_and_refreshes_the_retained_quotes() {
+    use futures_util::FutureExt as _;
+
+    let app = Router::new().route("/api/v0/bundles/", post(async |Json(q): Json<Value>| {
+        let ask = |id: u64, machine: u64, price: f64| json!({
+            "id":id,"machine_id":machine,"gpu_name":"RTX 4060 Ti","gpu_ram":16384,"dph_total":price
+        });
+        assert_eq!(q["limit"], 200);
+        assert_eq!(q["dph_total"]["lte"], 1.0);
+        assert_eq!(q["order"], json!([["dph_total","asc"]]));
+        let rows = if let Some(skip) = q["id"]["notin"].as_array() {
+            assert_eq!(skip.len(), 199);
+            assert!(!skip.contains(&json!(1)), "keep one live quote on machine 10 for repricing");
+            assert!(skip.contains(&json!(2)), "another ask on machine 10");
+            assert!(skip.contains(&json!(200)), "only this ask was rejected on machine 20");
+            assert!(q.get("machine_id").is_none());
+            vec![ask(1, 10, 1.20), ask(201, 20, 0.16), ask(202, 22, 0.70)]
+        } else {
+            (1..=200).map(|id| match id {
+                1 | 2 => ask(id, 10, 0.19),
+                200 => ask(id, 20, 0.18),
+                _ => ask(id, 700 + id, 0.17),
+            }).collect()
+        };
+        Json(json!({"offers":rows}))
+    }));
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let need = need();
+    let scoped = |candidates| {
+        std::future::ready(rank(candidates, &need, &[], &|o| {
+            o.id == "200"
+                || o.host
+                    .as_ref()
+                    .is_some_and(|id| id.parse::<u64>().unwrap() >= 700)
+        }))
+        .boxed()
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let offers = cloud
+        .placement_offers(&need, &[], deadline(), &scoped)
+        .await
+        .unwrap();
+    assert_eq!(
+        offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["201", "2", "202"]
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+
+    // A request without those cooldowns has ample eligible hosts on the original page.
+    let open = |candidates| std::future::ready(rank(candidates, &need, &[], &|_| false)).boxed();
+    let offers = cloud
+        .placement_offers(&need, &[], deadline(), &open)
+        .await
+        .unwrap();
+    assert_eq!(offers.len(), 200);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn vast_uses_a_wider_price_sorted_page_when_the_ask_filter_is_refused() {
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            if q.get("id").is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"msg":"unsupported filter"})),
+                );
+            }
+            let rows = (1..=201)
+                .take(q["limit"].as_u64().unwrap().try_into().unwrap())
+                .map(|id| {
+                    json!({
+                        "id":id, "gpu_name":"RTX 4060 Ti","gpu_ram":16384,"dph_total":0.19,
+                        "geolocation": if id<=200 { "CN" } else { "DE" }
+                    })
+                })
+                .collect::<Vec<_>>();
+            (StatusCode::OK, Json(json!({"offers":rows})))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let offers = cloud.offers_for_model(&need(), &[]).await.unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].id, "201");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn vast_keeps_the_affordable_quote_at_the_callers_deadline() {
+    use futures_util::FutureExt as _;
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            if q.get("id").is_some() {
+                std::future::pending::<()>().await;
+            }
+            let rows = (1..=200)
+                .map(|id| {
+                    json!({
+                        "id":id, "gpu_name":"RTX 4060 Ti","gpu_ram":16384,"dph_total":0.19,
+                        "geolocation": if id == 5 { "US" } else { "CN" }
+                    })
+                })
+                .collect::<Vec<_>>();
+            Json(json!({"offers":rows}))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let wanted = need();
+    let eligible = |offers| std::future::ready(rank(offers, &wanted, &[], &|_| false)).boxed();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    let offers = cloud
+        .placement_offers(&wanted, &[], deadline, &eligible)
+        .await
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].id, "5");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn vast_merges_sparse_results_and_rechecks_changed_asks() {
     let app = Router::new().route(
         "/api/v0/bundles/",

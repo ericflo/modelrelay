@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Vast.ai can find affordable hosts beyond a full page of ineligible or duplicate listings. The fleet accounts for recent failures before refining the search and checks the current quote when a listing reappears.
+
 - SaladCloud checks stock for the classes a request can rent. A class on cooldown, or the class already running a stalled primary, no longer hides an affordable alternative beyond the first six catalog entries.
 
 - RunPod keeps eligible quotes from Community or Secure when the other catalog fails or times out. A model that cannot use the available tier can see the failed lookup without putting RunPod on cooldown for other models.

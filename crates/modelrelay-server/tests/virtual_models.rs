@@ -15,7 +15,7 @@ use modelrelay_fleet::cloud::{
     Clore, Cloud, CloudConnector, CloudEndpoints, CloudError, CloudSecret, HttpConnector,
 };
 use modelrelay_fleet::{Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, SecretBox};
-use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints};
+use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints, RuntimeKind};
 use modelrelay_server::{
     CoreRelay, FleetHttpOptions, ProxyHttpApp, ProxyServerCore, WorkerSocketApp,
     testing::{self, ACCOUNT},
@@ -243,16 +243,23 @@ impl Relay {
     /// Registers a virtual model for the account `account`, as the
     /// dashboard service does.
     async fn register_for(&self, account: &str, model_id: &str) {
-        self.register_source(account, model_id, "org/model").await;
+        self.register_source(account, model_id, "org/model", RuntimeKind::Vllm)
+            .await;
     }
 
-    async fn register_source(&self, account: &str, model_id: &str, source: &str) {
+    async fn register_source(
+        &self,
+        account: &str,
+        model_id: &str,
+        source: &str,
+        runtime: RuntimeKind,
+    ) {
         let (status, body) = self
             .admin_for(
                 account,
                 reqwest::Method::POST,
                 "/admin/virtual-models",
-                Some(json!({"model_id": model_id, "type": "vllm", "source": source})),
+                Some(json!({"model_id": model_id, "type": runtime, "source": source})),
             )
             .await;
         assert_eq!(status, 201, "{body}");
@@ -501,7 +508,10 @@ async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
         )
         .await;
     assert_eq!(status, 200);
-    time_cold_stream_with_launch(&relay, async { launches.recv().await.unwrap() }).await;
+    time_cold_stream_with_launch(&relay, RuntimeKind::Vllm, async {
+        launches.recv().await.unwrap()
+    })
+    .await;
     assert_eq!(pods.lock().await.len(), 1);
 }
 
@@ -517,7 +527,7 @@ async fn benchmark_cold_stream_after_salad_class_failure() {
     time_salad_stock_search(Some("class-1")).await;
 }
 
-async fn seed_failed_salad_class(store: &MemoryFleetStore, class: &str) {
+async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str) {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let spec: modelrelay_protocol::fleet_api::VirtualModelSpec = serde_json::from_value(json!({
@@ -537,8 +547,8 @@ async fn seed_failed_salad_class(store: &MemoryFleetStore, class: &str) {
             "min_cpu_cores": spec.constraints.min_cpu_cores, "min_ram_gb": spec.constraints.min_ram_gb,
             "disk_gb": spec.constraints.disk_gb
         },
-        "name": "previous", "token_hash": "previous", "state": "terminated", "cloud": "salad",
-        "offer_key": format!("salad:{class}"), "gpu": "RTX 3090", "gpu_count": 1,
+        "name": "previous", "token_hash": "previous", "state": "terminated", "cloud": cloud,
+        "offer_key": format!("{cloud}:{host}"), "gpu": "RTX 3090", "gpu_count": 1,
         "vram_gb": 24, "hourly_usd": 0.21, "failed": true,
         "created_at": now - 500, "rented_at": now - 490, "ended_at": now - 300
     });
@@ -548,12 +558,86 @@ async fn seed_failed_salad_class(store: &MemoryFleetStore, class: &str) {
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with a full page of ineligible Vast listings"]
+async fn benchmark_cold_stream_after_vast_page_exclusions() {
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        time_vast_page_exclusions(runtime).await;
+    }
+}
+
+async fn time_vast_page_exclusions(runtime: RuntimeKind) {
+    use axum::{extract::Path, routing::put};
+
+    let store = Arc::new(MemoryFleetStore::new());
+    seed_failed_gpu(&store, CloudKind::Vast, "700").await;
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let instances = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = Arc::clone(&instances);
+    let rented = Arc::clone(&instances);
+    let api = Router::new()
+        .route("/api/v0/bundles/", post(async |Json(q): Json<Value>| {
+            let excluded = q["id"]["notin"].as_array();
+            let rows = (1..=202)
+                .filter(|id| !excluded.is_some_and(|ids| ids.contains(&json!(id))))
+                .take(q["limit"].as_u64().unwrap().try_into().unwrap())
+                .map(|id| json!({
+                    "id": id, "machine_id": if id == 200 { 700 } else { id },
+                    "gpu_name": if id == 202 { "RTX A6000" } else { "RTX 3090" },
+                    "gpu_ram": if id == 202 { 49152 } else { 24576 },
+                    "geolocation": if id < 200 { "CN" } else { "US" },
+                    "dph_total": if id == 202 { 0.34 } else { 0.21 }
+                })).collect::<Vec<_>>();
+            Json(json!({"offers":rows}))
+        }))
+        .route("/api/v1/instances/", get(move || {
+            let rows = Arc::clone(&listed);
+            async move { Json(json!({"instances":*rows.lock().await})) }
+        }))
+        .route("/api/v0/asks/{id}/", put(move |Path(id): Path<u64>, Json(body): Json<Value>| {
+            let rows = Arc::clone(&rented);
+            let created = created.clone();
+            async move {
+                assert_eq!(id, 201);
+                rows.lock().await.push(json!({"id":500, "label":body["label"], "actual_status":"running", "dph_total":0.21}));
+                created.send(launch_fields(body["onstart"].as_str().unwrap())).unwrap();
+                Json(json!({"success":true,"new_contract":500}))
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_store(
+        false,
+        FleetConfig::default().tick,
+        |_| {
+            Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
+                vast: base,
+                ..CloudEndpoints::default()
+            }))
+        },
+        store,
+    )
+    .await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/vast",
+            Some(json!({"api_key":"vast-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    time_cold_stream_with_launch(&relay, runtime, async { launches.recv().await.unwrap() }).await;
+    assert_eq!(instances.lock().await.len(), 1);
+}
+
 async fn time_salad_stock_search(failed_class: Option<&'static str>) {
     use base64::Engine as _;
 
     let store = Arc::new(MemoryFleetStore::new());
     if let Some(class) = failed_class {
-        seed_failed_salad_class(&store, class).await;
+        seed_failed_gpu(&store, CloudKind::Salad, class).await;
     }
     let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -641,12 +725,15 @@ async fn time_salad_stock_search(failed_class: Option<&'static str>) {
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    time_cold_stream_with_launch(&relay, async { launches.recv().await.unwrap() }).await;
+    time_cold_stream_with_launch(&relay, RuntimeKind::Vllm, async {
+        launches.recv().await.unwrap()
+    })
+    .await;
     assert_eq!(groups.lock().await.len(), 1);
 }
 
 async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {
-    time_cold_stream_with_launch(relay, async {
+    time_cold_stream_with_launch(relay, RuntimeKind::Vllm, async {
         assert_eq!(cloud.launches().len(), prior_attempts);
         launch_at(cloud, prior_attempts).await
     })
@@ -662,6 +749,7 @@ fn benchmark_checkpoint() -> Option<String> {
 
 async fn time_cold_stream_with_launch(
     relay: &Relay,
+    runtime: RuntimeKind,
     launch: impl Future<Output = (String, String)>,
 ) {
     let checkpoint = benchmark_checkpoint();
@@ -670,6 +758,7 @@ async fn time_cold_stream_with_launch(
             ACCOUNT,
             "acme/chat",
             checkpoint.as_deref().unwrap_or("org/model"),
+            runtime,
         )
         .await;
     // Let the configuration wakes settle before admitting a cold request.
@@ -687,7 +776,7 @@ async fn time_cold_stream_with_launch(
                 )
                 .await;
             assert_eq!(status, 200);
-            prepare_stream_checkpoint(script.as_str().unwrap(), url).await;
+            prepare_stream_checkpoint(script.as_str().unwrap(), url, runtime).await;
         }
         sleep(Duration::from_millis(100)).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -745,17 +834,17 @@ async fn time_cold_stream_with_launch(
     .await
     .unwrap();
     worker.abort();
-    eprintln!("Client cold TTFT {ttft:?}");
+    eprintln!("Client cold TTFT {ttft:?} ({runtime:?})");
 }
 
 /// Run only checkpoint preparation on the test machine. The mock cloud and
 /// simulated GPU load still keep this client timing independent of a rental.
-async fn prepare_stream_checkpoint(script: &str, source: &str) {
+async fn prepare_stream_checkpoint(script: &str, source: &str, runtime: RuntimeKind) {
     use modelrelay_fleet::source::{ModelSource, parse_source};
 
     let plan = modelrelay_fleet::runtime::plan(
         &serde_json::from_value(json!({
-            "model_id": "acme/chat", "runtime": "vllm", "source": source,
+            "model_id": "acme/chat", "type": runtime, "source": source,
         }))
         .unwrap(),
     )

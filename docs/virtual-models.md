@@ -314,6 +314,11 @@ the GPU names it sees and asks Vast to exclude names that cannot serve the
 current model. If the first search reveals more names to exclude, the fleet
 can search once more. It does this when it has no eligible offer, or when a
 model asks for particular GPUs and fewer than five distinct hosts matched.
+If a full 200-listing page yields fewer than five eligible hosts, the fleet
+also checks beyond that page. It sets aside individual listing IDs for that
+search and keeps one quote per eligible host in the query for a price update.
+Other listings on the same machines remain eligible. If Vast refuses the
+listing-ID filter, the fleet requests up to 400 price-sorted rows.
 With a usable quote in hand, optional searching ends within two seconds of
 starting the lookup. Both pages contribute offers, and a repeated listing
 uses its latest quote. Partial names such as `4060` can match newly listed
@@ -581,6 +586,11 @@ a four-GPU SGLang request for the same GPU type and tier.
 Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.
 Both workloads use the same Community RTX 3090 offer at $0.22/hour.
+
+Run `benchmark_cold_stream_after_vast_page_exclusions` to time cold vLLM
+and SGLang streams when the first 200 Vast listings are in excluded regions or on a
+machine with a recent boot failure. The next listings include a $0.21/hour
+RTX 3090 and a $0.34/hour RTX A6000.
 
 Run `benchmark_cold_stream_with_one_failed_runpod_catalog` to time a vLLM
 request when the Secure catalog returns an invalid response and Community

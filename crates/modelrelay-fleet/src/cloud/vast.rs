@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::http::{Api, Reply, encode_query, num, text, to_u32, valid_price};
 use super::rank::{gpu_name_reason, unfit_reason};
 use super::{
-    Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental, RentalState, caps_of,
-    short_gpu,
+    Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, RankCandidates, Rental,
+    RentalState, caps_of, short_gpu,
 };
 
 /// Vast caps the `onstart` script at 4048 characters.
@@ -23,6 +23,9 @@ const ONSTART_LIMIT: usize = 4048;
 /// Gigabytes of download priced into an offer's one-time cost: the image and
 /// the weights, roughly.
 const ESTIMATED_DOWNLOAD_GB: f64 = 20.0;
+
+/// Number of price-sorted asks requested in a market search.
+const SEARCH_LIMIT: usize = 200;
 
 /// Vast lists instances a page at a time, and never more than this many.
 const LIST_PAGE: usize = 25;
@@ -69,10 +72,20 @@ impl Vast {
             .collect()
     }
 
-    async fn search(&self, need: &Need, excluded: &[String]) -> Result<Vec<Value>, CloudError> {
+    async fn search(
+        &self,
+        need: &Need,
+        excluded: &[String],
+        skip_asks: &[u64],
+        limit: usize,
+    ) -> Result<Vec<Value>, CloudError> {
         let mut filters = query(need);
+        filters["limit"] = json!(limit);
         if !excluded.is_empty() {
             filters["gpu_name"] = json!({"notin": excluded});
+        }
+        if !skip_asks.is_empty() {
+            filters["id"] = json!({"notin": skip_asks});
         }
         let mut body = self
             .api
@@ -100,6 +113,108 @@ impl Vast {
             }
         }
         Ok(std::mem::take(asks))
+    }
+
+    async fn model_offers(
+        &self,
+        need: &Need,
+        wanted: &[String],
+        rank: Option<&RankCandidates<'_>>,
+        optional_until: Instant,
+    ) -> Result<Vec<Offer>, CloudError> {
+        let matching = |rows: &[Value]| {
+            rows.iter()
+                .filter_map(|ask| offer_from(ask, need))
+                .filter(|offer| unfit_reason(offer, need, wanted).is_none())
+                .collect::<Vec<_>>()
+        };
+        let excluded = self.excluded_names(wanted);
+        let (first, expanded) = match self.search(need, &excluded, &[], SEARCH_LIMIT).await {
+            Err(error) if !excluded.is_empty() && refused_filter(&error) => {
+                (self.search(need, &[], &[], SEARCH_LIMIT).await?, Vec::new())
+            }
+            result => (result?, self.excluded_names(wanted)),
+        };
+        let mut offers = matching(&first);
+        let full = first.len() >= SEARCH_LIMIT;
+        let new_names: HashSet<_> = expanded
+            .iter()
+            .filter(|name| excluded.binary_search(name).is_err())
+            .map(String::as_str)
+            .collect();
+        if !full && new_names.is_empty() {
+            // This complete page cannot benefit from another search. The fleet
+            // will apply current cooldowns when it ranks all providers together.
+            return Ok(offers);
+        }
+        if let Some(rank) = rank {
+            offers = rank(offers).await;
+        }
+        let mut hosts = HashSet::new();
+        let representatives: HashSet<&str> = offers
+            .iter()
+            .filter(|offer| hosts.insert(offer.host.as_deref().unwrap_or(&offer.id)))
+            .map(|offer| offer.id.as_str())
+            .collect();
+        let sparse = representatives.len() < super::RENT_ATTEMPTS;
+        if !offers.is_empty()
+            && (!sparse || (!full && wanted.is_empty()) || Instant::now() >= optional_until)
+        {
+            return Ok(offers);
+        }
+
+        // Keep one live ask per eligible host in the query so it can be repriced.
+        // Skip only observed listing IDs. New asks on those machines can still fit.
+        let skip_asks: Vec<u64> = if full {
+            first
+                .iter()
+                .filter(|row| !new_names.contains(row["gpu_name"].as_str().unwrap_or_default()))
+                .filter_map(|row| text(row, "id"))
+                .filter(|id| !representatives.contains(id.as_str()))
+                .filter_map(|id| id.parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if new_names.is_empty() && skip_asks.is_empty() {
+            return Ok(offers);
+        }
+        tracing::debug!(
+            page_size = first.len(),
+            eligible_hosts = representatives.len(),
+            skipped_asks = skip_asks.len(),
+            "refining Vast offer search"
+        );
+        let refine = async {
+            let result = self.search(need, &expanded, &skip_asks, SEARCH_LIMIT).await;
+            if !skip_asks.is_empty() && result.as_ref().is_err_and(refused_filter) {
+                // Recover the next page's worth of rows even if the endpoint
+                // refuses listing-ID exclusions. Keep price order and caps.
+                return self.search(need, &expanded, &[], 2 * SEARCH_LIMIT).await;
+            }
+            result
+        };
+        let next = if offers.is_empty() {
+            refine.await
+        } else if let Ok(result) = timeout_at(optional_until, refine).await {
+            result
+        } else {
+            return Ok(offers);
+        };
+        match next {
+            Ok(more) => {
+                let refreshed: HashSet<_> = more.iter().filter_map(|ask| text(ask, "id")).collect();
+                offers.retain(|o| !refreshed.contains(&o.id));
+                offers.extend(matching(&more));
+                if let Some(rank) = rank {
+                    offers = rank(offers).await;
+                }
+            }
+            Err(error @ CloudError::Auth(_)) => return Err(error),
+            Err(error) if offers.is_empty() && !refused_filter(&error) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(offers)
     }
 
     async fn find_by_label(&self, label: &str) -> Result<Option<Rental>, CloudError> {
@@ -162,7 +277,7 @@ fn refused_filter(error: &CloudError) -> bool {
             detail,
         } => {
             let detail = detail.to_ascii_lowercase();
-            detail.contains("gpu_name") || detail.contains("notin")
+            detail.contains("gpu_name") || detail.contains("notin") || detail.contains("id filter")
         }
         _ => false,
     }
@@ -182,7 +297,6 @@ const DRIVER_CUDA: &str = "cuda_max_good";
 fn query(need: &Need) -> Value {
     let mut query = json!({
         "type": "ondemand",
-        "limit": 200,
         "order": [["dph_total", "asc"]],
         "verified": {"eq": true},
         "rentable": {"eq": true},
@@ -308,7 +422,7 @@ impl Cloud for Vast {
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         Ok(self
-            .search(need, &[])
+            .search(need, &[], &[], SEARCH_LIMIT)
             .await?
             .iter()
             .filter_map(|ask| offer_from(ask, need))
@@ -320,56 +434,23 @@ impl Cloud for Vast {
         need: &Need,
         wanted: &[String],
     ) -> Result<Vec<Offer>, CloudError> {
-        // Once there is a usable quote, limit the entire lookup's optional work.
-        let optional_until = Instant::now() + Duration::from_secs(2);
-        let matching =
-            |ask: &Value| offer_from(ask, need).filter(|o| unfit_reason(o, need, wanted).is_none());
-        let excluded = self.excluded_names(wanted);
-        let first = match self.search(need, &excluded).await {
-            Err(error) if !excluded.is_empty() && refused_filter(&error) => {
-                return Ok(self
-                    .search(need, &[])
-                    .await?
-                    .iter()
-                    .filter_map(matching)
-                    .collect());
-            }
-            result => result?,
-        };
-        let mut offers: Vec<_> = first.into_iter().filter_map(|ask| matching(&ask)).collect();
-        let sparse = !wanted.is_empty()
-            && offers
-                .iter()
-                .map(|offer| offer.host.as_ref().unwrap_or(&offer.id))
-                .collect::<HashSet<_>>()
-                .len()
-                < super::RENT_ATTEMPTS;
-        if !offers.is_empty() && (!sparse || Instant::now() >= optional_until) {
-            return Ok(offers);
-        }
-        let expanded = self.excluded_names(wanted);
-        if expanded == excluded {
-            return Ok(offers);
-        }
-        let search = self.search(need, &expanded);
-        let next = if offers.is_empty() {
-            search.await
-        } else if let Ok(result) = timeout_at(optional_until, search).await {
-            result
-        } else {
-            return Ok(offers);
-        };
-        match next {
-            Ok(more) => {
-                let refreshed: HashSet<_> = more.iter().filter_map(|ask| text(ask, "id")).collect();
-                offers.retain(|o| !refreshed.contains(&o.id));
-                offers.extend(more.iter().filter_map(matching));
-            }
-            Err(error @ CloudError::Auth(_)) => return Err(error),
-            Err(error) if offers.is_empty() && !refused_filter(&error) => return Err(error),
-            Err(_) => {}
-        }
-        Ok(offers)
+        self.model_offers(need, wanted, None, Instant::now() + Duration::from_secs(2))
+            .await
+    }
+
+    async fn placement_offers(
+        &self,
+        need: &Need,
+        wanted: &[String],
+        deadline: Instant,
+        rank: &RankCandidates<'_>,
+    ) -> Result<Vec<Offer>, CloudError> {
+        let optional_until = deadline.min(Instant::now() + Duration::from_secs(2));
+        super::by_quote_deadline(
+            deadline,
+            self.model_offers(need, wanted, Some(rank), optional_until),
+        )
+        .await
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
