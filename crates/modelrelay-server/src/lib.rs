@@ -548,6 +548,23 @@ impl ProxyServerCore {
         depths
     }
 
+    /// Time available to boot for the first queue deadline still in the future.
+    fn remaining_model_wait(&self, key: &(String, String), now: Instant) -> Option<Duration> {
+        if !self.on_demand_models.contains_key(key) {
+            return None;
+        }
+        self.provider_queues
+            .values()
+            .flatten()
+            .filter(|r| r.owner_key_id == key.0 && r.model == key.1)
+            .filter_map(|r| {
+                r.queue_timeout?
+                    .checked_sub(now.saturating_duration_since(r.queued_at))
+            })
+            .filter(|remaining| !remaining.is_zero())
+            .min()
+    }
+
     /// Connected workers that were started by the fleet, with their load.
     #[must_use]
     pub fn managed_workers(&self) -> Vec<ManagedWorkerInfo> {
@@ -4333,6 +4350,70 @@ mod tests {
             model_metadata: ModelMetadataMap::new(),
             max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }
+    }
+
+    #[test]
+    fn placement_uses_the_earliest_live_wait_for_the_requested_account_and_model() {
+        let mut core = ProxyServerCore::new();
+        let key = ("a".to_owned(), "m".to_owned());
+        let mut models = std::collections::HashMap::new();
+        for (owner, model, seconds) in [("a", "m", 30), ("b", "m", 22), ("a", "other", 24)] {
+            models.insert(
+                (owner.into(), model.into()),
+                super::OnDemandModel {
+                    queue_timeout: Duration::from_secs(seconds),
+                    blocked: None,
+                    listed: true,
+                    starting: false,
+                    listing: super::OnDemandListing::default(),
+                },
+            );
+        }
+        core.set_on_demand_models(models);
+        for (provider, owner, model) in [
+            ("one", "a", "m"),
+            ("two", "a", "m"),
+            ("one", "b", "m"),
+            ("one", "a", "other"),
+        ] {
+            core.submit_http_streaming_request_for_owner(
+                provider,
+                model,
+                "/v1/chat/completions",
+                "POST",
+                "{}",
+                HeaderMap::new(),
+                None,
+                owner.into(),
+            )
+            .unwrap();
+        }
+        let first = std::time::Instant::now();
+        let now = first + Duration::from_secs(20);
+        core.provider_queues
+            .get_mut("one")
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .queued_at = first;
+        core.provider_queues
+            .get_mut("two")
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .queued_at = first + Duration::from_secs(18);
+        assert_eq!(
+            core.remaining_model_wait(&key, now),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            core.remaining_model_wait(&key, now + Duration::from_secs(10)),
+            Some(Duration::from_secs(18))
+        );
+        assert_eq!(
+            core.remaining_model_wait(&key, now + Duration::from_secs(28)),
+            None
+        );
     }
 
     #[test]

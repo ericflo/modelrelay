@@ -184,6 +184,10 @@ pub struct Listing {
 pub trait Relay: Send + Sync {
     /// What is waiting and who is connected.
     async fn observe(&self) -> RelayView;
+    /// Time left on the earliest unexpired queued request for this model.
+    async fn remaining_wait(&self, _key: &ModelKey) -> Option<Duration> {
+        None
+    }
     /// Replaces the set of virtual models the relay holds requests for.
     async fn publish(&self, routes: Vec<Route>);
     /// Stops new requests going to an instance's worker; those in flight finish.
@@ -1413,10 +1417,20 @@ impl Fleet {
             let first_ranked_cloud = front.cloud;
             let first_ranked_hourly = front.hourly_usd;
             let first_ranked_fee = front.fixed_usd;
+            let remaining_wait_secs = if !explore
+                && ranked.len() > 1
+                && history
+                    .as_ref()
+                    .is_some_and(StartupHistory::has_deadline_history)
+            {
+                self.relay.remaining_wait(&key).await.map(|d| d.as_secs())
+            } else {
+                None
+            };
             let next = if let Some(backup) = &hedge_history {
                 backup.take(&mut ranked, &aside, explore)
             } else if let Some(history) = &history {
-                history.take(&mut ranked, &aside, explore)
+                history.take(&mut ranked, &aside, explore, remaining_wait_secs)
             } else {
                 ranked.pop_front().map(|o| {
                     (
@@ -1433,7 +1447,7 @@ impl Fleet {
                 break;
             };
             tracing::info!(
-                %instance_id, model = %key.1, runtime = ?spec.runtime, %first_ranked_cloud, first_ranked_hourly, first_ranked_fee,
+                %instance_id, model = %key.1, runtime = ?spec.runtime, %first_ranked_cloud, first_ranked_hourly, first_ranked_fee, remaining_wait_secs,
                 cloud = %offer.cloud, gpu = %offer.gpu, vram_gb = offer.vram_gb,
                 tier = offer.trust.as_deref(),
                 hourly_usd = offer.hourly_usd, fixed_usd = offer.fixed_usd,

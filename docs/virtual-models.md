@@ -309,6 +309,18 @@ and machines stopped when another served first also contribute the time spent
 waiting as a lower bound. For an infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
+After looking up prices and before each ordinary rental attempt, the relay
+checks how much time remains on the earliest live request for that account
+and model. If the selected machine missed that window on at least half of
+its recent observed boots, another machine can win at the same hourly rate
+and entry fee with an equal or shorter estimated startup. The relay compares
+the last 24 hours of boots for the model configuration, using at least five
+observations per host or hardware group. It credits an early cancellation
+as a possible on-time boot for the selected machine and requires confirmed
+on-time boots for the alternative. The estimated ranges for the two on-time
+rates must be disjoint. Exploration continues to sample comparable offers.
+The rate estimates use [Wilson score intervals](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm).
+
 A model on its first launch can borrow one timing from other models in the same
 account. The relay measures from the rental request to the container's first
 contact, before checkpoint preparation. It compares the same runtime, launch
@@ -512,6 +524,14 @@ To replay placement locally, run
 It compares the previous policy, the cheapest first-hour quote, and the
 current selector across 240 synthetic launches each for vLLM and SGLang.
 It reports startup percentiles, modeled bills, and the distribution of rentals.
+
+To replay offers with a known queue deadline, run
+`cargo test -p modelrelay-fleet --lib replay_placement_with_queue_deadlines -- --nocapture`.
+It compares 192 launches per runtime, including a previously slow provider
+that recovers. Each policy learns only from the rentals it chooses. The replay
+reports missed readiness deadlines, total startup seconds, and rentals per
+provider. A live placement that changes because of the remaining queue wait
+logs `observed_deadline_readiness`.
 
 To replay first launches of previously unseen models, run
 `cargo test -p modelrelay-fleet --lib new_models_across_providers -- --nocapture`.

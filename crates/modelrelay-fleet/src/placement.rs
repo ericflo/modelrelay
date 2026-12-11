@@ -12,6 +12,7 @@ use crate::state::{ImageRequest, InstanceRecord, ModelKey};
 const DAY: u64 = 24 * 3600;
 const WEEK: u64 = 7 * DAY;
 
+mod deadline;
 mod hedge;
 pub(crate) use hedge::HedgeHistory;
 
@@ -134,6 +135,7 @@ struct Peer<'a> {
     evidence: Option<&'a Starts>,
     contact: Option<&'a RecentTimings>,
     host_contact: Option<&'a RecentTimings>,
+    deadline: Option<&'a Timings>,
     recent_measurement: bool,
     frequently_failed: bool,
     last_cloud: CloudUse,
@@ -236,6 +238,7 @@ pub(crate) struct StartupHistory {
     // None for a constraint-only preview or a model kept rented indefinitely.
     service_secs: Option<u64>,
     contacts: HashMap<Card, CardTimings>,
+    recent_boots: HashMap<Card, CardTimings>,
     now: u64,
 }
 
@@ -265,7 +268,11 @@ impl StartupHistory {
             starts.timings.sort();
             starts.billed_bounds.sort_unstable();
         }
-        for card in history.contacts.values_mut() {
+        for card in history
+            .contacts
+            .values_mut()
+            .chain(history.recent_boots.values_mut())
+        {
             card.sort();
         }
         history
@@ -359,6 +366,7 @@ impl StartupHistory {
         if !same {
             return;
         }
+        self.record_recent_boot(&card, instance, start, rented, profile.runtime);
         // The container has demonstrated it is running at first contact. A cloud
         // can accept a rental well before it begins charging for compute.
         let before_running = instance
@@ -385,12 +393,13 @@ impl StartupHistory {
         offers: &mut VecDeque<Offer>,
         aside: &[CloudKind],
         explore: bool,
+        remaining: Option<u64>,
     ) -> Option<(Offer, &'static str)> {
         if offers.len() < 2 {
             return offers.pop_front().map(|o| (o, "only_offer"));
         }
         // Removing the choice leaves the cheapest remaining offer at the front on a retry.
-        let (i, reason) = self.choice(offers, aside, explore);
+        let (i, reason) = self.choice(offers, aside, explore, remaining);
         offers.remove(i).map(|o| (o, reason))
     }
 
@@ -423,6 +432,11 @@ impl StartupHistory {
             offer,
             contact: contacts.and_then(|c| c.evidence(&host_id)),
             host_contact: contacts.and_then(|c| c.hosts.get(&host_id)),
+            deadline: self
+                .recent_boots
+                .get(&card_key)
+                .and_then(|c| c.evidence(&host_id))
+                .map(|c| &c.timings),
             evidence,
             ready_secs: measured
                 .map(|(_, secs)| secs)
@@ -490,6 +504,7 @@ impl StartupHistory {
         offers: &VecDeque<Offer>,
         aside: &[CloudKind],
         explore: bool,
+        remaining: Option<u64>,
     ) -> (usize, &'static str) {
         let first = &offers[0];
         let peers: Vec<_> = offers
@@ -565,6 +580,12 @@ impl StartupHistory {
         let Some((chosen, fit)) = chosen else {
             return (0, "quoted_price");
         };
+        if *fit == PriceFit::SameQuote
+            && !explore
+            && let Some(index) = remaining.and_then(|secs| deadline::prefer(chosen, &priced, secs))
+        {
+            return (index, "observed_deadline_readiness");
+        }
         if *fit == PriceFit::SameQuote
             && let Some(index) = self.faster_image_contact(chosen, &priced, close, explore)
         {

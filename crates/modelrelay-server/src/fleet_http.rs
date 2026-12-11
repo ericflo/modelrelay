@@ -61,6 +61,13 @@ impl CoreRelay {
 
 #[async_trait]
 impl Relay for CoreRelay {
+    async fn remaining_wait(&self, key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
+        self.core
+            .lock()
+            .await
+            .remaining_model_wait(key, std::time::Instant::now())
+    }
+
     async fn observe(&self) -> RelayView {
         let core = self.core.lock().await;
         RelayView {

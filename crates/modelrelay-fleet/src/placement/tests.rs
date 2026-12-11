@@ -4,7 +4,7 @@ use serde_json::json;
 
 impl StartupHistory {
     fn peer(&self, offers: &VecDeque<Offer>, aside: &[CloudKind], explore: bool) -> usize {
-        self.choice(offers, aside, explore).0
+        self.choice(offers, aside, explore, None).0
     }
 }
 
@@ -284,7 +284,7 @@ fn a_proven_faster_card_can_repay_a_wider_price_gap_or_an_entry_fee() {
         let mut trained = records.clone();
         trained.extend(vec![boot(&other, 2300, 100); 5]);
         assert_eq!(
-            read(&trained).choice(&quotes, &[], false),
+            read(&trained).choice(&quotes, &[], false, None),
             (1, "observed_startup_savings")
         );
     }
@@ -372,6 +372,132 @@ fn two_immediate_failures_pause_trials_of_a_higher_quote() {
 }
 
 #[test]
+fn waiting_request_breaks_equal_quote_ties_with_recent_deadline_outcomes() {
+    let small = offer(CloudKind::Vast, "small", 16);
+    let reliable = offer(CloudKind::Clore, "peer", 24);
+    let quotes = VecDeque::from([small.clone(), reliable.clone()]);
+    let rows: Vec<_> = (0..8)
+        .flat_map(|n| {
+            [
+                boot(&small, 4000 + n * 1000, 910),
+                boot(&reliable, 4000 + n * 1000, 865),
+            ]
+        })
+        .collect();
+    let pick = |rows: &[InstanceRecord], quotes: &VecDeque<Offer>, remaining| {
+        read(rows).choice(quotes, &[], false, remaining)
+    };
+    assert_eq!(
+        pick(&rows, &quotes, Some(900)),
+        (1, "observed_deadline_readiness")
+    );
+    for remaining in [None, Some(800), Some(1200)] {
+        assert_eq!(pick(&rows, &quotes, remaining).0, 0);
+    }
+    assert_eq!(read(&rows).choice(&quotes, &[], true, Some(900)).0, 0);
+    let mut overlap = rows.clone();
+    for [small, reliable] in overlap.as_chunks_mut::<2>().0.iter_mut().take(3) {
+        small.ready_at = Some(small.created_at + 880);
+        reliable.ready_at = Some(reliable.created_at + 910);
+    }
+    assert_eq!(pick(&overlap, &quotes, Some(900)).0, 0);
+    for fee in [false, true] {
+        let mut priced = quotes.clone();
+        if fee {
+            priced[1].fixed_usd += 0.01;
+        } else {
+            priced[1].hourly_usd += 0.01;
+        }
+        assert_eq!(pick(&rows, &priced, Some(900)).0, 0);
+    }
+
+    // Even with post-contact progress, a boot reclaimed when demand vanished
+    // only proves how long it had yet to serve at cancellation.
+    let mut interrupted = rows.clone();
+    for r in interrupted.iter_mut().step_by(2) {
+        r.ending_at = r.ready_at.take();
+        r.end_reason = Some("no longer needed".into());
+    }
+    assert_eq!(pick(&interrupted, &quotes, Some(900)).0, 1);
+    for r in interrupted.iter_mut().step_by(2) {
+        r.ending_at = Some(r.created_at + 880);
+        r.ended_at = Some(r.created_at + 930);
+    }
+    assert_eq!(pick(&interrupted, &quotes, Some(900)).0, 0);
+    let mut uncertain = rows.clone();
+    for r in uncertain.iter_mut().skip(1).step_by(2).take(5) {
+        r.ending_at = Some(r.created_at + 200);
+        r.ready_at = None;
+        r.end_reason = Some("another machine was ready first".into());
+    }
+    assert_ne!(
+        pick(&uncertain, &quotes, Some(900)).1,
+        "observed_deadline_readiness"
+    );
+    let mut stale = rows;
+    for r in &mut stale {
+        r.rented_at = r.rented_at.map(|at| at - DAY);
+        r.rent_requested_at = r.rent_requested_at.map(|at| at - DAY);
+        r.ready_at = r.ready_at.map(|at| at - DAY);
+    }
+    assert_eq!(pick(&stale, &quotes, Some(900)).0, 0);
+}
+
+#[test]
+fn replay_placement_with_queue_deadlines_and_a_recovering_provider() {
+    let market = VecDeque::from([
+        offer(CloudKind::Vast, "v", 16),
+        offer(CloudKind::Lium, "l", 24),
+        offer(CloudKind::Runpod, "r", 24),
+    ]);
+    let key = ("a".into(), "m".into());
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        let config = StartupProfile {
+            runtime,
+            ..profile("f")
+        };
+        let (wait, slow, recovered, alternatives, spread) = match runtime {
+            RuntimeKind::Vllm => (900, 915, 844, [865, 870], 13),
+            _ => (300, 302, 278, [285, 289], 7),
+        };
+        let mut results = Vec::new();
+        for use_deadline in [false, true] {
+            let mut rows = Vec::new();
+            let (mut misses, mut seconds, mut shares) = (0, 0, [0; 3]);
+            for n in 0..192u64 {
+                let now = NOW + 1800 * n;
+                let history = StartupHistory::read(rows.iter(), &key, &config, now, Some(600));
+                let (i, _) = history.choice(&market, &[], n % 5 == 1, use_deadline.then_some(wait));
+                let sample = match i {
+                    0 if n < 128 => slow,
+                    0 => recovered,
+                    _ => alternatives[i - 1],
+                } + (5 * n + i as u64 * 3) % spread;
+                misses += u32::from(sample >= wait);
+                seconds += sample;
+                shares[i] += 1;
+                let mut r = boot(&market[i], 2000, sample);
+                r.runtime = runtime;
+                r.created_at = now;
+                r.rent_requested_at = Some(now);
+                r.rented_at = Some(now + 2);
+                r.contact_at = Some(now + 50);
+                r.ready_at = Some(now + sample);
+                r.ended_at = Some(now + sample + 600);
+                rows.push(r);
+            }
+            eprintln!(
+                "{runtime:?} deadline={use_deadline} misses={misses}/192 total startup seconds={seconds} rentals={shares:?}"
+            );
+            results.push((misses, seconds, shares));
+        }
+        assert!(results[1].0 < results[0].0);
+        assert!(results[1].1 < results[0].1);
+        assert!(results[1].2.iter().all(|&count| count >= 5));
+    }
+}
+
+#[test]
 fn a_failed_boot_or_a_lost_race_is_only_a_lower_bound() {
     let a = offer(CloudKind::Vast, "small", 16);
     let mut records = vec![boot(&a, 6000, 100); 4];
@@ -413,7 +539,7 @@ fn price_probes_preserve_fees_limits_and_fallback_order() {
     );
     assert_eq!(history.peer(&offers, &[CloudKind::Salad], true), 0);
     assert_eq!(
-        history.take(&mut offers, &[], true),
+        history.take(&mut offers, &[], true, None),
         Some((b, "repeated_slow_starts"))
     );
     assert_eq!(offers, [a, fee, premium]);
@@ -624,7 +750,7 @@ fn repeated_fast_contacts_follow_the_physical_host_within_an_equal_quote() {
         rows.push(sample(&fast, 950, 45));
         rows.reverse();
         assert_eq!(
-            history(&rows).choice(&quotes, &[], false),
+            history(&rows).choice(&quotes, &[], false, None),
             (1, "observed_host_contact")
         );
         assert_eq!(history(&rows).peer(&quotes, &[], true), 0);
@@ -687,7 +813,7 @@ fn first_launch_transfers_only_comparable_image_contact_times_at_the_same_quote(
         .collect::<Vec<_>>();
     for explore in [true, false] {
         assert_eq!(
-            read(&records).choice(&quotes, &[], explore),
+            read(&records).choice(&quotes, &[], explore, None),
             (1, "observed_image_contact")
         );
     }
@@ -817,7 +943,7 @@ fn new_models_across_providers_learn_image_delays_from_ordinary_traffic() {
                     .collect();
                 quotes.push_back(premium.clone());
                 let history = StartupHistory::read(rows.iter(), &target, &config, now, Some(600));
-                let (chosen, _) = history.take(&mut quotes, &[], n % 5 == 1).unwrap();
+                let (chosen, _) = history.take(&mut quotes, &[], n % 5 == 1, None).unwrap();
                 let i = market
                     .iter()
                     .position(|o| o.id == chosen.id)
