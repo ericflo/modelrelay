@@ -350,6 +350,18 @@ a.row:hover, button.row:hover { background: var(--well); color: inherit; }
 }
 .dtable td { padding: 10px 16px; vertical-align: middle; color: var(--text-secondary); border-top: 1px solid var(--hairline); }
 .dtable tbody tr:first-child td { border-top: 0; }
+/* A table in a narrow column, beside the icon rail or on a small laptop:
+   less air between its columns, and a column marked `fold` gives way to the
+   line it leaves under its neighbour (`folded`). */
+.dtable-wrap { container: dtable / inline-size; }
+.dtable td .cell-sub.folded { display: none; }
+@container dtable (max-width: 860px) {
+  .dtable th, .dtable td { padding-left: 9px; padding-right: 9px; }
+  .dtable th:first-child, .dtable td:first-child { padding-left: 16px; }
+  .dtable th:last-child, .dtable td:last-child { padding-right: 12px; }
+  .dtable .fold { display: none; }
+  .dtable td .cell-sub.folded { display: block; }
+}
 .dtable .r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dtable td .cell-main { color: var(--text-strong); font-weight: 600; display: block; overflow-wrap: anywhere; }
 .dtable td .cell-sub { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -630,6 +642,12 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   display: grid; grid-template-columns: minmax(84px, 36%) minmax(0, 1fr); align-items: center; gap: 12px;
   padding: 6px 0; outline: none;
 }
+/* One grid for the whole list, so the names get the width the longest of
+   them needs (up to half) and every bar still starts on the same line. */
+@supports (grid-template-columns: subgrid) {
+  .hbars { display: grid; grid-template-columns: fit-content(52%) minmax(0, 1fr); }
+  .hbar { grid-column: 1 / -1; grid-template-columns: subgrid; }
+}
 .hbar-label { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hbar-track { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .hbar-bar { height: 10px; flex: none; min-width: 2px; background: var(--mark); border-radius: 0 4px 4px 0; }
@@ -712,6 +730,12 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 .stats.mini .stat { border: 0; border-radius: 0; background: none; padding: 12px 16px; border-right: 1px solid var(--hairline); }
 .stats.mini .stat:last-child { border-right: 0; }
 .stats.mini .stat-value { font-size: 19px; }
+/* Where four do not fit on a row they sit two and two, not three and one. */
+@media (max-width: 863px) {
+  .stats.mini { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats.mini .stat:nth-child(2n) { border-right: 0; }
+  .stats.mini .stat:nth-child(n+3) { border-top: 1px solid var(--hairline); }
+}
 .panel-tools.toolbar { flex-wrap: nowrap; gap: 10px; }
 .search { width: 200px; padding: 5px 10px; font-size: 13px; }
 .fact.wide { grid-column: 1 / -1; }
@@ -857,9 +881,6 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .mrow-toggle { align-items: flex-start; padding-left: 10px; }
   .mrow-toggle > svg { margin-top: 4px; }
   .cards-opt { grid-template-columns: minmax(0, 1fr); }
-  .stats.mini { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stats.mini .stat:nth-child(2n) { border-right: 0; }
-  .stats.mini .stat:nth-child(n+3) { border-top: 1px solid var(--hairline); }
   .panel-tools.toolbar { flex-wrap: wrap; width: 100%; }
   .search { width: auto; flex: 1 1 140px; padding: 8px 10px; }
   .spend-mini { flex-direction: column; align-items: stretch; gap: 12px; }
@@ -868,6 +889,9 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .chart-plot { height: 160px; }
   .start { padding: 18px 16px 4px; }
   .hbar { grid-template-columns: minmax(72px, 40%) minmax(0, 1fr); gap: 10px; }
+  @supports (grid-template-columns: subgrid) {
+    .hbar { grid-template-columns: subgrid; }
+  }
   .event { flex-wrap: wrap; }
   .attn-go { display: none; }
   .load { min-width: 96px; }
@@ -891,6 +915,8 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .dtable.cards td.acts { position: absolute; top: 5px; right: 6px; width: auto; padding: 0; }
   .dtable.cards td[data-label] .cell { display: flex; flex-direction: column; align-items: flex-end; min-width: 0; }
   .dtable.cards td.clip { max-width: none; }
+  .dtable.cards td.fold { display: flex; }
+  .dtable.cards td .cell-sub.folded { display: none; }
   .dtable.cards .chips { justify-content: flex-end; }
   /* A cell pinned to the card's first line, beside its heading: a status. */
   .dtable.cards td.pin { position: absolute; top: 10px; right: 14px; width: auto; padding: 0; }

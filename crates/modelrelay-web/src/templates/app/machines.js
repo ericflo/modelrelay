@@ -77,7 +77,7 @@
       { label: 'Machine' },
       { label: 'State' },
       { label: 'Up', r: true },
-      { label: 'Rate', r: true },
+      { label: 'Rate', r: true, fold: true },
       { label: 'Cost', r: true },
       { name: 'Actions' }
     ], list.map(function(i) {
@@ -92,7 +92,7 @@
         state,
         L.upFor(i),
         i.hourly_usd ? fmt.rate(i.hourly_usd) : '—',
-        fmt.money(i.cost_usd),
+        L.folded(fmt.money(i.cost_usd), i.hourly_usd ? fmt.rate(i.hourly_usd) : ''),
         L.instanceMenu(i)
       ];
     }));
@@ -104,7 +104,7 @@
       { label: 'Machine' },
       { label: 'Ended' },
       { label: 'Ran', r: true },
-      { label: 'Rate', r: true },
+      { label: 'Rate', r: true, fold: true },
       { label: 'Cost', r: true },
       { name: 'Actions' }
     ], list.map(function(i) {
@@ -117,7 +117,7 @@
         ended,
         L.upFor(i),
         i.hourly_usd ? fmt.rate(i.hourly_usd) : '—',
-        fmt.money(i.cost_usd),
+        L.folded(fmt.money(i.cost_usd), i.hourly_usd ? fmt.rate(i.hourly_usd) : ''),
         L.instanceMenu(i)
       ];
     }));

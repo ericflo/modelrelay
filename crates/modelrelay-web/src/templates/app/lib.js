@@ -181,16 +181,22 @@
     }
     parent.appendChild(document.createTextNode(String(cell)));
   }
-  // table([{ label, r, lead, cls }], [[cell…]…]) — a table on a wide screen and
-  // a list of cards on a phone, where each cell says what it is. The `lead`
-  // column heads the card.
+  // table([{ label, r, lead, cls, fold }], [[cell…]…]) — a table on a wide
+  // screen and a list of cards on a phone, where each cell says what it is.
+  // The `lead` column heads the card. A `fold` column is left out where the
+  // table is narrow; its neighbour carries what it said, with L.folded.
+  L.folded = function(main, under) {
+    var out = [document.createTextNode(String(main))];
+    if (under) out.push(el('span', 'cell-sub folded', under));
+    return out;
+  };
   L.table = function(cols, rows) {
     var wrap = el('div', 'dtable-wrap');
     var t = el('table', 'dtable cards');
     var thead = el('thead');
     var head = el('tr');
     cols.forEach(function(col) {
-      var th = el('th', col.r ? 'r' : null, col.label || '');
+      var th = el('th', [col.r ? 'r' : '', col.fold ? 'fold' : ''].join(' ').trim() || null, col.label || '');
       th.scope = 'col';
       if (!col.label) th.setAttribute('aria-label', col.name || 'Actions');
       head.appendChild(th);
@@ -202,7 +208,7 @@
       var tr = el('tr');
       cells.forEach(function(cell, i) {
         var col = cols[i] || {};
-        var td = el('td', [col.r ? 'r' : '', col.cls || '', col.lead ? 'lead' : ''].join(' ').trim() || null);
+        var td = el('td', [col.r ? 'r' : '', col.cls || '', col.lead ? 'lead' : '', col.fold ? 'fold' : ''].join(' ').trim() || null);
         var box = el('div', 'cell');
         put(box, cell);
         if (col.label && !col.lead) td.setAttribute('data-label', col.label);
