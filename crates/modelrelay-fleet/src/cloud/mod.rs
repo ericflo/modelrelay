@@ -243,6 +243,8 @@ pub struct CloudCaps {
 pub enum CloudError {
     /// That offer is gone. The next offer may do.
     NoRoom(String),
+    /// This cloud cannot start the requested image. Its other machines would refuse it too.
+    ImageRejected(String),
     /// The cloud refused the rental outright. Skip this cloud for now.
     Rejected(String),
     /// A paid call was sent and its outcome is unknown. Something may be
@@ -270,6 +272,7 @@ impl fmt::Display for CloudError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom(detail) => write!(f, "no room: {detail}"),
+            Self::ImageRejected(detail) => write!(f, "image rejected: {detail}"),
             Self::Rejected(detail) => write!(f, "rejected: {detail}"),
             Self::Ambiguous(detail) => write!(f, "outcome unknown: {detail}"),
             Self::Auth(detail) => write!(f, "key not accepted: {detail}"),

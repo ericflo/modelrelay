@@ -12,7 +12,7 @@ use axum::{
 };
 use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
 use modelrelay_fleet::cloud::{
-    Clore, Cloud, CloudConnector, CloudEndpoints, CloudError, CloudSecret, HttpConnector,
+    Clore, Cloud, CloudConnector, CloudEndpoints, CloudError, CloudSecret, HttpConnector, Lium,
 };
 use modelrelay_fleet::{Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, SecretBox};
 use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints, RuntimeKind};
@@ -316,23 +316,22 @@ async fn benchmark_cold_stream_first_output() {
     time_cold_stream(&relay, &cloud, 0).await;
 }
 
+/// Use one provider's HTTP adapter against a loopback market and mock the others.
+struct Markets(MockConnector, Arc<dyn Cloud>);
+
+impl CloudConnector for Markets {
+    fn connect(&self, kind: CloudKind, secret: &CloudSecret) -> Result<Arc<dyn Cloud>, CloudError> {
+        if kind == self.1.kind() {
+            Ok(self.1.clone())
+        } else {
+            self.0.connect(kind, secret)
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with cancelled market previews"]
 async fn benchmark_cold_stream_after_cancelled_market_previews() {
-    struct Markets(MockConnector, Arc<Clore>);
-    impl CloudConnector for Markets {
-        fn connect(
-            &self,
-            kind: CloudKind,
-            secret: &CloudSecret,
-        ) -> Result<Arc<dyn Cloud>, CloudError> {
-            if kind == CloudKind::Clore {
-                Ok(self.1.clone())
-            } else {
-                self.0.connect(kind, secret)
-            }
-        }
-    }
     let api = Router::new()
         .route(
             "/marketplace",
@@ -438,6 +437,81 @@ async fn time_stock_move(runtime: RuntimeKind, premium_fallbacks: usize) {
     assert_eq!(runpod.launches().len(), 1);
     assert_eq!(runpod.launches()[0].0, replacement);
     assert_eq!(runpod.live().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with a provider refusing the runtime image"]
+async fn benchmark_cold_stream_after_lium_image_refusal() {
+    let (vllm, sglang) = tokio::join!(
+        time_lium_image_refusal(RuntimeKind::Vllm),
+        time_lium_image_refusal(RuntimeKind::Sglang)
+    );
+    // One refused rent, all three executors still available for another image.
+    assert_eq!((vllm, sglang), ((1, 3), (1, 3)));
+}
+
+async fn time_lium_image_refusal(runtime: RuntimeKind) -> (usize, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let rents = Arc::clone(&attempts);
+    let api = Router::new()
+        .route("/pods", get(async || Json(json!([]))))
+        .route("/executors", get(async || {
+            Json((0..3).map(|i| json!({
+                "id":format!("executor-{i}"), "tier":"secure", "price_per_gpu":0.20,
+                "available_gpu_count":1, "gpu_count":1, "specs":{
+                    "gpu":{"details":[{"name":"NVIDIA GeForce RTX 3090","capacity":24576}]}
+                }
+            })).collect::<Vec<_>>())
+        }))
+        .route("/templates", post(async || Json(json!({"id":"template"}))))
+        .route("/templates/{id}", axum::routing::delete(async || axum::http::StatusCode::NO_CONTENT))
+        .route("/executors/{id}/rent", post(move || {
+            rents.fetch_add(1, Ordering::Relaxed);
+            async {
+                (axum::http::StatusCode::BAD_REQUEST,
+                 Json(json!({"success":false,"error":{"code":"image_needs_registry_credentials"},
+                             "message":"Registry needs a login"})))
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |clouds| {
+        Arc::new(Markets(
+            clouds.clone(),
+            Arc::new(Lium::new(reqwest::Client::new(), &base, "test")),
+        ))
+    })
+    .await;
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/lium",
+            Some(json!({"api_key":"lium-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let runpod = relay.runpod().await;
+    let fallback = runpod.offer("3090", "RTX 3090", 24, 0.21);
+    runpod.set_offers(vec![fallback.clone()]);
+    time_cold_stream_with_launch(&relay, runtime, first_launch(&runpod)).await;
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0, fallback);
+    let offers = relay
+        .fleet
+        .offers(&ACCOUNT.to_string(), &ResourceConstraints::default())
+        .await;
+    let available = offers
+        .data
+        .iter()
+        .filter(|o| o.cloud == CloudKind::Lium)
+        .count();
+    let attempts = attempts.load(Ordering::Relaxed);
+    eprintln!("Lium rental refusals {attempts}, available executors {available} ({runtime:?})");
+    (attempts, available)
 }
 
 #[tokio::test]

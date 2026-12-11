@@ -419,6 +419,10 @@ placement and in offer previews. A fresh Vast listing on the same physical
 host is eligible immediately. On RunPod the rejection applies to the GPU
 type, tier, GPU count, per-GPU CPU and RAM, disk, and requested CUDA minimum.
 Other accounts and requests for different capacity can still use that GPU.
+If Lium refuses the image or its registry credentials, the relay tries the
+next provider for this launch. Other launches can still rent those Lium
+hosts. If Lium says the rent may already be in progress, the relay checks
+for its pod by name and waits for confirmation when the outcome is unclear. [Lium rental errors](https://docs.lium.io/developers/error-codes).
 Boot failures have their own [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
 
 When all remaining quotes cost more for any rental duration, an ordinary
@@ -652,6 +656,11 @@ Run `benchmark_cold_stream_with_stale_premium_fallbacks` for the same
 handoff with four sold-out $0.34/hour RTX A6000 listings still advertised.
 The benchmark counts the rejected rentals and checks that the one successful
 rental is the $0.21/hour Community RTX 3090.
+
+Run `benchmark_cold_stream_after_lium_image_refusal` to time vLLM and
+SGLang with three Lium RTX 3090 listings sharing an inaccessible image and
+a $0.21/hour RunPod RTX 3090 fallback. It counts refused rents and checks
+whether the three Lium machines remain eligible for the next launch.
 
 Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.

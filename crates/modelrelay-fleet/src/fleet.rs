@@ -1591,19 +1591,26 @@ impl Fleet {
                     .await;
                     return;
                 }
-                Err(CloudError::NoRoom(detail)) => {
-                    last_error = format!("{}: {detail}", offer.cloud.title());
-                    let miss = offer.stock_key(&need);
-                    ranked.retain(|remaining| remaining.stock_key(&need) != miss);
-                    missed.insert(miss.clone());
-                    self.state
-                        .lock()
-                        .await
-                        .stock_cooldowns
-                        .entry(owner.clone())
-                        .or_default()
-                        .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
-                    if attempt == RENT_ATTEMPTS {
+                Err(error @ (CloudError::NoRoom(_) | CloudError::ImageRejected(_))) => {
+                    last_error = format!("{}: {error}", offer.cloud.title());
+                    if matches!(error, CloudError::ImageRejected(_)) {
+                        // Another executor would refuse the same image. Refresh other
+                        // clouds and leave this stock available to later launches.
+                        ranked.retain(|remaining| remaining.cloud != offer.cloud);
+                        clients.remove(&offer.cloud);
+                    } else {
+                        let miss = offer.stock_key(&need);
+                        ranked.retain(|remaining| remaining.stock_key(&need) != miss);
+                        missed.insert(miss.clone());
+                        self.state
+                            .lock()
+                            .await
+                            .stock_cooldowns
+                            .entry(owner.clone())
+                            .or_default()
+                            .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
+                    }
+                    if attempt == RENT_ATTEMPTS || clients.is_empty() {
                         break;
                     }
                     let exhausted = ranked.is_empty();

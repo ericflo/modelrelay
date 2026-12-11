@@ -7,7 +7,7 @@ use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::http::{Api, Throttle, encode_script, num, text, to_u32, valid_price};
+use super::http::{Api, Reply, Throttle, encode_script, num, text, to_u32, valid_price};
 use super::{
     Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
     RentalState, caps_of, short_gpu, throwaway_ssh_key,
@@ -119,10 +119,42 @@ impl Lium {
             Ok(reply) if reply.ok() => text(&reply.json, "id").ok_or_else(|| {
                 CloudError::Rejected("Lium created a template without an ID".to_string())
             }),
+            Ok(reply) if image_refused(&reply) => Err(CloudError::ImageRejected(reply.detail())),
             Ok(reply) if matches!(reply.status, 401 | 403) => Err(CloudError::Auth(reply.detail())),
             Ok(reply) => Err(CloudError::Rejected(reply.detail())),
             Err(failure) => Err(CloudError::Rejected(failure.detail)),
         }
+    }
+}
+
+/// Lium reports registry and manifest refusals for the image before accepting a rent.
+fn image_refused(reply: &Reply) -> bool {
+    reply.status == 400
+        && matches!(
+            reply.json.pointer("/error/code").and_then(Value::as_str),
+            Some(
+                "image_reference_invalid"
+                    | "image_not_found"
+                    | "image_needs_registry_credentials"
+                    | "image_registry_credentials_refused"
+                    | "image_no_linux_amd64"
+            )
+        )
+}
+
+fn rent_error(reply: &Reply) -> CloudError {
+    let detail = reply.detail();
+    let code = reply.json.pointer("/error/code").and_then(Value::as_str);
+    match (reply.status, code) {
+        (408 | 500..=599, _)
+        | (400, Some("own_rent_in_progress"))
+        | (409, Some("idempotency_in_progress" | "idempotency_outcome_unknown")) => {
+            CloudError::Ambiguous(detail)
+        }
+        _ if image_refused(reply) => CloudError::ImageRejected(detail),
+        (401 | 403, _) => CloudError::Auth(detail),
+        (400 | 404 | 409 | 410, _) => CloudError::NoRoom(detail),
+        _ => CloudError::Rejected(detail),
     }
 }
 
@@ -287,7 +319,7 @@ impl Cloud for Lium {
         });
         self.rent_gate.wait().await;
         let idempotency_key = random_hex(16);
-        let reply = match self
+        let error = match self
             .api
             .send_once(
                 Method::POST,
@@ -297,26 +329,7 @@ impl Cloud for Lium {
             )
             .await
         {
-            Ok(reply) => reply,
-            Err(failure) if failure.not_sent => {
-                self.delete_template(&template_id).await;
-                return Err(CloudError::Rejected(failure.detail));
-            }
-            Err(failure) => {
-                return match self.find_by_name(&launch.name).await {
-                    Ok(Some(rental)) => Ok(Rental {
-                        aux: Some(template_id),
-                        ..rental
-                    }),
-                    _ => Err(CloudError::Ambiguous(failure.detail)),
-                };
-            }
-        };
-
-        let detail = reply.detail();
-        let refused = reply.json.get("success").and_then(Value::as_bool) == Some(false);
-        match reply.status {
-            200..=299 if !refused => {
+            Ok(reply) if reply.ok() && reply.json.get("success") != Some(&Value::Bool(false)) => {
                 if let Some(pod_id) = text(&reply.json, "pod_id") {
                     return Ok(Rental {
                         id: pod_id,
@@ -328,33 +341,23 @@ impl Cloud for Lium {
                         aux: Some(template_id),
                     });
                 }
-                match self.find_by_name(&launch.name).await {
-                    Ok(Some(rental)) => Ok(Rental {
-                        aux: Some(template_id),
-                        ..rental
-                    }),
-                    _ => Err(CloudError::Ambiguous(
-                        "Lium accepted the rental but returned no pod".to_string(),
-                    )),
-                }
+                CloudError::Ambiguous("Lium accepted the rental but returned no pod".to_string())
             }
-            408 | 500..=599 => match self.find_by_name(&launch.name).await {
-                Ok(Some(rental)) => Ok(Rental {
+            Ok(reply) => rent_error(&reply),
+            Err(failure) if failure.not_sent => CloudError::Rejected(failure.detail),
+            Err(failure) => CloudError::Ambiguous(failure.detail),
+        };
+        if matches!(error, CloudError::Ambiguous(_)) {
+            if let Ok(Some(rental)) = self.find_by_name(&launch.name).await {
+                return Ok(Rental {
                     aux: Some(template_id),
                     ..rental
-                }),
-                _ => Err(CloudError::Ambiguous(detail)),
-            },
-            status => {
-                self.delete_template(&template_id).await;
-                Err(match status {
-                    401 | 403 => CloudError::Auth(detail),
-                    // 409: the price rose. The rest: the executor is taken.
-                    400 | 404 | 409 | 410 => CloudError::NoRoom(detail),
-                    _ => CloudError::Rejected(detail),
-                })
+                });
             }
+        } else {
+            self.delete_template(&template_id).await;
         }
+        Err(error)
     }
 
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
@@ -451,6 +454,111 @@ mod tests {
         assert!((offer.hourly_usd - 1.0).abs() < 1e-9);
         assert_eq!(offer.region.as_deref(), Some("US"));
         assert!(offer_from(&executor(4, 1, &json!(1)), &need(2)).is_none());
+    }
+
+    #[test]
+    fn image_refusals_and_node_stockouts_have_different_scopes() {
+        for code in [
+            "image_reference_invalid",
+            "image_not_found",
+            "image_needs_registry_credentials",
+            "image_registry_credentials_refused",
+            "image_no_linux_amd64",
+        ] {
+            let reply = Reply {
+                status: 400,
+                json: json!({"error":{"code":code}}),
+            };
+            assert!(
+                matches!(rent_error(&reply), CloudError::ImageRejected(_)),
+                "{code}"
+            );
+        }
+        // Legacy refusals and a different renter taking the node still move to the next host.
+        for body in [
+            json!({"message":"taken"}),
+            json!({"error":{"code":"node_rent_in_progress"}}),
+        ] {
+            assert!(matches!(
+                rent_error(&Reply {
+                    status: 400,
+                    json: body
+                }),
+                CloudError::NoRoom(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_rent_checks_for_its_own_pod_and_keeps_the_template() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for (status, code, visible) in [
+            (StatusCode::BAD_REQUEST, "own_rent_in_progress", false),
+            (StatusCode::CONFLICT, "idempotency_in_progress", false),
+            (StatusCode::CONFLICT, "idempotency_outcome_unknown", true),
+        ] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let pod_reads = Arc::clone(&reads);
+            let template_deletes = Arc::clone(&deletes);
+            let api = Router::new()
+                .route("/templates", post(async || Json(json!({"id":"t"}))))
+                .route(
+                    "/executors/exec-1/rent",
+                    post(async move || {
+                        (status, Json(json!({"success":false,"error":{"code":code}})))
+                    }),
+                )
+                .route(
+                    "/pods",
+                    get(move || {
+                        pod_reads.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            let name = if visible { "wanted" } else { "other" };
+                            Json(json!([{"pod_name":name,"id":"p","status":"PENDING"}]))
+                        }
+                    }),
+                )
+                .route(
+                    "/templates/t",
+                    axum::routing::delete(move || {
+                        template_deletes.fetch_add(1, Ordering::Relaxed);
+                        async { StatusCode::NO_CONTENT }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+            let client = Lium::new(reqwest::Client::new(), &base, "test");
+            let launch = Launch {
+                name: "wanted".into(),
+                image: "org/image:test".into(),
+                env: std::collections::BTreeMap::new(),
+                script: "true".into(),
+                need: need(1),
+            };
+            let offer = offer_from(&executor(1, 1, &Value::Null), &launch.need).unwrap();
+            let result = client.rent(&offer, &launch).await;
+            if visible {
+                let pod = result.unwrap();
+                assert_eq!(pod.id, "p");
+                assert_eq!(pod.aux.as_deref(), Some("t"));
+            } else {
+                assert!(matches!(result, Err(CloudError::Ambiguous(_))));
+            }
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+            assert_eq!(deletes.load(Ordering::Relaxed), 0);
+            server.abort();
+        }
     }
 
     #[test]

@@ -449,6 +449,38 @@ async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
 }
 
 #[tokio::test]
+async fn a_refused_image_skips_the_provider_only_for_that_launch() {
+    let h = Harness::new().await;
+    let lium = h.key(CloudKind::Lium).await;
+    lium.set_offers(vec![
+        lium.offer("a", "RTX 3090", 24, 0.20),
+        lium.offer("b", "RTX 3090", 24, 0.20),
+    ]);
+    lium.push_rent(MockRent::Fail(CloudError::ImageRejected(
+        "private image".into(),
+    )));
+    let runpod = h.key(CloudKind::Runpod).await;
+    let fallback = runpod.offer("card", "RTX 3090", 24, 0.21);
+    let refreshed = runpod.offer("new", "RTX 3090", 24, 0.19);
+    runpod.push_offers(vec![fallback.clone()]);
+    runpod.set_offers(vec![refreshed.clone()]);
+    h.model("first").await;
+    h.relay.queue("first", 1);
+    h.fleet.tick().await;
+    assert_eq!(lium.launches().len(), 1);
+    assert_eq!(runpod.live().len(), 1);
+    assert_eq!(runpod.launches()[0].0, refreshed);
+
+    runpod.set_offers(vec![fallback]);
+    h.model("second").await;
+    h.relay.queue("second", 1);
+    h.fleet.tick().await;
+    assert_eq!(lium.launches().len(), 2);
+    assert_eq!(lium.live().len(), 1);
+    assert_eq!(lium.launches()[0].0, lium.launches()[1].0);
+}
+
+#[tokio::test]
 async fn a_runpod_capacity_miss_is_specific_to_account_tier_and_requested_resources() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;
