@@ -321,6 +321,14 @@ Fresh startup measurements for the target model take precedence. After three
 completed boots, exploratory launches can gather the model's own load times on
 other eligible machines.
 
+Within the selected provider, GPU, VRAM, service tier and quote, the relay
+can also recognize a physical host when its listing ID changes. Two starts
+on that host at different times in the past hour can break a tie. Every
+observed launch of the same image on that host in the past day must have
+reached first contact, and even the slowest must beat the selected host or
+hardware group's lower quartile by at least 30 seconds and 25%. Exploratory
+launches continue to sample other machines.
+
 A recent stall can stop a host from winning on its older fast times. A recent
 fast contact can return a recovering host to ordinary traffic. On exploration
 turns the relay can recheck slower hosts after one to six hours, with longer

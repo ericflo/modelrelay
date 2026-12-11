@@ -576,6 +576,103 @@ fn image_boot(offer: &Offer, ago: u64, contact: u64, load: u64) -> InstanceRecor
 }
 
 #[test]
+fn repeated_fast_contacts_follow_the_physical_host_within_an_equal_quote() {
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        let other = offer(CloudKind::Vast, "unseen", 16);
+        let fast = offer(CloudKind::Vast, "host-42", 16);
+        let mut relisted = fast.clone();
+        relisted.id = "new-ask".into();
+        let quotes = VecDeque::from([other.clone(), relisted]);
+        let mut config = profile("f");
+        config.runtime = runtime;
+        config.image_request.image = match runtime {
+            RuntimeKind::Sglang => crate::runtime::SGLANG_IMAGE,
+            _ => crate::runtime::VLLM_IMAGE,
+        }
+        .into();
+        let sample = |host: &Offer, age, seconds| {
+            let mut row = image_boot(host, age, seconds, 60);
+            row.runtime = runtime;
+            row.image_request = Some(config.image_request.clone());
+            row
+        };
+        let history = |rows: &[InstanceRecord]| {
+            StartupHistory::read(
+                rows.iter(),
+                &("a".into(), "m".into()),
+                &config,
+                NOW,
+                Some(600),
+            )
+        };
+        let mut rows: Vec<_> = (0..12)
+            .map(|n| {
+                sample(
+                    &offer(CloudKind::Vast, &format!("slow-{n}"), 16),
+                    3000 + n,
+                    420,
+                )
+            })
+            .collect();
+        rows.push(sample(&fast, 1800, 42));
+        assert_eq!(history(&rows).peer(&quotes, &[], false), 0);
+        for age in [1800, 4000] {
+            let mut insufficient = rows.clone();
+            insufficient.push(sample(&fast, age, 45));
+            assert_eq!(history(&insufficient).peer(&quotes, &[], false), 0);
+        }
+        rows.push(sample(&fast, 950, 45));
+        rows.reverse();
+        assert_eq!(
+            history(&rows).choice(&quotes, &[], false),
+            (1, "observed_host_contact")
+        );
+        assert_eq!(history(&rows).peer(&quotes, &[], true), 0);
+
+        // Exactly the same observations cannot establish machine identity
+        // on a provider where an offer names a hardware class.
+        let pooled_rows: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.cloud = Some(CloudKind::Runpod);
+                r.offer_key = r.offer_key.map(|k| k.replace("vast:", "runpod:"));
+                r
+            })
+            .collect();
+        let mut pooled_quotes = quotes.clone();
+        for q in &mut pooled_quotes {
+            q.cloud = CloudKind::Runpod;
+        }
+        assert_eq!(history(&pooled_rows).peer(&pooled_quotes, &[], false), 0);
+
+        for field in ["hourly", "fee", "tier", "vram", "count", "host", "gpu"] {
+            let mut changed = quotes.clone();
+            match field {
+                "hourly" => changed[1].hourly_usd += 0.001,
+                "fee" => changed[1].fixed_usd += 0.001,
+                "tier" => changed[1].trust = Some("community".into()),
+                "vram" => changed[1].vram_gb += 8,
+                "count" => changed[1].gpu_count += 1,
+                "host" => changed[1].host = None,
+                _ => changed[1].gpu = "different GPU".into(),
+            }
+            assert_eq!(history(&rows).peer(&changed, &[], false), 0, "{field}");
+        }
+        let mut recovered = rows.clone();
+        recovered.push(sample(&other, 500, 40));
+        assert_eq!(history(&recovered).peer(&quotes, &[], false), 0);
+        let mut lost = sample(&fast, 510, 45);
+        lost.ready_at = None;
+        lost.contact_at = None;
+        lost.ending_at = Some(lost.created_at + 200);
+        lost.end_reason = Some("another machine was ready first".into());
+        rows.push(lost);
+        assert_eq!(history(&rows).peer(&quotes, &[], false), 0);
+    }
+}
+
+#[test]
 fn first_launch_transfers_only_comparable_image_contact_times_at_the_same_quote() {
     let slow = offer(CloudKind::Runpod, "a", 16);
     let quick = offer(CloudKind::Runpod, "b", 16);

@@ -133,6 +133,7 @@ struct Peer<'a> {
     ready_secs: u64,
     evidence: Option<&'a Starts>,
     contact: Option<&'a RecentTimings>,
+    host_contact: Option<&'a RecentTimings>,
     recent_measurement: bool,
     frequently_failed: bool,
     last_cloud: CloudUse,
@@ -143,12 +144,23 @@ struct Peer<'a> {
 #[derive(Default)]
 struct RecentTimings {
     timings: Timings,
+    previous: Option<u64>,
     last: u64,
     last_bound: u64,
     last_completed: Option<u64>,
 }
 
 impl RecentTimings {
+    fn recent_host_upper(&self, now: u64) -> Option<u64> {
+        if now.saturating_sub(self.previous?) <= 3600
+            && self.timings.seconds.len() == self.timings.bounds.len()
+        {
+            self.timings.seconds.last().copied()
+        } else {
+            None
+        }
+    }
+
     fn upper(&self) -> Option<u64> {
         Some(self.timings.upper_quartile()?.max(self.last_bound))
     }
@@ -175,6 +187,10 @@ struct CardTimings {
 impl CardTimings {
     fn record(&mut self, host: Option<&String>, rented: u64, completed: Option<u64>, bound: u64) {
         let record = |c: &mut RecentTimings| {
+            if rented != c.last && !c.timings.bounds.is_empty() {
+                let earlier = rented.min(c.last);
+                c.previous = Some(c.previous.map_or(earlier, |at| at.max(earlier)));
+            }
             // Reads from the instance table can arrive in any order. For starts
             // in the same second, retain the less optimistic latest observation.
             if c.timings.bounds.is_empty() || rented > c.last {
@@ -388,6 +404,7 @@ impl StartupHistory {
             offer.trust.clone(),
         );
         let card = self.cards.get(&card_key);
+        let contacts = self.contacts.get(&card_key);
         let retry_secs = self
             .all
             .timings
@@ -404,10 +421,8 @@ impl StartupHistory {
         Peer {
             index,
             offer,
-            contact: self
-                .contacts
-                .get(&card_key)
-                .and_then(|c| c.evidence(&host_id)),
+            contact: contacts.and_then(|c| c.evidence(&host_id)),
+            host_contact: contacts.and_then(|c| c.hosts.get(&host_id)),
             evidence,
             ready_secs: measured
                 .map(|(_, secs)| secs)
@@ -555,6 +570,12 @@ impl StartupHistory {
         {
             return (index, "observed_image_contact");
         }
+        if *fit == PriceFit::SameQuote
+            && !explore
+            && let Some(index) = self.faster_equivalent_host(chosen, &priced, close)
+        {
+            return (index, "observed_host_contact");
+        }
         let reason = match fit {
             PriceFit::RepaidByStartup => "observed_startup_savings",
             PriceFit::Probe if recovering => "repeated_slow_starts",
@@ -563,6 +584,46 @@ impl StartupHistory {
             PriceFit::SameQuote => "quoted_price",
         };
         (chosen.index, reason)
+    }
+
+    // Within the selected hardware and provider, a relisted physical machine
+    // can have useful evidence before its own quartiles are available.
+    fn faster_equivalent_host(
+        &self,
+        chosen: &Peer<'_>,
+        priced: &[(&Peer<'_>, PriceFit)],
+        close: u64,
+    ) -> Option<usize> {
+        let offer = chosen.offer;
+        if chosen.recent_measurement || !crate::cloud::rents_hosts(offer.cloud) {
+            return None;
+        }
+        let lower = chosen.contact?.timings.lower_quartile()?;
+        priced
+            .iter()
+            .filter_map(|&(p, fit)| {
+                if fit != PriceFit::SameQuote
+                    || p.index == chosen.index
+                    || p.frequently_failed
+                    || p.ready_secs > close
+                    || p.offer.host.is_none()
+                    || p.offer.cloud != offer.cloud
+                    || p.offer.gpu != offer.gpu
+                    || p.offer.gpu_count != offer.gpu_count
+                    || p.offer.vram_gb != offer.vram_gb
+                    || p.offer.trust != offer.trust
+                {
+                    return None;
+                }
+                let high = p.host_contact?.recent_host_upper(self.now)?;
+                (high.saturating_add(30.max(lower / 4)) <= lower
+                    && chosen
+                        .host_contact
+                        .is_none_or(|c| !c.recheck(lower, high, self.now, false)))
+                .then_some((high, p.last_host, p.index))
+            })
+            .min()
+            .map(|(_, _, i)| i)
     }
 
     // Use only the part of another model's boot that precedes checkpoint preparation.

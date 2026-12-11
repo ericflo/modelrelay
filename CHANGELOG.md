@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cold placement can use two recent starts on a relisted physical host to break ties within the same provider, GPU, service tier and price for vLLM and SGLang.
+
 - When a virtual model needs a backup rental, the fleet compares equally priced hosts using recent races against a similar stalled primary. It learns from early primary recoveries and rotates eligible backups across providers.
 
 ### Fixed
