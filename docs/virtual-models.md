@@ -578,6 +578,10 @@ Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
 to time a one-GPU vLLM request immediately after the mock provider rejects
 a four-GPU SGLang request for the same GPU type and tier.
 
+Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
+stream after the mock provider accepts a SGLang rental and it fails to boot.
+Both workloads use the same Community RTX 3090 offer at $0.22/hour.
+
 Run `benchmark_cold_stream_after_cancelled_market_previews` to time a cold
 request after four Clore previews are cancelled while waiting for the next
 API call. The fixture uses the real Clore adapter against a local HTTP server.
@@ -853,9 +857,12 @@ What follows from that:
   before it ever called home, ten minutes or more after it was rented, counts
   the same: its host was too slow to pull the image, and would be again. This
   is read from the relay's stored history of machines, so a restart does not
-  forget it. RunPod and Salad rent a kind of machine, not a named host, and
-  there the kind is passed over for an hour each time. The history shows each
-  as `host_set_aside`.
+  forget it. RunPod and Salad assign a machine from a GPU class. A failed
+  start sets that class aside for an hour for the same account, model
+  configuration, serving image, and requested GPU count, CPU, RAM and disk.
+  On RunPod the comparison uses per-GPU CPU and RAM and the minimum CUDA
+  driver requested. Other workloads can still rent from the class, and stock
+  previews can still show it. The history records each cooldown as `host_set_aside`.
 - **A model is not rented a driver its server found too old.** A server
   built with a newer CUDA than a machine's NVIDIA driver supports exits when
   it first reaches for the GPU, which is after the image is pulled and the

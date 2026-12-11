@@ -24,6 +24,7 @@ mod vast;
 pub use clore::Clore;
 pub use lium::Lium;
 pub use runpod::RunPod;
+pub(crate) use runpod::per_gpu_host_minima;
 pub use salad::Salad;
 pub use vast::Vast;
 

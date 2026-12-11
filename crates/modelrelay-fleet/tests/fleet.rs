@@ -938,6 +938,51 @@ async fn a_model_whose_server_found_a_driver_too_old_is_rented_a_newer_one_from_
 }
 
 #[tokio::test]
+async fn a_runpod_driver_floor_reopens_the_cheap_pool_until_that_request_also_fails() {
+    let store: Arc<dyn FleetStore> = Arc::new(MemoryFleetStore::new());
+    let clock = Arc::new(AtomicU64::new(START));
+    let list = |cloud: &MockCloud| {
+        cloud.set_offers(vec![
+            cloud.offer("cheap", "RTX 3090", 24, 0.22),
+            cloud.offer("premium", "RTX A6000", 48, 0.70),
+        ]);
+    };
+    {
+        let h = Harness::with_store(Arc::clone(&store), Arc::clone(&clock)).await;
+        let runpod = h.key(CloudKind::Runpod).await;
+        list(&runpod);
+        h.model("m").await;
+        h.relay.queue("m", 1);
+        for (index, expected_driver) in [None, Some(13)].into_iter().enumerate() {
+            h.fleet.tick().await;
+            let launches = runpod.launches();
+            assert_eq!(launches[index].0.id, "cheap");
+            assert_eq!(launches[index].1.need.min_driver_cuda, expected_driver);
+            let token = token_of(&runpod, index);
+            h.fleet.bootstrap(&token).await.expect("bootstrap");
+            let mut failure = report("failed");
+            failure.detail = SERVER_EXITED.into();
+            failure.log = DRIVER_TOO_OLD_LOG.into();
+            h.fleet.report(&token, failure).await;
+            h.fleet.tick().await;
+            h.advance(121);
+        }
+    }
+    let h = Harness::with_store(store, clock).await;
+    let runpod = h.clouds.cloud(CloudKind::Runpod);
+    list(&runpod);
+    let preview = h.fleet.offers(&home(), &spec("m").constraints).await;
+    assert_eq!(preview.data[0].gpu, "RTX 3090");
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    let launches = runpod.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0.id, "premium");
+    assert_eq!(launches[0].1.need.min_driver_cuda, Some(13));
+}
+
+#[tokio::test]
 async fn a_new_serving_image_can_try_cheaper_drivers_again() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;

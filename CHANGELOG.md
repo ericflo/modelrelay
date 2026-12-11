@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed RunPod or Salad boot only sets the GPU class aside for comparable requests from that model and account. A cold vLLM start can still use a class where SGLang failed, and RunPod can retry the affordable class after the model learns it needs a newer driver.
+
 - If SaladCloud reports its six cheapest eligible GPU classes are sold out, cold placement searches the remaining classes under the price cap. It checks stock for each class it quotes and can skip an entire price range with one availability request.
 
 - Cancelled Clore offer previews release their place in the rate limiter. Overlapping previews and cold starts on the same account share one in-flight marketplace read and apply their own GPU requirements to the response.

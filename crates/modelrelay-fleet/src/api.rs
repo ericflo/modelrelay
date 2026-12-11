@@ -1113,7 +1113,7 @@ impl Fleet {
             }
         }
         let ranked = self
-            .rank_offers(owner, offers, &need, &constraints.gpu_models, None)
+            .rank_offers(owner, offers, &need, &constraints.gpu_models, None, None)
             .await;
         // A preview has constraints but no model. Apply the same preference
         // for a smaller fitting card without incorporating boot samples.

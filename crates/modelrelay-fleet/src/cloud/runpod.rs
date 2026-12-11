@@ -31,13 +31,19 @@ pub(crate) struct GpuRequirements {
 impl From<&Need> for GpuRequirements {
     fn from(need: &Need) -> Self {
         let count = need.gpu_count.max(1);
+        let (cores, ram) = per_gpu_host_minima(count, need.min_cpu_cores, need.min_ram_gb);
         Self {
             count,
-            min_ram_per_gpu: NonZeroU32::new(need.min_ram_gb.div_ceil(count)),
-            min_vcpu_count_per_gpu: NonZeroU32::new(need.min_cpu_cores.div_ceil(count)),
+            min_ram_per_gpu: NonZeroU32::new(ram),
+            min_vcpu_count_per_gpu: NonZeroU32::new(cores),
             min_cuda_version: need.min_driver_cuda.map(|major| format!("{major}.0")),
         }
     }
+}
+
+pub(crate) fn per_gpu_host_minima(gpus: u32, cpu: u32, ram: u32) -> (u32, u32) {
+    let count = gpus.max(1);
+    (cpu.div_ceil(count), ram.div_ceil(count))
 }
 
 /// A `RunPod` account.

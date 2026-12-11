@@ -389,6 +389,36 @@ async fn benchmark_cold_stream_after_four_gpu_capacity_miss() {
 }
 
 #[tokio::test]
+#[ignore = "local cold-stream timing fixture after a different workload fails to boot"]
+async fn benchmark_cold_stream_after_unrelated_pool_failure() {
+    let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
+    let cloud = relay.runpod().await;
+    let mut offer = cloud.offer("rtx-3090", "RTX 3090", 24, 0.22);
+    offer.trust = Some("community".into());
+    cloud.set_offers(vec![offer.clone()]);
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(json!({
+                "model_id": "other", "type": "sglang", "source": "org/other",
+                "scaling": {"min_instances": 1}
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    first_launch(&cloud).await;
+    let rental = cloud.live()[0].id.clone();
+    cloud.set_rental_state(&rental, modelrelay_fleet::cloud::RentalState::Stopped);
+    relay.fleet.tick().await;
+    assert_eq!(cloud.ended(), [rental]);
+
+    time_cold_stream(&relay, &cloud, 1).await;
+    assert_eq!(cloud.launches()[1].0, offer);
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
     use base64::Engine as _;

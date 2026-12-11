@@ -11,10 +11,10 @@
 
 use std::collections::HashMap;
 
-use modelrelay_protocol::fleet_api::InstanceState;
+use modelrelay_protocol::fleet_api::{CloudKind, InstanceState};
 
-use crate::cloud::rents_hosts;
-use crate::state::InstanceRecord;
+use crate::cloud::{per_gpu_host_minima, rents_hosts};
+use crate::state::{ImageRequest, InstanceRecord};
 
 /// How long an instance may go from its rental without calling home before
 /// its host counts as slow, when the instance is then let go for any reason.
@@ -69,6 +69,68 @@ struct Seen {
     /// Whether the key names one physical machine.
     physical: bool,
     marks: Vec<(u64, Mark)>,
+}
+
+/// A pool chooses the physical machine. Its boot history applies to the
+/// workload and scheduler requirements that selected those machines.
+pub(crate) struct PoolWorkload<'a> {
+    pub owner: &'a str,
+    pub model: &'a str,
+    pub fingerprint: &'a str,
+    pub gpu_count: u32,
+    pub resources: &'a ImageRequest,
+    pub min_driver_cuda: Option<u32>,
+}
+
+impl<'a> PoolWorkload<'a> {
+    pub(crate) fn from_instance(instance: &'a InstanceRecord) -> Option<Self> {
+        Some(Self {
+            owner: &instance.owner,
+            model: &instance.model_id,
+            fingerprint: &instance.fingerprint,
+            gpu_count: instance.gpu_count,
+            resources: instance.image_request.as_ref()?,
+            min_driver_cuda: instance.min_driver_cuda,
+        })
+    }
+
+    fn matches(&self, instance: &InstanceRecord) -> bool {
+        if instance.owner != self.owner
+            || instance.model_id != self.model
+            || instance.fingerprint != self.fingerprint
+            || instance.gpu_count != self.gpu_count
+        {
+            return false;
+        }
+        let Some(previous) = instance.image_request.as_ref() else {
+            return false;
+        };
+        if instance.cloud == Some(CloudKind::Runpod) {
+            let per_gpu = |r: &ImageRequest| {
+                per_gpu_host_minima(self.gpu_count, r.min_cpu_cores, r.min_ram_gb)
+            };
+            previous.image == self.resources.image
+                && previous.disk_gb.max(20) == self.resources.disk_gb.max(20)
+                && per_gpu(previous) == per_gpu(self.resources)
+                && instance.min_driver_cuda == self.min_driver_cuda
+        } else {
+            previous == self.resources
+        }
+    }
+}
+
+pub(crate) fn track_for<'a>(
+    instances: impl Iterator<Item = &'a InstanceRecord>,
+    workload: Option<&PoolWorkload<'_>>,
+    now: u64,
+) -> HashMap<String, HostRecord> {
+    track(
+        instances.filter(|instance| {
+            instance.cloud.is_some_and(rents_hosts)
+                || workload.is_some_and(|request| request.matches(instance))
+        }),
+        now,
+    )
 }
 
 /// Whether the instance was let go before it ever called home, after long
@@ -334,6 +396,100 @@ mod tests {
             .expect("record");
         assert_eq!(record.strikes, 3);
         assert_eq!(record.set_aside_until, Some(NOW - 3000 + 1200 + 3600));
+    }
+
+    fn pool_failure(cloud: CloudKind) -> InstanceRecord {
+        let mut failed = ended(1300, 1200, true);
+        failed.cloud = Some(cloud);
+        failed.offer_key = Some(format!("{cloud}:class"));
+        failed.gpu_count = if cloud == CloudKind::Runpod { 4 } else { 1 };
+        failed.image_request = Some(ImageRequest {
+            image: "image-a".into(),
+            min_cpu_cores: 7,
+            min_ram_gb: 63,
+            disk_gb: 80,
+        });
+        failed
+    }
+
+    #[test]
+    fn pool_boots_apply_to_the_placement_request_the_provider_received() {
+        for cloud in [CloudKind::Runpod, CloudKind::Salad] {
+            let failed = pool_failure(cloud);
+            let request = PoolWorkload::from_instance(&failed).unwrap();
+            assert!(request.matches(&failed));
+            let mut previous = failed.clone();
+            previous.min_driver_cuda = Some(13);
+            assert_eq!(request.matches(&previous), cloud == CloudKind::Salad);
+            let mut previous = failed.clone();
+            let resources = previous.image_request.as_mut().unwrap();
+            resources.min_cpu_cores = 8;
+            resources.min_ram_gb = 64;
+            assert_eq!(request.matches(&previous), cloud == CloudKind::Runpod);
+            previous.image_request.as_mut().unwrap().min_cpu_cores = 9;
+            assert!(!request.matches(&previous));
+            let mut previous = failed.clone();
+            previous.image_request.as_mut().unwrap().disk_gb = 100;
+            assert!(!request.matches(&previous));
+            let mut previous = failed.clone();
+            previous.image_request.as_mut().unwrap().image = "image-b".into();
+            assert!(!request.matches(&previous));
+            assert!(
+                !PoolWorkload {
+                    owner: "other",
+                    ..request
+                }
+                .matches(&failed)
+            );
+            assert!(
+                !PoolWorkload {
+                    model: "other",
+                    ..request
+                }
+                .matches(&failed)
+            );
+            assert!(
+                !PoolWorkload {
+                    fingerprint: "other",
+                    ..request
+                }
+                .matches(&failed)
+            );
+            assert!(
+                !PoolWorkload {
+                    gpu_count: 2,
+                    ..request
+                }
+                .matches(&failed)
+            );
+            previous.image_request = None;
+            assert!(!request.matches(&previous));
+        }
+    }
+
+    #[test]
+    fn a_pooled_recovery_clears_only_the_matching_failure() {
+        let failed = pool_failure(CloudKind::Runpod);
+        let request = PoolWorkload::from_instance(&failed).unwrap();
+        let key = failed.offer_key.as_deref().unwrap();
+        let mut served = failed.clone();
+        served.failed = false;
+        served.rented_at = Some(NOW - 60);
+        served.contact_at = Some(NOW - 30);
+        served.ready_at = Some(NOW - 10);
+        served.state = InstanceState::Ready;
+        served.ending_at = None;
+        served.ended_at = None;
+        served.owner = "other".into();
+        let physical = ended(1300, 1200, true);
+        let preview = track_for([&failed, &physical].into_iter(), None, NOW);
+        assert!(preview[HOST].set_aside(NOW));
+        assert!(!preview.contains_key(key));
+        let history = track_for([&failed, &served].into_iter(), Some(&request), NOW);
+        assert!(history[key].set_aside(NOW));
+        served.owner.clone_from(&failed.owner);
+        let history = track_for([&failed, &served].into_iter(), Some(&request), NOW);
+        assert!(history[key].proven());
     }
 
     #[test]

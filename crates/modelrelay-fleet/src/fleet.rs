@@ -458,17 +458,22 @@ impl Inner {
         if !struck || instance.rented_at.is_none() {
             return;
         }
-        let Some(record) = hosts::track(self.instances.values(), now).remove(host) else {
+        let workload = hosts::PoolWorkload::from_instance(instance);
+        let records = self
+            .instances
+            .values()
+            .filter(|i| i.offer_key.as_deref() == Some(host));
+        let Some(record) = hosts::track_for(records, workload.as_ref(), now).remove(host) else {
             return;
         };
         let Some(until) = record.set_aside_until.filter(|until| *until > now) else {
             return;
         };
         let cloud = instance.cloud.map_or("the cloud", CloudKind::title);
-        let what = if instance.cloud.is_some_and(rents_hosts) {
-            "the host"
+        let subject = if instance.cloud.is_some_and(rents_hosts) {
+            format!("the host on {cloud}")
         } else {
-            "this kind of machine"
+            format!("this GPU class on {cloud} for this model configuration and rental request")
         };
         let why = if instance.contact_at.is_none() {
             "never called home"
@@ -486,7 +491,7 @@ impl Inner {
             None,
             Some(instance),
             format!(
-                "instance {} {why}{count}: {what} on {cloud} is not rented again for {}",
+                "instance {} {why}{count}: {subject} is not rented again for {}",
                 instance.id,
                 hosts::span(until - now),
             ),
@@ -614,6 +619,7 @@ impl Fleet {
         need: &Need,
         gpu_models: &[String],
         beside: Option<&str>,
+        workload: Option<&hosts::PoolWorkload<'_>>,
     ) -> Vec<Offer> {
         let now = self.now();
         let (mut avoid, misses) = {
@@ -622,7 +628,7 @@ impl Fleet {
                 misses.retain(|_, until| now < *until);
                 !misses.is_empty()
             });
-            let hosts = hosts::track(inner.instances.values(), now)
+            let hosts = hosts::track_for(inner.instances.values(), workload, now)
                 .into_iter()
                 .filter(|(_, record)| record.set_aside(now))
                 .map(|(host, _)| host)
@@ -1284,6 +1290,17 @@ impl Fleet {
                 }
             }
         }
+        let profile = StartupProfile {
+            fingerprint: &fingerprint,
+            runtime: spec.runtime,
+            gpu_count: need.gpu_count,
+            image_request: crate::state::ImageRequest {
+                image: plan.image.clone(),
+                min_cpu_cores: need.min_cpu_cores,
+                min_ram_gb: need.min_ram_gb,
+                disk_gb: need.disk_gb,
+            },
+        };
         let mut ranked = self
             .rank_offers(
                 owner,
@@ -1291,6 +1308,14 @@ impl Fleet {
                 &need,
                 &spec.constraints.gpu_models,
                 beside_host.as_deref(),
+                Some(&hosts::PoolWorkload {
+                    owner,
+                    model: &key.1,
+                    fingerprint: &fingerprint,
+                    gpu_count: need.gpu_count,
+                    resources: &profile.image_request,
+                    min_driver_cuda: need.min_driver_cuda,
+                }),
             )
             .await;
         // A machine rented beside a slow one goes to another cloud when one
@@ -1333,17 +1358,6 @@ impl Fleet {
             env: BTreeMap::new(),
             need: need.clone(),
         };
-        let profile = StartupProfile {
-            fingerprint: &fingerprint,
-            runtime: spec.runtime,
-            gpu_count: need.gpu_count,
-            image_request: crate::state::ImageRequest {
-                image: launch.image.clone(),
-                min_cpu_cores: need.min_cpu_cores,
-                min_ram_gb: need.min_ram_gb,
-                disk_gb: need.disk_gb,
-            },
-        };
         self.with(|inner| {
             let record = InstanceRecord {
                 id: instance_id.clone(),
@@ -1352,6 +1366,7 @@ impl Fleet {
                 runtime: spec.runtime,
                 fingerprint: fingerprint.clone(),
                 image_request: Some(profile.image_request.clone()),
+                min_driver_cuda: None,
                 name,
                 token_hash: sha256_hex(&token),
                 cloud: None,
@@ -1475,7 +1490,7 @@ impl Fleet {
             );
             let client = &clients[&offer.cloud];
             let requested_at = self.now();
-            self.with(|inner| inner.aim(&instance_id, &offer, requested_at))
+            self.with(|inner| inner.aim(&instance_id, &offer, need.min_driver_cuda, requested_at))
                 .await;
             let outcome = tokio::time::timeout(RENT_TIMEOUT, client.rent(&offer, &launch))
                 .await
@@ -1975,10 +1990,14 @@ impl Inner {
     }
 
     /// Records which offer a launch is about to try.
-    fn aim(&mut self, id: &str, offer: &Offer, now: u64) {
+    fn aim(&mut self, id: &str, offer: &Offer, min_driver_cuda: Option<u32>, now: u64) {
         if let Some(instance) = self.instances.get_mut(id) {
             instance.rent_requested_at = Some(now);
             instance.cloud = Some(offer.cloud);
+            instance.min_driver_cuda = match offer.cloud {
+                CloudKind::Runpod | CloudKind::Vast => min_driver_cuda,
+                _ => None,
+            };
             instance.offer_key = Some(offer.cooldown_key());
             instance.gpu = Some(offer.gpu.clone());
             instance.gpu_count = offer.gpu_count;
