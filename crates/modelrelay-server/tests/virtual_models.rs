@@ -482,26 +482,62 @@ async fn benchmark_cold_stream_after_unrelated_pool_failure() {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with a failed RunPod tier lookup"]
 async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
+    time_runpod_catalogs(RuntimeKind::Vllm, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with concurrent RunPod catalog previews"]
+async fn benchmark_cold_stream_during_runpod_catalog_previews() {
+    tokio::join!(
+        time_runpod_catalogs(RuntimeKind::Vllm, 4),
+        time_runpod_catalogs(RuntimeKind::Sglang, 4)
+    );
+}
+
+fn runpod_catalog(
+    busy: bool,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+) -> axum::routing::MethodRouter {
     use axum::extract::Query;
-    use base64::Engine as _;
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    get(move |Query(q): Query<HashMap<String, String>>| {
+        let slots = Arc::clone(&slots);
+        let started = Arc::clone(&started);
+        count.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let _slot = slots.acquire().await.unwrap();
+            started.notify_one();
+            if busy {
+                sleep(Duration::from_millis(150)).await;
+            } else if q["cloud"] == "SECURE" {
+                return Json(json!({"message":"catalog unavailable"}));
+            }
+            Json(json!({"gpus": [{
+                "id": "3090", "name": "RTX 3090", "memory": 24,
+                "availability": "HIGH", "price": {"community": 0.19, "secure": 0.30}
+            }]}))
+        }
+    })
+}
+
+async fn time_runpod_catalogs(runtime: RuntimeKind, previews: usize) {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
     let pods = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listed = Arc::clone(&pods);
     let rented = Arc::clone(&pods);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let first_read = Arc::new(tokio::sync::Notify::new());
     let api = Router::new()
         .route(
             "/catalog/gpus",
-            get(async |Query(q): Query<HashMap<String, String>>| {
-                if q["cloud"] == "SECURE" {
-                    return Json(json!({"message":"catalog unavailable"}));
-                }
-                Json(json!({"gpus": [{
-                    "id": "3090", "name": "RTX 3090", "memory": 24,
-                    "availability": "HIGH", "price": {"community": 0.19}
-                }]}))
-            }),
+            runpod_catalog(previews > 0, Arc::clone(&reads), Arc::clone(&first_read)),
         )
         .route(
             "/pods",
@@ -547,10 +583,33 @@ async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
         )
         .await;
     assert_eq!(status, 200);
-    time_cold_stream_with_launch(&relay, RuntimeKind::Vllm, async {
-        launches.recv().await.unwrap()
-    })
-    .await;
+    register_benchmark_model(&relay, runtime).await;
+    let owner = ACCOUNT.to_string();
+    let constraints = ResourceConstraints::default();
+    let lookups = futures_util::future::join_all(
+        (0..previews).map(|_| relay.fleet.offers(&owner, &constraints)),
+    );
+    let stream = async {
+        if previews > 0 {
+            first_read.notified().await;
+        }
+        time_registered_cold_stream(
+            &relay,
+            runtime,
+            async { launches.recv().await.unwrap() },
+            10,
+        )
+        .await;
+    };
+    let (quotes, ()) = tokio::join!(lookups, stream);
+    for quote in quotes {
+        assert_eq!(quote.data.len(), 2);
+        assert_eq!(quote.data[0].hourly_usd.to_bits(), 0.19_f64.to_bits());
+    }
+    eprintln!(
+        "RunPod catalog reads {} ({runtime:?})",
+        reads.load(Ordering::Relaxed)
+    );
     assert_eq!(pods.lock().await.len(), 1);
 }
 

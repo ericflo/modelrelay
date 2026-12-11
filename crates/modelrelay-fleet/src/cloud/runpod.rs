@@ -1,6 +1,7 @@
 //! `RunPod`: pods rented by GPU type from the secure or community cloud.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use modelrelay_protocol::fleet_api::CloudKind;
@@ -8,7 +9,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::http::{Api, encode_script, num, text, to_u32, valid_price};
+use super::http::{Api, PendingReads, SharedRead, encode_script, num, text, to_u32, valid_price};
 use super::{
     Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
     RentalState, caps_of, short_gpu,
@@ -50,7 +51,8 @@ pub(crate) fn per_gpu_host_minima(gpus: u32, cpu: u32, ram: u32) -> (u32, u32) {
 /// A `RunPod` account.
 #[derive(Debug)]
 pub struct RunPod {
-    api: Api,
+    api: Arc<Api>,
+    catalogs: PendingReads<String, Result<Arc<[Value]>, CloudError>>,
 }
 
 impl RunPod {
@@ -58,28 +60,32 @@ impl RunPod {
     #[must_use]
     pub fn new(client: reqwest::Client, base: &str, key: &str) -> Self {
         Self {
-            api: Api::new(
+            api: Arc::new(Api::new(
                 client,
                 CloudKind::Runpod,
                 base,
                 "authorization",
                 format!("Bearer {key}"),
-            ),
+            )),
+            catalogs: PendingReads::new(),
         }
     }
 
-    async fn catalog(&self, cloud: &str, filters: &str) -> Result<Vec<Value>, CloudError> {
-        let separator = if filters.is_empty() { "" } else { "&" };
-        let body = self
-            .api
-            .get(&format!(
-                "/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}{separator}{filters}"
-            ))
-            .await?;
-        body.get("gpus")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| CloudError::Decode("RunPod catalog has no `gpus` list".to_string()))
+    fn catalog(&self, cloud: &str, filters: &str) -> SharedRead<Result<Arc<[Value]>, CloudError>> {
+        let path =
+            format!("/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}&{filters}");
+        self.catalogs.get_or_start(path, |path| {
+            let api = Arc::clone(&self.api);
+            async move {
+                let mut body = api.get(&path).await?;
+                body.get_mut("gpus")
+                    .and_then(Value::as_array_mut)
+                    .map(|rows| std::mem::take(rows).into())
+                    .ok_or_else(|| {
+                        CloudError::Decode("RunPod catalog has no `gpus` list".to_string())
+                    })
+            }
+        })
     }
 
     async fn find_by_name(&self, name: &str) -> Result<Option<Rental>, CloudError> {
@@ -175,18 +181,18 @@ impl Cloud for RunPod {
         );
         let (catalogs, partial) = match (secure, community) {
             (Ok(secure), Ok(community)) => ([secure, community], None),
-            (Ok(secure), Err(error)) => ([secure, Vec::new()], Some(("community", error))),
-            (Err(error), Ok(community)) => ([Vec::new(), community], Some(("secure", error))),
+            (Ok(secure), Err(error)) => ([secure, Arc::from([])], Some(("community", error))),
+            (Err(error), Ok(community)) => ([Arc::from([]), community], Some(("secure", error))),
             (Err(_), Err(auth @ CloudError::Auth(_))) => return Err(auth),
             (Err(error), Err(_)) => return Err(error),
         };
         let mut offers = Vec::new();
         for (catalog, price_key) in catalogs.into_iter().zip(["secure", "community"]) {
-            for gpu in catalog {
-                let Some(id) = text(&gpu, "id") else {
+            for gpu in catalog.iter() {
+                let Some(id) = text(gpu, "id") else {
                     continue;
                 };
-                let availability = text(&gpu, "availability").unwrap_or_default();
+                let availability = text(gpu, "availability").unwrap_or_default();
                 if availability.is_empty() || availability.eq_ignore_ascii_case("NONE") {
                     continue;
                 }
@@ -197,16 +203,16 @@ impl Cloud for RunPod {
                 else {
                     continue;
                 };
-                let maker = text(&gpu, "manufacturer").unwrap_or_default();
+                let maker = text(gpu, "manufacturer").unwrap_or_default();
                 if !maker.is_empty() && !maker.eq_ignore_ascii_case("nvidia") {
                     continue;
                 }
-                let name = text(&gpu, "name").unwrap_or_else(|| id.clone());
+                let name = text(gpu, "name").unwrap_or_else(|| id.clone());
                 offers.push(Offer {
                     cloud: CloudKind::Runpod,
                     gpu: short_gpu(&name),
                     gpu_count: gpu_requirements.count,
-                    vram_gb: to_u32(num(&gpu, "memory").unwrap_or(0.0)),
+                    vram_gb: to_u32(num(gpu, "memory").unwrap_or(0.0)),
                     // The catalog checks the requested minima across hosts.
                     // The concrete allocation is known only after rental.
                     cpu_cores: None,

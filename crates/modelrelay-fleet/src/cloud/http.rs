@@ -5,8 +5,11 @@
 //! a retry could rent twice. And redirects are never followed, because a
 //! redirect would carry the API key to another host.
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::Duration;
 
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::Value;
@@ -18,6 +21,41 @@ use super::CloudError;
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_READ_ATTEMPTS: u32 = 3;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+type WeakRead<V> = WeakShared<BoxFuture<'static, V>>;
+pub(super) type SharedRead<V> = Shared<BoxFuture<'static, V>>;
+
+/// Shares matching reads only while callers are waiting. Each caller owns
+/// its own deadline. Dropping the last caller cancels the underlying read.
+#[derive(Debug)]
+pub(super) struct PendingReads<K, V>(std::sync::Mutex<HashMap<K, WeakRead<V>>>);
+
+impl<K: Eq + Hash + Clone, V: Clone> PendingReads<K, V> {
+    pub(super) fn new() -> Self {
+        Self(std::sync::Mutex::default())
+    }
+
+    pub(super) fn get_or_start<F>(&self, key: K, start: impl FnOnce(K) -> F) -> SharedRead<V>
+    where
+        F: Future<Output = V> + Send + 'static,
+    {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(read) = pending.get(&key).and_then(WeakShared::upgrade)
+            && read.peek().is_none()
+        {
+            return read;
+        }
+        pending.retain(|_, entry| entry.upgrade().is_some_and(|read| read.peek().is_none()));
+        let read = start(key.clone()).boxed().shared();
+        if let Some(weak) = read.downgrade() {
+            pending.insert(key, weak);
+        }
+        read
+    }
+}
 
 pub(super) fn build_client() -> reqwest::Client {
     reqwest::Client::builder()

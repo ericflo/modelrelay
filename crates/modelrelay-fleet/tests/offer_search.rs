@@ -463,6 +463,118 @@ async fn runpod_reads_both_catalogs_and_preserves_their_quotes() {
 }
 
 #[tokio::test]
+async fn runpod_shares_live_reads_across_deadlines_and_reprices_the_next_lookup() {
+    let price_cents = Arc::new(AtomicUsize::new(19));
+    let price = Arc::clone(&price_cents);
+    let app = Router::new().route(
+        "/catalog/gpus",
+        get(move || {
+            let cents = price.load(Ordering::Relaxed);
+            async move {
+                Json(json!({"gpus": [{
+                    "id": "3090", "memory": 24, "availability": "HIGH",
+                    "price": {"secure": 0.30, "community": format!("0.{cents}")}
+                }]}))
+            }
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+    let wanted = need();
+    let mut cancelled = Box::pin(cloud.offers(&wanted));
+    let mut live = Box::pin(cloud.offers(&wanted));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut live).is_pending());
+    drop(cancelled);
+    assert!(
+        cloud
+            .offers_until(&wanted, &[], tokio::time::Instant::now())
+            .await
+            .is_err()
+    );
+    let offers = live.await.unwrap();
+    assert_eq!(offers[1].hourly_usd.to_bits(), 0.19_f64.to_bits());
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+    price_cents.store(15, Ordering::Relaxed);
+    assert_eq!(
+        cloud.offers(&wanted).await.unwrap()[1].hourly_usd.to_bits(),
+        0.15_f64.to_bits()
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn runpod_separates_accounts_and_each_stock_requirement() {
+    let app = Router::new().route(
+        "/catalog/gpus",
+        get(
+            async |headers: axum::http::HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                let id = format!(
+                    "{}-{}-{}-{}-{}",
+                    headers["authorization"].to_str().unwrap(),
+                    q["count"],
+                    q["minVcpuCountPerGpu"],
+                    q["minRamPerGpu"],
+                    q.get("minCudaVersion").map_or("any", String::as_str)
+                );
+                Json(json!({"gpus": [{
+                    "id": id, "memory": 24, "availability": "HIGH",
+                    "price": {"secure": 0.30, "community": 0.19}
+                }]}))
+            },
+        ),
+    );
+    let (base, requests) = serve(app).await;
+    let first = RunPod::new(reqwest::Client::new(), &base, "one");
+    let second = RunPod::new(reqwest::Client::new(), &base, "two");
+    let variants = [
+        (&first, need(), "Bearer one-1-4-16-any"),
+        (
+            &first,
+            Need {
+                gpu_count: 2,
+                min_cpu_cores: 8,
+                min_ram_gb: 32,
+                ..need()
+            },
+            "Bearer one-2-4-16-any",
+        ),
+        (
+            &first,
+            Need {
+                min_cpu_cores: 5,
+                ..need()
+            },
+            "Bearer one-1-5-16-any",
+        ),
+        (
+            &first,
+            Need {
+                min_ram_gb: 32,
+                ..need()
+            },
+            "Bearer one-1-4-32-any",
+        ),
+        (
+            &first,
+            Need {
+                min_driver_cuda: Some(13),
+                ..need()
+            },
+            "Bearer one-1-4-16-13.0",
+        ),
+        (&second, need(), "Bearer two-1-4-16-any"),
+    ];
+    futures_util::future::join_all(variants.iter().map(|(cloud, wanted, id)| async move {
+        let offers = cloud.offers(wanted).await.unwrap();
+        assert_eq!(offers.len(), 2);
+        assert!(offers.iter().all(|o| o.id == *id));
+    }))
+    .await;
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2 * variants.len());
+}
+
+#[tokio::test]
 async fn runpod_ranks_stock_for_the_pod_it_will_create() {
     let app = Router::new()
         .route(
@@ -596,18 +708,23 @@ async fn runpod_keeps_the_error_if_the_other_tier_cannot_serve_the_model() {
             )
         }),
     );
-    let (base, _) = serve(app).await;
+    let (base, requests) = serve(app).await;
     let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
-    let result = cloud.offers_for_model(&need(), &["3090".into()]).await;
-    assert!(matches!(result, Err(CloudError::IncompleteCatalog(_))));
+    let wanted = need();
+    let gpu_names = ["3090".into()];
     let capped = Need {
         max_hourly_usd: 0.3,
         ..need()
     };
-    assert!(matches!(
-        cloud.offers(&capped).await,
-        Err(CloudError::IncompleteCatalog(_))
-    ));
+    let (by_name, by_price, fits) = tokio::join!(
+        cloud.offers_for_model(&wanted, &gpu_names),
+        cloud.offers(&capped),
+        cloud.offers(&wanted)
+    );
+    assert!(matches!(by_name, Err(CloudError::IncompleteCatalog(_))));
+    assert!(matches!(by_price, Err(CloudError::IncompleteCatalog(_))));
+    assert_eq!(fits.unwrap()[0].id, "a100");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

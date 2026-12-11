@@ -1,10 +1,9 @@
 //! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
@@ -12,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::http::{Api, encode_script, num, text, valid_price};
+use super::http::{Api, PendingReads, SharedRead, encode_script, num, text, valid_price};
 use super::{
     Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer,
     RankCandidates, Rental, RentalState, caps_of, short_gpu,
@@ -26,8 +25,6 @@ const MAX_DISK_GB: u32 = 250;
 /// Check this many cheap candidates individually before widening the search.
 const STOCK_BATCH: usize = 6;
 const STOCK_CONCURRENCY: usize = 3;
-
-type StockRead = BoxFuture<'static, Option<u32>>;
 
 #[derive(Clone, Copy)]
 struct StockDeadlines {
@@ -63,7 +60,7 @@ pub struct Salad {
     organization: String,
     project: String,
     stock_slots: Arc<Semaphore>,
-    stock_reads: Mutex<HashMap<Arc<Value>, WeakShared<StockRead>>>,
+    stock_reads: PendingReads<Arc<Value>, Option<u32>>,
 }
 
 impl Salad {
@@ -88,7 +85,7 @@ impl Salad {
             organization: organization.to_string(),
             project: project.to_string(),
             stock_slots: Arc::new(Semaphore::new(STOCK_CONCURRENCY)),
-            stock_reads: Mutex::default(),
+            stock_reads: PendingReads::new(),
         }
     }
 
@@ -100,45 +97,30 @@ impl Salad {
     }
 
     /// How many machines could take this request with any of the listed classes.
-    fn stock(&self, classes: &[Offer], need: &Need) -> Shared<StockRead> {
+    fn stock(&self, classes: &[Offer], need: &Need) -> SharedRead<Option<u32>> {
         let body = Arc::new(json!({
             "gpu_classes": classes.iter().map(|offer| &offer.id).collect::<Vec<_>>(),
             "cpu": need.min_cpu_cores.clamp(1, MAX_CPU),
             "memory": need.min_ram_gb.clamp(1, MAX_RAM_GB) * 1024,
             "storage_amount": u64::from(need.disk_gb.clamp(1, MAX_DISK_GB)) << 30,
         }));
-        // Join a matching read even while it waits for a permit. Only its
-        // callers own the future, so the last cancellation also frees its slot.
-        let mut pending = self
-            .stock_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(read) = pending.get(&body).and_then(WeakShared::upgrade)
-            && read.peek().is_none()
-        {
-            return read;
-        }
-        pending.retain(|_, entry| entry.upgrade().is_some_and(|read| read.peek().is_none()));
-        let api = Arc::clone(&self.api);
-        let slots = Arc::clone(&self.stock_slots);
-        let request = Arc::clone(&body);
-        let path = format!(
-            "/organizations/{}/availability/sce-gpu-availability",
-            self.organization
-        );
-        let read = async move {
-            let _slot = slots.acquire().await.ok()?;
-            let reply = api.read(Method::POST, &path, Some(&request)).await.ok()?;
-            num(&reply, "available_gpu_high")
-                .filter(|count| (0.0..=f64::from(u32::MAX)).contains(count) && count.fract() == 0.0)
-                .map(super::http::to_u32)
-        }
-        .boxed()
-        .shared();
-        if let Some(weak) = read.downgrade() {
-            pending.insert(body, weak);
-        }
-        read
+        self.stock_reads.get_or_start(body, |request| {
+            let api = Arc::clone(&self.api);
+            let slots = Arc::clone(&self.stock_slots);
+            let path = format!(
+                "/organizations/{}/availability/sce-gpu-availability",
+                self.organization
+            );
+            async move {
+                let _slot = slots.acquire().await.ok()?;
+                let reply = api.read(Method::POST, &path, Some(&request)).await.ok()?;
+                num(&reply, "available_gpu_high")
+                    .filter(|count| {
+                        (0.0..=f64::from(u32::MAX)).contains(count) && count.fract() == 0.0
+                    })
+                    .map(super::http::to_u32)
+            }
+        })
     }
 
     async fn check_classes(

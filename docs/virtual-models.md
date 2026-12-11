@@ -605,6 +605,12 @@ Run `benchmark_cold_stream_with_one_failed_runpod_catalog` to time a vLLM
 request when the Secure catalog returns an invalid response and Community
 offers one RTX 3090 at $0.19/hour.
 
+Run `benchmark_cold_stream_during_runpod_catalog_previews` to time vLLM and
+SGLang with four overlapping previews on the same account. The local catalog
+serves two reads at a time and takes 150 ms per read. Matching callers share
+one read per tier while it is in flight. Each keeps its own deadline, price
+cap and GPU model filter. A later search fetches fresh prices and stock.
+
 Run `benchmark_cold_stream_after_cancelled_market_previews` to time a cold
 request after four Clore previews are cancelled while waiting for the next
 API call. The fixture uses the real Clore adapter against a local HTTP server.
