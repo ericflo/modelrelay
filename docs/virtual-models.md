@@ -582,6 +582,10 @@ Run `benchmark_cold_stream_after_unrelated_pool_failure` to time a cold vLLM
 stream after the mock provider accepts a SGLang rental and it fails to boot.
 Both workloads use the same Community RTX 3090 offer at $0.22/hour.
 
+Run `benchmark_cold_stream_with_one_failed_runpod_catalog` to time a vLLM
+request when the Secure catalog returns an invalid response and Community
+offers one RTX 3090 at $0.19/hour.
+
 Run `benchmark_cold_stream_after_cancelled_market_previews` to time a cold
 request after four Clore previews are cancelled while waiting for the next
 API call. The fixture uses the real Clore adapter against a local HTTP server.
@@ -953,7 +957,7 @@ What follows from that:
 
 | Cloud | Worth knowing |
 |---|---|
-| RunPod | Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares each available tier's per-GPU quote multiplied by the requested count. |
+| RunPod | Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares both tiers until they answer or the lookup deadline expires. If one tier fails, eligible quotes from the other enter the cross-provider comparison at the quoted per-GPU price multiplied by the requested count. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay checks the six cheapest eligible classes first. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |

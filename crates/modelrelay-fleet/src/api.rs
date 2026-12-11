@@ -1089,17 +1089,14 @@ impl Fleet {
         let need_ref = &need;
         let answers = join_all(asking.into_iter().map(|cloud| async move {
             let offers = match self.client(owner, cloud).await {
-                Ok(client) => {
-                    match tokio::time::timeout(
-                        Duration::from_secs(45),
-                        client.offers_for_model(need_ref, &constraints.gpu_models),
+                Ok(client) => client
+                    .offers_until(
+                        need_ref,
+                        &constraints.gpu_models,
+                        tokio::time::Instant::now() + Duration::from_secs(45),
                     )
                     .await
-                    {
-                        Ok(result) => result.map_err(|error| error.to_string()),
-                        Err(_) => Err("did not answer in time".to_string()),
-                    }
-                }
+                    .map_err(|error| error.to_string()),
                 Err(error) => Err(error),
             };
             (cloud, offers)

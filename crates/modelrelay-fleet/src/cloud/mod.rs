@@ -249,6 +249,9 @@ pub enum CloudError {
     Transport(String),
     /// The answer was not what this client expects.
     Decode(String),
+    /// Part of the catalog failed and the part that answered had no fitting
+    /// quote. Another request can still use the working catalog.
+    IncompleteCatalog(String),
 }
 
 impl fmt::Display for CloudError {
@@ -261,11 +264,21 @@ impl fmt::Display for CloudError {
             Self::Api { status, detail } => write!(f, "HTTP {status}: {detail}"),
             Self::Transport(detail) => write!(f, "request failed: {detail}"),
             Self::Decode(detail) => write!(f, "unexpected answer: {detail}"),
+            Self::IncompleteCatalog(detail) => write!(f, "incomplete GPU catalog: {detail}"),
         }
     }
 }
 
 impl std::error::Error for CloudError {}
+
+async fn by_quote_deadline<T>(
+    deadline: tokio::time::Instant,
+    read: impl Future<Output = Result<T, CloudError>>,
+) -> Result<T, CloudError> {
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .map_err(|_| CloudError::Transport("the cloud did not answer in time".to_string()))?
+}
 
 /// One GPU cloud account.
 #[async_trait]
@@ -289,6 +302,17 @@ pub trait Cloud: Send + Sync {
         _gpu_models: &[String],
     ) -> Result<Vec<Offer>, CloudError> {
         self.offers(need).await
+    }
+
+    /// Compare quotes received by the caller's deadline. Providers with
+    /// independent catalogs can retain a completed catalog if another times out.
+    async fn offers_until(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<Offer>, CloudError> {
+        by_quote_deadline(deadline, self.offers_for_model(need, gpu_models)).await
     }
 
     /// Rents one machine. This call spends money and is never retried here.

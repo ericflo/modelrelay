@@ -14,7 +14,7 @@ use modelrelay_fleet::{
 };
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialInput, CredentialProvider, FleetSettings, InstanceState, InstanceView,
-    ResourceConstraints, VirtualModelSpec, VirtualModelState,
+    ResourceConstraints, RuntimeKind, VirtualModelSpec, VirtualModelState,
 };
 
 const START: u64 = 1_800_000_000;
@@ -2413,6 +2413,50 @@ async fn what_a_relay_held_before_accounts_is_handed_to_an_account() {
     assert_eq!(theirs.len(), 1);
     assert_eq!(theirs[0].account_id, account);
     assert_eq!(h.fleet.settings(&account).await.max_instances, 3);
+}
+
+#[tokio::test]
+async fn a_partial_catalog_miss_keeps_the_provider_in_the_next_price_comparison() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let mut large = spec("large");
+    large.runtime = RuntimeKind::Sglang;
+    large.constraints.min_vram_gb = 80;
+    h.fleet.put_model(&home(), large, true).await.unwrap();
+    runpod.set_offers_error(Some(CloudError::IncompleteCatalog(
+        "secure: unavailable".into(),
+    )));
+    h.relay.queue("large", 1);
+    h.fleet.tick().await;
+    let large = h.fleet.get_model(&home(), "large").await.unwrap();
+    assert!(
+        large
+            .status
+            .last_error
+            .unwrap()
+            .contains("secure: unavailable")
+    );
+    assert_eq!(runpod.launches().len(), 0);
+    h.relay.queue("large", 0);
+
+    runpod.set_offers_error(None);
+    let mut small = runpod.offer("community-3090", "RTX 3090", 24, 0.19);
+    small.trust = Some("community".into());
+    runpod.set_offers(vec![small]);
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![vast.offer("large-card", "RTX A6000", 48, 0.55)]);
+    h.model("small").await;
+    h.relay.queue("small", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches()[0].0.id, "community-3090");
+    assert_eq!(vast.launches().len(), 0);
+
+    vast.set_offers(vec![vast.offer("lower-quote", "RTX 3090", 24, 0.15)]);
+    h.model("another").await;
+    h.relay.queue("another", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches()[0].0.id, "lower-quote");
+    assert_eq!(runpod.launches().len(), 1);
 }
 
 #[tokio::test]

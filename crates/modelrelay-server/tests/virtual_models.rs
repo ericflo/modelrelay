@@ -419,6 +419,78 @@ async fn benchmark_cold_stream_after_unrelated_pool_failure() {
 }
 
 #[tokio::test]
+#[ignore = "local cold-stream timing fixture with a failed RunPod tier lookup"]
+async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
+    use axum::extract::Query;
+    use base64::Engine as _;
+    use std::collections::HashMap;
+
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let pods = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = Arc::clone(&pods);
+    let rented = Arc::clone(&pods);
+    let api = Router::new()
+        .route(
+            "/catalog/gpus",
+            get(async |Query(q): Query<HashMap<String, String>>| {
+                if q["cloud"] == "SECURE" {
+                    return Json(json!({"message":"catalog unavailable"}));
+                }
+                Json(json!({"gpus": [{
+                    "id": "3090", "name": "RTX 3090", "memory": 24,
+                    "availability": "HIGH", "price": {"community": 0.19}
+                }]}))
+            }),
+        )
+        .route(
+            "/pods",
+            get(move || {
+                let pods = Arc::clone(&listed);
+                async move { Json(json!({"pods":*pods.lock().await})) }
+            })
+            .post(move |Json(body): Json<Value>| {
+                let pods = Arc::clone(&rented);
+                let created = created.clone();
+                async move {
+                    assert_eq!(body["cloud"], "COMMUNITY");
+                    assert_eq!(body["gpu"]["id"], "3090");
+                    let script = base64::engine::general_purpose::STANDARD
+                        .decode(body["env"]["MR_BOOT"].as_str().unwrap())
+                        .unwrap();
+                    let pod =
+                        json!({"id":"pod", "name":body["name"], "status":"RUNNING", "cost":0.19});
+                    pods.lock().await.push(pod.clone());
+                    created
+                        .send(launch_fields(std::str::from_utf8(&script).unwrap()))
+                        .unwrap();
+                    Json(pod)
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |_| {
+        Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
+            runpod: base,
+            ..CloudEndpoints::default()
+        }))
+    })
+    .await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/runpod",
+            Some(json!({"api_key":"runpod-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    time_cold_stream_with_launch(&relay, async { launches.recv().await.unwrap() }).await;
+    assert_eq!(pods.lock().await.len(), 1);
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
     use base64::Engine as _;

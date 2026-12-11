@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::CloudError;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_READ_ATTEMPTS: u32 = 3;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 

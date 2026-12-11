@@ -414,8 +414,124 @@ async fn runpod_keeps_a_catalog_failure_visible_to_placement() {
     let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
     assert!(matches!(
         cloud.offers(&need()).await,
+        Err(CloudError::IncompleteCatalog(reason)) if reason.contains("community") && reason.contains("denied")
+    ));
+}
+
+#[tokio::test]
+async fn runpod_keeps_fitting_quotes_when_either_tier_misses_the_deadline() {
+    for missing in ["SECURE", "COMMUNITY"] {
+        let app = Router::new().route(
+            "/catalog/gpus",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                if q["cloud"] == missing {
+                    return std::future::pending().await;
+                }
+                Json(json!({"gpus": [{
+                    "id": "fit", "name": "RTX 4060 Ti", "memory": 16,
+                    "price": {"secure": 0.20, "community": 0.12}, "availability": "HIGH"
+                }]}))
+            }),
+        );
+        let (base, requests) = serve(app).await;
+        let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let offers = cloud
+            .offers_until(&need(), &["4060".into()], deadline)
+            .await
+            .unwrap();
+        let (tier, price) = if missing == "SECURE" {
+            ("community", 0.12)
+        } else {
+            ("secure", 0.20)
+        };
+        assert_eq!(offers.len(), 1);
+        assert_eq!(
+            (offers[0].trust.as_deref(), offers[0].hourly_usd),
+            (Some(tier), price)
+        );
+        assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn runpod_keeps_the_error_if_the_other_tier_cannot_serve_the_model() {
+    let app = Router::new().route(
+        "/catalog/gpus",
+        get(async |Query(q): Query<HashMap<String, String>>| {
+            if q["cloud"] == "COMMUNITY" {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"message":"denied"})));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"gpus": [{
+                    "id": "a100", "name": "A100", "memory": 80,
+                    "price": {"secure": 0.9}, "availability": "HIGH"
+                }]})),
+            )
+        }),
+    );
+    let (base, _) = serve(app).await;
+    let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+    let result = cloud.offers_for_model(&need(), &["3090".into()]).await;
+    assert!(matches!(result, Err(CloudError::IncompleteCatalog(_))));
+    let capped = Need {
+        max_hourly_usd: 0.3,
+        ..need()
+    };
+    assert!(matches!(
+        cloud.offers(&capped).await,
+        Err(CloudError::IncompleteCatalog(_))
+    ));
+}
+
+#[tokio::test]
+async fn runpod_reports_a_rejected_key_when_neither_catalog_answers() {
+    let app = Router::new().route(
+        "/catalog/gpus",
+        get(async |Query(q): Query<HashMap<String, String>>| {
+            if q["cloud"] == "SECURE" {
+                return (StatusCode::OK, Json(json!({"message":"missing GPUs"})));
+            }
+            (StatusCode::UNAUTHORIZED, Json(json!({"message":"denied"})))
+        }),
+    );
+    let (base, _) = serve(app).await;
+    let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+    assert!(matches!(
+        cloud.offers(&need()).await,
         Err(CloudError::Auth(_))
     ));
+}
+
+#[tokio::test]
+async fn runpod_compares_a_late_cheaper_tier_before_the_deadline() {
+    let app = Router::new().route(
+        "/catalog/gpus",
+        get(async |Query(q): Query<HashMap<String, String>>| {
+            if q["cloud"] == "COMMUNITY" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Json(json!({"gpus": [{
+                "id": "small", "name": "RTX 4060 Ti", "memory": 16,
+                "price": {"secure": 0.40, "community": 0.12}, "availability": "HIGH"
+            }]}))
+        }),
+    );
+    let (base, _) = serve(app).await;
+    let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+    let wanted = need();
+    let offers = cloud
+        .offers_until(
+            &wanted,
+            &[],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let ranked = rank(offers, &wanted, &[], &|_| false);
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].trust.as_deref(), Some("community"));
 }
 
 fn salad_catalog() -> Router {

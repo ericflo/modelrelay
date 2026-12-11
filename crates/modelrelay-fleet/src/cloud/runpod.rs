@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use super::http::{Api, encode_script, num, text, to_u32, valid_price};
 use super::{
@@ -143,15 +144,44 @@ impl Cloud for RunPod {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        self.offers_for_model(need, &[]).await
+    }
+
+    async fn offers_for_model(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.offers_until(
+            need,
+            gpu_models,
+            Instant::now() + super::http::REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn offers_until(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: Instant,
+    ) -> Result<Vec<Offer>, CloudError> {
         let gpu_requirements = GpuRequirements::from(need);
         let filters = serde_urlencoded::to_string(&gpu_requirements)
             .map_err(|error| CloudError::Decode(format!("RunPod GPU requirements: {error}")))?;
-        let (secure, community) = tokio::try_join!(
-            self.catalog("SECURE", &filters),
-            self.catalog("COMMUNITY", &filters)
-        )?;
+        let (secure, community) = tokio::join!(
+            super::by_quote_deadline(deadline, self.catalog("SECURE", &filters)),
+            super::by_quote_deadline(deadline, self.catalog("COMMUNITY", &filters))
+        );
+        let (catalogs, partial) = match (secure, community) {
+            (Ok(secure), Ok(community)) => ([secure, community], None),
+            (Ok(secure), Err(error)) => ([secure, Vec::new()], Some(("community", error))),
+            (Err(error), Ok(community)) => ([Vec::new(), community], Some(("secure", error))),
+            (Err(_), Err(auth @ CloudError::Auth(_))) => return Err(auth),
+            (Err(error), Err(_)) => return Err(error),
+        };
         let mut offers = Vec::new();
-        for (catalog, price_key) in [(secure, "secure"), (community, "community")] {
+        for (catalog, price_key) in catalogs.into_iter().zip(["secure", "community"]) {
             for gpu in catalog {
                 let Some(id) = text(&gpu, "id") else {
                     continue;
@@ -191,6 +221,15 @@ impl Cloud for RunPod {
                     max_hours: None,
                     id,
                 });
+            }
+        }
+        if let Some((tier, error)) = partial {
+            tracing::warn!(tier, %error, "RunPod GPU catalog lookup failed");
+            if !offers
+                .iter()
+                .any(|offer| super::rank::unfit_reason(offer, need, gpu_models).is_none())
+            {
+                return Err(CloudError::IncompleteCatalog(format!("{tier}: {error}")));
             }
         }
         Ok(offers)

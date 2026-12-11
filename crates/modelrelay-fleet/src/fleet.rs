@@ -1252,17 +1252,14 @@ impl Fleet {
         let lookup_start = std::time::Instant::now();
         let answers = join_all(clouds.iter().map(|cloud| async move {
             let answer = match self.client(owner, *cloud).await {
-                Ok(client) => {
-                    let lookup = client.offers_for_model(need_ref, &spec.constraints.gpu_models);
-                    tokio::time::timeout(CLOUD_TIMEOUT, lookup)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(CloudError::Transport(
-                                "the cloud did not answer in time".to_string(),
-                            ))
-                        })
-                        .map(|offers| (client, offers))
-                }
+                Ok(client) => client
+                    .offers_until(
+                        need_ref,
+                        &spec.constraints.gpu_models,
+                        tokio::time::Instant::now() + CLOUD_TIMEOUT,
+                    )
+                    .await
+                    .map(|offers| (client, offers)),
                 Err(error) => Err(CloudError::Rejected(error)),
             };
             (*cloud, answer, lookup_start.elapsed())
@@ -1584,6 +1581,9 @@ impl Fleet {
     /// Skips a cloud for a while after it errors, and records a refused key
     /// on the credential so the owner sees it.
     async fn cloud_trouble(&self, owner: &Scope, cloud: CloudKind, error: &CloudError) {
+        if matches!(error, CloudError::IncompleteCatalog(_)) {
+            return;
+        }
         let now = self.now();
         let refused = matches!(error, CloudError::Auth(_));
         let pause = if refused {
