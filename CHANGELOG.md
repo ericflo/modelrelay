@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20] — 2026-12-11
+
+### Changed
+
+- The dashboard is rebuilt. Each section is a page with an address of its own that a reload keeps: Overview, Models, Machines, Spend, API Keys, GPU Clouds, Settings and, for an administrator, Accounts. A sidebar leads between them on a desktop, a rail of icons on a tablet and a tab bar on a phone, and every page is laid out for all three.
+
+- Models on your own machines and virtual models are in one list on the Models page, each with its status, its machines and its routing. The routing policy and groups are on the same page.
+
+- Spend is a page of its own: what is rented now, today against the daily budget, the last 7 and 30 days, each day in a chart or a table, the cost by cloud and by model, and the limits. An account that has never rented is told what renting is, not that it spent $0.00.
+
+- The virtual model form starts with the ID, the runtime, the source, the machine to rent and scaling. CPU, memory, disk, GPU models, clouds, concurrency, server options, the image and the context length are in sections that open.
+
+- A form says which field it refused, marks the field and puts the keyboard in it. Saving, deleting and copying each say what they did.
+
+- A new account sees the steps to its first request, not panels with nothing in them.
+
+- When the relay cannot be reached, the dashboard says so and keeps trying. It used to show an account with no machines and no models. The check on Connect a machine says the same. `/dashboard/workers` and `/dashboard/stats` answer 502 in that case, where they answered 200 with an empty list.
+
+- The public site says what the relay does now. The front page, Connect a machine, Call your models, Downloads and the docs are rewritten in plain words. The docs have a Virtual models page, and the API reference lists the routing and virtual-model endpoints.
+
+- On a touch screen, buttons, switches and menu items are larger.
+
+### Fixed
+
+- Machines and models keep one order from one load to the next.
+
+- No page of the dashboard or the site scrolls sideways at any width from 320px up, and no dialog is wider than a small phone.
+
+- Menus and dialogs work from the keyboard, and closing one returns the keyboard to where it was, also after the list behind it has been redrawn.
+
+- Text on the public site meets WCAG AA contrast in both themes. Each docs page has a description of its own for a search result or a link preview, headings no longer skip a level, and every input has a name.
+
+### Added
+
+- `scripts/ux` has a local stack for working on the dashboard and the site, and the browser checks used for this release: behaviour, sideways scroll, dialogs, contrast and page structure.
+
 ## [0.1.19] — 2026-12-10
 
 ### Changed
@@ -608,7 +644,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.19...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.20...HEAD
+[0.1.20]: https://github.com/ericflo/modelrelay/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/ericflo/modelrelay/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/ericflo/modelrelay/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/ericflo/modelrelay/compare/v0.1.16...v0.1.17
