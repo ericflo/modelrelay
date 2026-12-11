@@ -449,7 +449,7 @@ fn render_quick_connect_panel(relay_url: &str, first_key: Option<&str>) -> Strin
             </div>
           </div>
           <div class="panel-foot">
-            <a href="/integrate">Client setup guide &rarr;</a> &nbsp;&middot;&nbsp; <a href="/setup">Connect a machine &rarr;</a>
+            <a href="/integrate">Set up Pi, Claude Code or Codex &rarr;</a> &nbsp;&middot;&nbsp; <a href="/setup">Connect a machine &rarr;</a>
           </div>
         </div>"#
     )

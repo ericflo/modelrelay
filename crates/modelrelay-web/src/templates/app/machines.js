@@ -59,7 +59,7 @@
       var busy = Number(w.in_flight_count) || 0;
       var served = (w.models || []).filter(function(m) { return m !== '*'; });
       return [
-        { main: w.worker_name || w.worker_id, sub: w.provider || k.provider || '' },
+        { main: w.worker_name || w.worker_id, sub: L.provider(w.provider || k.provider) },
         w.is_draining ? L.status('warn', 'Draining', 'Finishing what it has; no new requests are sent to it')
           : busy ? L.status('busy', 'Serving') : L.status('ok', 'Ready'),
         L.load(busy, Number(w.max_concurrent) || 0),

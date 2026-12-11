@@ -26,6 +26,9 @@
     });
     return function(w) { return !!(ids[w.worker_id] || names[w.worker_name]); };
   };
+  // A worker's provider is "local" unless someone chose another: only a
+  // chosen one is worth showing.
+  L.provider = function(name) { return name && name !== 'local' ? name : ''; };
   L.ms = function(ms) {
     ms = Number(ms);
     if (!(ms > 0)) return '';

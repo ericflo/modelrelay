@@ -124,7 +124,7 @@
       { label: 'First token', r: true }, { label: 'From cache', r: true }, { label: 'Requests', r: true }
     ], m.workers.map(function(w) {
       var rented = rentedBy[w.worker_id] || rentedBy['name:' + w.worker_name];
-      var sub = rented ? L.gpu(rented) + ' · ' + L.cloud(rented.cloud) + ' · ' + fmt.rate(rented.hourly_usd) : (w.provider || '');
+      var sub = rented ? L.gpu(rented) + ' · ' + L.cloud(rented.cloud) + ' · ' + fmt.rate(rented.hourly_usd) : L.provider(w.provider);
       if (w.native_model_id && w.native_model_id !== m.id) sub = (sub ? sub + ' · ' : '') + 'serves it as ' + w.native_model_id;
       var state = w.is_draining ? L.status('warn', 'Draining')
         : (w.consecutive_errors || 0) >= 3 ? L.status('err', 'Failing', w.consecutive_errors + ' requests in a row have failed')
