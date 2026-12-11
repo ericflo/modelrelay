@@ -108,7 +108,7 @@ const DOWNLOADS_JS: &str = r#"
   if (card) {
     card.classList.add('active-os');
     var badge = card.querySelector('.os-badge');
-    if (badge) { badge.textContent = 'Detected OS'; badge.className = 'badge badge-active os-badge'; }
+    if (badge) { badge.textContent = 'Your system'; badge.className = 'badge badge-active os-badge'; }
   }
 
   document.querySelectorAll('.preview-tab').forEach(function(btn) {
@@ -151,13 +151,13 @@ pub async fn page(
   <section class="dl-hero">
     <div class="container dl-hero-inner">
       <div>
-        <span class="badge badge-accent">Latest Release &middot; v{ver_escaped}</span>
+        <span class="badge badge-accent">Latest release &middot; v{ver_escaped}</span>
         <h1>Download ModelRelay</h1>
-        <p>Install the native Desktop tray worker for one-click setup, or run headless <code>modelrelay-worker</code> and <code>modelrelay-server</code> binaries on Linux, macOS, Windows, or Docker.</p>
+        <p>The desktop app connects a machine to the relay without a terminal. On a server, use the <code>modelrelay-worker</code> binary; to run a relay of your own, <code>modelrelay-server</code>. For Linux, macOS, Windows and Docker.</p>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <a id="dl-auto-cta" href="/download/desktop/macos" class="btn btn-lg">Download Desktop App &rarr;</a>
-        <a href="https://github.com/ericflo/modelrelay/releases" target="_blank" rel="noopener" class="btn btn-lg btn-secondary">All GitHub Releases</a>
+        <a id="dl-auto-cta" href="/download/desktop/macos" class="btn btn-lg">Download the desktop app &rarr;</a>
+        <a href="https://github.com/ericflo/modelrelay/releases" target="_blank" rel="noopener" class="btn btn-lg btn-secondary">All releases on GitHub</a>
       </div>
     </div>
   </section>
@@ -166,15 +166,15 @@ pub async fn page(
   <section class="dl-section">
     <div class="container">
       <h2>ModelRelay Desktop</h2>
-      <p>Native system-tray application wrapping <code>modelrelay-worker</code>. Connects your local llama.cpp, Ollama, vLLM, or LM Studio server to <code>api.modelrelay.io</code> with live model discovery, Launch at Login, and signed in-place auto-updates.</p>
+      <p>An app in the menu bar or system tray that runs the worker for you. It connects your llama.cpp, Ollama, vLLM or LM Studio server to <code>api.modelrelay.io</code>, keeps the model list current, starts at login and updates itself.</p>
 
       <div class="os-grid">
         <div class="os-card" data-os="macos">
           <div class="os-card-head">
             <h3>macOS</h3>
-            <span class="badge os-badge">Signed &amp; Notarized</span>
+            <span class="badge os-badge">Signed and notarized</span>
           </div>
-          <p>Apple Developer ID signed and notarized DMG installers for Apple Silicon (M1&ndash;M4) and Intel Macs.</p>
+          <p>Signed and notarized disk images for Apple Silicon and Intel Macs.</p>
           <div class="os-links">
             <a href="/download/desktop/macos" class="btn"><span>Apple Silicon (.dmg)</span><span>&darr;</span></a>
             <a href="/download/desktop/macos-intel" class="btn btn-secondary"><span>Intel x86_64 (.dmg)</span><span>&darr;</span></a>
@@ -186,7 +186,7 @@ pub async fn page(
             <h3>Linux</h3>
             <span class="badge os-badge">x86_64</span>
           </div>
-          <p>Native tray integration for Debian/Ubuntu (<code>.deb</code>) and portable <code>.AppImage</code> with automatic updater support.</p>
+          <p>A <code>.deb</code> for Debian and Ubuntu, and an <code>.AppImage</code> that runs on any distribution. Both update themselves.</p>
           <div class="os-links">
             <a href="/download/desktop/linux-deb" class="btn"><span>Debian / Ubuntu (.deb)</span><span>&darr;</span></a>
             <a href="/download/desktop/linux-appimage" class="btn btn-secondary"><span>Universal (.AppImage)</span><span>&darr;</span></a>
@@ -198,7 +198,7 @@ pub async fn page(
             <h3>Windows</h3>
             <span class="badge os-badge">x86_64</span>
           </div>
-          <p>NSIS <code>.exe</code> setup wizard and enterprise-friendly <code>.msi</code> package for Windows 10 &amp; 11 GPU rigs.</p>
+          <p>An <code>.exe</code> installer, and an <code>.msi</code> for managed machines. For Windows 10 and 11.</p>
           <div class="os-links">
             <a href="/download/desktop/windows" class="btn"><span>Windows Installer (.exe)</span><span>&darr;</span></a>
             <a href="/download/desktop/windows-msi" class="btn btn-secondary"><span>MSI Package (.msi)</span><span>&darr;</span></a>
@@ -213,7 +213,7 @@ pub async fn page(
             <button type="button" class="preview-tab" data-shot="shot-onboard">Onboarding</button>
             <button type="button" class="preview-tab" data-shot="shot-settings">Settings</button>
           </div>
-          <span style="font-size:0.78rem;color:var(--text-muted);">Live tray worker &middot; signed auto-updates via modelrelay.io</span>
+          <span style="font-size:0.78rem;color:var(--text-muted);">The desktop app, connected and serving</span>
         </div>
         <div class="preview-stage">
           <img id="shot-dash" class="preview-img active" src="/assets/desktop-dashboard.png" alt="ModelRelay Desktop Dashboard" width="1200" height="900">
@@ -227,8 +227,8 @@ pub async fn page(
   <!-- ═══ Headless CLI Binaries ═══ -->
   <section class="dl-section" id="cli">
     <div class="container">
-      <h2>Headless CLI Binaries</h2>
-      <p>Single static-style binaries for GPU servers, Linux boxes, and self-hosted relays &mdash; no runtime dependencies required.</p>
+      <h2>Worker and relay binaries</h2>
+      <p>For servers with no screen, and for running a relay of your own. Each is one file, with nothing else to install.</p>
 
       <div class="cli-tabs">
         <div class="cli-bar">
@@ -300,16 +300,16 @@ docker compose up -d   # relay on :8080, dashboard on :8081</code></pre>
 
       <div class="trust-grid">
         <div class="trust-item">
-          <strong>Signed Auto-Updates</strong>
-          <p>Desktop updates are verified with minisign signatures before install &mdash; zero manual reinstalls.</p>
+          <strong>Updates are checked before they install</strong>
+          <p>The desktop app verifies the signature on each update before installing it, so there is nothing to reinstall by hand.</p>
         </div>
         <div class="trust-item">
-          <strong>Need Step-by-Step Worker Help?</strong>
-          <p>Walk through backend setup, config generation, and systemd/launchd services in the <a href="/setup">Setup Wizard &rarr;</a></p>
+          <strong>Connecting a machine, step by step</strong>
+          <p>Starting a model server, writing the config and starting at boot are all on <a href="/setup">Connect a machine &rarr;</a></p>
         </div>
         <div class="trust-item">
-          <strong>Ready to Connect Pi?</strong>
-          <p>Once your worker is online, register ModelRelay as a Pi provider in 60 seconds: <a href="/integrate#pi">Pi Setup &rarr;</a></p>
+          <strong>Then call your models</strong>
+          <p>Once a machine is connected, set up Pi, Claude Code or Codex in a minute: <a href="/integrate">Call your models &rarr;</a></p>
         </div>
       </div>
     </div>
