@@ -819,6 +819,28 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 .file-head .input { flex: 1 1 160px; }
 .file-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 
+/* ── Fingers ──
+   On a touch screen the small controls are given more to aim at. What they
+   look like stays; what can be hit grows. */
+@media (pointer: coarse) {
+  body.app .btn { min-height: 40px; }
+  body.app .btn-sm { min-height: 36px; padding-left: 13px; padding-right: 13px; }
+  .kebab, .app-icon-btn { width: 36px; height: 36px; }
+  .dlg-close { width: 36px; height: 36px; margin: -6px -8px 0 0; }
+  .seg-btn { min-height: 32px; padding-left: 13px; padding-right: 13px; }
+  .menu-item { padding: 10px 12px; }
+  /* Text that is a button: room above and below it, taken back from the
+     line so that nothing moves. */
+  .panel-link, .link-btn { padding: 9px 0; margin: -9px 0; }
+  .link-btn { padding-left: 4px; padding-right: 4px; }
+  .switch { min-height: 36px; }
+  .check { min-height: 36px; }
+  .check-list .check { min-height: 0; padding: 8px 0; }
+  .pick { min-height: 36px; padding-left: 13px; padding-right: 13px; }
+  .switch-btn { padding: 9px 6px; margin: -9px -6px; }
+  .fold.minor > summary { padding: 8px 0 10px; }
+}
+
 /* ── Narrow sidebar: icons only ── */
 @media (max-width: 1099px) {
   body.app { --side-w: 60px; --pad: 22px; }

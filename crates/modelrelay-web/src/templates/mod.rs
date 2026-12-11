@@ -447,6 +447,9 @@ const BASE_CSS: &str = r#"
       padding: 10px 20px; border-radius: 9px;
       background: var(--accent); color: #fff; border: 1px solid rgba(255, 255, 255, 0.12);
       font-size: 0.92rem; font-weight: 600; font-family: inherit;
+      /* Said outright, so that a link and a button come out the same height:
+         a link takes the page's line height and a button takes its own. */
+      line-height: 1.35;
       cursor: pointer; text-decoration: none;
       transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
     }
@@ -637,6 +640,18 @@ const BASE_CSS: &str = r#"
     .footer-col ul { list-style: none; display: flex; flex-direction: column; gap: 9px; }
     .footer-col a { color: var(--text-secondary); font-size: 0.88rem; }
     .footer-col a:hover { color: var(--text-strong); text-decoration: none; }
+
+    /* A finger needs more to aim at than a pointer does. */
+    @media (pointer: coarse) {
+      .btn-sm { min-height: 36px; }
+      .copy-btn { min-height: 32px; padding: 6px 12px; }
+      .term-tab, .pill-btn, .preview-tab, .cfg-toggle { min-height: 34px; }
+      .password-toggle { padding: 9px; right: 4px; }
+      .footer-col ul { gap: 0; }
+      .footer-col a { display: inline-block; padding: 7px 0; }
+      .hero-meta a, .video-more { display: inline-block; padding: 7px 0; }
+      .pg-toggle { display: inline-flex; align-items: center; min-height: 36px; }
+    }
     .footer-bottom {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
       padding-top: 24px; border-top: 1px solid var(--border);
