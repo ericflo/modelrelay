@@ -1453,7 +1453,10 @@ async fn time_partial_catalog_refresh(runtime: RuntimeKind) -> bool {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
-    time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::Sparse, 0).await;
+    tokio::join!(
+        time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::Sparse, 0),
+        time_salad_stock_search(RuntimeKind::Sglang, SaladMarket::Sparse, 0)
+    );
 }
 
 #[tokio::test]
@@ -2301,12 +2304,15 @@ async fn time_salad_stock_search(
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
     let checks = Arc::new(AtomicUsize::new(0));
     let first_check = Arc::new(tokio::sync::Notify::new());
-    let delay =
-        if previews > 0 || matches!(market, SaladMarket::ResourceLimits | SaladMarket::SlowGroup) {
-            Duration::from_millis(75)
-        } else {
-            Duration::ZERO
-        };
+    let delay = if previews > 0
+        || matches!(
+            market,
+            SaladMarket::Sparse | SaladMarket::ResourceLimits | SaladMarket::SlowGroup
+        ) {
+        Duration::from_millis(75)
+    } else {
+        Duration::ZERO
+    };
     let api = salad_stock_market(
         Arc::clone(&groups),
         created,

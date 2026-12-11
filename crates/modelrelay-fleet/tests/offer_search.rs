@@ -1689,6 +1689,7 @@ enum SaladInventory {
     NoGroupCounts,
     StalledGroup,
     StockMoved,
+    StockVanished,
 }
 
 impl SaladInventory {
@@ -1700,6 +1701,8 @@ impl SaladInventory {
             .iter()
             .map(|id| match id {
                 _ if self == Self::SoldOut => 0,
+                _ if self == Self::StockVanished && ids.len() == 1 => 0,
+                8 if self == Self::StockMoved && ids.len() > 1 => 1,
                 21 | 23 if self == Self::StockMoved && ids.len() == 1 => 0,
                 21 => 2,
                 23 => 3,
@@ -1778,16 +1781,18 @@ async fn salad_uses_live_stock_to_resolve_catalog_resource_limits() {
 fn salad_inventory_market(
     stock: Arc<std::sync::Mutex<SaladInventory>>,
     calls: Arc<std::sync::Mutex<Vec<Vec<u32>>>>,
+    limited_classes: u32,
 ) -> Router {
     Router::new()
         .route(
             "/organizations/org/gpu-classes",
-            get(async || {
+            get(async move || {
                 let mut items: Vec<_> = (1..=32)
                     .rev()
                     .map(|i| {
                         json!({
                             "id": i.to_string(), "name": "RTX 4060 Ti (16 GB)",
+                            "max_vcpu": if i <= limited_classes {2} else {8},
                             "prices":[{"priority":"high", "price":f64::from(i)/100.0}]
                         })
                     })
@@ -1835,12 +1840,13 @@ fn salad_inventory_market(
 
 #[tokio::test]
 async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
-    use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StalledGroup, StockMoved};
+    use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StalledGroup, StockMoved, StockVanished};
     let revision = Arc::new(std::sync::Mutex::new(Sparse));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (base, requests) = serve(salad_inventory_market(
         Arc::clone(&revision),
         Arc::clone(&seen),
+        0,
     ))
     .await;
     let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
@@ -1848,7 +1854,7 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
         max_hourly_usd: 0.30,
         ..need()
     };
-    for inventory in [Sparse, SoldOut, NoGroupCounts, StockMoved] {
+    for inventory in [Sparse, SoldOut, NoGroupCounts, StockMoved, StockVanished] {
         *revision.lock().unwrap() = inventory;
         seen.lock().unwrap().clear();
         let offers = cloud
@@ -1860,7 +1866,7 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
             .map(|o| (o.id.as_str(), o.availability.as_deref()))
             .collect();
         match inventory {
-            SoldOut => assert_eq!(found.len(), 0),
+            SoldOut | StockVanished => assert_eq!(found.len(), 0),
             StockMoved => assert_eq!(found, [("29", Some("8 free"))], "cheaper stock moved"),
             Sparse | NoGroupCounts | StalledGroup => {
                 assert_eq!(found, [("21", Some("2 free")), ("23", Some("3 free"))]);
@@ -1868,6 +1874,15 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
         }
         let calls = seen.lock().unwrap();
         assert!(calls.contains(&(7..=30).collect()));
+        if matches!(inventory, Sparse | StockMoved | StockVanished) {
+            assert!(calls.contains(&(7..=18).collect()));
+            // Only StockMoved reported stock in the cheaper half that disappeared.
+            assert_eq!(
+                calls.contains(&(19..=30).collect()),
+                inventory == StockMoved
+            );
+            assert!(calls.contains(&vec![21]));
+        }
         if inventory == Sparse {
             assert!(
                 !calls
@@ -1886,9 +1901,40 @@ async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
 }
 
 #[tokio::test]
+async fn salad_reuses_a_positive_resource_check_only_for_the_classes_it_covered() {
+    let need = Need {
+        max_hourly_usd: 0.30,
+        ..need()
+    };
+    for limited in [22, 30] {
+        let inventory = Arc::new(std::sync::Mutex::new(SaladInventory::Sparse));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, _) = serve(salad_inventory_market(
+            inventory,
+            Arc::clone(&seen),
+            limited,
+        ))
+        .await;
+        let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+        let offers = cloud
+            .offers_for_model(&need, &["4060".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["21", "23"]
+        );
+        let calls = seen.lock().unwrap();
+        assert!(calls.contains(&(1..=limited).collect()));
+        assert_eq!(calls.contains(&(7..=30).collect()), limited < 30);
+        assert!(!calls.contains(&(19..=30).collect()));
+    }
+}
+
+#[tokio::test]
 async fn salad_checks_individual_classes_before_a_stalled_group_exhausts_the_deadline() {
     let inventory = Arc::new(std::sync::Mutex::new(SaladInventory::StalledGroup));
-    let (base, _) = serve(salad_inventory_market(inventory, Arc::default())).await;
+    let (base, _) = serve(salad_inventory_market(inventory, Arc::default(), 0)).await;
     let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
     let need = Need {
         max_hourly_usd: 0.30,

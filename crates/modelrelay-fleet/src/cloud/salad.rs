@@ -237,6 +237,7 @@ impl Salad {
     async fn find_stock(
         &self,
         sorted: &[Offer],
+        mut last_stocked_end: Option<usize>,
         need: &Need,
         deadlines: StockDeadlines,
     ) -> Result<Vec<Offer>, CloudError> {
@@ -245,7 +246,7 @@ impl Salad {
         let mut offers = Vec::new();
         let mut batch_time = super::OPTIONAL_QUOTE_WAIT;
         while let Some(range) = ranges.pop() {
-            if range.len() > STOCK_BATCH {
+            if range.len() > STOCK_BATCH && last_stocked_end != Some(range.end) {
                 // Wait at most the observed cost of scanning this range in full.
                 // It still contains the cheapest candidates, so individual checks
                 // get the request deadline even after the premium quote window.
@@ -261,14 +262,17 @@ impl Salad {
                     .await
                 {
                     Some(0) => continue,
-                    Some(_) => {
-                        // Inspect the cheaper half first. An aggregate count cannot identify a card.
-                        let mid = range.start + range.len().div_ceil(2);
-                        ranges.extend([mid..range.end, range.start..mid]);
-                        continue;
-                    }
+                    Some(_) => last_stocked_end = Some(range.end),
                     None => {} // Fall back to individual checks.
                 }
+            }
+            // Each range starts at the cheapest unchecked class. If it ends at the
+            // last positive group's boundary, search its halves directly. Individual
+            // replies still determine which classes enter the ranking.
+            if range.len() > STOCK_BATCH && last_stocked_end == Some(range.end) {
+                let mid = range.start + range.len().div_ceil(2);
+                ranges.extend([mid..range.end, range.start..mid]);
+                continue;
             }
             for start in (range.start..range.end).step_by(STOCK_BATCH) {
                 let end = (start + STOCK_BATCH).min(range.end);
@@ -396,17 +400,20 @@ impl Salad {
         // single live zero. Reserve time for the normal search if the group
         // check stalls, and never skip a class on the catalog hint alone.
         let mut remaining = candidates.as_slice();
+        let mut last_stocked_end = None;
         if limited_prefix > STOCK_CONCURRENCY {
             let (limited, rest) = remaining.split_at(limited_prefix);
-            if self
+            match self
                 .group_stock(limited, need, deadlines, super::OPTIONAL_QUOTE_WAIT)
                 .await
-                == Some(0)
             {
-                remaining = rest;
+                Some(0) => remaining = rest,
+                Some(_) => last_stocked_end = Some(limited_prefix),
+                None => {}
             }
         }
-        self.find_stock(remaining, need, deadlines).await
+        self.find_stock(remaining, last_stocked_end, need, deadlines)
+            .await
     }
 
     async fn candidates(

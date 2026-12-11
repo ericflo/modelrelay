@@ -823,8 +823,9 @@ download at 960 Mbps on the 3090 and 160 Mbps on the A6000.
 
 Run `benchmark_cold_stream_after_salad_stockout` to replay a marketplace
 where only the 21st cheapest eligible Salad GPU class has stock. The local
-provider receives a single-replica rental and hands its bootstrap token to
-the worker. The benchmark times the client through its first generated text.
+provider takes 75 ms per availability check and receives one $0.21/hour
+RTX 3090 rental. The replay counts stock checks and times the client through
+its first generated text for both vLLM and SGLang.
 
 Run `benchmark_cold_stream_with_slow_salad_group_stock` to replay a
 five-second delay in the combined stock check after the six cheapest classes
@@ -1239,6 +1240,11 @@ batch to estimate how long a direct scan of the next group would take.
 The grouped query gets up to that estimate, capped at two seconds and half
 the remaining lookup time. If the query stalls, individual checks resume
 in price order.
+
+The search also reuses a positive group count within the current lookup.
+For example, if classes 7–24 have stock and classes 7–15 are sold out,
+the relay checks within classes 16–24 immediately. It still queries the
+individual classes to find the cheapest available GPU.
 
 When four or more consecutive classes at the start of Salad's price ranking
 advertise less CPU, RAM, or disk than the container requests, the relay checks
