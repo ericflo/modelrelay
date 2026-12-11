@@ -287,6 +287,14 @@ body.app .btn svg { width: 14px; height: 14px; flex: none; }
 
 /* ── Stat tiles ── */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+/* Five tiles that do not fit on one row make a row of three and a row of two,
+   not four and one left over. The widths are where five stop fitting: beside
+   the icon rail, and beside the full sidebar. */
+@media (min-width: 768px) and (max-width: 1001px), (min-width: 1100px) and (max-width: 1189px) {
+  .stats:not(.mini):has(> :nth-child(5):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .stats:not(.mini):has(> :nth-child(5):last-child) > * { grid-column: span 2; }
+  .stats:not(.mini):has(> :nth-child(5):last-child) > :nth-child(n+4) { grid-column: span 3; }
+}
 .stat {
   background: var(--panel); border: 1px solid var(--hairline); border-radius: 12px;
   padding: 12px 14px 13px; min-width: 0; display: flex; flex-direction: column; gap: 3px;
@@ -300,7 +308,8 @@ a.stat:hover { border-color: var(--border-strong); color: inherit; }
   color: var(--text-strong); white-space: nowrap;
 }
 .stat-value small { font-size: 13px; font-weight: 550; letter-spacing: 0; color: var(--text-secondary); margin-left: 3px; }
-.stat-sub { font-size: 12px; color: var(--muted); min-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A hint wraps rather than being cut short: a narrow tile still says all of it. */
+.stat-sub { font-size: 12px; color: var(--muted); min-height: 18px; overflow-wrap: anywhere; }
 .meter { height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; margin-top: 5px; }
 .meter > span { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--mark); transition: width 0.3s ease; }
 .meter.warn > span { background: var(--warning); }
@@ -690,7 +699,6 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 .stats.mini .stat { border: 0; border-radius: 0; background: none; padding: 12px 16px; border-right: 1px solid var(--hairline); }
 .stats.mini .stat:last-child { border-right: 0; }
 .stats.mini .stat-value { font-size: 19px; }
-.stats.mini .stat-sub { white-space: normal; }
 .panel-tools.toolbar { flex-wrap: nowrap; gap: 10px; }
 .search { width: 200px; padding: 5px 10px; font-size: 13px; }
 .fact.wide { grid-column: 1 / -1; }
@@ -813,8 +821,6 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .grid-even { grid-template-columns: minmax(0, 1fr); }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .stat { padding: 10px 12px 11px; }
-  /* Two tiles to a row leaves a line too short for some hints: let them wrap. */
-  .stat-sub { white-space: normal; }
   .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   .stat-value { font-size: 20px; }
   .panel-head { padding: 10px 14px; }

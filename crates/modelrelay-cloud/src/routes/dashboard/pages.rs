@@ -559,7 +559,7 @@ fn settings_page(view: &DashboardView<'_>) -> String {
 fn accounts_page(accounts_panel_html: &str) -> String {
     let mut out = page_head(
         "Accounts",
-        "Each account has its own keys, machines and models, and sees no other account's.",
+        "Each account has its own keys, machines and models, and sees no other account’s.",
         r#"<button type="button" class="btn btn-sm" data-action="new-account">New account</button>"#,
     );
     out.push_str(accounts_panel_html);
