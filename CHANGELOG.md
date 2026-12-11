@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19] — 2026-12-10
+
 ### Changed
+
+- For vLLM and SGLang, Vast, Clore and Lium can use reported download speed to break a tie between untried hosts at the same price. Compatible 16 GB RTX 2000 Ada cards can compete for ordinary cold launches.
+
+- SaladCloud uses measured availability response times to decide when to check GPU classes individually. A positive group count guides the search for the cheapest available class, and equal-price classes can compete on observed startup times.
+
+- Downloads from HTTP model mirrors skip redundant TensorFlow and Flax exports when the complete native weight shard set is present.
 
 - A failed Vast machine no longer sidelines listings that only identify the same seller. Host startup estimates also follow the GPU, VRAM and service tier of the current listing when a machine is relisted.
 
@@ -19,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A cold start and overlapping offer previews on the same RunPod account can share a live GPU catalog request for the same tier and hardware requirements. Each caller still compares prices and applies its own model constraints.
 
-- After a provider reports an offer taken, a cold start can recheck the responding marketplaces when only costlier fallbacks remain. Fresh offers must fit the lost quote's hourly rate and one-time fee. The fleet keeps a rental attempt for a known fallback and can still refresh when the last eligible offer is taken.
+- After a provider reports an offer taken, a cold start can recheck the marketplaces, including one that returned a partial catalog. With costlier fallbacks available, fresh offers can compete up to the lowest remaining hourly rate and one-time fee. If the last offer sells out, its quote sets both limits.
 
 - A pending SaladCloud rental can use confirmed stock while a more expensive class is slow to answer. Cheaper and equally priced classes get the full lookup deadline, and offer previews continue collecting higher-priced alternatives.
 
@@ -600,7 +608,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.18...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.19...HEAD
+[0.1.19]: https://github.com/ericflo/modelrelay/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/ericflo/modelrelay/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/ericflo/modelrelay/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/ericflo/modelrelay/compare/v0.1.15...v0.1.16
