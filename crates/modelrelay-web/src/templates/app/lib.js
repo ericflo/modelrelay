@@ -216,6 +216,133 @@
     });
   };
 
+  // ── Forms ──
+  var uid = 0;
+  // field('Label', control, 'help') — the label is the control's, and the
+  // help is read out with it.
+  L.field = function(label, control, help, cls) {
+    var wrap = el('div', 'field' + (cls ? ' ' + cls : ''));
+    if (!control.id) control.id = 'f-' + (++uid);
+    var lab = el('label', null, label);
+    lab.htmlFor = control.id;
+    wrap.appendChild(lab);
+    wrap.appendChild(control.__wrap || control);
+    if (help) {
+      var h = help instanceof Node ? help : el('div', 'field-help', help);
+      h.id = control.id + '-help';
+      control.setAttribute('aria-describedby', h.id);
+      wrap.appendChild(h);
+    }
+    return wrap;
+  };
+  L.input = function(value, opts) {
+    opts = opts || {};
+    var node = el('input', 'input' + (opts.mono ? ' mono' : ''));
+    node.type = opts.type || 'text';
+    if (opts.id) node.id = opts.id;
+    if (node.type === 'number') {
+      node.inputMode = opts.step ? 'decimal' : 'numeric';
+      node.min = opts.min === undefined ? '0' : String(opts.min);
+      if (opts.step) node.step = opts.step;
+    }
+    if (opts.placeholder) node.placeholder = opts.placeholder;
+    node.value = value === undefined || value === null ? '' : String(value);
+    node.autocomplete = 'off';
+    node.spellcheck = false;
+    node.setAttribute('autocapitalize', 'off');
+    if (opts.unit || opts.pre) {
+      var box = el('div', 'input-unit' + (opts.pre ? ' has-pre' : ''));
+      box.appendChild(node);
+      if (opts.pre) box.appendChild(el('span', 'pre', opts.pre));
+      if (opts.unit) box.appendChild(el('span', null, opts.unit));
+      node.__wrap = box;
+    }
+    return node;
+  };
+  L.textarea = function(value, opts) {
+    opts = opts || {};
+    var node = el('textarea', 'textarea' + (opts.mono === false ? '' : ' mono'));
+    if (opts.id) node.id = opts.id;
+    node.rows = opts.rows || 3;
+    node.value = value || '';
+    node.spellcheck = false;
+    node.setAttribute('autocapitalize', 'off');
+    if (opts.placeholder) node.placeholder = opts.placeholder;
+    return node;
+  };
+  // A number in an input: null when empty, NaN when it is not one.
+  L.num = function(input) {
+    var raw = input.value.trim();
+    if (raw === '') return null;
+    var n = Number(raw);
+    return isFinite(n) && n >= 0 ? n : NaN;
+  };
+  // A length of time, typed in whichever unit is natural and kept in seconds.
+  L.duration = function(secs, id) {
+    var units = [['seconds', 1], ['minutes', 60], ['hours', 3600]];
+    secs = Number(secs) || 0;
+    var pick = secs > 0 && secs % 3600 === 0 ? 2 : secs > 0 && secs % 60 === 0 ? 1 : 0;
+    var box = el('div', 'input-pair');
+    var num = L.input(secs / units[pick][1], { type: 'number', id: id });
+    var unit = el('select', 'select');
+    unit.setAttribute('aria-label', 'Unit');
+    units.forEach(function(u, i) {
+      var o = el('option', null, u[0]);
+      o.value = String(i);
+      unit.appendChild(o);
+    });
+    unit.value = String(pick);
+    box.appendChild(num);
+    box.appendChild(unit);
+    num.__wrap = box;
+    num.__secs = function() {
+      var n = L.num(num);
+      return n === null || isNaN(n) ? n : Math.round(n * units[Number(unit.value)][1]);
+    };
+    return num;
+  };
+  // A part of a form that is closed until it is wanted.
+  L.fold = function(title, hint, open, minor) {
+    var node = el('details', 'fold' + (minor ? ' minor' : ''));
+    var summary = el('summary', null, title);
+    if (hint) summary.appendChild(el('small', null, hint));
+    node.appendChild(summary);
+    var body = el('div', 'fold-body');
+    node.appendChild(body);
+    node.open = !!open;
+    return { node: node, body: body };
+  };
+  // One of a few choices, each with a line saying what it does.
+  L.cards = function(name, options, value, onChange) {
+    var grid = el('div', 'cards-opt');
+    grid.setAttribute('role', 'radiogroup');
+    options.forEach(function(opt) {
+      var card = el('label', 'card-opt');
+      var radio = el('input');
+      radio.type = 'radio';
+      radio.name = name;
+      radio.value = opt[0];
+      radio.checked = opt[0] === value;
+      radio.addEventListener('change', function() { if (radio.checked) onChange(opt[0]); });
+      card.appendChild(radio);
+      card.appendChild(el('strong', null, opt[1]));
+      card.appendChild(el('span', null, opt[2]));
+      grid.appendChild(card);
+    });
+    return grid;
+  };
+  L.check = function(label, checked, onChange) {
+    var wrap = el('label', 'check');
+    var box = el('input');
+    box.type = 'checkbox';
+    box.checked = !!checked;
+    if (onChange) box.addEventListener('change', function() { onChange(box.checked); });
+    wrap.appendChild(box);
+    wrap.appendChild(label instanceof Node ? label : el('span', null, label));
+    wrap.__box = box;
+    return wrap;
+  };
+
   // ── Whether this relay rents machines at all ──
   // null when it does; otherwise why not. `missing` when the relay has no
   // virtual models to offer, which no setting here changes.

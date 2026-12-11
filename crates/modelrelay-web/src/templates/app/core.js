@@ -489,8 +489,8 @@
     m.anchor.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', m.onDown, true);
     document.removeEventListener('keydown', m.onKey, true);
-    window.removeEventListener('scroll', closeMenu, true);
-    window.removeEventListener('resize', closeMenu);
+    window.removeEventListener('scroll', m.place, true);
+    window.removeEventListener('resize', m.place);
   }
   // menu(anchor, [{ label, onClick, danger, disabled } | { sep: true }])
   MR.menu = function(anchor, items) {
@@ -505,20 +505,28 @@
       b.type = 'button';
       b.setAttribute('role', 'menuitem');
       if (item.disabled) b.disabled = true;
-      b.addEventListener('click', function() { closeMenu(); anchor.focus(); item.onClick(); });
+      b.addEventListener('click', function() { closeMenu(); if (document.contains(anchor)) anchor.focus(); item.onClick(); });
       node.appendChild(b);
     });
     document.body.appendChild(node);
-    var a = anchor.getBoundingClientRect();
-    var m = node.getBoundingClientRect();
-    var left = Math.min(Math.max(8, a.right - m.width), window.innerWidth - m.width - 8);
-    var top = a.bottom + 4;
-    if (top + m.height > window.innerHeight - 8) top = Math.max(8, a.top - m.height - 4);
-    node.style.left = left + 'px';
-    node.style.top = top + 'px';
+    // The menu stays with its button as the page scrolls, and closes only
+    // once the button has left the screen. A list that is redrawn under an
+    // open menu leaves the menu where it is.
+    function place() {
+      if (!document.contains(anchor)) return;
+      var a = anchor.getBoundingClientRect();
+      if (a.bottom < 0 || a.top > window.innerHeight) { closeMenu(); return; }
+      var m = node.getBoundingClientRect();
+      var left = Math.min(Math.max(8, a.right - m.width), window.innerWidth - m.width - 8);
+      var top = a.bottom + 4;
+      if (top + m.height > window.innerHeight - 8) top = Math.max(8, a.top - m.height - 4);
+      node.style.left = left + 'px';
+      node.style.top = top + 'px';
+    }
+    place();
     anchor.setAttribute('aria-expanded', 'true');
     var entry = {
-      node: node, anchor: anchor,
+      node: node, anchor: anchor, place: place,
       onDown: function(e) { if (!node.contains(e.target) && !anchor.contains(e.target)) closeMenu(); },
       onKey: function(e) {
         var list = Array.prototype.slice.call(node.querySelectorAll('.menu-item:not(:disabled)'));
@@ -532,8 +540,8 @@
     openMenu = entry;
     document.addEventListener('mousedown', entry.onDown, true);
     document.addEventListener('keydown', entry.onKey, true);
-    window.addEventListener('scroll', closeMenu, true);
-    window.addEventListener('resize', closeMenu);
+    window.addEventListener('scroll', place, true);
+    window.addEventListener('resize', place);
     var first = node.querySelector('.menu-item:not(:disabled)');
     if (first) first.focus();
   };

@@ -9,10 +9,7 @@ use axum::{Form, Json};
 use modelrelay_protocol::admin_api::{
     ApiKeyMetadata, RoutingStateResponse, UpdateRoutingConfigRequest,
 };
-use modelrelay_web::templates::{
-    AppShell, AppView, FleetPanelConfig, RoutingPanelConfig, app_shell, render_fleet_panel,
-    render_routing_panel,
-};
+use modelrelay_web::templates::{AppShell, AppView, app_shell};
 use tower_sessions::Session;
 
 use crate::state::CloudState;
@@ -162,27 +159,6 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         has_stripe_customer: user.stripe_customer_id.is_some(),
     });
 
-    // What an account does with the relay, for an account that may use it.
-    let panels = entitled.then(|| {
-        let fleet = render_fleet_panel(&FleetPanelConfig {
-            api_base: FLEET_PROXY_BASE.to_string(),
-            csrf_token: Some(csrf_token.clone()),
-        });
-        let routing = render_routing_panel(&RoutingPanelConfig {
-            get_url: "/dashboard/routing".to_string(),
-            save_url: "/dashboard/routing".to_string(),
-            save_method: "POST".to_string(),
-            csrf_token: Some(csrf_token.clone()),
-            show_workers_table: false,
-            sync_worker_kpi_id: None,
-        });
-        (fleet, routing)
-    });
-    let (fleet_panel, routing_panel) = match &panels {
-        Some((fleet, routing)) => (Some(fleet), Some(routing)),
-        None => (None, None),
-    };
-
     let accounts_panel = if user.is_admin {
         Some(accounts::accounts_panel_html(pool, user_id, state.billing(), &csrf_field).await)
     } else {
@@ -197,8 +173,6 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         other_keys: &other_keys,
         billing,
         csrf_field: &csrf_field,
-        routing_panel_html: routing_panel.map_or("", |p| p.html.as_str()),
-        fleet: fleet_panel,
         password_card_html: &password_card,
         accounts_panel_html: accounts_panel.as_deref(),
     });
@@ -208,20 +182,8 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         return Redirect::to(AppView::Overview.path()).into_response();
     }
 
-    let head = format!(
-        "{}\n{}\n{}\n{}",
-        dashboard_css(),
-        accounts::accounts_css(),
-        routing_panel.map_or("", |p| p.css.as_str()),
-        fleet_panel.map_or("", |p| p.css.as_str()),
-    );
-    let scripts = format!(
-        "{}\n{}\n{}\n{}",
-        fleet_panel.map_or("", |p| p.overlays.as_str()),
-        routing_panel.map_or("", |p| p.js.as_str()),
-        fleet_panel.map_or("", |p| p.js.as_str()),
-        dashboard_shared_js()
-    );
+    let head = format!("{}\n{}", dashboard_css(), accounts::accounts_css());
+    let scripts = dashboard_shared_js();
     Html(app_shell(&AppShell {
         active: wanted,
         email: &user.email,
@@ -237,7 +199,7 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
             &[]
         },
         head: &head,
-        scripts: &scripts,
+        scripts,
     }))
     .into_response()
 }

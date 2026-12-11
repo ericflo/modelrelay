@@ -1,13 +1,9 @@
 mod app;
-mod fleet;
 mod integrate;
-mod routing;
 mod setup;
 
 pub use app::{AppShell, AppView, app_shell};
-pub use fleet::{FleetPanelAssets, FleetPanelConfig, render_fleet_panel};
 pub use integrate::{integrate_page, integrate_page_with_config};
-pub use routing::{RoutingPanelAssets, RoutingPanelConfig, render_routing_panel};
 pub use setup::{setup_wizard_page, setup_wizard_page_with_config, setup_wizard_page_with_urls};
 
 /// Canonical dynamic Pi Coding Agent provider extension (`~/.pi/agent/extensions/modelrelay.ts`),
@@ -1013,17 +1009,21 @@ mod tests {
             api_key: Some("mr_live_test".to_string()),
             workers_poll_url: "/dashboard/workers".to_string(),
         };
-        let fleet = render_fleet_panel(&FleetPanelConfig {
-            api_base: "/dashboard/fleet".to_string(),
-            csrf_token: Some("tok".to_string()),
-        });
-        let routing = render_routing_panel(&RoutingPanelConfig {
-            get_url: "/dashboard/routing".to_string(),
-            save_url: "/dashboard/routing".to_string(),
-            save_method: "POST".to_string(),
-            csrf_token: Some("tok".to_string()),
-            show_workers_table: true,
-            sync_worker_kpi_id: None,
+        let views: Vec<(AppView, String)> = AppView::ALL
+            .into_iter()
+            .map(|view| (view, String::new()))
+            .collect();
+        let dashboard = app_shell(&AppShell {
+            active: AppView::Overview,
+            email: "ada@example.com",
+            is_admin: true,
+            relay_url: "https://relay.example",
+            csrf_token: "tok",
+            fleet_base: "/dashboard/fleet",
+            views: &views,
+            always: &[],
+            head: "",
+            scripts: "",
         });
         let texts = [
             ("setup, signed out", setup_wizard_page()),
@@ -1036,11 +1036,7 @@ mod tests {
                 "integrate, signed in",
                 integrate_page_with_config(Some(&signed_in)),
             ),
-            (
-                "fleet pages",
-                [fleet.css, fleet.models, fleet.overlays, fleet.js].concat(),
-            ),
-            ("routing panel", routing.css + &routing.html + &routing.js),
+            ("dashboard", dashboard),
             ("Pi extension", PI_EXTENSION_TS.to_string()),
         ];
         for (name, text) in &texts {

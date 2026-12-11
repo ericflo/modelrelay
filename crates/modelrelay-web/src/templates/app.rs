@@ -17,9 +17,12 @@ const APP_CSS: &str = include_str!("app/app.css");
 const CORE_JS: &str = include_str!("app/core.js");
 /// What the pages share, then each page. A page whose section the account
 /// does not have finds nothing to draw into and does nothing.
-const PAGE_JS: [&str; 5] = [
+const PAGE_JS: [&str; 8] = [
     include_str!("app/lib.js"),
+    include_str!("app/routing.js"),
+    include_str!("app/modelform.js"),
     include_str!("app/overview.js"),
+    include_str!("app/models.js"),
     include_str!("app/machines.js"),
     include_str!("app/spend.js"),
     include_str!("app/clouds.js"),
@@ -538,6 +541,69 @@ mod tests {
         // the session's token with a write.
         for js in PAGE_JS {
             assert!(!js.contains("fetch("), "a page asks the relay itself");
+        }
+    }
+
+    #[test]
+    fn the_model_form_sets_every_field_of_a_virtual_model() {
+        let form = include_str!("app/modelform.js");
+        // Each server and each cloud can be chosen.
+        for offered in [
+            "'vllm'",
+            "'sglang'",
+            "'llama_cpp'",
+            "'dockerfile'",
+            "'runpod'",
+            "'vast'",
+            "'lium'",
+            "'salad'",
+            "'clore'",
+        ] {
+            assert!(form.contains(offered), "missing {offered}");
+        }
+        // Nothing a virtual model can be given is left out of the form.
+        for field in [
+            "model_id",
+            "runtime",
+            "source",
+            "dockerfile",
+            "image",
+            "args",
+            "env",
+            "files",
+            "port",
+            "health_path",
+            "context_length",
+            "metadata",
+            "enabled",
+            "gpu_count",
+            "min_vram_gb",
+            "gpu_models",
+            "min_cpu_cores",
+            "min_ram_gb",
+            "disk_gb",
+            "max_hourly_usd",
+            "clouds",
+            "min_instances",
+            "max_instances",
+            "idle_timeout_secs",
+            "max_concurrency",
+            "cold_start_timeout_secs",
+            "hedge_after_secs",
+        ] {
+            assert!(form.contains(field), "the form does not set {field}");
+        }
+        // The server's own options go as they are typed, for the relay to
+        // split: any option at all, not a list of known ones.
+        assert!(form.contains("spec.args = args.value"));
+    }
+
+    #[test]
+    fn the_pages_are_for_one_account_and_never_offer_a_choice_of_which() {
+        for js in PAGE_JS {
+            for gone in ["scope=all", "account_id=", "/accounts", "allScopes"] {
+                assert!(!js.contains(gone), "{gone}");
+            }
         }
     }
 

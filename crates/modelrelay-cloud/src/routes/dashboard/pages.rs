@@ -8,7 +8,7 @@
 use std::fmt::Write;
 
 use modelrelay_protocol::admin_api::ApiKeyMetadata;
-use modelrelay_web::templates::{AppView, FleetPanelAssets};
+use modelrelay_web::templates::AppView;
 
 use super::{ApiKeyRow, SubscriptionRow, html_escape, percent_encode_query_value};
 
@@ -31,10 +31,6 @@ pub(super) struct DashboardView<'a> {
     /// `None` where nothing is charged.
     pub billing: Option<BillingView<'a>>,
     pub csrf_field: &'a str,
-    /// The routing controls, for an account that may use the relay.
-    pub routing_panel_html: &'a str,
-    /// The fleet pages, for an account that may use the relay.
-    pub fleet: Option<&'a FleetPanelAssets>,
     pub password_card_html: &'a str,
     /// The accounts, for an administrator.
     pub accounts_panel_html: Option<&'a str>,
@@ -44,13 +40,14 @@ pub(super) struct DashboardView<'a> {
 /// each with its page.
 pub(super) fn dashboard_views(view: &DashboardView<'_>) -> Vec<(AppView, String)> {
     let mut views = vec![(AppView::Overview, overview_page(view))];
-    if let Some(fleet) = view.fleet {
-        views.push((AppView::Models, models_page(view, fleet)));
+    // What an account does with the relay, for an account that may use it.
+    if view.entitled {
+        views.push((AppView::Models, models_page()));
         views.push((AppView::Machines, machines_page()));
         views.push((AppView::Spend, spend_page()));
     }
     views.push((AppView::Keys, keys_page(view)));
-    if view.fleet.is_some() {
+    if view.entitled {
         views.push((AppView::Clouds, clouds_page()));
     }
     views.push((AppView::Settings, settings_page(view)));
@@ -144,14 +141,13 @@ fn overview_page(view: &DashboardView<'_>) -> String {
 
 // ── Models, machines, spend, GPU clouds ─────────────────────────────────────
 
-fn models_page(view: &DashboardView<'_>, fleet: &FleetPanelAssets) -> String {
+fn models_page() -> String {
     let mut out = page_head(
         "Models",
         "Everything your API keys can call: models on your own machines, and virtual models the relay rents a GPU for when a request arrives.",
-        "",
+        r#"<button type="button" class="btn btn-sm" data-action="new-model">New virtual model</button>"#,
     );
-    out.push_str(&fleet.models);
-    out.push_str(view.routing_panel_html);
+    out.push_str(&mount(AppView::Models, ""));
     out
 }
 
@@ -708,11 +704,7 @@ pub(super) fn dashboard_shared_js() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use modelrelay_web::templates::{
-        FleetPanelConfig, RoutingPanelConfig, render_fleet_panel, render_routing_panel,
-    };
-
-    use super::super::{FLEET_PROXY_BASE, accounts};
+    use super::super::accounts;
     use super::*;
 
     /// A page for an account that may use the relay and holds nothing yet.
@@ -724,8 +716,6 @@ mod tests {
             other_keys: &[],
             billing: None,
             csrf_field: "",
-            routing_panel_html: "",
-            fleet: None,
             password_card_html: "",
             accounts_panel_html: None,
         }
@@ -776,26 +766,8 @@ mod tests {
 
     #[test]
     fn every_account_gets_the_same_pages_and_an_administrator_also_gets_the_accounts() {
-        let routing = render_routing_panel(&RoutingPanelConfig {
-            get_url: "/dashboard/routing".to_string(),
-            save_url: "/dashboard/routing".to_string(),
-            save_method: "POST".to_string(),
-            csrf_token: Some("tok-test".to_string()),
-            show_workers_table: false,
-            sync_worker_kpi_id: None,
-        });
-        let fleet = render_fleet_panel(&FleetPanelConfig {
-            api_base: FLEET_PROXY_BASE.to_string(),
-            csrf_token: Some("tok-test".to_string()),
-        });
-        let account = dashboard_views(&DashboardView {
-            routing_panel_html: &routing.html,
-            fleet: Some(&fleet),
-            ..view()
-        });
+        let account = dashboard_views(&view());
         let administrator = dashboard_views(&DashboardView {
-            routing_panel_html: &routing.html,
-            fleet: Some(&fleet),
             accounts_panel_html: Some("<p>accounts-panel-marker</p>"),
             ..view()
         });
@@ -814,16 +786,11 @@ mod tests {
         assert_eq!(sections(&administrator)[7..], [AppView::Accounts]);
 
         for views in [&account, &administrator] {
-            // Routing and the virtual models are on the Models page.
-            let models = page(views, AppView::Models);
-            assert!(models.contains("Smart Multi-Worker Routing"));
-            assert!(models.contains("+ Tie Models Together"));
-            assert!(models.contains("mr-rt-telemetry"));
-            assert!(models.contains(r#"id="mr-fl-models""#));
-            // What is rented and what it cost each have a page of their
-            // own, not a tab inside another.
+            // The pages that show what the relay is doing are drawn by
+            // their scripts, each into a place of its own.
             for view in [
                 AppView::Overview,
+                AppView::Models,
                 AppView::Machines,
                 AppView::Spend,
                 AppView::Clouds,
@@ -831,11 +798,11 @@ mod tests {
                 let mount = format!(r#"id="pg-{}""#, view.id());
                 assert!(page(views, view).contains(&mount), "{mount}");
             }
+            assert!(page(views, AppView::Models).contains(r#"data-action="new-model""#));
             // The off switch for renting has its place at the top of Spend.
             assert!(page(views, AppView::Spend).contains(r#"id="spend-actions""#));
             assert!(page(views, AppView::Keys).contains(r#"action="/dashboard/keys/generate""#));
         }
-        assert!(fleet.js.contains(r#""apiBase":"/dashboard/fleet""#));
 
         assert!(page(&administrator, AppView::Accounts).contains("accounts-panel-marker"));
         assert!(!whole(&account).contains("accounts-panel-marker"));
