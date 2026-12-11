@@ -568,6 +568,75 @@ fn two_immediate_failures_pause_trials_of_a_higher_quote() {
 }
 
 #[test]
+fn early_infrastructure_failures_miss_the_queue_deadline_but_cancellations_are_uncertain() {
+    let small = offer(CloudKind::Vast, "small", 16);
+    let steady = offer(CloudKind::Runpod, "steady", 24);
+    let quotes = VecDeque::from([small.clone(), steady.clone()]);
+    let mut rows = Vec::new();
+    for i in 0..20 {
+        let ago = 5000 + i * 300;
+        let mut r = boot(
+            &small,
+            ago,
+            match i {
+                0..8 => 35,
+                8..14 => 20,
+                _ => 116,
+            },
+        );
+        if (8..14).contains(&i) {
+            r.failed = true;
+            r.ending_at = r.ready_at.take();
+        }
+        rows.extend([r, boot(&steady, ago, 100)]);
+    }
+    let choose = |rows: &[InstanceRecord], offers: &VecDeque<Offer>, deadline| {
+        read(rows).choice(offers, &[], false, deadline)
+    };
+    assert_eq!(choose(&rows, &quotes, None).0, 0);
+    assert_eq!(
+        choose(&rows, &quotes, Some(110)),
+        (1, "observed_deadline_readiness")
+    );
+    assert_eq!(choose(&rows, &quotes, Some(100)).0, 0);
+    assert_eq!(choose(&rows, &quotes, Some(120)).0, 0);
+    for fee in [false, true] {
+        let mut more = quotes.clone();
+        if fee {
+            more[1].fixed_usd += 0.01;
+        } else {
+            more[1].hourly_usd += 0.01;
+        }
+        assert_eq!(choose(&rows, &more, Some(110)).0, 0);
+    }
+    for reason in ["no longer needed", "another machine was ready first"] {
+        let mut cancelled = rows.clone();
+        for r in cancelled.iter_mut().filter(|r| r.failed) {
+            r.failed = false;
+            r.end_reason = Some(reason.into());
+        }
+        assert_eq!(choose(&cancelled, &quotes, Some(110)).0, 0);
+    }
+    for reason in [
+        crate::planner::BOOT_TIMEOUT,
+        crate::planner::NO_FIRST_CONTACT,
+        crate::planner::LOST_BOOT_REPORTS,
+    ] {
+        let mut timed_out = rows.clone();
+        for r in timed_out.iter_mut().filter(|r| r.failed) {
+            r.end_reason = Some(reason.into());
+        }
+        assert_eq!(choose(&timed_out, &quotes, Some(110)).0, 0);
+    }
+    // A hardware failure after readiness cannot undo an on-time boot.
+    for r in rows.iter_mut().filter(|r| r.ready_at.is_some()) {
+        r.failed = true;
+        r.ending_at = r.ready_at.map(|at| at + 600);
+    }
+    assert_eq!(choose(&rows, &quotes, Some(110)).0, 1);
+}
+
+#[test]
 fn waiting_request_breaks_equal_quote_ties_with_recent_deadline_outcomes() {
     let small = offer(CloudKind::Vast, "small", 16);
     let reliable = offer(CloudKind::Clore, "peer", 24);
@@ -690,6 +759,89 @@ fn replay_placement_with_queue_deadlines_and_a_recovering_provider() {
         assert!(results[1].0 < results[0].0);
         assert!(results[1].1 < results[0].1);
         assert!(results[1].2.iter().all(|&count| count >= 5));
+    }
+}
+
+// Independent cold requests. Only the outcomes of rented machines enter history.
+// The small GPU sometimes fails before its deadline, requiring a second rental.
+fn replay_early_failures(runtime: RuntimeKind, use_deadline: bool) -> (usize, u64, [usize; 3]) {
+    let machines = [
+        offer(CloudKind::Vast, "small", 16),
+        offer(CloudKind::Runpod, "steady", 24),
+        offer(CloudKind::Lium, "steady", 24),
+    ];
+    let scale = if runtime == RuntimeKind::Vllm { 1 } else { 2 };
+    let config = StartupProfile {
+        runtime,
+        ..profile("f")
+    };
+    let key = ("a".into(), "m".into());
+    let mut rows = Vec::new();
+    let mut rents = [0; 3];
+    let record = |rows: &mut Vec<InstanceRecord>, i: usize, at, seq: usize| {
+        // The 20 observations include a long-tail stall and six terminal failures.
+        let slot = seq * 7 % 20;
+        let (seconds, failed) = match (i, slot) {
+            (0, 0..8) => (35, false),
+            (0, 8..14) => (20, true),
+            (0, 19) => (900, false),
+            (0, _) => (116, false),
+            _ => (100, false),
+        };
+        let secs = seconds * scale;
+        let mut row = boot(&machines[i], 3000, secs);
+        row.runtime = runtime;
+        row.created_at = at;
+        row.rent_requested_at = Some(at);
+        row.rented_at = Some(at);
+        row.contact_at = Some(at + 2);
+        row.ready_at = (!failed).then_some(at + secs);
+        row.ending_at = Some(at + secs + if failed { 0 } else { 600 });
+        row.ended_at = row.ending_at;
+        row.failed = failed;
+        rows.push(row);
+        (secs, failed)
+    };
+    for seq in 0..20 {
+        let at = NOW - (21 - seq as u64) * 1800;
+        for i in 0..3 {
+            record(&mut rows, i, at, seq);
+        }
+    }
+    let (mut on_time, mut startup_secs) = (0, 0);
+    for n in 0..160 {
+        let at = NOW + n * 3000;
+        // Supply alternates between two reliable peers at the same price.
+        let peer = if n % 2 == 0 { 1 } else { 2 };
+        let offers = VecDeque::from([machines[0].clone(), machines[peer].clone()]);
+        let history = StartupHistory::read(rows.iter(), &key, &config, at, Some(600));
+        let budget = 110 * scale;
+        let (picked, _) = history.choice(&offers, &[], n % 5 == 4, use_deadline.then_some(budget));
+        let i = if picked == 0 { 0 } else { peer };
+        let (mut secs, failed) = record(&mut rows, i, at, rents[i]);
+        rents[i] += 1;
+        if failed {
+            secs += record(&mut rows, peer, at + secs, rents[peer]).0;
+            rents[peer] += 1;
+        }
+        on_time += usize::from(secs < budget);
+        startup_secs += secs;
+    }
+    (on_time, startup_secs, rents)
+}
+
+#[test]
+fn deadline_placement_accounts_for_replacement_rentals_after_early_failures() {
+    let replays = [RuntimeKind::Vllm, RuntimeKind::Sglang].map(|runtime| {
+        let ordinary = replay_early_failures(runtime, false);
+        let deadline = replay_early_failures(runtime, true);
+        eprintln!("{runtime:?} (on-time/160, startup GPU-seconds, rentals) ordinary={ordinary:?} deadline={deadline:?}");
+        (ordinary, deadline)
+    });
+    for (ordinary, deadline) in replays {
+        assert!(deadline.0 > ordinary.0);
+        assert!(deadline.1 < ordinary.1);
+        assert!(deadline.2.iter().all(|&n| n > 0));
     }
 }
 

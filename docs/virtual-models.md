@@ -348,10 +348,15 @@ and model. If the selected machine missed that window on at least half of
 its recent observed boots, another machine can win at the same hourly rate
 and entry fee with an equal or shorter estimated startup. The relay compares
 the last 24 hours of boots for the model configuration, using at least five
-observations per host or hardware group. It credits an early cancellation
-as a possible on-time boot for the selected machine and requires confirmed
-on-time boots for the alternative. The estimated ranges for the two on-time
-rates must be disjoint. Exploration continues to sample comparable offers.
+observations per host or hardware group. An infrastructure failure before
+readiness counts as a miss, even if it happened quickly. A rental that served
+before an infrastructure failure keeps its observed ready time. If the relay
+cancelled the rental or ended it at a boot, first-contact or reporting
+timeout, the observed wait is a lower bound.
+An interruption before the deadline counts as a possible on-time boot for
+the selected machine. The alternative needs confirmed on-time boots. The
+estimated ranges for the two on-time rates must be disjoint. Exploration
+continues to sample comparable offers.
 The rate estimates use [Wilson score intervals](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm).
 
 A model on its first launch can borrow one timing from other models in the same

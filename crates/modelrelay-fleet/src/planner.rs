@@ -16,6 +16,11 @@ use crate::diagnose::diagnose;
 use crate::runtime::{default_concurrency, fingerprint};
 use crate::state::{InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
 
+pub(crate) const NO_FIRST_CONTACT: &str =
+    "the instance never contacted the relay; the image may have failed to pull or start";
+pub(crate) const BOOT_TIMEOUT: &str = "the instance took longer than the boot timeout";
+pub(crate) const LOST_BOOT_REPORTS: &str = "the instance stopped reporting while booting";
+
 /// How patient the fleet is, in seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannerConfig {
@@ -325,10 +330,7 @@ fn judge(
                 return end(reason, false);
             }
             if since(instance.rented_at) > config.first_contact_secs {
-                return end(
-                    "the instance never contacted the relay; the image may have failed to pull or start",
-                    true,
-                );
+                return end(NO_FIRST_CONTACT, true);
             }
         }
         InstanceState::Booting => {
@@ -340,10 +342,10 @@ fn judge(
             }
             let limit = model.map_or(0, |model| model.spec.scaling.boot_timeout_secs);
             if since(instance.rented_at.or(instance.contact_at)) > limit {
-                return end("the instance took longer than the boot timeout", true);
+                return end(BOOT_TIMEOUT, true);
             }
             if since(instance.last_report_at.or(instance.contact_at)) > config.report_lost_secs {
-                return end("the instance stopped reporting while booting", true);
+                return end(LOST_BOOT_REPORTS, true);
             }
         }
         InstanceState::Ready => {

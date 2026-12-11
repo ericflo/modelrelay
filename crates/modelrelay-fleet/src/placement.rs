@@ -182,7 +182,7 @@ struct Peer<'a> {
     evidence: Option<&'a Starts>,
     contact: Option<&'a RecentTimings>,
     host_contact: Option<&'a RecentTimings>,
-    deadline: Option<&'a Timings>,
+    deadline: Option<&'a deadline::Outcomes>,
     recent_measurement: bool,
     frequently_failed: bool,
     last_cloud: CloudUse,
@@ -228,14 +228,36 @@ impl RecentTimings {
 }
 
 #[derive(Default)]
-struct CardTimings {
-    all: RecentTimings,
-    hosts: HashMap<String, RecentTimings>,
+struct ByHost<T> {
+    all: T,
+    hosts: HashMap<String, T>,
 }
+
+impl<T: Default> ByHost<T> {
+    fn observe(&mut self, host: Option<&String>, mut record: impl FnMut(&mut T)) {
+        record(&mut self.all);
+        if let Some(host) = host {
+            record(self.hosts.entry(host.clone()).or_default());
+        }
+    }
+
+    fn groups_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.hosts.values_mut().chain([&mut self.all])
+    }
+
+    fn host_or_group(&self, host: &str, sufficient: impl Fn(&T) -> bool) -> Option<&T> {
+        self.hosts
+            .get(host)
+            .filter(|s| sufficient(s))
+            .or_else(|| sufficient(&self.all).then_some(&self.all))
+    }
+}
+
+type CardTimings = ByHost<RecentTimings>;
 
 impl CardTimings {
     fn record(&mut self, host: Option<&String>, rented: u64, completed: Option<u64>, bound: u64) {
-        let record = |c: &mut RecentTimings| {
+        self.observe(host, |c| {
             if rented != c.last && !c.timings.bounds.is_empty() {
                 let earlier = rented.min(c.last);
                 c.previous = Some(c.previous.map_or(earlier, |at| at.max(earlier)));
@@ -251,25 +273,17 @@ impl CardTimings {
                 c.last_completed = c.last_completed.zip(completed).map(|(a, b)| a.max(b));
             }
             c.timings.record(completed, bound);
-        };
-        record(&mut self.all);
-        if let Some(host) = host {
-            record(self.hosts.entry(host.clone()).or_default());
-        }
+        });
     }
 
     fn sort(&mut self) {
-        for c in self.hosts.values_mut().chain([&mut self.all]) {
+        for c in self.groups_mut() {
             c.timings.sort();
         }
     }
 
     fn evidence(&self, host: &str) -> Option<&RecentTimings> {
-        self.hosts
-            .get(host)
-            .into_iter()
-            .chain([&self.all])
-            .find(|c| c.timings.bounds.len() >= 5)
+        self.host_or_group(host, |c| c.timings.bounds.len() >= 5)
     }
 }
 
@@ -323,7 +337,7 @@ pub(crate) struct StartupHistory {
     // None for a constraint-only preview or a model kept rented indefinitely.
     service_secs: Option<u64>,
     contacts: HashMap<Card, CardTimings>,
-    recent_boots: HashMap<Card, CardTimings>,
+    recent_boots: HashMap<Card, ByHost<deadline::Outcomes>>,
     now: u64,
 }
 
@@ -356,12 +370,15 @@ impl StartupHistory {
         {
             starts.sort();
         }
-        for card in history
-            .contacts
-            .values_mut()
-            .chain(history.recent_boots.values_mut())
-        {
+        for card in history.contacts.values_mut() {
             card.sort();
+        }
+        for outcomes in history
+            .recent_boots
+            .values_mut()
+            .flat_map(ByHost::groups_mut)
+        {
+            outcomes.sort();
         }
         history
     }
@@ -527,8 +544,7 @@ impl StartupHistory {
             deadline: self
                 .recent_boots
                 .get(&card_key)
-                .and_then(|c| c.evidence(&host_id))
-                .map(|c| &c.timings),
+                .and_then(|c| c.host_or_group(&host_id, |s| s.trials() >= 5)),
             evidence,
             ready_secs: measured
                 .map(|(_, secs)| secs)
