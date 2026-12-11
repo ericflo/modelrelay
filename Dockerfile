@@ -13,10 +13,10 @@ RUN scripts/check-model.sh && mkdir -p /checks && touch /checks/model.passed
 FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /build
 
-# curl is for the tests of the boot script's model download, which run the
-# script's own bash against a web server in the test.
+# The bootstrap tests use curl to download checkpoints and Python to verify
+# their shard indexes against a local test server.
 RUN apt-get update && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates curl git libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates curl git libssl-dev pkg-config python3 \
     && rm -rf /var/lib/apt/lists/*
 
 ADD --checksum=sha256:9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f \
