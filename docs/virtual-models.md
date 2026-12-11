@@ -309,6 +309,16 @@ and machines stopped when another served first also contribute the time spent
 waiting as a lower bound. For an infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
+Vast.ai can return a limited set of the cheapest listings. The fleet remembers
+the GPU names it sees and asks Vast to exclude names that cannot serve the
+current model. If the first search reveals more names to exclude, the fleet
+can search once more. It does this when it has no eligible offer, or when a
+model asks for particular GPUs and fewer than five distinct hosts matched.
+With a usable quote in hand, optional searching ends within two seconds of
+starting the lookup. Both pages contribute offers, and a repeated listing
+uses its latest quote. Partial names such as `4060` can match newly listed
+variants. Each lookup gets fresh prices and availability. [Vast.ai offer search filters](https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml)
+
 After looking up prices and before each ordinary rental attempt, the relay
 checks how much time remains on the earliest live request for that account
 and model. If the selected machine missed that window on at least half of

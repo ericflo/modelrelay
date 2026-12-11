@@ -22,8 +22,8 @@ use tokio::sync::{Mutex, Notify};
 use crate::bootstrap::{self, BootSpec};
 use crate::cloud::rank::{rank, rank_hedge};
 use crate::cloud::{
-    Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
-    caps_of, rents_hosts,
+    Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, RENT_ATTEMPTS, Rental,
+    RentalState, caps_of, rents_hosts,
 };
 use crate::diagnose::LOG_TAIL_CHARS;
 use crate::driver;
@@ -47,8 +47,6 @@ const RENT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_EVENTS: usize = 2000;
 /// Ended instances kept as history.
 const MAX_HISTORY: usize = 3000;
-/// Offers tried for one launch before giving up until the next round.
-const RENT_ATTEMPTS: usize = 5;
 /// How long an offer that was just taken by someone else is skipped.
 const OFFER_COOLDOWN_SECS: u64 = 600;
 /// Rentals in a row that a cloud may fail to start for a model before the

@@ -1,11 +1,17 @@
 //! Vast.ai: a marketplace of individual machines, each rented by its ask.
 
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+
 use async_trait::async_trait;
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::http::{Api, Reply, encode_query, num, text, to_u32, valid_price};
+use super::rank::{gpu_name_reason, unfit_reason};
 use super::{
     Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental, RentalState, caps_of,
     short_gpu,
@@ -33,6 +39,8 @@ const LIST_COLUMNS: &str =
 #[derive(Debug)]
 pub struct Vast {
     api: Api,
+    // Only the spellings of GPU names are reused. Prices and inventory are fetched for each rental.
+    gpu_names: Mutex<BTreeSet<String>>,
 }
 
 impl Vast {
@@ -47,7 +55,51 @@ impl Vast {
                 "authorization",
                 format!("Bearer {key}"),
             ),
+            gpu_names: Mutex::default(),
         }
+    }
+
+    fn excluded_names(&self, wanted: &[String]) -> Vec<String> {
+        self.gpu_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|name| gpu_name_reason(&short_gpu(name), wanted).is_some())
+            .cloned()
+            .collect()
+    }
+
+    async fn search(&self, need: &Need, excluded: &[String]) -> Result<Vec<Value>, CloudError> {
+        let mut filters = query(need);
+        if !excluded.is_empty() {
+            filters["gpu_name"] = json!({"notin": excluded});
+        }
+        let mut body = self
+            .api
+            .read(Method::POST, "/api/v0/bundles/", Some(&filters))
+            .await?;
+        if let Some(error) = envelope_error(&body) {
+            return Err(CloudError::Api {
+                status: 200,
+                detail: error,
+            });
+        }
+        let asks = body
+            .get_mut("offers")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| CloudError::Decode("Vast.ai search has no `offers`".to_string()))?;
+        {
+            let mut names = self
+                .gpu_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for name in asks.iter().filter_map(|ask| ask["gpu_name"].as_str()) {
+                if !name.is_empty() && !names.contains(name) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(std::mem::take(asks))
     }
 
     async fn find_by_label(&self, label: &str) -> Result<Option<Rental>, CloudError> {
@@ -97,6 +149,22 @@ fn envelope_error(json: &Value) -> Option<String> {
             Some(text(json, "msg").map_or_else(|| error.clone(), |msg| format!("{error}: {msg}")))
         }
         _ => None,
+    }
+}
+
+fn refused_filter(error: &CloudError) -> bool {
+    match error {
+        CloudError::Api {
+            status: 400 | 422, ..
+        } => true,
+        CloudError::Api {
+            status: 200,
+            detail,
+        } => {
+            let detail = detail.to_ascii_lowercase();
+            detail.contains("gpu_name") || detail.contains("notin")
+        }
+        _ => false,
     }
 }
 
@@ -239,24 +307,69 @@ impl Cloud for Vast {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let body = self
-            .api
-            .read(Method::POST, "/api/v0/bundles/", Some(&query(need)))
-            .await?;
-        if let Some(error) = envelope_error(&body) {
-            return Err(CloudError::Api {
-                status: 200,
-                detail: error,
-            });
-        }
-        let asks = body
-            .get("offers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| CloudError::Decode("Vast.ai search has no `offers`".to_string()))?;
-        Ok(asks
+        Ok(self
+            .search(need, &[])
+            .await?
             .iter()
             .filter_map(|ask| offer_from(ask, need))
             .collect())
+    }
+
+    async fn offers_for_model(
+        &self,
+        need: &Need,
+        wanted: &[String],
+    ) -> Result<Vec<Offer>, CloudError> {
+        // Once there is a usable quote, limit the entire lookup's optional work.
+        let optional_until = Instant::now() + Duration::from_secs(2);
+        let matching =
+            |ask: &Value| offer_from(ask, need).filter(|o| unfit_reason(o, need, wanted).is_none());
+        let excluded = self.excluded_names(wanted);
+        let first = match self.search(need, &excluded).await {
+            Err(error) if !excluded.is_empty() && refused_filter(&error) => {
+                return Ok(self
+                    .search(need, &[])
+                    .await?
+                    .iter()
+                    .filter_map(matching)
+                    .collect());
+            }
+            result => result?,
+        };
+        let mut offers: Vec<_> = first.into_iter().filter_map(|ask| matching(&ask)).collect();
+        let sparse = !wanted.is_empty()
+            && offers
+                .iter()
+                .map(|offer| offer.host.as_ref().unwrap_or(&offer.id))
+                .collect::<HashSet<_>>()
+                .len()
+                < super::RENT_ATTEMPTS;
+        if !offers.is_empty() && (!sparse || Instant::now() >= optional_until) {
+            return Ok(offers);
+        }
+        let expanded = self.excluded_names(wanted);
+        if expanded == excluded {
+            return Ok(offers);
+        }
+        let search = self.search(need, &expanded);
+        let next = if offers.is_empty() {
+            search.await
+        } else if let Ok(result) = timeout_at(optional_until, search).await {
+            result
+        } else {
+            return Ok(offers);
+        };
+        match next {
+            Ok(more) => {
+                let refreshed: HashSet<_> = more.iter().filter_map(|ask| text(ask, "id")).collect();
+                offers.retain(|o| !refreshed.contains(&o.id));
+                offers.extend(more.iter().filter_map(matching));
+            }
+            Err(error @ CloudError::Auth(_)) => return Err(error),
+            Err(error) if offers.is_empty() && !refused_filter(&error) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(offers)
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {

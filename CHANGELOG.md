@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Vast.ai offer searches can recover machines hidden behind lower-priced listings for incompatible GPUs. The fleet learns the catalog's GPU names from searches and reapplies each model's own constraints before requesting the next set of live quotes.
+
 - For a queued cold start, the fleet can select an equally priced machine whose recent boots of the model routinely finished within the caller's remaining wait. A boot stopped when demand expired contributes the time already spent waiting.
 
 - Cold placement can use two recent starts on a relisted physical host to break ties within the same provider, GPU, service tier and price for vLLM and SGLang.

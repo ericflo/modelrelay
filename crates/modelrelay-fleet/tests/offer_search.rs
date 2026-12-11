@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use modelrelay_fleet::cloud::{Cloud, CloudError, Need, RunPod, Salad};
+use modelrelay_fleet::cloud::{Cloud, CloudError, Need, RunPod, Salad, Vast};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -51,6 +51,221 @@ fn need() -> Need {
         max_hourly_usd: 1.0,
         min_driver_cuda: None,
     }
+}
+
+#[tokio::test]
+async fn vast_finds_hidden_gpu_families_and_reuses_only_their_names() {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(move |Json(q): Json<Value>| {
+            let n = lookups.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(q["num_gpus"], json!({"eq":1}));
+                assert_eq!(q["dph_total"], json!({"lte":1.0}));
+                let excluded = q["gpu_name"]["notin"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let ask = |id: u64, name: &str, price: f64, location: &str| {
+                    json!({
+                        "id": id, "gpu_name":name, "gpu_ram":24576, "num_gpus":1,
+                        "dph_total":price, "geolocation":location, "machine_id":id
+                    })
+                };
+                let rows = match n {
+                    0 => {
+                        assert_eq!(excluded, Vec::<Value>::new());
+                        vec![
+                            ask(1, "RTX 3090", 0.1, "US"),
+                            ask(2, "Q RTX 8000", 0.12, "US"),
+                            ask(3, "RTX A6000", 0.25, "CN"),
+                        ]
+                    }
+                    1 | 2 => {
+                        // The GPU in the wrong region is still eligible on another host.
+                        assert_eq!(excluded, [json!("Q RTX 8000"), json!("RTX 3090")]);
+                        vec![
+                            ask(4, "RTX A6000", if n == 1 { 0.35 } else { 0.29 }, "DE"),
+                            ask(5, "RTX A6000 Ada", 0.40, "US"),
+                        ]
+                    }
+                    3 => {
+                        assert_eq!(
+                            excluded,
+                            [
+                                json!("RTX 3090"),
+                                json!("RTX A6000"),
+                                json!("RTX A6000 Ada")
+                            ]
+                        );
+                        vec![ask(2, "Q RTX 8000", 0.12, "US")]
+                    }
+                    _ => {
+                        assert_eq!(excluded, [json!("Q RTX 8000")]);
+                        vec![ask(6, "previously unseen GPU", 0.15, "US")]
+                    }
+                };
+                Json(json!({"offers":rows}))
+            }
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let wanted = ["a-6000".to_string()];
+    let first = cloud.offers_for_model(&need(), &wanted).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+    let second = cloud.offers_for_model(&need(), &wanted).await.unwrap();
+    assert_eq!(second[0].hourly_usd.to_bits(), 0.29_f64.to_bits());
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+    let explicit = cloud
+        .offers_for_model(&need(), &["q_rtx8000".into()])
+        .await
+        .unwrap();
+    assert_eq!(explicit[0].id, "2");
+    let any = cloud.offers_for_model(&need(), &[]).await.unwrap();
+    assert_eq!(any[0].id, "6");
+}
+
+#[tokio::test]
+async fn vast_stops_after_a_usable_offer_or_one_unsuccessful_refinement() {
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async || {
+            Json(json!({"offers":[
+                {"id":1,"gpu_name":"RTX 4090","gpu_ram":24576,"dph_total":0.35},
+                {"id":2,"gpu_name":"Tesla V100","gpu_ram":32768,"dph_total":0.1}
+            ]}))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    assert_eq!(cloud.offers_for_model(&need(), &[]).await.unwrap().len(), 1);
+    assert_eq!(requests.count.load(Ordering::Relaxed), 1);
+    let fresh = Vast::new(reqwest::Client::new(), &base, "test");
+    assert_eq!(
+        fresh
+            .offers_for_model(&need(), &["A100".into()])
+            .await
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        fresh
+            .offers_for_model(&need(), &["A100".into()])
+            .await
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn vast_merges_sparse_results_and_rechecks_changed_asks() {
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            let ask =
+                |id, gpu, price| json!({"id":id,"gpu_name":gpu,"dph_total":price,"gpu_ram":16384});
+            let rows = if q.get("gpu_name").is_none() {
+                vec![
+                    ask(1, "RTX 4060 Ti", 0.15),
+                    ask(2, "RTX 4060 Ti", 0.16),
+                    ask(3, "RTX 4060 Ti", 0.20),
+                    ask(4, "RTX 4090", 0.23),
+                ]
+            } else {
+                vec![
+                    ask(2, "RTX 4060 Ti", 0.14),
+                    ask(3, "RTX 4060 Ti", 1.01),
+                    ask(5, "RTX 4060 Ti", 0.11),
+                ]
+            };
+            Json(json!({"offers": rows}))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let offers = cloud
+        .offers_for_model(&need(), &["4060".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|o| (o.id.as_str(), o.hourly_usd))
+            .collect::<Vec<_>>(),
+        [("1", 0.15), ("2", 0.14), ("5", 0.11)]
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn vast_returns_a_usable_quote_if_the_optional_search_stalls() {
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async |Json(q): Json<Value>| {
+            if q.get("gpu_name").is_some() {
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"offers":[
+                {"id":1,"gpu_name":"RTX A4000","gpu_ram":16384,"dph_total":0.18},
+                {"id":2,"gpu_name":"RTX 4090","gpu_ram":24576,"dph_total":0.30}
+            ]}))
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    let wanted = ["A4000".into()];
+    let need = need();
+    let offers = tokio::time::timeout(
+        Duration::from_secs(6),
+        cloud.offers_for_model(&need, &wanted),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(offers[0].id, "1");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn vast_keeps_broad_search_available_when_a_filter_is_refused() {
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/api/v0/bundles/",
+        post(async move |Json(q): Json<Value>| {
+            if q.get("gpu_name").is_some() {
+                if refusals.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({"success":false,"msg":"invalid gpu_name filter"})),
+                    );
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"msg":"invalid filter"})),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"offers":[
+                    {"id":1,"gpu_name":"RTX A4000","gpu_ram":16384,"dph_total":0.18},
+                    {"id":2,"gpu_name":"Tesla V100","gpu_ram":32768,"dph_total":0.10}
+                ]})),
+            )
+        }),
+    );
+    let (base, requests) = serve(app).await;
+    let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+    for _ in 0..3 {
+        let offers = cloud.offers_for_model(&need(), &[]).await.unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].id, "1");
+    }
+    assert_eq!(requests.count.load(Ordering::Relaxed), 5);
 }
 
 #[tokio::test]

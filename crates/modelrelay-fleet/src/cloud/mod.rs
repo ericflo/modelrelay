@@ -37,6 +37,9 @@ pub const BOOT_COMMAND: &str =
 /// The environment variable that carries the stage-1 script.
 pub const BOOT_ENV: &str = "MR_BOOT";
 
+/// How many offers a launch can try before leaving the next attempt to the fleet.
+pub(crate) const RENT_ATTEMPTS: usize = 5;
+
 /// What a machine must have.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Need {
