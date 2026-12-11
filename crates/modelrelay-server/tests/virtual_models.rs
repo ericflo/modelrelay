@@ -1393,6 +1393,15 @@ async fn benchmark_cold_stream_with_slow_salad_premium_stock() {
     }
 }
 
+#[tokio::test]
+async fn cold_stream_uses_boot_history_across_equally_priced_salad_batches() {
+    let (vllm, sglang) = tokio::join!(
+        time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::TiedClasses, 0),
+        time_salad_stock_search(RuntimeKind::Sglang, SaladMarket::TiedClasses, 0),
+    );
+    assert_eq!([vllm.as_str(), sglang.as_str()], ["class-7"; 2]);
+}
+
 async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str) {
     seed_boot_failure(store, cloud, host, RuntimeKind::Vllm, None).await;
 }
@@ -1858,6 +1867,40 @@ enum SaladMarket {
     Sparse,
     FailedClass,
     SlowPremium,
+    TiedClasses,
+}
+
+fn salad_class(id: usize, name: &str, price: f64) -> Value {
+    json!({"id":format!("class-{id}"), "name":name, "prices":[{"priority":"high","price":price}]})
+}
+
+fn salad_market_classes(market: SaladMarket) -> Vec<Value> {
+    if market == SaladMarket::TiedClasses {
+        return [
+            ("RTX 4060 Ti (16 GB)", 0.14),
+            ("RTX 5060 Ti (16 GB)", 0.155),
+            ("RTX 3090 (24 GB)", 0.20),
+            ("RTX 3090 Ti (24 GB)", 0.22),
+            ("RTX 4070 Ti Super (16 GB)", 0.24),
+            ("RTX 4080 (16 GB)", 0.27),
+            ("RTX 5070 Ti (16 GB)", 0.27),
+            ("RTX 5080 (16 GB)", 0.32),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, price))| salad_class(i + 1, name, price))
+        .collect();
+    }
+    (1_u16..=24)
+        .map(|i| {
+            let cents = if market == SaladMarket::FailedClass {
+                i.max(21)
+            } else {
+                i
+            };
+            salad_class(usize::from(i), "RTX 3090 (24 GB)", f64::from(cents) / 100.0)
+        })
+        .collect()
 }
 
 fn salad_stock_market(
@@ -1874,22 +1917,7 @@ fn salad_stock_market(
     Router::new()
         .route(
             "/organizations/org/gpu-classes",
-            get(move || async move {
-                let items: Vec<_> = (1..=24)
-                    .map(|i| {
-                        let cents = if market == SaladMarket::FailedClass {
-                            i.max(21)
-                        } else {
-                            i
-                        };
-                        json!({
-                            "id": format!("class-{i}"), "name": "RTX 3090 (24 GB)",
-                            "prices":[{"priority":"high","price":f64::from(cents)/100.0}]
-                        })
-                    })
-                    .collect();
-                Json(json!({"items":items}))
-            }),
+            get(move || async move { Json(json!({"items":salad_market_classes(market)})) }),
         )
         .route(
             "/organizations/org/availability/sce-gpu-availability",
@@ -1908,6 +1936,9 @@ fn salad_stock_market(
                         sleep(Duration::from_secs(5)).await;
                     }
                     let free = classes.contains(&json!("class-21"))
+                        || (market == SaladMarket::TiedClasses
+                            && (classes.contains(&json!("class-6"))
+                                || classes.contains(&json!("class-7"))))
                         || (market == SaladMarket::FailedClass
                             && (classes.contains(&json!("class-1"))
                                 || classes.contains(&json!("class-24"))));
@@ -1925,10 +1956,10 @@ fn salad_stock_market(
                 let rows = Arc::clone(&groups);
                 let created = created.clone();
                 async move {
-                    assert_eq!(
-                        body["container"]["resources"]["gpu_classes"],
-                        json!(["class-21"])
-                    );
+                    let classes = body["container"]["resources"]["gpu_classes"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(classes.len(), 1);
                     assert_eq!(body["replicas"], 1);
                     let script = base64::engine::general_purpose::STANDARD
                         .decode(
@@ -1937,7 +1968,8 @@ fn salad_stock_market(
                                 .unwrap(),
                         )
                         .unwrap();
-                    let group = json!({"name":body["name"], "current_state":{"status":"running"}});
+                    let group = json!({"name":body["name"], "current_state":{"status":"running"},
+                        "container":{"resources":{"gpu_classes":classes}}});
                     rows.lock().await.push(group.clone());
                     created
                         .send(launch_fields(std::str::from_utf8(&script).unwrap()))
@@ -1948,30 +1980,39 @@ fn salad_stock_market(
         )
 }
 
-async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, previews: usize) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let store = Arc::new(MemoryFleetStore::new());
-    if market == SaladMarket::FailedClass {
-        seed_failed_gpu(&store, CloudKind::Salad, "class-1").await;
+async fn seed_salad_timings(store: &MemoryFleetStore, runtime: RuntimeKind) -> Value {
+    use modelrelay_protocol::fleet_api::VirtualModelSpec;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let model = json!({"model_id":"acme/chat", "type":runtime,
+        "source":benchmark_checkpoint().as_deref().unwrap_or("org/model"),
+        "constraints":{"min_vram_gb":16}});
+    let spec: VirtualModelSpec = serde_json::from_value(model.clone()).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for i in 1..=5 {
+        let at = now - i * 1000;
+        for (class, gpu, seconds) in [("class-6", "RTX 4080", 480), ("class-7", "RTX 5070 Ti", 60)]
+        {
+            let id = format!("{class}-{i}");
+            let record = json!({
+                "id":id, "name":id, "token_hash":id, "state":"terminated", "owner":ACCOUNT,
+                "model_id":spec.model_id, "runtime":runtime, "fingerprint":modelrelay_fleet::runtime::fingerprint(&spec),
+                "image_request":{"image":modelrelay_fleet::runtime::plan(&spec).unwrap().image,
+                    "min_cpu_cores":4,"min_ram_gb":16,"disk_gb":80},
+                "cloud":"salad", "offer_key":format!("salad:{class}"), "offer_tier":"community",
+                "gpu":gpu, "vram_gb":16, "gpu_count":1, "hourly_usd":0.27, "created_at":at,
+                "rent_requested_at":at, "rented_at":at+1, "contact_at":at+5, "ready_at":at+seconds,
+                "ended_at":at+seconds+60
+            });
+            store.put(RecordKind::Instance, &id, &record).await.unwrap();
+        }
     }
-    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
-    let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let checks = Arc::new(AtomicUsize::new(0));
-    let first_check = Arc::new(tokio::sync::Notify::new());
-    let delay = if previews > 0 {
-        Duration::from_millis(75)
-    } else {
-        Duration::ZERO
-    };
-    let api = salad_stock_market(
-        Arc::clone(&groups),
-        created,
-        market,
-        delay,
-        Arc::clone(&checks),
-        Arc::clone(&first_check),
-    );
+    model
+}
+
+async fn relay_with_salad(api: Router, store: Arc<MemoryFleetStore>) -> Relay {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
@@ -1996,7 +2037,57 @@ async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, prev
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    register_benchmark_model(&relay, runtime).await;
+    relay
+}
+
+async fn time_salad_stock_search(
+    runtime: RuntimeKind,
+    market: SaladMarket,
+    previews: usize,
+) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = Arc::new(MemoryFleetStore::new());
+    if market == SaladMarket::FailedClass {
+        seed_failed_gpu(&store, CloudKind::Salad, "class-1").await;
+    }
+    let model = if market == SaladMarket::TiedClasses {
+        Some(seed_salad_timings(&store, runtime).await)
+    } else {
+        None
+    };
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let first_check = Arc::new(tokio::sync::Notify::new());
+    let delay = if previews > 0 {
+        Duration::from_millis(75)
+    } else {
+        Duration::ZERO
+    };
+    let api = salad_stock_market(
+        Arc::clone(&groups),
+        created,
+        market,
+        delay,
+        Arc::clone(&checks),
+        Arc::clone(&first_check),
+    );
+    let relay = relay_with_salad(api, store).await;
+    if let Some(model) = model {
+        let (status, body) = relay
+            .admin_for(
+                ACCOUNT,
+                reqwest::Method::POST,
+                "/admin/virtual-models",
+                Some(model),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        sleep(Duration::from_millis(650)).await;
+    } else {
+        register_benchmark_model(&relay, runtime).await;
+    }
     let owner = ACCOUNT.to_string();
     let constraints = ResourceConstraints::default();
     let lookups = futures_util::future::join_all(
@@ -2009,7 +2100,21 @@ async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, prev
         time_registered_cold_stream(
             &relay,
             runtime,
-            async { launches.recv().await.unwrap() },
+            async {
+                let launch = launches.recv().await.unwrap();
+                if market == SaladMarket::TiedClasses {
+                    let millis =
+                        match groups.lock().await[0]["container"]["resources"]["gpu_classes"][0]
+                            .as_str()
+                        {
+                            Some("class-6") => 480,
+                            Some("class-7") => 60,
+                            class => panic!("unexpected Salad class {class:?}"),
+                        };
+                    sleep(Duration::from_millis(millis)).await;
+                }
+                launch
+            },
             10,
         )
         .await;
@@ -2023,7 +2128,17 @@ async fn time_salad_stock_search(runtime: RuntimeKind, market: SaladMarket, prev
         "Salad stock checks: {} ({runtime:?})",
         checks.load(Ordering::Relaxed)
     );
-    assert_eq!(groups.lock().await.len(), 1);
+    let groups = groups.lock().await;
+    assert_eq!(groups.len(), 1);
+    let class = groups[0]["container"]["resources"]["gpu_classes"][0]
+        .as_str()
+        .unwrap();
+    if market == SaladMarket::TiedClasses {
+        eprintln!("Selected Salad {class} at $0.27/hour ({runtime:?})");
+    } else {
+        assert_eq!(class, "class-21");
+    }
+    class.to_owned()
 }
 
 async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {

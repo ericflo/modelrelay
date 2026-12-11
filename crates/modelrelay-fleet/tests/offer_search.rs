@@ -1202,7 +1202,14 @@ fn timed_salad_catalog(rows: &'static [(&str, f64, u64, Option<u32>)]) -> Router
             "/organizations/org/availability/sce-gpu-availability",
             post(move |Json(q): Json<Value>| async move {
                 let classes = q["gpu_classes"].as_array().unwrap();
-                assert_eq!(classes.len(), 1);
+                if classes.len() > 1 {
+                    let free: u32 = rows
+                        .iter()
+                        .filter(|row| classes.iter().any(|id| id == row.0))
+                        .filter_map(|row| row.3)
+                        .sum();
+                    return Json(json!({"available_gpu_high":free}));
+                }
                 let (_, _, delay, free) = rows.iter().find(|row| classes[0] == row.0).unwrap();
                 tokio::time::sleep(Duration::from_millis(*delay)).await;
                 Json(json!({"available_gpu_high":free}))
@@ -1244,6 +1251,51 @@ async fn salad_waits_for_cheaper_and_equal_quotes_while_a_premium_check_stalls()
             .collect::<Vec<_>>(),
         ["cheap", "peer", "fast", "premium"]
     );
+}
+
+#[tokio::test]
+async fn salad_keeps_confirmed_price_peers_across_a_split_when_an_extra_check_stalls() {
+    use futures_util::FutureExt as _;
+    let (base, requests) = serve(timed_salad_catalog(&[
+        ("a", 0.10, 0, Some(0)),
+        ("b", 0.10, 0, Some(0)),
+        ("c", 0.10, 0, Some(0)),
+        ("d", 0.10, 0, Some(0)),
+        ("e", 0.10, 0, Some(0)),
+        ("f", 0.10, 0, Some(0)),
+        ("g", 0.12, 0, Some(0)),
+        ("h", 0.12, 0, Some(0)),
+        ("i", 0.12, 0, Some(0)),
+        ("j", 0.12, 0, Some(0)),
+        ("k", 0.20, 0, Some(1)),
+        ("l", 0.20, 0, Some(3)),
+        ("m", 0.20, 0, None),
+        ("n", 0.20, 8000, Some(5)),
+        ("o", 0.21, 0, Some(1)),
+        ("p", 0.27, 0, Some(4)),
+    ]))
+    .await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let need = need();
+    let rank = |rows| std::future::ready(rank(rows, &need, &[], &|_| false)).boxed();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let offers = tokio::time::timeout(
+        Duration::from_secs(5),
+        cloud.launch_offers(&need, &[], deadline, &rank),
+    )
+    .await
+    .expect("return the confirmed peers while n is stalled")
+    .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|o| (o.id.as_str(), o.availability.as_deref()))
+            .collect::<Vec<_>>(),
+        [("k", Some("1 free")), ("l", Some("3 free"))]
+    );
+    // One catalog, six sold-out classes, a group count, five classes in its lower
+    // half, and the three price peers. Neither pricier class needs a stock check.
+    assert_eq!(requests.count.load(Ordering::Relaxed), 16);
 }
 
 #[tokio::test]

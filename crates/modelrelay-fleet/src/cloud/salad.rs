@@ -128,7 +128,9 @@ impl Salad {
         classes: &[Offer],
         need: &Need,
         deadlines: StockDeadlines,
-    ) -> Result<Vec<Offer>, CloudError> {
+        offers: &mut Vec<Offer>,
+    ) -> Result<(), CloudError> {
+        let have_fallback = !offers.is_empty();
         let mut checks: FuturesUnordered<_> =
             classes
                 .iter()
@@ -158,9 +160,10 @@ impl Salad {
                     }
                     replies.insert(i, stock);
                 }
-                Err(_) if cheapest_confirmed.is_finite() => {
+                Err(_) if have_fallback || cheapest_confirmed.is_finite() => {
                     tracing::debug!(
-                        confirmed_hourly_usd = cheapest_confirmed,
+                        confirmed_hourly_usd =
+                            cheapest_confirmed.is_finite().then_some(cheapest_confirmed),
                         completed = replies.len(),
                         pending = checks.len(),
                         only_pricier,
@@ -171,20 +174,19 @@ impl Salad {
                 Err(error) => return Err(error),
             }
         }
-        Ok(replies
-            .into_iter()
-            .filter_map(|(i, stock)| {
-                let availability = match stock {
-                    Some(0) => return None,
-                    Some(free) => format!("{free} free"),
-                    None => "unknown".to_string(),
-                };
-                Some(Offer {
-                    availability: Some(availability),
-                    ..classes[i].clone()
-                })
+        offers.extend(replies.into_iter().filter_map(|(i, stock)| {
+            let availability = match stock {
+                Some(0) => return None,
+                Some(free) => format!("{free} free"),
+                None if have_fallback => return None,
+                None => "unknown".to_string(),
+            };
+            Some(Offer {
+                availability: Some(availability),
+                ..classes[i].clone()
             })
-            .collect())
+        }));
+        Ok(())
     }
 
     async fn find_stock(
@@ -193,36 +195,50 @@ impl Salad {
         need: &Need,
         deadlines: StockDeadlines,
     ) -> Result<Vec<Offer>, CloudError> {
-        let (cheapest, rest) = sorted.split_at(sorted.len().min(STOCK_BATCH));
-        let offers = self.check_classes(cheapest, need, deadlines).await?;
-        if !offers.is_empty() || rest.is_empty() {
-            return Ok(offers);
-        }
-
-        let mut ranges = vec![rest];
+        let first_end = sorted.len().min(STOCK_BATCH);
+        let mut ranges = vec![first_end..sorted.len(), 0..first_end];
+        let mut offers = Vec::new();
         while let Some(range) = ranges.pop() {
             if range.len() > STOCK_BATCH {
-                match stock_before(deadlines.required, self.stock(range, need)).await? {
+                match stock_before(deadlines.required, self.stock(&sorted[range.clone()], need))
+                    .await?
+                {
                     Some(0) => continue,
                     Some(_) => {
-                        // The aggregate identifies no particular card. Inspect
-                        // cheaper halves first and confirm individual quotes.
-                        let (lower, higher) = range.split_at(range.len().div_ceil(2));
-                        ranges.extend([higher, lower]);
+                        // Inspect the cheaper half first. An aggregate count cannot identify a card.
+                        let mid = range.start + range.len().div_ceil(2);
+                        ranges.extend([mid..range.end, range.start..mid]);
                         continue;
                     }
-                    // If a group lookup fails, use ordinary per-class checks.
-                    None => {}
+                    None => {} // Fall back to individual checks.
                 }
             }
-            for batch in range.chunks(STOCK_BATCH) {
-                let offers = self.check_classes(batch, need, deadlines).await?;
-                if !offers.is_empty() {
+            for start in (range.start..range.end).step_by(STOCK_BATCH) {
+                let end = (start + STOCK_BATCH).min(range.end);
+                self.check_classes(&sorted[start..end], need, deadlines, &mut offers)
+                    .await?;
+                if let Some(cheapest) = offers.first() {
+                    // A batch or bisection may split a price tier. Give placement the
+                    // individually confirmed peers of its cheapest remaining quote.
+                    let rest = &sorted[end..];
+                    let tied = rest.partition_point(|o| o.hourly_usd <= cheapest.hourly_usd);
+                    let until = deadlines
+                        .pricier
+                        .unwrap_or_else(|| Instant::now() + super::OPTIONAL_QUOTE_WAIT);
+                    if tied > 0 && Instant::now() < until {
+                        self.check_classes(
+                            &rest[..tied],
+                            need,
+                            StockDeadlines::full(Some(until)),
+                            &mut offers,
+                        )
+                        .await?;
+                    }
                     return Ok(offers);
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(offers)
     }
 }
 
