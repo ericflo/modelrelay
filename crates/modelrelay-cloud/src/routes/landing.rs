@@ -171,6 +171,17 @@ const LANDING_CSS: &str = r"
 
   /* Two-Column Spotlight */
   .split-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
+  .clients { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin-top: 26px; }
+  .clients-label {
+    align-self: center; font-size: 0.74rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--text-muted); margin-right: 6px;
+  }
+  .client {
+    display: flex; flex-direction: column; gap: 1px; padding: 9px 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--bg-card); font-size: 0.9rem; font-weight: 650; color: var(--text-strong); min-width: 0;
+  }
+  .client span { font-size: 0.78rem; font-weight: 450; color: var(--text-muted); }
+  .client:hover { border-color: var(--accent-border); background: var(--bg-elevated); text-decoration: none; }
   .ep-list { display: flex; flex-direction: column; gap: 10px; }
   .ep-row {
     display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px;
@@ -657,9 +668,9 @@ curl -N {relay_url}/v1/chat/completions \
       <div class="agent-banner">
         <div class="agent-top">
           <div>
-            <div class="eyebrow">Agent-First Setup &middot; {site_host}/AGENTS.md</div>
-            <h2>Already using Claude Code, Codex, or Pi? Let it set up ModelRelay.</h2>
-            <p>Use your existing commercial provider once to wire up your local models through <code>{relay_host}</code>. Pick the machine you&rsquo;re on &mdash; <strong>Serve an LLM</strong> on your GPU box or <strong>Connect a Client</strong> on your laptop &mdash; and authenticate via browser OAuth (never paste API keys into chat).</p>
+            <div class="eyebrow">Set up by your coding agent &middot; {site_host}/AGENTS.md</div>
+            <h2>Already using Claude Code, Codex or Pi? Have it set this up.</h2>
+            <p>Paste one prompt into the agent you already use. On the machine with the GPU, choose <strong>Serve an LLM</strong>; on the machine you work at, choose <strong>Connect a Client</strong>. It signs in through your browser, so no API key is ever pasted into a chat.</p>
           </div>
           <div class="agent-links">
             <a href="/AGENTS.md" class="btn btn-sm">Read AGENTS.md &rarr;</a>
@@ -678,11 +689,11 @@ curl -N {relay_url}/v1/chat/completions \
             <button type="button" class="copy-btn" data-copy-target="prompt-serve">Copy prompt</button>
 <pre><code id="prompt-serve">Read {site_url}/AGENTS.md and set up this machine to serve its local LLM to {relay_url}. Detect my running local LLM server (llama-server, Ollama, vLLM, LM Studio, SGLang, etc.), install modelrelay-worker with models=["*"], authenticate via ModelRelay's local loopback OAuth flow without asking me to paste an API key into chat (or direct me to {site_url}/setup if headless), offer to configure it to start permanently on boot for whatever platform this machine is running (systemd on Linux, launchd on macOS, Scheduled Task on Windows, or Docker), and verify GET /v1/models and a streaming chat completion end-to-end.</code></pre>
             <div class="agent-prompt-note">
-              <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on your <strong>GPU machine</strong>.</span>
-              <span>Browser OAuth (no keys in chat) &middot; Startup service for Linux, macOS &amp; Windows</span>
+              <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on the <strong>machine with the GPU</strong>.</span>
+              <span>Signs in through your browser &middot; starts at boot on Linux, macOS and Windows</span>
             </div>
             <div class="agent-oneliners">
-              <div class="agent-oneliners-label">Or run a CLI one-liner on your GPU machine</div>
+              <div class="agent-oneliners-label">Or run one command on the machine with the GPU</div>
               <div class="oneliner-list">
                 <div class="oneliner-row">
                   <span class="oneliner-client">Claude Code</span>
@@ -707,11 +718,11 @@ curl -N {relay_url}/v1/chat/completions \
             <button type="button" class="copy-btn" data-copy-target="prompt-connect">Copy prompt</button>
 <pre><code id="prompt-connect">Read {site_url}/AGENTS.md and connect Pi on this machine to {relay_url} (if Pi isn't installed, ask whether to install Pi or which client I'd like to configure instead — don't modify Claude Code or Codex unless I ask). Do not ask me for a URL or to paste an API key into chat — use /login modelrelay for Pi or ModelRelay's local loopback OAuth flow (or pre-filled commands at {site_url}/integrate) so secrets go straight to chmod 600 files, keep existing commercial providers intact, and verify a live completion responds.</code></pre>
             <div class="agent-prompt-note">
-              <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on your <strong>laptop / workstation</strong>.</span>
+              <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on the <strong>machine you work at</strong>.</span>
               <span>Configures Pi by default &middot; Zero keys pasted in chat</span>
             </div>
             <div class="agent-oneliners">
-              <div class="agent-oneliners-label">Or run a CLI one-liner on your dev machine</div>
+              <div class="agent-oneliners-label">Or run one command on the machine you work at</div>
               <div class="oneliner-list">
                 <div class="oneliner-row">
                   <span class="oneliner-client">Claude Code</span>
@@ -742,10 +753,10 @@ curl -N {relay_url}/v1/chat/completions \
       <div class="video-head">
         <div class="section-head">
           <div class="eyebrow">The long version</div>
-          <h2>Watch the explainer</h2>
-          <p>What one endpoint gets you, how the relay routes each conversation to the box that already has it cached, what happens when a box dies, and how the design is model-checked.</p>
+          <h2>A 22-minute walk through the design</h2>
+          <p>What one endpoint gets you, how each conversation finds the machine that already has it cached, what happens when a machine dies mid-request, and how the design is model-checked.</p>
         </div>
-        <a class="video-more" href="{explainer}/" rel="noopener">Full page &amp; downloads &rarr;</a>
+        <a class="video-more" href="{explainer}/" rel="noopener">Its own page, with downloads &rarr;</a>
       </div>
       <div class="video-frame" data-video-frame>
         <a class="video-facade" href="{explainer}/" data-video="{explainer}/modelrelay-small.mp4" aria-label="Play the ModelRelay explainer video (22 minutes, with captions)">
@@ -807,34 +818,34 @@ curl -N {relay_url}/v1/chat/completions \
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
           </div>
-          <h3>Nothing to open in a firewall</h3>
-          <p>Workers initiate outbound WebSocket connections with exponential backoff, heartbeats, and graceful drain &mdash; ideal for home networks, WSL, or cloud GPUs behind NAT.</p>
+          <h3>A machine can drop without losing the request</h3>
+          <p>A request waits in a queue while every machine is busy. If its machine disconnects before the answer starts, the request goes back in the queue and another machine takes it.</p>
         </div>
         <div class="pillar">
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           </div>
           <h3>Streaming, and cancelling that reaches the GPU</h3>
-          <p>SSE tokens stream straight through without buffering. Hit Escape in Pi or <code>Ctrl+C</code> in <code>curl</code> and cancellation propagates immediately to stop GPU generation.</p>
+          <p>Tokens stream straight through, unbuffered. Stop a request from the client, with Escape or <code>Ctrl+C</code>, and the machine stops generating.</p>
         </div>
         <div class="pillar">
           <div class="pillar-icon">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </div>
-          <h3>The model list keeps itself current</h3>
-          <p>Workers poll your backend&rsquo;s <code>/v1/models</code> and publish changes dynamically. Swap a GGUF on your workstation and Pi picks it up automatically.</p>
+          <h3>Routing you choose</h3>
+          <p>Keep each conversation on the machine that already has it cached, prefer some machines over others, or send work to whichever is least busy. Set it for everything or for one model.</p>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- ═══ Spotlight 1: api.modelrelay.io + curl ═══ -->
+  <!-- ═══ Calling the API ═══ -->
   <section class="section section-alt" id="api">
     <div class="container">
       <div class="section-head">
-        <div class="eyebrow">1 &middot; The Endpoint</div>
-        <h2><code>https://api.modelrelay.io</code> &mdash; verify with <code>curl</code></h2>
-        <p>One clean HTTPS boundary speaking OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and <code>/v1/models</code>.</p>
+        <div class="eyebrow">Calling it</div>
+        <h2>The OpenAI and Anthropic APIs, at one address</h2>
+        <p>Point a client at <code>https://api.modelrelay.io</code> with one of your API keys. Whatever already speaks Chat Completions, Responses or Messages works unchanged.</p>
       </div>
 
       <div class="split-2">
@@ -843,38 +854,38 @@ curl -N {relay_url}/v1/chat/completions \
             <span class="ep-method get">GET</span>
             <div>
               <code>https://api.modelrelay.io/v1/models</code>
-              <p>Lists every live model currently advertised by your authenticated workers.</p>
+              <p>Every model you can call right now, on your machines or rented.</p>
             </div>
           </div>
           <div class="ep-row">
             <span class="ep-method post">POST</span>
             <div>
               <code>https://api.modelrelay.io/v1/chat/completions</code>
-              <p>OpenAI Chat Completions with unbuffered SSE streaming and cancellation.</p>
+              <p>OpenAI Chat Completions, streamed or not.</p>
             </div>
           </div>
           <div class="ep-row">
             <span class="ep-method post">POST</span>
             <div>
               <code>https://api.modelrelay.io/v1/responses</code>
-              <p>OpenAI Responses API routed to your workers with identical auth.</p>
+              <p>OpenAI Responses, with the same key.</p>
             </div>
           </div>
           <div class="ep-row">
             <span class="ep-method post">POST</span>
             <div>
               <code>https://api.modelrelay.io/v1/messages</code>
-              <p>Anthropic Messages API using <code>x-api-key</code> or <code>Authorization: Bearer</code>.</p>
+              <p>Anthropic Messages, with <code>x-api-key</code> or a bearer token.</p>
             </div>
           </div>
           <div style="margin-top:6px;">
-            <a href="/docs/api" style="font-size:0.9rem;font-weight:600;">Full API reference &amp; routing headers &rarr;</a>
+            <a href="/docs/api" style="font-size:0.9rem;font-weight:600;">API reference &rarr;</a>
           </div>
         </div>
 
         <div class="home-tabs" data-tab-scope="curl">
           <div class="home-tab-bar">
-            <button type="button" class="home-tab active" data-tab-btn="c1">List Models</button>
+            <button type="button" class="home-tab active" data-tab-btn="c1">List models</button>
             <button type="button" class="home-tab" data-tab-btn="c2">Chat</button>
             <button type="button" class="home-tab" data-tab-btn="c3">Stream</button>
             <button type="button" class="home-tab" data-tab-btn="c4">Responses</button>
@@ -930,52 +941,13 @@ curl -N {relay_url}/v1/chat/completions \
           </div>
         </div>
       </div>
-    </div>
-  </section>
 
-  <!-- ═══ Spotlight 2: Pi Coding Agent ═══ -->
-  <section class="section" id="pi-spotlight">
-    <div class="container">
-      <div class="section-head">
-        <div class="eyebrow">2 &middot; First-Class Pi Integration</div>
-        <h2>Add ModelRelay as a Pi provider, not a static model list</h2>
-        <p>Register <code>modelrelay</code> once in <code>~/.pi/agent/extensions/modelrelay.ts</code> and keep your API key cleanly in <code>~/.pi/agent/auth.json</code>. Pi discovers every live model on your GPU fleet automatically.</p>
-      </div>
-
-      <div class="split-2">
-        <div class="card" style="margin-bottom:0;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-            <h2 style="margin:0;">1. Enable Live Discovery</h2>
-            <span class="badge badge-accent">1 Command</span>
-          </div>
-          <p style="font-size:0.88rem;margin-bottom:12px;">Pi&rsquo;s <code>models.json</code> is static, so one small hosted provider file teaches Pi to pull live models, context windows, and reasoning efforts directly from <code>/v1/models</code>.</p>
-          <div class="code-shell" style="margin:0;">
-            <div class="code-shell-header"><span>shell</span><button type="button" class="copy-btn" data-copy-target="home-pi-install">Copy</button></div>
-            <pre><code id="home-pi-install">curl -fsSL https://modelrelay.io/pi/modelrelay.ts \
-  --create-dirs -o ~/.pi/agent/extensions/modelrelay.ts</code></pre>
-          </div>
-        </div>
-
-        <div class="card" style="margin-bottom:0;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-            <h2 style="margin:0;">2. Token in <code>auth.json</code></h2>
-            <span class="badge badge-active">Or /login modelrelay</span>
-          </div>
-          <p style="font-size:0.88rem;margin-bottom:12px;">Keep secrets out of <code>models.json</code>. Put your key in <code>~/.pi/agent/auth.json</code> (or run <code>/login modelrelay</code> inside Pi) and open <code>/model</code>.</p>
-          <div class="code-shell" style="margin-bottom:14px;">
-            <div class="code-shell-header"><span>~/.pi/agent/auth.json</span><button type="button" class="copy-btn" data-copy-target="home-auth-json">Copy</button></div>
-            <pre><code id="home-auth-json">{{
-  "modelrelay": {{
-    "type": "api_key",
-    "key": "mr_live_your_api_key"
-  }}
-}}</code></pre>
-          </div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <a href="/integrate#pi" class="btn btn-sm">Complete Pi Setup &rarr;</a>
-            <a href="/docs/pi" class="btn btn-sm btn-secondary">Read Pi Docs</a>
-          </div>
-        </div>
+      <div class="clients">
+        <span class="clients-label">Set up in a minute</span>
+        <a href="/integrate#pi" class="client">Pi coding agent<span>finds your models itself</span></a>
+        <a href="/integrate" class="client">Claude Code<span>Anthropic Messages</span></a>
+        <a href="/integrate" class="client">Codex CLI<span>OpenAI Responses</span></a>
+        <a href="/docs/api" class="client">OpenAI and Anthropic SDKs<span>change the base URL</span></a>
       </div>
     </div>
   </section>
@@ -992,12 +964,12 @@ curl -N {relay_url}/v1/chat/completions \
       </div>
 
       <div>
-        <div class="eyebrow">Desktop App &amp; CLI</div>
-        <h2 style="font-size:2rem;font-weight:800;letter-spacing:-0.03em;line-height:1.14;color:var(--text-strong);margin-bottom:12px;">One-click tray worker for every machine</h2>
-        <p style="color:var(--text-secondary);margin-bottom:18px;">Run a native system-tray worker on macOS, Linux, or Windows &mdash; live connection status, automatic model refresh, Launch at Login, and signed in-place updates. Prefer headless servers? Grab the standalone CLI binary or Docker image.</p>
+        <div class="eyebrow">Desktop app and worker</div>
+        <h2 style="font-size:2rem;font-weight:800;letter-spacing:-0.03em;line-height:1.14;color:var(--text-strong);margin-bottom:12px;">An app in the menu bar, or a binary on a server</h2>
+        <p style="color:var(--text-secondary);margin-bottom:18px;">The desktop app for macOS, Linux and Windows connects a machine to the relay, shows whether it is connected and which models it is serving, starts at login and updates itself. On a server with no screen, run the worker binary or the Docker image.</p>
 
         <div style="margin-bottom:16px;">
-          <a id="dl-primary-btn" href="/download/desktop/macos" class="btn btn-lg">Download Desktop App &rarr;</a>
+          <a id="dl-primary-btn" href="/download/desktop/macos" class="btn btn-lg">Download the desktop app &rarr;</a>
         </div>
 
         <div class="dl-cards">
@@ -1016,7 +988,7 @@ curl -N {relay_url}/v1/chat/completions \
         </div>
 
         <p style="font-size:0.86rem;color:var(--text-muted);">
-          Need Intel macOS, AppImage, MSI, CLI binaries, or Docker? <a href="/downloads" style="font-weight:600;">Browse all downloads &rarr;</a>
+          Intel Mac, AppImage, MSI, the worker binary or Docker: <a href="/downloads" style="font-weight:600;">all downloads &rarr;</a>
         </p>
       </div>
     </div>
