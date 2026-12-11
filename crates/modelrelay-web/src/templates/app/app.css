@@ -408,6 +408,11 @@ a.row:hover, button.row:hover { background: var(--well); color: inherit; }
 .switch input:checked + .switch-track { background: var(--success); }
 .switch input:checked + .switch-track::after { transform: translateX(16px); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+/* A switch that is the button of a form: the page that answers shows the new state. */
+.switch-btn { display: inline-flex; padding: 4px; margin: -4px; border: 0; background: none; cursor: pointer; border-radius: 999px; }
+.switch-btn[aria-checked="true"] .switch-track { background: var(--success); }
+.switch-btn[aria-checked="true"] .switch-track::after { transform: translateX(16px); }
+.switch-btn:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
 
 .seg {
   display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; max-width: 100%; overflow-x: auto;
@@ -482,6 +487,13 @@ a.row:hover, button.row:hover { background: var(--well); color: inherit; }
 }
 .toast::before { content: ''; width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: none; background: var(--success); }
 .toast.err::before { background: var(--danger); }
+.toast.err { border-color: var(--danger-border, var(--danger)); }
+.toast-close {
+  flex: none; margin: -3px -6px -3px 4px; width: 24px; height: 24px; display: grid; place-items: center;
+  border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer;
+}
+.toast-close:hover { background: var(--bg-hover); color: var(--text-strong); }
+.toast-close svg { width: 14px; height: 14px; }
 @keyframes app-toast { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 .tip {

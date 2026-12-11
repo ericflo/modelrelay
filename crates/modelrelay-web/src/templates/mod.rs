@@ -2,7 +2,7 @@ mod app;
 mod integrate;
 mod setup;
 
-pub use app::{AppShell, AppView, app_shell};
+pub use app::{AppNotice, AppShell, AppView, app_shell};
 pub use integrate::{integrate_page, integrate_page_with_config};
 pub use setup::{setup_wizard_page, setup_wizard_page_with_config, setup_wizard_page_with_urls};
 
@@ -1022,6 +1022,7 @@ mod tests {
             fleet_base: "/dashboard/fleet",
             views: &views,
             always: &[],
+            notice: None,
             head: "",
             scripts: "",
         });

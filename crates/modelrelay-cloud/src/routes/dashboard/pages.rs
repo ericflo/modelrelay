@@ -31,7 +31,11 @@ pub(super) struct DashboardView<'a> {
     /// `None` where nothing is charged.
     pub billing: Option<BillingView<'a>>,
     pub csrf_field: &'a str,
-    pub password_card_html: &'a str,
+    /// Whose dashboard this is.
+    pub email: &'a str,
+    pub account_id: uuid::Uuid,
+    pub is_admin: bool,
+    pub password_panel_html: &'a str,
     /// The accounts, for an administrator.
     pub accounts_panel_html: Option<&'a str>,
 }
@@ -455,9 +459,57 @@ fn render_quick_connect_panel(relay_url: &str, first_key: Option<&str>) -> Strin
 
 fn settings_page(view: &DashboardView<'_>) -> String {
     let csrf_field = view.csrf_field;
+    let email = html_escape(view.email);
+    let id = view.account_id;
+    let role = if view.is_admin {
+        "<dt>Role</dt><dd>Administrator: can make and remove accounts.</dd>"
+    } else {
+        ""
+    };
     let mut out = page_head("Settings", "", "");
-    out.push_str(r#"<div class="grid-even">"#);
-    out.push_str(view.password_card_html);
+    let _ = write!(
+        out,
+        r#"<div class="grid-even">
+          <div class="stack">
+            <section class="panel">
+              <div class="panel-head">
+                <div class="panel-titles"><h2 class="panel-title">Account</h2></div>
+              </div>
+              <dl class="kv pad">
+                <dt>Email</dt><dd>{email}</dd>
+                <dt>Account ID</dt>
+                <dd><code class="mono" id="settings-account-id">{id}</code>
+                  <button type="button" class="link-btn" data-copy-text="{id}" data-copy-what="Copied the account ID">Copy</button></dd>
+                {role}
+              </dl>
+              <div class="panel-foot">
+                <form method="POST" action="/logout">
+                  {csrf_field}
+                  <button type="submit" class="btn btn-sm btn-secondary">Sign out</button>
+                </form>
+              </div>
+            </section>
+            <section class="panel">
+              <div class="rows">
+                <div class="row">
+                  <div class="row-main">
+                    <span class="row-title" id="settings-theme-label">Appearance</span>
+                    <span class="row-sub">Kept in this browser.</span>
+                  </div>
+                  <div class="row-side">
+                    <div class="seg" role="group" aria-labelledby="settings-theme-label">
+                      <button type="button" class="seg-btn" data-theme-set="system">System</button>
+                      <button type="button" class="seg-btn" data-theme-set="light">Light</button>
+                      <button type="button" class="seg-btn" data-theme-set="dark">Dark</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div class="stack">"#
+    );
+    out.push_str(view.password_panel_html);
     if let Some(billing) = &view.billing {
         let billing_action = if billing.has_stripe_customer {
             format!(
@@ -471,7 +523,7 @@ fn settings_page(view: &DashboardView<'_>) -> String {
         };
         let sub_updated = billing.sub.map_or_else(
             || "Not subscribed".to_string(),
-            |s| format!("Updated {}", s.updated_at.format("%b %d, %Y")),
+            |s| format!("Updated {}", s.updated_at.format("%b %-d, %Y")),
         );
         let sub_pill = billing
             .sub
@@ -480,10 +532,10 @@ fn settings_page(view: &DashboardView<'_>) -> String {
             });
         let _ = write!(
             out,
-            r#"<div class="panel">
+            r#"<section class="panel">
               <div class="panel-head">
-                <div>
-                  <h2 class="panel-title">Subscription &amp; Billing</h2>
+                <div class="panel-titles">
+                  <h2 class="panel-title">Subscription and billing</h2>
                   <p class="panel-sub">A flat rate: unlimited machines and no per-request fees.</p>
                 </div>
               </div>
@@ -497,10 +549,10 @@ fn settings_page(view: &DashboardView<'_>) -> String {
                 </div>
               </div>
               <div class="panel-foot">{billing_action}</div>
-            </div>"#
+            </section>"#
         );
     }
-    out.push_str("</div>");
+    out.push_str("</div></div>");
     out
 }
 
@@ -508,7 +560,7 @@ fn accounts_page(accounts_panel_html: &str) -> String {
     let mut out = page_head(
         "Accounts",
         "Each account has its own keys, machines and models, and sees no other account's.",
-        "",
+        r#"<button type="button" class="btn btn-sm" data-action="new-account">New account</button>"#,
     );
     out.push_str(accounts_panel_html);
     out
@@ -519,41 +571,6 @@ fn accounts_page(accounts_panel_html: &str) -> String {
 #[allow(clippy::too_many_lines)]
 pub(super) fn dashboard_css() -> &'static str {
     r"<style>
-    /* What the older panels call their surfaces, in the shell's terms. */
-    body.app {
-      --dash-surface: var(--panel);
-      --dash-surface-border: var(--hairline);
-      --dash-surface-sheen: 0 0 #0000;
-      --dash-well: var(--well);
-      --dash-well-hover: var(--well-2);
-      --dash-hairline: var(--hairline);
-      --dash-shadow: 0 0 #0000;
-    }
-
-    /* ── Surfaces of the older panels ── */
-    .dash-surface {
-      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
-      border-radius: 12px; padding: 16px;
-      min-width: 0; display: flex; flex-direction: column;
-    }
-    .dash-surface-head {
-      display: flex; justify-content: space-between; align-items: flex-start;
-      gap: 14px; flex-wrap: wrap; margin-bottom: 14px;
-    }
-    .dash-surface-head h2 {
-      margin: 0 0 2px; font-size: 14px; font-weight: 650;
-      color: var(--text-strong); display: inline-flex; align-items: center; gap: 9px;
-    }
-    .dash-surface-sub { font-size: 12.5px; color: var(--text-secondary); margin: 0; }
-    .dash-count-pill {
-      display: inline-flex; align-items: center; justify-content: center;
-      min-width: 20px; height: 19px; padding: 0 6px; border-radius: 999px;
-      background: var(--well-2); font-size: 11.5px; font-weight: 650; color: var(--text-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-    .dash-keys-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
-    .dash-keys-grid > * { min-width: 0; }
-
     /* ── API keys ── */
     .key-make-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .key-make-form .input { width: 200px; padding: 5px 10px; }
@@ -704,7 +721,6 @@ pub(super) fn dashboard_shared_js() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::accounts;
     use super::*;
 
     /// A page for an account that may use the relay and holds nothing yet.
@@ -716,7 +732,10 @@ mod tests {
             other_keys: &[],
             billing: None,
             csrf_field: "",
-            password_card_html: "",
+            email: "ada@example.com",
+            account_id: uuid::Uuid::nil(),
+            is_admin: false,
+            password_panel_html: "",
             accounts_panel_html: None,
         }
     }
@@ -812,10 +831,9 @@ mod tests {
     fn every_stylesheet_of_the_page_is_a_style_element() {
         // What goes in the page's head is markup: styles outside a style
         // element are printed on the page as text.
-        for css in [dashboard_css(), accounts::accounts_css()] {
-            assert!(css.trim_start().starts_with("<style>"));
-            assert!(css.trim_end().ends_with("</style>"));
-        }
+        let css = dashboard_css();
+        assert!(css.trim_start().starts_with("<style>"));
+        assert!(css.trim_end().ends_with("</style>"));
     }
 
     #[test]
@@ -848,7 +866,7 @@ mod tests {
         assert!(!keys.contains(r#"action="/dashboard/keys/generate""#));
         let settings = page(&views, AppView::Settings);
         assert!(settings.contains("No Plan"));
-        assert!(settings.contains("Subscription &amp; Billing"));
+        assert!(settings.contains("Subscription and billing"));
         assert!(settings.contains(r#"href="/pricing""#));
     }
 

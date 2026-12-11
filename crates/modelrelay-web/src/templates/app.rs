@@ -17,7 +17,7 @@ const APP_CSS: &str = include_str!("app/app.css");
 const CORE_JS: &str = include_str!("app/core.js");
 /// What the pages share, then each page. A page whose section the account
 /// does not have finds nothing to draw into and does nothing.
-const PAGE_JS: [&str; 8] = [
+const PAGE_JS: [&str; 9] = [
     include_str!("app/lib.js"),
     include_str!("app/routing.js"),
     include_str!("app/modelform.js"),
@@ -26,6 +26,7 @@ const PAGE_JS: [&str; 8] = [
     include_str!("app/machines.js"),
     include_str!("app/spend.js"),
     include_str!("app/clouds.js"),
+    include_str!("app/accounts.js"),
 ];
 
 /// A section of the dashboard, with a page and an address of its own.
@@ -172,6 +173,14 @@ fn svg(class: &str, paths: &str) -> String {
 
 const THEME_TOGGLE: &str = r#"<button type="button" class="app-icon-btn js-theme-toggle" aria-label="Switch between light and dark" title="Light / dark"><svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></button>"#;
 
+/// One line a page says once: what a form did, or why it could not.
+#[derive(Debug, Clone, Copy)]
+pub struct AppNotice<'a> {
+    pub text: &'a str,
+    /// Whether it says something could not be done.
+    pub error: bool,
+}
+
 /// What the shell is told about the account and the pages it holds.
 pub struct AppShell<'a> {
     /// The section to show first: the one the address names.
@@ -189,6 +198,8 @@ pub struct AppShell<'a> {
     /// What the relay is asked for whichever page is showing, for the
     /// counts beside the navigation.
     pub always: &'a [&'a str],
+    /// What the form that led to this page did, to be said once.
+    pub notice: Option<AppNotice<'a>>,
     /// Extra markup for `<head>`: the pages' styles.
     pub head: &'a str,
     /// Extra markup before `</body>`: the pages' scripts.
@@ -256,6 +267,9 @@ pub fn app_shell(shell: &AppShell<'_>) -> String {
         "relayUrl": shell.relay_url.trim().trim_end_matches('/'),
         "views": views_json,
         "always": shell.always,
+        "notice": shell
+            .notice
+            .map(|notice| serde_json::json!({ "text": notice.text, "error": notice.error })),
     })
     .to_string()
     .replace("</", "<\\/");
@@ -432,6 +446,7 @@ mod tests {
             fleet_base: "/dashboard/fleet",
             views,
             always: &["workers"],
+            notice: None,
             head: "",
             scripts: "",
         })
@@ -545,6 +560,33 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_is_told_to_the_scripts_and_cannot_close_the_script() {
+        let views = all();
+        let with = |notice| {
+            app_shell(&AppShell {
+                active: AppView::Keys,
+                email: "ada@example.com",
+                is_admin: false,
+                relay_url: "https://relay.example",
+                csrf_token: "tok",
+                fleet_base: "/dashboard/fleet",
+                views: &views,
+                always: &[],
+                notice,
+                head: "",
+                scripts: "",
+            })
+        };
+        assert!(with(None).contains(r#""notice":null"#));
+        let said = with(Some(AppNotice {
+            text: "Made the key </script><b>",
+            error: true,
+        }));
+        assert!(said.contains(r#""notice":{"error":true,"text":"Made the key <\/script><b>"}"#));
+        assert!(CORE_JS.contains("cfg.notice"));
+    }
+
+    #[test]
     fn the_model_form_sets_every_field_of_a_virtual_model() {
         let form = include_str!("app/modelform.js");
         // Each server and each cloud can be chosen.
@@ -604,6 +646,12 @@ mod tests {
             for gone in ["scope=all", "account_id=", "/accounts", "allScopes"] {
                 assert!(!js.contains(gone), "{gone}");
             }
+        }
+        // The administrators' page is about who has an account, and asks
+        // the relay for nothing any account holds.
+        let administrators = include_str!("app/accounts.js");
+        for gone in ["MR.fleet", "MR.api", "MR.data"] {
+            assert!(!administrators.contains(gone), "{gone}");
         }
     }
 

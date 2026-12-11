@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::state::CloudState;
 
-use super::{OptionalSession, auth, csrf, webhook};
+use super::{OptionalSession, auth, csrf, notice, webhook};
 
 /// The fewest characters a password may have.
 const MIN_PASSWORD_CHARS: usize = 8;
@@ -801,13 +801,20 @@ pub async fn registration_set(
     .await
     {
         tracing::error!("registration setting error: {e}");
-        return accounts_error(
-            "/dashboard/accounts/registration",
+        return notice::failed(
+            &session,
+            ACCOUNTS_PAGE,
             "Could not save that. Please try again.",
-        );
+        )
+        .await;
     }
     tracing::info!(by = %admin, registration = value, "registration setting changed");
-    Redirect::to(ACCOUNTS_PAGE).into_response()
+    let said = if value == "open" {
+        "Registration is open. Anyone who reaches this site can make an account."
+    } else {
+        "Registration is closed. Only administrators make accounts."
+    };
+    notice::done(&session, ACCOUNTS_PAGE, said).await
 }
 
 #[derive(Deserialize)]
@@ -827,22 +834,22 @@ pub async fn account_create(
     State(state): State<Arc<CloudState>>,
     Form(form): Form<CreateAccountForm>,
 ) -> Response {
-    const PATH: &str = "/dashboard/accounts/create";
     let (admin, pool) = match signed_in_admin(&session, &state).await {
         Ok(found) => found,
         Err(refusal) => return *refusal,
     };
+    let refuse = |why: &'static str| notice::failed(&session, ACCOUNTS_PAGE, why);
     let Some(email) = normalized_email(&form.email) else {
-        return accounts_error(PATH, "Enter a valid email address.");
+        return refuse("That is not an email address, so no account was made.").await;
     };
     if let Some(problem) = password_problem(&form.password) {
-        return accounts_error(PATH, problem);
+        return refuse(problem).await;
     }
     let hash = match auth::hash_password(&form.password) {
         Ok(hash) => hash,
         Err(e) => {
             tracing::error!("account create password hash error: {e}");
-            return accounts_error(PATH, "Could not make the account. Please try again.");
+            return refuse("Could not make the account. Please try again.").await;
         }
     };
     let made_by = MadeBy::Administrator {
@@ -852,13 +859,17 @@ pub async fn account_create(
         Ok(account) => {
             tracing::info!(by = %admin, account = %account.id, "an administrator made an account");
             give_first_key(&state, &pool, account.id).await;
-            Redirect::to(ACCOUNTS_PAGE).into_response()
+            let said = format!("Made an account for {email}. Pass its password on to its owner.");
+            notice::done(&session, ACCOUNTS_PAGE, &said).await
         }
-        Err(CreateError::Taken) => accounts_error(PATH, "That email already has an account."),
-        Err(CreateError::Closed) => accounts_error(PATH, "Registration is closed."),
+        Err(CreateError::Taken) => {
+            let said = format!("{email} already has an account.");
+            notice::failed(&session, ACCOUNTS_PAGE, &said).await
+        }
+        Err(CreateError::Closed) => refuse("Registration is closed.").await,
         Err(CreateError::Database(e)) => {
             tracing::error!("account create insert error: {e}");
-            accounts_error(PATH, "Could not make the account. Please try again.")
+            refuse("Could not make the account. Please try again.").await
         }
     }
 }
@@ -878,40 +889,38 @@ pub async fn account_admin_set(
     Path(account): Path<Uuid>,
     Form(form): Form<AdminFlagForm>,
 ) -> Response {
-    let path = format!("/dashboard/accounts/{account}/admin");
     let (admin, pool) = match signed_in_admin(&session, &state).await {
         Ok(found) => found,
         Err(refusal) => return *refusal,
     };
     let make_admin = form.admin == "true";
-    let changed: Result<bool, sqlx::Error> = async {
+    let changed: Result<Option<String>, sqlx::Error> = async {
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(ACCOUNTS_LOCK)
             .execute(&mut *tx)
             .await?;
-        let rows = if make_admin {
-            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+        let email: Option<String> = if make_admin {
+            sqlx::query_scalar("UPDATE users SET is_admin = true WHERE id = $1 RETURNING email")
                 .bind(account)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?
-                .rows_affected()
         } else {
-            sqlx::query(
+            sqlx::query_scalar(
                 "UPDATE users SET is_admin = false WHERE id = $1 \
-                 AND EXISTS(SELECT 1 FROM users WHERE is_admin AND id <> $1)",
+                 AND EXISTS(SELECT 1 FROM users WHERE is_admin AND id <> $1) \
+                 RETURNING email",
             )
             .bind(account)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?
-            .rows_affected()
         };
         tx.commit().await?;
-        Ok(rows > 0)
+        Ok(email)
     }
     .await;
     match changed {
-        Ok(true) => {
+        Ok(Some(email)) => {
             tracing::info!(by = %admin, account = %account, make_admin, "administrator flag changed");
             if !make_admin
                 && let Err(error) = revoke_keys_unless_entitled(&state, &pool, account).await
@@ -922,15 +931,29 @@ pub async fn account_admin_set(
                     "could not revoke the API keys of an account that may no longer use the relay"
                 );
             }
-            Redirect::to(ACCOUNTS_PAGE).into_response()
+            let said = if make_admin {
+                format!("{email} is now an administrator.")
+            } else {
+                format!("{email} is no longer an administrator.")
+            };
+            notice::done(&session, ACCOUNTS_PAGE, &said).await
         }
-        Ok(false) => accounts_error(
-            &path,
-            "Nothing changed: there is no such account, or it is the only administrator, and one always remains.",
-        ),
+        Ok(None) => {
+            notice::failed(
+                &session,
+                ACCOUNTS_PAGE,
+                "Nothing changed: there is no such account, or it is the only administrator, and one always remains.",
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!("administrator flag update error: {e}");
-            accounts_error(&path, "Could not save that. Please try again.")
+            notice::failed(
+                &session,
+                ACCOUNTS_PAGE,
+                "Could not save that. Please try again.",
+            )
+            .await
         }
     }
 }
@@ -956,14 +979,14 @@ pub async fn account_remove(
     State(state): State<Arc<CloudState>>,
     Path(account): Path<Uuid>,
 ) -> Response {
-    let path = format!("/dashboard/accounts/{account}/remove");
     let (admin, pool) = match signed_in_admin(&session, &state).await {
         Ok(found) => found,
         Err(refusal) => return *refusal,
     };
+    let refuse = |why: &'static str| notice::failed(&session, ACCOUNTS_PAGE, why);
     // Which also keeps one administrator: the one doing this.
     if account == admin {
-        return accounts_error(&path, "You cannot remove the account you are signed in to.");
+        return refuse("You cannot remove the account you are signed in to.").await;
     }
     let paying = state.billing()
         && sqlx::query_scalar::<_, bool>(
@@ -974,10 +997,10 @@ pub async fn account_remove(
         .await
         .unwrap_or(true);
     if paying {
-        return accounts_error(
-            &path,
+        return refuse(
             "This account has an active subscription, which removing it would not end. Cancel the subscription first.",
-        );
+        )
+        .await;
     }
 
     // The keys go first. Were the account to go first and the relay then
@@ -986,31 +1009,32 @@ pub async fn account_remove(
         Ok(revoked) => revoked,
         Err(error) => {
             tracing::error!(account = %account, error, "could not revoke the API keys of an account being removed");
-            return accounts_error(
-                &path,
+            return refuse(
                 "The relay could not revoke this account's API keys, so the account was not removed. Please try again.",
-            );
+            )
+            .await;
         }
     };
-    let removed = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(account)
-        .execute(&pool)
-        .await
-        .map(|done| done.rows_affected() > 0);
+    let removed: Result<Option<String>, sqlx::Error> =
+        sqlx::query_scalar("DELETE FROM users WHERE id = $1 RETURNING email")
+            .bind(account)
+            .fetch_optional(&pool)
+            .await;
     match removed {
-        Ok(true) => {
+        Ok(Some(email)) => {
             // A key made while this was under way was made before the
             // account went, and none can be made after.
             if let Err(error) = revoke_every_key(&state, account).await {
                 tracing::error!(account = %account, error, "could not look again for API keys of a removed account");
             }
             tracing::info!(by = %admin, account = %account, revoked, "an administrator removed an account");
-            Redirect::to(ACCOUNTS_PAGE).into_response()
+            let said = format!("Removed {email}. Its API keys no longer work.");
+            notice::done(&session, ACCOUNTS_PAGE, &said).await
         }
-        Ok(false) => accounts_error(&path, "There is no such account."),
+        Ok(None) => refuse("There is no such account.").await,
         Err(e) => {
             tracing::error!("account delete error: {e}");
-            accounts_error(&path, "Could not remove the account. Please try again.")
+            refuse("Could not remove the account. Please try again.").await
         }
     }
 }
@@ -1030,23 +1054,24 @@ pub async fn account_password_set(
     Path(account): Path<Uuid>,
     Form(form): Form<SetPasswordForm>,
 ) -> Response {
-    let path = format!("/dashboard/accounts/{account}/password");
     let (admin, pool) = match signed_in_admin(&session, &state).await {
         Ok(found) => found,
         Err(refusal) => return *refusal,
     };
+    let refuse = |why: &'static str| notice::failed(&session, ACCOUNTS_PAGE, why);
     if let Some(problem) = password_problem(&form.password) {
-        return accounts_error(&path, problem);
+        return refuse(problem).await;
     }
     match store_password(&pool, account, &form.password).await {
-        Ok(true) => {
+        Ok(Some(email)) => {
             tracing::info!(by = %admin, account = %account, "an administrator set an account's password");
-            Redirect::to(ACCOUNTS_PAGE).into_response()
+            let said = format!("{email} has a new password. Pass it on to its owner.");
+            notice::done(&session, ACCOUNTS_PAGE, &said).await
         }
-        Ok(false) => accounts_error(&path, "There is no such account."),
+        Ok(None) => refuse("There is no such account.").await,
         Err(e) => {
             tracing::error!("password update error: {e}");
-            accounts_error(&path, "Could not save the password. Please try again.")
+            refuse("Could not save the password. Please try again.").await
         }
     }
 }
@@ -1067,11 +1092,11 @@ pub async fn password_change(
     State(state): State<Arc<CloudState>>,
     Form(form): Form<ChangePasswordForm>,
 ) -> Response {
-    const PATH: &str = "/dashboard/password";
     let (user_id, pool) = match signed_in(&session, &state).await {
         Ok(found) => found,
         Err(refusal) => return *refusal,
     };
+    let refuse = |why: &'static str| notice::failed(&session, SETTINGS_PAGE, why);
     let stored: Option<Option<String>> =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user_id)
@@ -1085,72 +1110,83 @@ pub async fn password_change(
     if let Some(stored) = stored
         && !auth::verify_password(&form.current, &stored)
     {
-        return accounts_error(PATH, "The current password is not right.");
+        return refuse("The current password is not right, so the password was not changed.").await;
     }
     if let Some(problem) = password_problem(&form.password) {
-        return accounts_error(PATH, problem);
+        return refuse(problem).await;
     }
     match store_password(&pool, user_id, &form.password).await {
-        Ok(_) => Redirect::to(SETTINGS_PAGE).into_response(),
+        Ok(_) => notice::done(&session, SETTINGS_PAGE, "Your password is changed.").await,
         Err(e) => {
             tracing::error!("password update error: {e}");
-            accounts_error(PATH, "Could not save the password. Please try again.")
+            refuse("Could not save the password. Please try again.").await
         }
     }
 }
 
-async fn store_password(pool: &PgPool, account: Uuid, password: &str) -> Result<bool, String> {
+/// Gives an account a password, and says whose it was: nobody's when there
+/// is no such account.
+async fn store_password(
+    pool: &PgPool,
+    account: Uuid,
+    password: &str,
+) -> Result<Option<String>, String> {
     let hash = auth::hash_password(password)?;
-    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+    sqlx::query_scalar("UPDATE users SET password_hash = $1 WHERE id = $2 RETURNING email")
         .bind(hash)
         .bind(account)
-        .execute(pool)
+        .fetch_optional(pool)
         .await
-        .map(|done| done.rows_affected() > 0)
         .map_err(|e| e.to_string())
 }
 
 // ─── What the dashboard shows of this ───────────────────────────────────────
 
-/// The card every account changes its own password on.
-pub(super) fn password_card_html(has_password: bool, csrf_field: &str) -> String {
+/// The panel every account changes its own password on.
+pub(super) fn password_panel_html(has_password: bool, csrf_field: &str) -> String {
     let current = if has_password {
-        r#"<div class="form-group">
-            <label for="acct-current">Current password</label>
-            <input type="password" id="acct-current" name="current" required autocomplete="current-password">
-          </div>"#
+        r#"<div class="field">
+              <label for="acct-current">Current password</label>
+              <input class="input" type="password" id="acct-current" name="current" required autocomplete="current-password">
+            </div>"#
     } else {
         ""
     };
-    let (heading, sub) = if has_password {
+    let (heading, sub, button) = if has_password {
         (
             "Password",
             "Changing it does not sign out the places you are signed in.",
+            "Change password",
         )
     } else {
         (
             "Set a password",
             "This account has no password yet. Set one to sign in with your email.",
+            "Set password",
         )
     };
     format!(
-        r#"<div class="dash-surface acct-card">
-          <div class="dash-surface-head">
-            <div>
-              <h2>{heading}</h2>
-              <p class="dash-surface-sub">{sub}</p>
+        r#"<section class="panel">
+          <div class="panel-head">
+            <div class="panel-titles">
+              <h2 class="panel-title">{heading}</h2>
+              <p class="panel-sub">{sub}</p>
             </div>
           </div>
-          <form method="POST" action="/dashboard/password" class="acct-form">
+          <form method="POST" action="/dashboard/password" class="pad stack-sm">
             {csrf_field}
             {current}
-            <div class="form-group">
+            <div class="field">
               <label for="acct-new">New password</label>
-              <input type="password" id="acct-new" name="password" required minlength="{MIN_PASSWORD_CHARS}" placeholder="At least {MIN_PASSWORD_CHARS} characters" autocomplete="new-password">
+              <input class="input" type="password" id="acct-new" name="password" required minlength="{MIN_PASSWORD_CHARS}" autocomplete="new-password" aria-describedby="acct-new-help">
+              <div class="field-help" id="acct-new-help">At least {MIN_PASSWORD_CHARS} characters.</div>
             </div>
-            <button type="submit" class="btn btn-sm">Save password</button>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-sm">{button}</button>
+              <label class="check"><input type="checkbox" data-show-passwords> Show what I type</label>
+            </div>
           </form>
-        </div>"#
+        </section>"#
     )
 }
 
@@ -1166,7 +1202,10 @@ struct ListedAccount {
 
 /// What an administrator sees of the accounts: who has one, and the
 /// controls over that. Nothing an account holds on the relay is here.
-#[allow(clippy::too_many_lines)]
+///
+/// Each account is a row that says who it is; what can be done to one is in
+/// the row's menu, which the page's script fills from what the row says of
+/// itself.
 pub(super) async fn accounts_panel_html(
     pool: &PgPool,
     me: Uuid,
@@ -1191,173 +1230,104 @@ pub(super) async fn accounts_panel_html(
         .await
         .unwrap_or(0);
 
-    let mut out = String::new();
-    let (state_badge, state_text, button, next) = if open {
-        (
-            "<span class=\"badge badge-active\">Open</span>",
-            "Anyone who reaches this site can make an account on <code>/signup</code>.",
-            "Close registration",
-            "false",
-        )
-    } else {
-        (
-            "<span class=\"badge\">Closed</span>",
-            "Only you and the other administrators make accounts.",
-            "Open registration",
-            "true",
-        )
-    };
-    let _ = write!(
-        out,
-        r#"<div class="dash-keys-grid">
-        <div class="dash-surface acct-card">
-          <div class="dash-surface-head">
-            <div>
-              <h2>Registration {state_badge}</h2>
-              <p class="dash-surface-sub">{state_text}</p>
+    let mut out = format!(
+        r#"<section class="panel" id="accounts-list" data-actions="{ACCOUNTS_PAGE}" data-min-password="{MIN_PASSWORD_CHARS}">
+          <div class="panel-head">
+            <div class="panel-titles">
+              <h2 class="panel-title">Everyone <span class="count">{total}</span></h2>
+            </div>
+            <div class="panel-tools">
+              <input type="search" class="input search" id="accounts-find" placeholder="Find an account" aria-label="Find an account" hidden>
             </div>
           </div>
-          <form method="POST" action="/dashboard/accounts/registration">
-            {csrf_field}
-            <input type="hidden" name="open" value="{next}">
-            <button type="submit" class="btn btn-sm btn-secondary">{button}</button>
-          </form>
-        </div>
-        <div class="dash-surface acct-card">
-          <div class="dash-surface-head">
-            <div>
-              <h2>Make an account</h2>
-              <p class="dash-surface-sub">Pass the password on to its owner, who can change it after signing in.</p>
-            </div>
-          </div>
-          <form method="POST" action="/dashboard/accounts/create" class="acct-form">
-            {csrf_field}
-            <div class="form-group">
-              <label for="acct-make-email">Email</label>
-              <input type="email" id="acct-make-email" name="email" required placeholder="them@example.com" autocomplete="off">
-            </div>
-            <div class="form-group">
-              <label for="acct-make-password">Password</label>
-              <input type="text" id="acct-make-password" name="password" required minlength="{MIN_PASSWORD_CHARS}" placeholder="At least {MIN_PASSWORD_CHARS} characters" autocomplete="off">
-            </div>
-            <label class="acct-check"><input type="checkbox" name="admin" value="true"> Administrator</label>
-            <button type="submit" class="btn btn-sm">Make account</button>
-          </form>
-        </div>
-        </div>"#
-    );
-
-    let _ = write!(
-        out,
-        r#"<div class="dash-surface">
-          <div class="dash-surface-head">
-            <div>
-              <h2>Accounts <span class="dash-count-pill">{total}</span></h2>
-              <p class="dash-surface-sub">Each account has its own keys, machines and models, and sees no other account's.</p>
-            </div>
-          </div>
-          <div class="acct-list">"#
+          <div class="rows">"#
     );
     for account in &listed {
-        let id = account.id;
-        let email = html_escape(&account.email);
-        let joined = account.created_at.format("%b %d, %Y");
-        let mut badges = String::new();
-        if account.is_admin {
-            badges.push_str(" <span class=\"badge badge-active\">Admin</span>");
-        }
-        if id == me {
-            badges.push_str(" <span class=\"badge\">You</span>");
-        }
-        if billing && let Some(plan) = &account.plan {
-            let _ = write!(
-                badges,
-                " <span class=\"badge\">{}</span>",
-                html_escape(plan)
-            );
-        }
-        let keys = match account.keys {
-            1 => "1 key".to_string(),
-            n => format!("{n} keys"),
-        };
-        let (flag_value, flag_label, flag_class) = if account.is_admin {
-            ("false", "Remove admin", "btn btn-sm btn-secondary")
-        } else {
-            ("true", "Make admin", "btn btn-sm btn-secondary")
-        };
-        let remove = if id == me {
-            String::new()
-        } else {
-            format!(
-                r#"<form method="POST" action="/dashboard/accounts/{id}/remove">
-                  {csrf_field}
-                  <button type="submit" class="btn btn-sm btn-danger"
-                    onclick="return confirm('Remove this account? Its API keys stop working and nobody can sign in to it. This cannot be undone.')">Remove</button>
-                </form>"#
-            )
-        };
-        let _ = write!(
-            out,
-            r#"<div class="acct-row">
-              <div class="acct-who">
-                <span class="acct-email">{email}{badges}</span>
-                <span class="acct-meta">Since {joined} &middot; {keys} &middot; ID <code class="acct-id">{id}</code></span>
-              </div>
-              <div class="acct-actions">
-                <form method="POST" action="/dashboard/accounts/{id}/admin">
-                  {csrf_field}
-                  <input type="hidden" name="admin" value="{flag_value}">
-                  <button type="submit" class="{flag_class}">{flag_label}</button>
-                </form>
-                <form method="POST" action="/dashboard/accounts/{id}/password" class="acct-inline">
-                  {csrf_field}
-                  <input type="text" name="password" required minlength="{MIN_PASSWORD_CHARS}" placeholder="New password" autocomplete="off" aria-label="New password for {email}">
-                  <button type="submit" class="btn btn-sm btn-secondary">Set password</button>
-                </form>
-                {remove}
-              </div>
-            </div>"#
-        );
+        out.push_str(&account_row_html(account, me, billing));
     }
     out.push_str("</div>");
     if total > ACCOUNTS_LISTED {
         let _ = write!(
             out,
-            "<p class=\"dash-surface-sub\">Showing the first {ACCOUNTS_LISTED} of {total}.</p>"
+            r#"<div class="panel-foot"><span class="form-note">Showing the first {ACCOUNTS_LISTED} of {total}.</span></div>"#
         );
     }
-    out.push_str("</div>");
+    out.push_str("</section>");
+    out.push_str(&registration_panel_html(open, csrf_field));
     out
 }
 
-/// Styles of the account cards and the administrators' list.
-pub(super) const fn accounts_css() -> &'static str {
-    r"<style>
-    .acct-card { align-self: start; }
-    .acct-form { max-width: 420px; }
-    .acct-form .form-group { margin-bottom: 14px; }
-    .acct-form input[type=email], .acct-form input[type=password], .acct-form input[type=text],
-    .acct-inline input[type=text] {
-      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--bg-elevated, var(--bg)); color: var(--text); font: inherit;
+fn account_row_html(account: &ListedAccount, me: Uuid, billing: bool) -> String {
+    let id = account.id;
+    let email = html_escape(&account.email);
+    let joined = account.created_at.format("%b %-d, %Y");
+    let mut tags = String::new();
+    if account.is_admin {
+        tags.push_str(r#" <span class="tag accent">Admin</span>"#);
     }
-    .acct-form label { display: block; font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 6px; }
-    .acct-check { display: flex !important; align-items: center; gap: 8px; margin: 4px 0 14px; }
-    .acct-check input { width: auto; }
-    .acct-list { display: flex; flex-direction: column; }
-    .acct-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-      padding: 12px 0; border-top: 1px solid var(--border);
+    if id == me {
+        tags.push_str(r#" <span class="tag">You</span>"#);
     }
-    .acct-row:first-child { border-top: 0; }
-    .acct-who { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-    .acct-email { font-weight: 600; overflow-wrap: anywhere; }
-    .acct-meta { font-size: 0.82rem; color: var(--text-secondary); }
-    .acct-id { font-size: 0.76rem; user-select: all; }
-    .acct-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .acct-inline { display: flex; align-items: center; gap: 8px; }
-    .acct-inline input[type=text] { width: 170px; }
-    </style>"
+    if billing && let Some(plan) = &account.plan {
+        let tone = if plan == "active" { " ok" } else { "" };
+        let _ = write!(
+            tags,
+            r#" <span class="tag{tone}">{}</span>"#,
+            html_escape(&plan.replace('_', " "))
+        );
+    }
+    let keys = match account.keys {
+        0 => "no keys".to_string(),
+        1 => "1 key".to_string(),
+        n => format!("{n} keys"),
+    };
+    format!(
+        r#"<div class="row" data-account="{id}" data-email="{email}" data-admin="{admin}" data-me="{mine}">
+              <div class="row-main">
+                <span class="row-title"><span class="acct-email">{email}</span>{tags}</span>
+                <span class="row-sub">Since {joined} &middot; {keys}</span>
+              </div>
+              <div class="row-side" data-account-menu></div>
+            </div>"#,
+        admin = account.is_admin,
+        mine = id == me,
+    )
+}
+
+/// Whether anyone may sign up: said, and changed, in one row.
+fn registration_panel_html(open: bool, csrf_field: &str) -> String {
+    let (state_text, next, confirm) = if open {
+        (
+            "On. Anyone who reaches this site can make an account at <code>/signup</code>.",
+            "false",
+            "",
+        )
+    } else {
+        (
+            "Off. Only administrators make accounts.",
+            "true",
+            r#" data-confirm="Anyone who can reach this site will be able to make an account, connect machines to the relay and call its models." data-confirm-title="Let anyone sign up?" data-confirm-label="Open registration" data-confirm-safe"#,
+        )
+    };
+    format!(
+        r#"<section class="panel">
+          <div class="rows">
+            <div class="row">
+              <div class="row-main">
+                <span class="row-title" id="acct-registration-label">Let anyone sign up</span>
+                <span class="row-sub">{state_text}</span>
+              </div>
+              <div class="row-side">
+                <form method="POST" action="/dashboard/accounts/registration"{confirm}>
+                  {csrf_field}
+                  <input type="hidden" name="open" value="{next}">
+                  <button type="submit" class="switch-btn" role="switch" aria-checked="{open}" aria-labelledby="acct-registration-label"><span class="switch-track"></span></button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>"#
+    )
 }
 
 #[cfg(test)]
@@ -1457,12 +1427,45 @@ mod tests {
     }
 
     #[test]
-    fn the_password_card_asks_for_the_current_password_only_when_there_is_one() {
-        let with = password_card_html(true, "");
+    fn the_password_panel_asks_for_the_current_password_only_when_there_is_one() {
+        let with = password_panel_html(true, "");
         assert!(with.contains("name=\"current\""));
-        let without = password_card_html(false, "");
+        let without = password_panel_html(false, "");
         assert!(!without.contains("name=\"current\""));
         assert!(without.contains("Set a password"));
+    }
+
+    #[test]
+    fn an_account_row_says_who_it_is_and_never_writes_an_email_as_markup() {
+        let account = ListedAccount {
+            id: Uuid::nil(),
+            email: "a\"><b>@example.com".to_string(),
+            is_admin: true,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            keys: 2,
+            plan: Some("past_due".to_string()),
+        };
+        let row = account_row_html(&account, Uuid::nil(), true);
+        assert!(row.contains(r#"data-admin="true""#));
+        assert!(row.contains(r#"data-me="true""#));
+        assert!(row.contains("2 keys"));
+        assert!(row.contains("past due"));
+        assert!(!row.contains("<b>"));
+        // Without billing, no plan is shown.
+        assert!(!account_row_html(&account, Uuid::max(), false).contains("past due"));
+        assert!(account_row_html(&account, Uuid::max(), false).contains(r#"data-me="false""#));
+    }
+
+    #[test]
+    fn opening_registration_asks_first_and_closing_it_does_not() {
+        let closed = registration_panel_html(false, "");
+        assert!(closed.contains(r#"aria-checked="false""#));
+        assert!(closed.contains(r#"name="open" value="true""#));
+        assert!(closed.contains("data-confirm="));
+        let open = registration_panel_html(true, "");
+        assert!(open.contains(r#"aria-checked="true""#));
+        assert!(open.contains(r#"name="open" value="false""#));
+        assert!(!open.contains("data-confirm="));
     }
 
     #[test]

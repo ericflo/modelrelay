@@ -292,13 +292,35 @@
     if (attr === 'light' || attr === 'dark') return attr;
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   }
-  Array.prototype.forEach.call(document.querySelectorAll('.js-theme-toggle'), function(toggle) {
-    toggle.addEventListener('click', function() {
-      var next = effectiveTheme() === 'light' ? 'dark' : 'light';
+  // What was chosen, or 'system' when nothing was.
+  function chosenTheme() {
+    var attr = document.documentElement.getAttribute('data-theme');
+    return attr === 'light' || attr === 'dark' ? attr : 'system';
+  }
+  function showTheme() {
+    var chosen = chosenTheme();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-theme-set]'), function(b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-theme-set') === chosen ? 'true' : 'false');
+    });
+  }
+  function setTheme(next) {
+    if (next === 'light' || next === 'dark') {
       document.documentElement.setAttribute('data-theme', next);
       try { localStorage.setItem('mr_theme', next); } catch (_) {}
-    });
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+      try { localStorage.removeItem('mr_theme'); } catch (_) {}
+    }
+    showTheme();
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.js-theme-toggle'), function(toggle) {
+    toggle.addEventListener('click', function() { setTheme(effectiveTheme() === 'light' ? 'dark' : 'light'); });
   });
+  document.addEventListener('click', function(e) {
+    var b = e.target.closest ? e.target.closest('[data-theme-set]') : null;
+    if (b) setTheme(b.getAttribute('data-theme-set'));
+  });
+  showTheme();
 
   // ── Toasts ──
   function toast(message, isError) {
@@ -308,9 +330,50 @@
     node.setAttribute('role', isError ? 'alert' : 'status');
     box.appendChild(node);
     while (box.children.length > 4) box.removeChild(box.firstChild);
-    setTimeout(function() { if (node.parentNode) node.parentNode.removeChild(node); }, isError ? 8000 : 4000);
+    // Something that could not be done stays until it has been read.
+    var gone = function() { if (node.parentNode) node.parentNode.removeChild(node); };
+    if (isError) {
+      var close = el('button', 'toast-close');
+      close.type = 'button';
+      close.setAttribute('aria-label', 'Dismiss');
+      close.appendChild(icon('x'));
+      close.addEventListener('click', gone);
+      node.appendChild(close);
+    }
+    setTimeout(gone, isError ? 20000 : 4500);
   }
   MR.toast = toast;
+  // What the form that led to this page did.
+  if (cfg.notice && cfg.notice.text) toast(cfg.notice.text, !!cfg.notice.error);
+
+  // Send a form the page has no markup for: submit(action, { name: value }).
+  // The page that answers says what happened.
+  MR.submit = function(action, fields) {
+    var form = el('form');
+    form.method = 'POST';
+    form.action = action;
+    form.hidden = true;
+    var all = Object.assign({ _csrf: cfg.csrfToken || '' }, fields || {});
+    Object.keys(all).forEach(function(name) {
+      if (all[name] === undefined || all[name] === null) return;
+      var input = el('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = String(all[name]);
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  };
+
+  // "Show what I type", for the passwords of the form it is in.
+  document.addEventListener('change', function(e) {
+    var box = e.target;
+    if (!box || !box.hasAttribute || !box.hasAttribute('data-show-passwords') || !box.form) return;
+    Array.prototype.forEach.call(box.form.querySelectorAll('input[autocomplete$="-password"]'), function(input) {
+      input.type = box.checked ? 'text' : 'password';
+    });
+  });
 
   // ── Copying ──
   function copyText(text) {

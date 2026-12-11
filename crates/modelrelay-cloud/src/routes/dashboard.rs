@@ -9,12 +9,12 @@ use axum::{Form, Json};
 use modelrelay_protocol::admin_api::{
     ApiKeyMetadata, RoutingStateResponse, UpdateRoutingConfigRequest,
 };
-use modelrelay_web::templates::{AppShell, AppView, app_shell};
+use modelrelay_web::templates::{AppNotice, AppShell, AppView, app_shell};
 use tower_sessions::Session;
 
 use crate::state::CloudState;
 
-use super::{OptionalSession, accounts, csrf};
+use super::{OptionalSession, accounts, csrf, notice};
 
 mod pages;
 
@@ -164,7 +164,7 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
     } else {
         None
     };
-    let password_card = accounts::password_card_html(user.has_password, &csrf_field);
+    let password_panel = accounts::password_panel_html(user.has_password, &csrf_field);
 
     let views = dashboard_views(&DashboardView {
         relay_url: &state.public_relay_url,
@@ -173,7 +173,10 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         other_keys: &other_keys,
         billing,
         csrf_field: &csrf_field,
-        password_card_html: &password_card,
+        email: &user.email,
+        account_id: user_id,
+        is_admin: user.is_admin,
+        password_panel_html: &password_panel,
         accounts_panel_html: accounts_panel.as_deref(),
     });
     // A section this account does not have leads to the one every account
@@ -182,8 +185,8 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         return Redirect::to(AppView::Overview.path()).into_response();
     }
 
-    let head = format!("{}\n{}", dashboard_css(), accounts::accounts_css());
-    let scripts = dashboard_shared_js();
+    // What the form that led here did, said once.
+    let said = notice::take(&session).await;
     Html(app_shell(&AppShell {
         active: wanted,
         email: &user.email,
@@ -198,8 +201,12 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         } else {
             &[]
         },
-        head: &head,
-        scripts,
+        notice: said.as_ref().map(|said| AppNotice {
+            text: &said.text,
+            error: said.error,
+        }),
+        head: dashboard_css(),
+        scripts: dashboard_shared_js(),
     }))
     .into_response()
 }
@@ -343,19 +350,22 @@ pub async fn keys_generate(
             .into_response();
     }
 
+    let keys = AppView::Keys.path();
     let name = accounts::key_name(form.name.as_deref());
     match accounts::make_key(&state, pool, user_id, &name).await {
         Ok(key_id) => {
             tracing::info!(key_id = %key_id, account = %user_id, "API key made");
-            Redirect::to(AppView::Keys.path()).into_response()
+            let said = format!("Made the key \u{201c}{name}\u{201d}.");
+            notice::done(&session, keys, &said).await
         }
         Err(e) => {
             tracing::error!("keys_generate error: {e}");
-            error_page(
-                PATH,
-                "Could not generate an API key. The relay may be unreachable. Please try again later.",
+            notice::failed(
+                &session,
+                keys,
+                "Could not make an API key: the relay may be unreachable. Please try again.",
             )
-            .into_response()
+            .await
         }
     }
 }
@@ -379,8 +389,9 @@ pub async fn keys_revoke(
         Err(r) => return r.into_response(),
     };
 
-    let key_row: Option<(String,)> = sqlx::query_as(
-        "SELECT key_id FROM api_keys WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    let keys = AppView::Keys.path();
+    let key_row: Option<(String, String)> = sqlx::query_as(
+        "SELECT key_id, name FROM api_keys WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
     )
     .bind(key_uuid)
     .bind(user_id)
@@ -389,8 +400,8 @@ pub async fn keys_revoke(
     .ok()
     .flatten();
 
-    let Some((key_id,)) = key_row else {
-        return error_page(&path, "API key not found or already revoked.").into_response();
+    let Some((key_id, name)) = key_row else {
+        return notice::failed(&session, keys, "That key is already revoked.").await;
     };
 
     if let (Some(internal_url), Some(internal_secret)) =
@@ -405,11 +416,12 @@ pub async fn keys_revoke(
         .await
         {
             tracing::error!(key_id = %key_id, error = %e, "keys_revoke server call failed");
-            return error_page(
-                &path,
-                "Could not revoke the API key on the relay server. The key is still active — please retry.",
+            return notice::failed(
+                &session,
+                keys,
+                "The relay could not revoke the key, so it still works. Please try again.",
             )
-            .into_response();
+            .await;
         }
     } else {
         tracing::warn!("relay connection not configured — revoking key locally only");
@@ -421,11 +433,18 @@ pub async fn keys_revoke(
         .await
     {
         tracing::error!("keys_revoke db update error: {e}");
-        return error_page(&path, "Could not revoke key. Please try again.").into_response();
+        return notice::failed(
+            &session,
+            keys,
+            "Could not revoke the key. Please try again.",
+        )
+        .await;
     }
 
     tracing::info!(key_id = %key_id, account = %user_id, "API key revoked");
-    Redirect::to(AppView::Keys.path()).into_response()
+    let said =
+        format!("Revoked the key \u{201c}{name}\u{201d}. Anything using it has stopped working.");
+    notice::done(&session, keys, &said).await
 }
 
 /// `POST /dashboard/keys/relay/{key_id}/revoke` — revoke a key the relay has
@@ -436,14 +455,16 @@ pub async fn relay_key_revoke(
     State(state): State<Arc<CloudState>>,
     Path(key_id): Path<String>,
 ) -> Response {
-    const PATH: &str = "/dashboard/keys/relay/revoke";
     let user_id = match require_user(&session).await {
         Ok(id) => id,
         Err(r) => return r.into_response(),
     };
+    let keys = AppView::Keys.path();
+    let refuse = |why: &'static str| notice::failed(&session, keys, why);
     let (Some(internal_url), Some(internal_secret)) = (&state.internal_url, &state.internal_secret)
     else {
-        return error_page(PATH, "This dashboard is not connected to the relay.").into_response();
+        return refuse("This dashboard is not connected to the relay, so the key was not revoked.")
+            .await;
     };
 
     // Only a key the relay says is in this account.
@@ -451,24 +472,21 @@ pub async fn relay_key_revoke(
         Ok(listed) => listed,
         Err(e) => {
             tracing::error!("relay_key_revoke list error: {e}");
-            return error_page(PATH, "Could not reach the relay server. Please retry.")
-                .into_response();
+            return refuse("Could not reach the relay, so the key still works. Please try again.")
+                .await;
         }
     };
-    if !listed.iter().any(|key| key.id == key_id) {
-        return error_page(PATH, "API key not found or already revoked.").into_response();
-    }
+    let Some(key) = listed.iter().find(|key| key.id == key_id) else {
+        return refuse("That key is already revoked.").await;
+    };
 
     if let Err(e) =
         super::webhook::revoke_api_key(&state.http_client, internal_url, internal_secret, &key_id)
             .await
     {
         tracing::error!(key_id = %key_id, error = %e, "relay_key_revoke server call failed");
-        return error_page(
-            PATH,
-            "Could not revoke the API key on the relay server. The key is still active — please retry.",
-        )
-        .into_response();
+        return refuse("The relay could not revoke the key, so it still works. Please try again.")
+            .await;
     }
     if let Some(ref pool) = state.db
         && let Err(e) = sqlx::query(
@@ -484,7 +502,11 @@ pub async fn relay_key_revoke(
     }
 
     tracing::info!(key_id = %key_id, account = %user_id, "API key revoked");
-    Redirect::to(AppView::Keys.path()).into_response()
+    let said = format!(
+        "Revoked the key \u{201c}{}\u{201d}. Anything using it has stopped working.",
+        key.name
+    );
+    notice::done(&session, keys, &said).await
 }
 
 /// Whether the signed-in account may use the relay. See

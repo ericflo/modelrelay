@@ -22,6 +22,7 @@ mod docs;
 mod downloads;
 mod landing;
 mod legal;
+mod notice;
 pub mod oauth;
 mod pricing;
 mod updater;
