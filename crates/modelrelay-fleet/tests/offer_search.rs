@@ -144,6 +144,11 @@ async fn lium_refreshes_after_a_rent_refusal_even_with_an_older_preview_in_fligh
 }
 
 #[tokio::test]
+async fn clore_refreshes_the_daily_ask_after_a_price_refusal_during_a_preview() {
+    refresh_inventory_after_refusal(CloudKind::Clore).await;
+}
+
+#[tokio::test]
 async fn vast_refreshes_after_an_ask_disappears_even_with_an_older_preview_in_flight() {
     refresh_inventory_after_refusal(CloudKind::Vast).await;
 }
@@ -165,6 +170,10 @@ async fn refresh_inventory_after_refusal(kind: CloudKind) {
             }
             let price = if version < 2 { 0.20 } else { 0.25 };
             Json(match kind {
+                CloudKind::Clore => json!({"code":0, "servers":[{
+                    "id":101, "mrl":24, "price":{"on_demand":{"USD-Blockchain":price * 24.0 / 1.05}},
+                    "specs":{"gpu":"1x NVIDIA RTX 3090","gpuram":24,"net":{"down":800}}
+                }]}),
                 CloudKind::Lium => lium_executor(1, price),
                 CloudKind::Vast => json!({"offers":[{
                     "id": if version < 2 { 101 } else { 102 },
@@ -176,6 +185,15 @@ async fn refresh_inventory_after_refusal(kind: CloudKind) {
     };
     let api = Router::new()
         .route("/executors", get(inventory.clone()))
+        .route("/marketplace", get(inventory.clone()))
+        .route(
+            "/my_orders",
+            get(async || Json(json!({"code":0,"orders":[]}))),
+        )
+        .route(
+            "/create_order",
+            post(async || Json(json!({"code":6,"error":"price_not_matching"}))),
+        )
         .route("/api/v0/bundles/", post(inventory))
         .route(
             "/api/v0/asks/{id}/",
@@ -197,6 +215,7 @@ async fn refresh_inventory_after_refusal(kind: CloudKind) {
         );
     let (base, _) = serve(api).await;
     let cloud: Box<dyn Cloud> = match kind {
+        CloudKind::Clore => Box::new(Clore::new(reqwest::Client::new(), &base, "test")),
         CloudKind::Lium => Box::new(Lium::new(reqwest::Client::new(), &base, "test")),
         CloudKind::Vast => Box::new(Vast::new(reqwest::Client::new(), &base, "test")),
         _ => unreachable!(),
@@ -213,16 +232,21 @@ async fn refresh_inventory_after_refusal(kind: CloudKind) {
         started.notified().await;
         assert!(matches!(
             (kind, cloud.rent(&offers[0], &launch).await),
-            (CloudKind::Lium, Err(CloudError::PriceChanged { .. }))
-                | (CloudKind::Vast, Err(CloudError::NoRoom(_)))
+            (
+                CloudKind::Clore | CloudKind::Lium,
+                Err(CloudError::PriceChanged {
+                    usd_per_gpu_hour: None,
+                    ..
+                })
+            ) | (CloudKind::Vast, Err(CloudError::NoRoom(_)))
         ));
         let fresh = cloud.offers(&launch.need).await.unwrap();
         resume.notify_one();
-        assert_eq!(fresh[0].hourly_usd.to_bits(), 0.25_f64.to_bits());
+        assert!((fresh[0].hourly_usd - 0.25).abs() < 1e-9);
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let (old, ()) = tokio::join!(cloud.offers(&launch.need), rerent_lookup);
-        assert_eq!(old.unwrap()[0].hourly_usd.to_bits(), 0.20_f64.to_bits());
+        assert!((old.unwrap()[0].hourly_usd - 0.20).abs() < 1e-9);
     })
     .await
     .unwrap();

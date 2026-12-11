@@ -452,6 +452,13 @@ cheapest remaining hourly rate. With no fallback, the updated rate from the
 rent response or the fresh listing sets the ceiling. If neither supplies a
 usable rate, the relay keeps the previous ceiling. The request's spending
 limit and the original entry-fee limit apply throughout.
+Clore reports `price_not_matching` when a server's daily rate rises above
+the submitted ask. The relay sets aside that daily ask for the account and
+reads the marketplace again when comparing replacement quotes. A new lookup
+after an order gets fresh inventory even if an older preview is still running.
+The relay compares the fee-inclusive hourly rate and submits the chosen daily
+price as the ceiling on the next order. [Clore order API](https://clore.ai/api-docs)
+
 If Lium refuses the image or its registry credentials, the relay tries the
 next provider for this launch. Other launches can still rent those Lium
 hosts. If Lium says the rent may already be in progress, the relay checks
@@ -767,6 +774,12 @@ Clore market offers two $0.21/hour RTX 3090s, one reporting CUDA 12.6 and
 one reporting 13.0. Each order carries a $0.10 entry fee. The replay uses the
 normal failure report, retry delay and client stream to count the orders
 needed for the first token.
+
+Run `benchmark_cold_stream_after_clore_price_change` to replay a 24 GB Clore
+RTX 3090 rising from $4.32 to $4.80 per day. A 48 GB Vast RTX A6000 is
+available at $0.315/hour. Both quotes carry $0.10 in estimated one-time
+costs. The replay uses Clore's normal order interval and models a 256 MB
+download at 960 Mbps on the 3090 and 160 Mbps on the A6000.
 
 Run `benchmark_cold_stream_after_salad_stockout` to replay a marketplace
 where only the 21st cheapest eligible Salad GPU class has stock. The local

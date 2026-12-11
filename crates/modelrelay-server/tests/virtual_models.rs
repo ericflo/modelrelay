@@ -403,19 +403,37 @@ async fn benchmark_cold_stream_on_clore_after_driver_failure() {
 
 const OLD_DRIVER: &str = "The NVIDIA driver on your system is too old (found version 12060)";
 
-fn clore_driver_market(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloreListings {
+    DriverPair,
+    PriceRise,
+}
+
+fn clore_market(
+    market: CloreListings,
     created: tokio::sync::mpsc::UnboundedSender<(u64, (String, String))>,
 ) -> Router {
     use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let orders = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listed = Arc::clone(&orders);
     let rented = Arc::clone(&orders);
+    let repriced = Arc::new(AtomicBool::new(false));
+    let catalog = Arc::clone(&repriced);
     let create_order = move |Json(body): Json<Value>| {
         let created = created.clone();
         let rows = Arc::clone(&rented);
+        let repriced = Arc::clone(&repriced);
         async move {
-            assert_eq!(body["required_price"], 4.8);
             let host = body["renting_server"].as_u64().unwrap();
+            if market == CloreListings::PriceRise {
+                assert_eq!(host, 101);
+                if !repriced.swap(true, Ordering::Relaxed) {
+                    assert_eq!(body["required_price"], 4.32);
+                    return Json(json!({"code":6,"error":"price_not_matching"}));
+                }
+            }
+            assert_eq!(body["required_price"], 4.8);
             let script: String = (0..)
                 .map_while(|i| body["env"][format!("MR_BOOT_{i}")].as_str())
                 .collect();
@@ -435,7 +453,18 @@ fn clore_driver_market(
             Json(json!({"code":0}))
         }
     };
-    let marketplace = async || {
+    let marketplace = async move || {
+        if market == CloreListings::PriceRise {
+            let day = if catalog.load(Ordering::Relaxed) {
+                4.8
+            } else {
+                4.32
+            };
+            return Json(json!({"code":0,"servers":[{
+                "id":101,"mrl":24,"price":{"on_demand":{"USD-Blockchain":day}},
+                "specs":{"gpu":"1x NVIDIA RTX 3090","gpuram":24,"net":{"down":960}}
+            }]}));
+        }
         let rows = [(101, "12.6"), (102, "13.0")].map(|(id, cuda)| json!({
             "id":id, "cuda_version":cuda, "mrl":24, "price":{"on_demand":{"USD-Blockchain":4.8}},
             "specs":{"gpu":"1x NVIDIA RTX 3090","gpuram":24,"net":{"down":800}}
@@ -464,23 +493,11 @@ fn clore_driver_market(
         )
 }
 
-async fn time_clore_driver(runtime: RuntimeKind) -> Vec<u64> {
-    let store = Arc::new(MemoryFleetStore::new());
-    seed_boot_failure(
-        &store,
-        CloudKind::Vast,
-        "previous-host",
-        runtime,
-        Some(OLD_DRIVER),
-    )
-    .await;
-    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+async fn relay_with_clore(api: Router, store: Arc<MemoryFleetStore>) -> Relay {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(listener, clore_driver_market(created))
-            .await
-            .unwrap();
+        axum::serve(listener, api).await.unwrap();
     });
     let relay = Relay::start_with_store(
         false,
@@ -503,6 +520,21 @@ async fn time_clore_driver(runtime: RuntimeKind) -> Vec<u64> {
         )
         .await;
     assert_eq!(status, 200);
+    relay
+}
+
+async fn time_clore_driver(runtime: RuntimeKind) -> Vec<u64> {
+    let store = Arc::new(MemoryFleetStore::new());
+    seed_boot_failure(
+        &store,
+        CloudKind::Vast,
+        "previous-host",
+        runtime,
+        Some(OLD_DRIVER),
+    )
+    .await;
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let relay = relay_with_clore(clore_market(CloreListings::DriverPair, created), store).await;
     let runpod = relay.runpod().await;
     runpod.set_offers(vec![runpod.offer("premium", "RTX A6000", 48, 0.34)]);
     register_benchmark_model(&relay, runtime).await;
@@ -550,6 +582,65 @@ async fn time_clore_driver(runtime: RuntimeKind) -> Vec<u64> {
     assert_eq!(runpod.launches().len(), 0);
     eprintln!("Clore rental hosts {rented:?} ({runtime:?})");
     rented
+}
+
+#[tokio::test]
+#[ignore = "cold stream when Clore raises a 3090 quote and another market has a pricier fallback"]
+async fn benchmark_cold_stream_after_clore_price_change() {
+    let winners = tokio::join!(
+        time_clore_price(RuntimeKind::Vllm),
+        time_clore_price(RuntimeKind::Sglang)
+    );
+    assert_eq!(winners, (CloudKind::Clore, CloudKind::Clore));
+}
+
+async fn time_clore_price(runtime: RuntimeKind) -> CloudKind {
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let relay = relay_with_clore(
+        clore_market(CloreListings::PriceRise, created),
+        Arc::new(MemoryFleetStore::new()),
+    )
+    .await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/vast",
+            Some(json!({"api_key":"vast-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let vast = relay.clouds.cloud(CloudKind::Vast);
+    let mut fallback = vast.offer("premium", "RTX A6000", 48, 0.315);
+    fallback.fixed_usd = 0.10;
+    fallback.download_mbps = Some(160);
+    vast.set_offers(vec![fallback]);
+    register_benchmark_model(&relay, runtime).await;
+    let mut selected = CloudKind::Vast;
+    let boot = async {
+        let (launch, mbps) = tokio::select! {
+            launch = launches.recv() => {
+                let (host, (instance, token)) = launch.unwrap();
+                assert_eq!(host, 101);
+                let (status, _) = relay.call(reqwest::Method::GET,
+                    &format!("/v1/fleet/bootstrap?instance={instance}&cloud_id=1101"), Some(&token), None).await;
+                assert_eq!(status, 200);
+                selected = CloudKind::Clore;
+                ((instance, token), 960)
+            }
+            launch = first_launch(&vast) => (launch, 160),
+        };
+        sleep(Duration::from_millis(256 * 8 * 1000 / mbps)).await;
+        launch
+    };
+    time_registered_cold_stream(&relay, runtime, boot, 45).await;
+    assert_eq!(
+        vast.launches().len(),
+        usize::from(selected == CloudKind::Vast)
+    );
+    assert!(launches.try_recv().is_err());
+    eprintln!("Selected {selected} after Clore refused the old daily price ({runtime:?})");
+    selected
 }
 
 #[tokio::test]

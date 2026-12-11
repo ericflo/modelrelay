@@ -8,16 +8,17 @@
 //! as a second process inside the container once that is up.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::http::{Api, Reply, Throttle, encode_script, num, text, to_u32, valid_price};
+use super::http::{
+    Api, PendingReads, Reply, Throttle, encode_script, num, text, to_u32, valid_price,
+};
 use super::{
     Account, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental, RentalState,
     caps_of, short_gpu, throwaway_ssh_key,
@@ -39,13 +40,11 @@ const MIN_RELIABILITY: f64 = 0.95;
 /// One order every five seconds.
 const ORDER_INTERVAL: Duration = Duration::from_secs(5);
 
-type MarketRead = BoxFuture<'static, Result<Arc<Value>, CloudError>>;
-
 /// A Clore.ai account.
 #[derive(Debug)]
 pub struct Clore {
     api: Arc<Api>,
-    market_read: Mutex<Option<WeakShared<MarketRead>>>,
+    market_read: PendingReads<(), Result<Arc<Value>, CloudError>>,
     order_gate: Throttle,
 }
 
@@ -59,31 +58,9 @@ impl Clore {
                 Api::new(client, CloudKind::Clore, base, "auth", key.to_string())
                     .with_min_interval(REQUEST_INTERVAL),
             ),
-            market_read: Mutex::default(),
+            market_read: PendingReads::new(),
             order_gate: Throttle::new(ORDER_INTERVAL),
         }
-    }
-
-    // Every model reads the same marketplace on this account and applies its
-    // own constraints locally. Only overlapping readers share the HTTP call.
-    fn marketplace(&self) -> Shared<MarketRead> {
-        let mut pending = self
-            .market_read
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(read) = pending.as_ref().and_then(WeakShared::upgrade)
-            && read.peek().is_none()
-        {
-            return read;
-        }
-        let api = Arc::clone(&self.api);
-        let read = async move {
-            unwrap_code(api.read_raw(Method::GET, "/marketplace", None).await?).map(Arc::new)
-        }
-        .boxed()
-        .shared();
-        *pending = read.downgrade();
-        read
     }
 
     async fn orders(&self) -> Result<Vec<Value>, CloudError> {
@@ -330,7 +307,16 @@ impl Cloud for Clore {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let body = self.marketplace().await?;
+        let body = self
+            .market_read
+            .get_or_start((), |()| {
+                let api = Arc::clone(&self.api);
+                async move {
+                    unwrap_code(api.read_raw(Method::GET, "/marketplace", None).await?)
+                        .map(Arc::new)
+                }
+            })
+            .await?;
         let servers = body
             .get("servers")
             .and_then(Value::as_array)
@@ -384,11 +370,13 @@ impl Cloud for Clore {
 
         self.order_gate.wait().await;
         let asked_at = now_secs();
-        let reply = match self
+        let reply = self
             .api
             .send_once(Method::POST, "/create_order", Some(&body), None)
-            .await
-        {
+            .await;
+        // A pending preview can still carry the stock and price from before this order.
+        self.market_read.clear();
+        let reply = match reply {
             Ok(reply) => reply,
             Err(failure) if failure.not_sent => {
                 return Err(CloudError::Rejected(failure.detail));
@@ -406,8 +394,15 @@ impl Cloud for Clore {
         let code = num(&reply.json, "code");
         if code != Some(0.0) {
             let detail = reply.detail();
-            // Code 6 is Clore's catch-all; unless it is about money, it
-            // means the server was taken.
+            // The marketplace quotes whole servers per day. Read the new ask
+            // before comparing its fee-inclusive hourly price with other rentals.
+            if code == Some(6.0) && reply.json["error"].as_str() == Some("price_not_matching") {
+                return Err(CloudError::PriceChanged {
+                    detail,
+                    usd_per_gpu_hour: None,
+                });
+            }
+            // Other code 6 refusals, except balance failures, may be lost stock.
             let taken = code.is_some_and(|code| (code - 6.0).abs() < f64::EPSILON)
                 && !detail.to_ascii_lowercase().contains("balance");
             return Err(if taken {
