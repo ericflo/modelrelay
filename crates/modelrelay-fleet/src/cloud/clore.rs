@@ -306,6 +306,10 @@ impl Cloud for Clore {
         caps_of(CloudKind::Clore)
     }
 
+    fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.market_read.discard_before(since);
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         let body = self
             .market_read

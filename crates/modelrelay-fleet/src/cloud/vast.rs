@@ -539,6 +539,10 @@ impl Cloud for Vast {
         caps_of(CloudKind::Vast)
     }
 
+    fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.pages.discard_before(since);
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         let mut filter_regions = true;
         let rows = self.first_page(need, &[], &mut filter_regions).await?;

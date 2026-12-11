@@ -380,6 +380,10 @@ pub trait Cloud: Send + Sync {
         self.offers_until(need, gpu_models, deadline).await
     }
 
+    /// Allow the next lookup to discover stock that appeared after a rental refusal on any
+    /// participating cloud. Callers already waiting on older reads can finish them.
+    fn discard_offer_reads_before(&self, _since: tokio::time::Instant) {}
+
     /// Quotes for a pending rental. A provider may finish early once only
     /// costlier stock checks remain. Previews can keep collecting alternatives.
     async fn launch_offers(

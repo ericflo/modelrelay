@@ -467,7 +467,10 @@ Boot failures have their own [host and cloud cooldowns](#how-the-fleet-is-kept-i
 
 When all remaining quotes cost more for any rental duration, an ordinary
 cold start can check the responding marketplaces once for stock within the
-lost quote's hourly rate and entry fee. Fresh quotes enter the normal ranking.
+lost quote's hourly rate and entry fee. On each responding cloud, the fleet
+can share a matching lookup that started after the refusal. An older preview
+can finish for its original caller while the rental checks current stock.
+Fresh quotes enter the normal ranking.
 The check takes up to two seconds and leaves the last two seconds of a known
 queue deadline for the fallback. With at least two rental attempts left,
 the fleet can try new stock and still give a previously listed fallback a turn.
@@ -708,6 +711,12 @@ has up to two seconds, shortened to the caller's remaining wait when known.
 Each replacement must fit both the lost quote's hourly rate and its one-time
 fee. The `virtual model stock refresh` event records those limits, the number
 of known fallbacks and replacement offers, and the elapsed `refresh_ms`.
+
+Run `cold_stream_refreshes_other_clouds_after_a_stockout_during_a_preview`
+to replay a $0.21/hour Vast rental refusal while a RunPod Community preview
+is in flight. The old preview sees no Community stock. A fresh lookup finds
+a 24 GB RTX 3090 at $0.19/hour alongside a 48 GB Secure RTX A6000 at
+$0.34/hour. Both cards use the same simulated service delay.
 
 Run `benchmark_cold_stream_with_stale_premium_fallbacks` for the same
 handoff with four sold-out $0.34/hour RTX A6000 listings still advertised.

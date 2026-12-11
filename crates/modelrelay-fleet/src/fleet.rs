@@ -107,9 +107,11 @@ async fn replacement_quotes(
     need: &Need,
     gpu_models: &[String],
     affordable: &RankCandidates<'_>,
+    refused_at: tokio::time::Instant,
     deadline: tokio::time::Instant,
 ) -> Vec<Offer> {
     let batches = join_all(clients.iter().map(|(&cloud, client)| async move {
+        client.discard_offer_reads_before(refused_at);
         match client
             .launch_offers(need, gpu_models, deadline, affordable)
             .await
@@ -1626,6 +1628,7 @@ impl Fleet {
                     | CloudError::WholeNodeOnly(_)
                     | CloudError::ImageRejected(_)),
                 ) => {
+                    let refused_at = tokio::time::Instant::now();
                     last_error = format!("{}: {error}", offer.cloud.title());
                     if matches!(error, CloudError::ImageRejected(_)) {
                         // Another executor would refuse the same image. Refresh other
@@ -1754,6 +1757,7 @@ impl Fleet {
                         &refresh_need,
                         &spec.constraints.gpu_models,
                         &affordable,
+                        refused_at,
                         lookup_start + wait,
                     )
                     .await;

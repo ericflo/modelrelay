@@ -28,7 +28,13 @@ pub(super) type SharedRead<V> = Shared<BoxFuture<'static, V>>;
 /// Shares matching reads only while callers are waiting. Each caller owns
 /// its own deadline. Dropping the last caller cancels the underlying read.
 #[derive(Debug)]
-pub(super) struct PendingReads<K, V>(std::sync::Mutex<HashMap<K, WeakRead<V>>>);
+pub(super) struct PendingReads<K, V>(std::sync::Mutex<HashMap<K, PendingRead<V>>>);
+
+#[derive(Debug)]
+struct PendingRead<V> {
+    started: Instant,
+    read: WeakRead<V>,
+}
 
 impl<K: Eq + Hash + Clone, V: Clone> PendingReads<K, V> {
     pub(super) fn new() -> Self {
@@ -44,6 +50,14 @@ impl<K: Eq + Hash + Clone, V: Clone> PendingReads<K, V> {
             .clear();
     }
 
+    /// A lookup already started since the refusal can serve the replacement search.
+    pub(super) fn discard_before(&self, since: Instant) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, pending| pending.started >= since);
+    }
+
     pub(super) fn get_or_start<F>(&self, key: K, start: impl FnOnce(K) -> F) -> SharedRead<V>
     where
         F: Future<Output = V> + Send + 'static,
@@ -52,15 +66,27 @@ impl<K: Eq + Hash + Clone, V: Clone> PendingReads<K, V> {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(read) = pending.get(&key).and_then(WeakShared::upgrade)
+        if let Some(read) = pending.get(&key).and_then(|entry| entry.read.upgrade())
             && read.peek().is_none()
         {
             return read;
         }
-        pending.retain(|_, entry| entry.upgrade().is_some_and(|read| read.peek().is_none()));
+        pending.retain(|_, entry| {
+            entry
+                .read
+                .upgrade()
+                .is_some_and(|read| read.peek().is_none())
+        });
+        let started = Instant::now();
         let read = start(key.clone()).boxed().shared();
         if let Some(weak) = read.downgrade() {
-            pending.insert(key, weak);
+            pending.insert(
+                key,
+                PendingRead {
+                    started,
+                    read: weak,
+                },
+            );
         }
         read
     }
@@ -405,6 +431,19 @@ mod tests {
             encode_query(r#"["id"] a+b/c=é"#),
             "%5B%22id%22%5D%20a%2Bb%2Fc%3D%C3%A9"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_replacements_can_share_a_read_started_after_the_refusal() {
+        let reads = PendingReads::new();
+        let preview = reads.get_or_start((), |()| async { "old" });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let refused = Instant::now();
+        reads.discard_before(refused);
+        let fresh = reads.get_or_start((), |()| async { "new" });
+        reads.discard_before(refused);
+        let peer = reads.get_or_start((), |()| async { "duplicate" });
+        assert_eq!(tokio::join!(preview, fresh, peer), ("old", "new", "new"));
     }
 
     #[tokio::test]

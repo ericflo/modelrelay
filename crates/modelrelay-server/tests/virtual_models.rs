@@ -1148,52 +1148,45 @@ fn runpod_catalog(
     })
 }
 
-async fn time_runpod_catalogs(runtime: RuntimeKind, previews: usize) {
+fn benchmark_runpod_pods(
+    pods: &Arc<Mutex<Vec<Value>>>,
+    created: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+) -> axum::routing::MethodRouter {
     use base64::Engine as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listed = Arc::clone(pods);
+    let rented = Arc::clone(pods);
+    get(move || {
+        let pods = Arc::clone(&listed);
+        async move { Json(json!({"pods":*pods.lock().await})) }
+    })
+    .post(move |Json(body): Json<Value>| {
+        let pods = Arc::clone(&rented);
+        let created = created.clone();
+        async move {
+            let cost = match (body["cloud"].as_str(), body["gpu"]["id"].as_str()) {
+                (Some("COMMUNITY"), Some("3090")) => 0.19,
+                (Some("SECURE"), Some("a6000")) => 0.34,
+                quote => panic!("unexpected RunPod tier and GPU {quote:?}"),
+            };
+            let script = base64::engine::general_purpose::STANDARD
+                .decode(body["env"]["MR_BOOT"].as_str().unwrap())
+                .unwrap();
+            let pod = json!({"id":"pod", "name":body["name"], "status":"RUNNING", "cost":cost, "gpu":body["gpu"]["id"]});
+            pods.lock().await.push(pod.clone());
+            created.send(launch_fields(std::str::from_utf8(&script).unwrap())).unwrap();
+            Json(pod)
+        }
+    })
+}
 
-    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
-    let pods = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let listed = Arc::clone(&pods);
-    let rented = Arc::clone(&pods);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let first_read = Arc::new(tokio::sync::Notify::new());
-    let api = Router::new()
-        .route(
-            "/catalog/gpus",
-            runpod_catalog(previews > 0, Arc::clone(&reads), Arc::clone(&first_read)),
-        )
-        .route(
-            "/pods",
-            get(move || {
-                let pods = Arc::clone(&listed);
-                async move { Json(json!({"pods":*pods.lock().await})) }
-            })
-            .post(move |Json(body): Json<Value>| {
-                let pods = Arc::clone(&rented);
-                let created = created.clone();
-                async move {
-                    assert_eq!(body["cloud"], "COMMUNITY");
-                    assert_eq!(body["gpu"]["id"], "3090");
-                    let script = base64::engine::general_purpose::STANDARD
-                        .decode(body["env"]["MR_BOOT"].as_str().unwrap())
-                        .unwrap();
-                    let pod =
-                        json!({"id":"pod", "name":body["name"], "status":"RUNNING", "cost":0.19});
-                    pods.lock().await.push(pod.clone());
-                    created
-                        .send(launch_fields(std::str::from_utf8(&script).unwrap()))
-                        .unwrap();
-                    Json(pod)
-                }
-            }),
-        );
+async fn relay_with_runpod_market(api: Router) -> Relay {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |_| {
         Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
-            runpod: base,
+            runpod: base.clone(),
+            vast: base,
             ..CloudEndpoints::default()
         }))
     })
@@ -1207,6 +1200,23 @@ async fn time_runpod_catalogs(runtime: RuntimeKind, previews: usize) {
         )
         .await;
     assert_eq!(status, 200);
+    relay
+}
+
+async fn time_runpod_catalogs(runtime: RuntimeKind, previews: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let pods = Arc::new(Mutex::new(Vec::new()));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let first_read = Arc::new(tokio::sync::Notify::new());
+    let api = Router::new()
+        .route(
+            "/catalog/gpus",
+            runpod_catalog(previews > 0, Arc::clone(&reads), Arc::clone(&first_read)),
+        )
+        .route("/pods", benchmark_runpod_pods(&pods, created));
+    let relay = relay_with_runpod_market(api).await;
     register_benchmark_model(&relay, runtime).await;
     let owner = ACCOUNT.to_string();
     let constraints = ResourceConstraints::default();
@@ -1235,6 +1245,124 @@ async fn time_runpod_catalogs(runtime: RuntimeKind, previews: usize) {
         reads.load(Ordering::Relaxed)
     );
     assert_eq!(pods.lock().await.len(), 1);
+}
+
+/// Keep a `RunPod` Community preview in flight across a Vast rejection. Its old
+/// snapshot is released only after placement commits to a replacement.
+#[derive(Default)]
+struct MovingStock {
+    vast_rent: tokio::sync::Notify,
+    preview_started: tokio::sync::Notify,
+    replacement_rented: tokio::sync::Notify,
+    community_reads: std::sync::atomic::AtomicUsize,
+}
+
+fn moving_stock_market(market: &Arc<MovingStock>) -> Router {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    let vast = Arc::clone(market);
+    let runpod = Arc::clone(market);
+    Router::new()
+        .route(
+            "/api/v1/instances/",
+            get(async || Json(json!({"instances":[]}))),
+        )
+        .route(
+            "/api/v0/bundles/",
+            post(async || {
+                Json(json!({"offers":[{
+                    "id":1, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.21
+                }]}))
+            }),
+        )
+        .route(
+            "/api/v0/asks/1/",
+            axum::routing::put(move || {
+                let market = Arc::clone(&vast);
+                async move {
+                    market.vast_rent.notify_one();
+                    market.preview_started.notified().await;
+                    axum::http::StatusCode::GONE
+                }
+            }),
+        )
+        .route(
+            "/catalog/gpus",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let market = Arc::clone(&runpod);
+                async move {
+                    if q["cloud"] == "SECURE" {
+                        return Json(json!({"gpus":[{"id":"a6000","name":"RTX A6000","memory":48,
+                        "availability":"HIGH","price":{"secure":0.34}}]}));
+                    }
+                    match market.community_reads.fetch_add(1, Ordering::Relaxed) {
+                        0 => Json(json!({"gpus":[]})),
+                        1 => {
+                            market.preview_started.notify_one();
+                            market.replacement_rented.notified().await;
+                            Json(json!({"gpus":[]}))
+                        }
+                        _ => Json(json!({"gpus":[{"id":"3090","name":"RTX 3090","memory":24,
+                        "availability":"HIGH","price":{"community":0.19}}]})),
+                    }
+                }
+            }),
+        )
+}
+
+#[tokio::test]
+async fn cold_stream_refreshes_other_clouds_after_a_stockout_during_a_preview() {
+    let (vllm, sglang) = tokio::join!(
+        time_cross_cloud_refresh(RuntimeKind::Vllm),
+        time_cross_cloud_refresh(RuntimeKind::Sglang),
+    );
+    assert_eq!([vllm.as_str(), sglang.as_str()], ["3090"; 2]);
+}
+
+async fn time_cross_cloud_refresh(runtime: RuntimeKind) -> String {
+    let market = Arc::new(MovingStock::default());
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let pods = Arc::new(Mutex::new(Vec::new()));
+    let api = moving_stock_market(&market).route("/pods", benchmark_runpod_pods(&pods, created));
+    let relay = relay_with_runpod_market(api).await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/vast",
+            Some(json!({"api_key":"vast-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    register_benchmark_model(&relay, runtime).await;
+    let preview = async {
+        market.vast_rent.notified().await;
+        let constraints = ResourceConstraints {
+            clouds: vec![CloudKind::Runpod],
+            ..Default::default()
+        };
+        let offers = relay.fleet.offers(&ACCOUNT.to_string(), &constraints).await;
+        assert_eq!(offers.data.len(), 1);
+        assert_eq!(offers.data[0].gpu, "RTX A6000");
+    };
+    let launch = async {
+        let credentials = launches.recv().await.unwrap();
+        market.replacement_rented.notify_one();
+        credentials
+    };
+    tokio::join!(
+        preview,
+        time_registered_cold_stream(&relay, runtime, launch, 10)
+    );
+    let pods = pods.lock().await;
+    assert_eq!(pods.len(), 1);
+    eprintln!(
+        "Selected {} at {} USD/hour ({runtime:?})",
+        pods[0]["gpu"], pods[0]["cost"]
+    );
+    pods[0]["gpu"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]

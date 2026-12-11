@@ -149,6 +149,10 @@ impl Cloud for RunPod {
         caps_of(CloudKind::Runpod)
     }
 
+    fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.catalogs.discard_before(since);
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         self.offers_for_model(need, &[]).await
     }

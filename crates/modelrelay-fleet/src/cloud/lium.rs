@@ -316,6 +316,10 @@ impl Cloud for Lium {
         caps_of(CloudKind::Lium)
     }
 
+    fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.executor_reads.discard_before(since);
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         let executors = self
             .executor_reads

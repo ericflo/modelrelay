@@ -378,6 +378,10 @@ impl Cloud for Salad {
         caps_of(CloudKind::Salad)
     }
 
+    fn discard_offer_reads_before(&self, since: tokio::time::Instant) {
+        self.stock_reads.discard_before(since);
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
         self.available_offers(need, None, None, StockDeadlines::full(None))
             .await
