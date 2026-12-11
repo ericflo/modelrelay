@@ -830,6 +830,86 @@ fn stock_native_exports_skip_only_root_tensorflow_and_flax_weights() {
     }
 }
 
+#[test]
+fn indexed_native_exports_omit_foreign_weights_only_for_complete_listed_shards() {
+    use serde_json::json;
+
+    for (runtime, stem, ext, layout, skip) in [
+        ("vllm", "model", "safetensors", "complete", true),
+        ("sglang", "pytorch_model", "bin", "complete", true),
+        ("vllm", "pytorch_model", "bin", "missing", false),
+        ("sglang", "model", "safetensors", "partial-map", false),
+        ("vllm", "model", "safetensors", "empty-shard", false),
+        ("sglang", "model", "safetensors", "other-index", false),
+        ("vllm", "model", "safetensors", "custom-loader", false),
+    ] {
+        let index = format!("{stem}.{ext}.index.json");
+        let first = format!("{stem}-00001-of-00002.{ext}");
+        let second = format!("{stem}-00002-of-00002.{ext}");
+        let mut mapping = json!({"layer1":first, "layer2":second});
+        if layout == "partial-map" {
+            mapping["layer2"] = json!(first);
+        }
+        let mut files = BTreeMap::from([
+            (String::from("config.json"), String::from("{}")),
+            (index, json!({"weight_map":mapping}).to_string()),
+            (first, String::from("one")),
+            (String::from("tokenizer.json"), String::from("{}")),
+            (String::from("extra/tf_model.h5"), String::from("component")),
+        ]);
+        if layout != "missing" {
+            files.insert(
+                second,
+                if layout == "empty-shard" { "" } else { "two" }.into(),
+            );
+        }
+        if layout == "other-index" {
+            files.insert(
+                String::from("pytorch_model.bin.index.json"),
+                json!({"weight_map":{"other":"tf_model.h5"}}).to_string(),
+            );
+        }
+        let mut expected = files.clone();
+        for name in [
+            "tf_model-00001-of-00001.h5",
+            "tf_model.h5.index.json",
+            "flax_model.msgpack",
+            "tf_model.h5",
+        ] {
+            files.insert(name.into(), "alternative".into());
+            if !skip {
+                expected.insert(name.into(), "alternative".into());
+            }
+        }
+        let web = host(move |path, query| {
+            if query != "sig=trial" {
+                return None;
+            }
+            if path == "/m/" {
+                let mut listing = String::from(r#"<a href="extra/">component</a>"#);
+                for name in files.keys().filter(|name| !name.contains('/')) {
+                    write!(listing, r#"<a href="{name}">file</a>"#).unwrap();
+                }
+                return body(&listing);
+            }
+            if path == "/m/extra/" {
+                return body(r#"<a href="tf_model.h5">component weights</a>"#);
+            }
+            body(files.get(path.strip_prefix("/m/")?)?)
+        });
+        let mut model = json!({"model_id":"acme/chat", "type":runtime,
+            "source":format!("{}/m/?sig=trial", web.url)});
+        if layout == "custom-loader" {
+            model["args"] = json!(["--load-format", "pt"]);
+        }
+        let plan = crate::runtime::plan(&serde_json::from_value(model).unwrap()).unwrap();
+        let got = prepare_with(STAGE2, &plan.prepare);
+        assert_eq!(got.outcome.as_deref(), Ok("model"), "{layout}");
+        assert_eq!(got.files(), expected, "{layout}");
+        assert_eq!(web.asked().len(), expected.len() + 2, "{layout}");
+    }
+}
+
 /// Eight component directories, each with a nested index, as well as a
 /// root config that makes this one checkpoint.
 fn component_tree(path: &str, query: &str) -> Option<Reply> {

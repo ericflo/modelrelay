@@ -311,9 +311,12 @@ async fn spawn_backend() -> SocketAddr {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture"]
 async fn benchmark_cold_stream_first_output() {
-    let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
-    let cloud = relay.runpod().await;
-    time_cold_stream(&relay, &cloud, 0).await;
+    for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
+        let cloud = relay.runpod().await;
+        time_cold_stream_with_launch(&relay, runtime, first_launch(&cloud)).await;
+        assert_eq!(cloud.launches().len(), 1);
+    }
 }
 
 /// Use one provider's HTTP adapter against a loopback market and mock the others.

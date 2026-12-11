@@ -208,11 +208,17 @@ image, an empty `env`, and default arguments. SGLang's serving options listed
 above also qualify. Training-only layouts and indexed safetensors checkpoints
 retain the partitions.
 
-Under the same stock-loader settings, a root `config.json` and a standalone
-`model.safetensors` or `pytorch_model.bin` also let the bootstrap skip the
-standard TensorFlow and Flax exports at the root. This covers `tf_model.h5`,
-`flax_model.msgpack`, their numbered shards and their index files. A native
-weights file with its own shard index does not qualify as a standalone export.
+With the same stock-loader settings and a root `config.json`, the bootstrap
+can also skip the root TensorFlow and Flax exports. This covers `tf_model.h5`,
+`flax_model.msgpack`, their numbered shards and their index files. A standalone
+`model.safetensors` or `pytorch_model.bin` qualifies immediately.
+For sharded weights, the bootstrap downloads the native indexes and shards
+first. Each listed native index must have a nonempty `weight_map` naming a
+complete numbered set of shards. Every shard must appear in the directory
+listing and contain data on disk. If verification fails, the bootstrap also
+downloads the TensorFlow and Flax files. Nested component files are retained.
+For an HTTP mirror of OPT-6.7B, this saves 26.6 GB of transfers per fresh
+download. [OPT-6.7B checkpoint files](https://huggingface.co/facebook/opt-6.7b/tree/f561903d9afcc5668d0379db402d1ebd189dd184)
 
 When curl reports a truncated HTTP checkpoint or a receive error after writing
 data, the worker can request the remaining bytes immediately. It sends
@@ -653,8 +659,9 @@ fixtures add 75 ms to each local API response and report the elapsed time
 for both RunPod catalogs and a six-class Salad stock check.
 
 To measure the whole relay path from a cold HTTP request to its first
-generated text, run the local streaming benchmark below. It starts a real
-worker only after a mock rental, with 100 ms of simulated model loading.
+generated text, run the local streaming benchmark below. It starts a fresh
+relay for each of vLLM and SGLang, then starts a real worker after one mock
+rental, with 100 ms of simulated model loading.
 It exercises the queue, worker registration, dispatch and streaming on
 loopback. When work is already queued, the relay can send the first request
 in the same socket write as the worker's registration acknowledgment. The

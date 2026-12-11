@@ -700,6 +700,35 @@ mr_probe_dir() {
   return 0
 }
 
+# Confirm that every listed native index names a complete, locally available
+# set of conventional shards. The input is the listing for this request.
+mr_complete_native_shards() {
+  python3 -c '
+import json, os, sys
+listed = set(sys.stdin.read().splitlines())
+def complete(index, stem, extension):
+    root = sys.argv[1]
+    with open(os.path.join(root, index), "rb") as stream:
+        mapping = json.load(stream)["weight_map"]
+    if not isinstance(mapping, dict) or not mapping:
+        return False
+    shards = set(mapping.values())
+    count = len(shards)
+    expected = {f"{stem}-{i:05d}-of-{count:05d}.{extension}" for i in range(1, count + 1)}
+    return (shards == expected and shards <= listed and
+            all(os.path.getsize(os.path.join(root, name)) > 0 for name in shards))
+indexes = [(index, stem, ext) for index, stem, ext in (
+    ("model.safetensors.index.json", "model", "safetensors"),
+    ("pytorch_model.bin.index.json", "pytorch_model", "bin"),
+) if index in listed]
+try:
+    ok = bool(indexes) and all(complete(*args) for args in indexes)
+except (KeyError, OSError, TypeError, ValueError, RecursionError):
+    ok = False
+sys.exit(0 if ok else 1)
+' "$1"
+}
+
 # Downloads the files under a directory URL and sets MR_MODEL_PATH to the
 # directory they land in. Hosts list a directory in different ways and some
 # not at all, so each way is tried in turn: a web server's index page, a
@@ -707,7 +736,7 @@ mr_probe_dir() {
 # names a model's files go by.
 # Returns 1 with MR_WHY set.
 mr_download_dir() {
-  local url="$1" base query="" list tops total dir="$MR_DATA/model"
+  local url="$1" base query="" list tops total deferred="" dir="$MR_DATA/model"
   base="${url%%[?#]*}"
   case "$url" in
     *\?*)
@@ -739,6 +768,11 @@ mr_download_dir() {
         list=$(grep -vE "$exclude" <<< "$list")
       elif [[ "$paths" == *$'\npytorch_model.bin\n'* && "$paths" != *$'\npytorch_model.bin.index.json\n'* ]]; then
         list=$(grep -vE "$exclude" <<< "$list")
+      elif [[ "$paths" == *$'\nmodel.safetensors.index.json\n'* || "$paths" == *$'\npytorch_model.bin.index.json\n'* ]]; then
+        # Fetch native weights and their indexes first. A nonstandard or incomplete
+        # index keeps all exports. Nested component files stay in the first batch.
+        deferred=$(grep -E "$exclude" <<< "$list")
+        if [ -n "$deferred" ]; then list=$(grep -vE "$exclude" <<< "$list"); fi
       fi
     fi
   fi
@@ -778,6 +812,10 @@ mr_download_dir() {
     fi
   fi
   mr_fetch_all "$base" "$query" "$dir" "$((total))" < <(printf '%s\n' "$list") || return 1
+  if [ -n "$deferred" ] && ! mr_complete_native_shards "$dir" <<< "$list"; then
+    total=$(wc -l <<< "$deferred")
+    mr_fetch_all "$base" "$query" "$dir" "$((total))" <<< "$deferred" || return 1
+  fi
   MR_MODEL_PATH="$dir"
 }
 
