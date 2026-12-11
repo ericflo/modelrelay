@@ -135,7 +135,15 @@
   function source(name, every, load) {
     store[name] = { every: every, load: load, data: null, error: null, at: 0, loading: null, subs: [] };
   }
-  source('workers', 5000, function() { return api('GET', '/dashboard/workers').then(function(d) { return (d && d.workers) || []; }); });
+  // The relay lists machines in no particular order, and not the same one
+  // twice: by name, so that a list does not shuffle each time it is fetched.
+  function byName(a, b) {
+    var x = String(a.worker_name || a.worker_id || ''), y = String(b.worker_name || b.worker_id || '');
+    return x.localeCompare(y, undefined, { numeric: true }) || String(a.worker_id || '').localeCompare(String(b.worker_id || ''));
+  }
+  source('workers', 5000, function() {
+    return api('GET', '/dashboard/workers').then(function(d) { return ((d && d.workers) || []).slice().sort(byName); });
+  });
   source('stats', 5000, function() { return api('GET', '/dashboard/stats'); });
   source('routing', 5000, function() { return api('GET', '/dashboard/routing'); });
   source('models', 5000, function() { return fleet('GET', '/virtual-models'); });

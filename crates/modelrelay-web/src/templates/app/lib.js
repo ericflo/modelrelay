@@ -432,12 +432,15 @@
         m.kind = m.live.is_unified_pool ? 'Pool' : '';
         if (!up.length) { m.tone = 'warn'; m.state = 'Draining'; m.rank = 3; }
         else if (m.cap > 0 && m.inFlight >= m.cap) { m.tone = 'busy'; m.state = 'Busy'; m.rank = 2; }
-        else { m.tone = 'ok'; m.state = 'Ready'; m.rank = 3; }
+        else { m.tone = 'ok'; m.state = 'Ready'; m.rank = 2; }
         m.summary = fmt.plural(ws.length, 'machine') + ' · ' + load + (m.queued ? ' · ' + m.queued + ' queued' : '');
       }
     });
+    // What needs attention first, then what is serving, then what is not, each
+    // by name. Not by how busy a model is: a row would trade places with its
+    // neighbour every few seconds, under the pointer of whoever was reading.
     list.sort(function(a, b) {
-      return a.rank - b.rank || b.inFlight - a.inFlight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      return a.rank - b.rank || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     });
     return list;
   };
