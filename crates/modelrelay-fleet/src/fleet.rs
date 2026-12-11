@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState,
 };
@@ -1248,15 +1248,46 @@ impl Fleet {
         // Ask every cloud at once.
         let owner = &key.0;
         let need_ref = &need;
+        let profile = StartupProfile {
+            fingerprint: &fingerprint,
+            runtime: spec.runtime,
+            gpu_count: need.gpu_count,
+            image_request: crate::state::ImageRequest {
+                image: plan.image.clone(),
+                min_cpu_cores: need.min_cpu_cores,
+                min_ram_gb: need.min_ram_gb,
+                disk_gb: need.disk_gb,
+            },
+        };
+        let workload = hosts::PoolWorkload {
+            owner,
+            model: &key.1,
+            fingerprint: &fingerprint,
+            gpu_count: need.gpu_count,
+            resources: &profile.image_request,
+            min_driver_cuda: need.min_driver_cuda,
+        };
+        let rank = |offers| {
+            self.rank_offers(
+                owner,
+                offers,
+                need_ref,
+                &spec.constraints.gpu_models,
+                beside_host.as_deref(),
+                Some(&workload),
+            )
+            .boxed()
+        };
         let instance_id = random_hex(6);
         let lookup_start = std::time::Instant::now();
         let answers = join_all(clouds.iter().map(|cloud| async move {
             let answer = match self.client(owner, *cloud).await {
                 Ok(client) => client
-                    .offers_until(
+                    .placement_offers(
                         need_ref,
                         &spec.constraints.gpu_models,
                         tokio::time::Instant::now() + CLOUD_TIMEOUT,
+                        &rank,
                     )
                     .await
                     .map(|offers| (client, offers)),
@@ -1287,34 +1318,7 @@ impl Fleet {
                 }
             }
         }
-        let profile = StartupProfile {
-            fingerprint: &fingerprint,
-            runtime: spec.runtime,
-            gpu_count: need.gpu_count,
-            image_request: crate::state::ImageRequest {
-                image: plan.image.clone(),
-                min_cpu_cores: need.min_cpu_cores,
-                min_ram_gb: need.min_ram_gb,
-                disk_gb: need.disk_gb,
-            },
-        };
-        let mut ranked = self
-            .rank_offers(
-                owner,
-                offers,
-                &need,
-                &spec.constraints.gpu_models,
-                beside_host.as_deref(),
-                Some(&hosts::PoolWorkload {
-                    owner,
-                    model: &key.1,
-                    fingerprint: &fingerprint,
-                    gpu_count: need.gpu_count,
-                    resources: &profile.image_request,
-                    min_driver_cuda: need.min_driver_cuda,
-                }),
-            )
-            .await;
+        let mut ranked = rank(offers).await;
         // A machine rented beside a slow one goes to another cloud when one
         // has a machine at a like price: what slows one host of a cloud
         // often slows its neighbours.

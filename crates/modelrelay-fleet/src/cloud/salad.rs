@@ -9,8 +9,8 @@ use tokio::sync::Semaphore;
 
 use super::http::{Api, encode_script, num, text, valid_price};
 use super::{
-    Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer, Rental,
-    RentalState, caps_of, short_gpu,
+    Account, BOOT_COMMAND, BOOT_ENV, Cloud, CloudCaps, CloudError, Launch, Need, Offer,
+    RankCandidates, Rental, RentalState, caps_of, short_gpu,
 };
 
 /// The most a Salad container may ask for.
@@ -196,6 +196,7 @@ impl Salad {
         &self,
         need: &Need,
         gpu_models: Option<&[String]>,
+        rank: Option<&RankCandidates<'_>>,
     ) -> Result<Vec<Offer>, CloudError> {
         // A Salad container holds one GPU and has fixed ceilings.
         if need.gpu_count != 1
@@ -246,7 +247,11 @@ impl Salad {
                     .is_none_or(|models| super::rank::unfit_reason(offer, need, models).is_none())
             })
             .collect::<Vec<_>>();
-        candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
+        if let Some(rank) = rank {
+            candidates = rank(candidates).await;
+        } else {
+            candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
+        }
         Ok(self.find_stock(&candidates, need).await)
     }
 }
@@ -262,7 +267,7 @@ impl Cloud for Salad {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        self.available_offers(need, None).await
+        self.available_offers(need, None, None).await
     }
 
     async fn offers_for_model(
@@ -270,7 +275,21 @@ impl Cloud for Salad {
         need: &Need,
         gpu_models: &[String],
     ) -> Result<Vec<Offer>, CloudError> {
-        self.available_offers(need, Some(gpu_models)).await
+        self.available_offers(need, Some(gpu_models), None).await
+    }
+
+    async fn placement_offers(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: tokio::time::Instant,
+        rank: &RankCandidates<'_>,
+    ) -> Result<Vec<Offer>, CloudError> {
+        super::by_quote_deadline(
+            deadline,
+            self.available_offers(need, Some(gpu_models), Some(rank)),
+        )
+        .await
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {

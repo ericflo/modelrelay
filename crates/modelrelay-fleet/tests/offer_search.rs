@@ -587,6 +587,56 @@ async fn salad_checks_six_classes_and_keeps_unknown_stock() {
 }
 
 #[tokio::test]
+async fn salad_uses_its_first_stock_checks_on_classes_the_fleet_can_rent() {
+    use futures_util::FutureExt as _;
+
+    let (base, requests) = serve(salad_catalog()).await;
+    let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+    let wanted = Need {
+        max_hourly_usd: 0.75,
+        ..need()
+    };
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let eligible = |candidates| {
+        std::future::ready(rank(candidates, &wanted, &[], &|o| o.id != "card-6")).boxed()
+    };
+    let offers = cloud
+        .placement_offers(&wanted, &[], deadline(), &eligible)
+        .await
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].id, "card-6");
+    assert_eq!(
+        requests.count.load(Ordering::Relaxed),
+        2,
+        "one catalog read and one stock check"
+    );
+
+    let unscoped =
+        |candidates| std::future::ready(rank(candidates, &wanted, &[], &|_| false)).boxed();
+    let offers = cloud
+        .placement_offers(&wanted, &[], deadline(), &unscoped)
+        .await
+        .unwrap();
+    assert_eq!(
+        offers[0].id, "card-0",
+        "the next request can use the cheaper stock"
+    );
+    assert_eq!(requests.count.load(Ordering::Relaxed), 9);
+    let unavailable = |_: Vec<_>| std::future::ready(Vec::new()).boxed();
+    let offers = cloud
+        .placement_offers(&wanted, &[], deadline(), &unavailable)
+        .await
+        .unwrap();
+    assert_eq!(offers.len(), 0);
+    assert_eq!(
+        requests.count.load(Ordering::Relaxed),
+        10,
+        "no eligible stock to check"
+    );
+}
+
+#[tokio::test]
 async fn salad_uses_its_stock_checks_on_requested_gpu_models() {
     let (base, requests) = serve(salad_catalog()).await;
     let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");

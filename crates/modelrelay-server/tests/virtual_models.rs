@@ -14,7 +14,7 @@ use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
 use modelrelay_fleet::cloud::{
     Clore, Cloud, CloudConnector, CloudEndpoints, CloudError, CloudSecret, HttpConnector,
 };
-use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
+use modelrelay_fleet::{Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, SecretBox};
 use modelrelay_protocol::fleet_api::{CloudKind, ResourceConstraints};
 use modelrelay_server::{
     CoreRelay, FleetHttpOptions, ProxyHttpApp, ProxyServerCore, WorkerSocketApp,
@@ -58,6 +58,21 @@ impl Relay {
         tick: Duration,
         connector: impl FnOnce(&MockConnector) -> Arc<dyn CloudConnector>,
     ) -> Self {
+        Self::start_with_store(
+            ephemeral,
+            tick,
+            connector,
+            Arc::new(MemoryFleetStore::new()),
+        )
+        .await
+    }
+
+    async fn start_with_store(
+        ephemeral: bool,
+        tick: Duration,
+        connector: impl FnOnce(&MockConnector) -> Arc<dyn CloudConnector>,
+        store: Arc<dyn FleetStore>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let core = Arc::new(Mutex::new(ProxyServerCore::new()));
@@ -71,7 +86,7 @@ impl Relay {
                 listing_secs: 0,
                 ..FleetConfig::default()
             },
-            Arc::new(MemoryFleetStore::new()),
+            store,
             connector(&clouds),
             SecretBox::new(Some("test passphrase")),
             Arc::new(CoreRelay::new(Arc::clone(&core))),
@@ -493,8 +508,53 @@ async fn benchmark_cold_stream_with_one_failed_runpod_catalog() {
 #[tokio::test]
 #[ignore = "local cold-stream timing fixture with sold-out Salad classes"]
 async fn benchmark_cold_stream_after_salad_stockout() {
+    time_salad_stock_search(None).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture with an available Salad class on cooldown"]
+async fn benchmark_cold_stream_after_salad_class_failure() {
+    time_salad_stock_search(Some("class-1")).await;
+}
+
+async fn seed_failed_salad_class(store: &MemoryFleetStore, class: &str) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let spec: modelrelay_protocol::fleet_api::VirtualModelSpec = serde_json::from_value(json!({
+        "model_id": "acme/chat", "type": "vllm",
+        "source": benchmark_checkpoint().as_deref().unwrap_or("org/model"),
+    }))
+    .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = json!({
+        "id": "previous", "owner": ACCOUNT, "model_id": spec.model_id, "runtime": spec.runtime,
+        "fingerprint": modelrelay_fleet::runtime::fingerprint(&spec),
+        "image_request": {
+            "image": modelrelay_fleet::runtime::plan(&spec).unwrap().image,
+            "min_cpu_cores": spec.constraints.min_cpu_cores, "min_ram_gb": spec.constraints.min_ram_gb,
+            "disk_gb": spec.constraints.disk_gb
+        },
+        "name": "previous", "token_hash": "previous", "state": "terminated", "cloud": "salad",
+        "offer_key": format!("salad:{class}"), "gpu": "RTX 3090", "gpu_count": 1,
+        "vram_gb": 24, "hourly_usd": 0.21, "failed": true,
+        "created_at": now - 500, "rented_at": now - 490, "ended_at": now - 300
+    });
+    store
+        .put(RecordKind::Instance, "previous", &record)
+        .await
+        .unwrap();
+}
+
+async fn time_salad_stock_search(failed_class: Option<&'static str>) {
     use base64::Engine as _;
 
+    let store = Arc::new(MemoryFleetStore::new());
+    if let Some(class) = failed_class {
+        seed_failed_salad_class(&store, class).await;
+    }
     let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listed = Arc::clone(&groups);
@@ -502,12 +562,13 @@ async fn benchmark_cold_stream_after_salad_stockout() {
     let api = Router::new()
         .route(
             "/organizations/org/gpu-classes",
-            get(async || {
+            get(move || async move {
                 let items: Vec<_> = (1..=24)
                     .map(|i| {
+                        let cents = if failed_class.is_some() { i.max(21) } else { i };
                         json!({
                             "id": format!("class-{i}"), "name": "RTX 3090 (24 GB)",
-                            "prices":[{"priority":"high","price":f64::from(i)/100.0}]
+                            "prices":[{"priority":"high","price":f64::from(cents)/100.0}]
                         })
                     })
                     .collect();
@@ -516,11 +577,12 @@ async fn benchmark_cold_stream_after_salad_stockout() {
         )
         .route(
             "/organizations/org/availability/sce-gpu-availability",
-            post(async |Json(q): Json<Value>| {
-                let free = q["gpu_classes"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("class-21"));
+            post(move |Json(q): Json<Value>| async move {
+                let classes = q["gpu_classes"].as_array().unwrap();
+                let free = classes.contains(&json!("class-21"))
+                    || failed_class.is_some_and(|class| {
+                        classes.contains(&json!(class)) || classes.contains(&json!("class-24"))
+                    });
                 Json(json!({"available_gpu_high":u32::from(free)}))
             }),
         )
@@ -558,12 +620,17 @@ async fn benchmark_cold_stream_after_salad_stockout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    let relay = Relay::start_with_connector(false, FleetConfig::default().tick, |_| {
-        Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
-            salad: base,
-            ..CloudEndpoints::default()
-        }))
-    })
+    let relay = Relay::start_with_store(
+        false,
+        FleetConfig::default().tick,
+        |_| {
+            Arc::new(HttpConnector::with_endpoints(CloudEndpoints {
+                salad: base,
+                ..CloudEndpoints::default()
+            }))
+        },
+        store,
+    )
     .await;
     let (status, body) = relay
         .admin_for(
@@ -587,13 +654,17 @@ async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usiz
     assert_eq!(cloud.launches().len(), prior_attempts + 1);
 }
 
+fn benchmark_checkpoint() -> Option<String> {
+    std::env::var("MODELRELAY_BENCH_CHECKPOINT_URL")
+        .or_else(|_| std::env::var("MODELRELAY_BENCH_HUB_REPO"))
+        .ok()
+}
+
 async fn time_cold_stream_with_launch(
     relay: &Relay,
     launch: impl Future<Output = (String, String)>,
 ) {
-    let checkpoint = std::env::var("MODELRELAY_BENCH_CHECKPOINT_URL")
-        .or_else(|_| std::env::var("MODELRELAY_BENCH_HUB_REPO"))
-        .ok();
+    let checkpoint = benchmark_checkpoint();
     relay
         .register_source(
             ACCOUNT,

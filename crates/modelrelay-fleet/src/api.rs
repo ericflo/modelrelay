@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialInput, CredentialProvider, CredentialView,
     CredentialsResponse, FleetEventsResponse, FleetHealth, FleetSettings, FleetTransferReport,
@@ -1087,13 +1087,18 @@ impl Fleet {
             }
         }
         let need_ref = &need;
+        let rank = |offers| {
+            self.rank_offers(owner, offers, need_ref, &constraints.gpu_models, None, None)
+                .boxed()
+        };
         let answers = join_all(asking.into_iter().map(|cloud| async move {
             let offers = match self.client(owner, cloud).await {
                 Ok(client) => client
-                    .offers_until(
+                    .placement_offers(
                         need_ref,
                         &constraints.gpu_models,
                         tokio::time::Instant::now() + Duration::from_secs(45),
+                        &rank,
                     )
                     .await
                     .map_err(|error| error.to_string()),
@@ -1109,9 +1114,7 @@ impl Fleet {
                 Err(reason) => skipped.push(SkippedCloud { cloud, reason }),
             }
         }
-        let ranked = self
-            .rank_offers(owner, offers, &need, &constraints.gpu_models, None, None)
-            .await;
+        let ranked = rank(offers).await;
         // A preview has constraints but no model. Apply the same preference
         // for a smaller fitting card without incorporating boot samples.
         OffersResponse {

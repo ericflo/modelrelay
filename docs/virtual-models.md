@@ -599,6 +599,10 @@ where only the 21st cheapest eligible Salad GPU class has stock. The local
 provider receives a single-replica rental and hands its bootstrap token to
 the worker. The benchmark times the client through its first generated text.
 
+Run `benchmark_cold_stream_after_salad_class_failure` to replay a vLLM
+start with a recent failed boot on a class that still reports stock. Another
+class offers the same GPU for $0.21/hour, alongside a $0.24/hour alternative.
+
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
 local HTTP server. Each mock rental runs the fleet's download script in a
@@ -960,7 +964,7 @@ What follows from that:
 | RunPod | Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares both tiers until they answer or the lookup deadline expires. If one tier fails, eligible quotes from the other enter the cross-provider comparison at the quoted per-GPU price multiplied by the requested count. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
-| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay checks the six cheapest eligible classes first. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |
+| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay applies the request's cooldowns and excludes a stalled primary’s class when choosing a backup, then checks the six cheapest eligible classes. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
 
 ## Limits

@@ -280,6 +280,11 @@ async fn by_quote_deadline<T>(
         .map_err(|_| CloudError::Transport("the cloud did not answer in time".to_string()))?
 }
 
+/// Applies the current request's eligibility rules and orders the surviving
+/// quotes by first-hour cost. A cloud can use this before sampling its catalog.
+pub type RankCandidates<'a> =
+    dyn Fn(Vec<Offer>) -> futures_util::future::BoxFuture<'a, Vec<Offer>> + Sync + 'a;
+
 /// One GPU cloud account.
 #[async_trait]
 pub trait Cloud: Send + Sync {
@@ -313,6 +318,19 @@ pub trait Cloud: Send + Sync {
         deadline: tokio::time::Instant,
     ) -> Result<Vec<Offer>, CloudError> {
         by_quote_deadline(deadline, self.offers_for_model(need, gpu_models)).await
+    }
+
+    /// Look up quotes for placement. Clouds that check a subset of a catalog
+    /// can rank candidates before spending stock checks on them. The fleet
+    /// ranks all returned quotes again after the concurrent lookups finish.
+    async fn placement_offers(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+        deadline: tokio::time::Instant,
+        _rank: &RankCandidates<'_>,
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.offers_until(need, gpu_models, deadline).await
     }
 
     /// Rents one machine. This call spends money and is never retried here.
