@@ -512,11 +512,14 @@ pub struct SignupForm {
 }
 
 fn signup_shell(body: &str) -> Html<String> {
-    Html(modelrelay_web::templates::page_shell(
+    // The form has a heading of its own, so the shell adds none.
+    Html(modelrelay_web::templates::page_shell_custom(
         "Create Account",
         "/signup",
         body,
         false,
+        "",
+        "",
     ))
 }
 

@@ -138,16 +138,11 @@ pub async fn login_page(
         return Redirect::to("/signup").into_response();
     }
     let csrf_field = csrf::hidden_field(&session).await;
-    Html(modelrelay_web::templates::page_shell(
-        "Log In",
-        "/login",
-        &login_form_html(
-            None,
-            &csrf_field,
-            next,
-            &LoginPage::new(&state, registration),
-        ),
-        false,
+    login_shell(&login_form_html(
+        None,
+        &csrf_field,
+        next,
+        &LoginPage::new(&state, registration),
     ))
     .into_response()
 }
@@ -191,16 +186,11 @@ pub async fn login_submit(
                 tracing::error!("login database query failed: {e}");
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Html(modelrelay_web::templates::page_shell(
-                        "Log In",
-                        "/login",
-                        &login_form_html(
-                            Some("Service temporarily unavailable. Please try again in a moment."),
-                            &csrf_field,
-                            next,
-                            &page,
-                        ),
-                        false,
+                    login_shell(&login_form_html(
+                        Some("Service temporarily unavailable. Please try again in a moment."),
+                        &csrf_field,
+                        next,
+                        &page,
                     )),
                 )
                     .into_response();
@@ -209,22 +199,22 @@ pub async fn login_submit(
 
     let Some((user_id, Some(stored_hash))) = row else {
         state.rate_limiter.record_attempt(ip);
-        return Html(modelrelay_web::templates::page_shell(
-            "Log In",
-            "/login",
-            &login_form_html(Some("Invalid email or password."), &csrf_field, next, &page),
-            false,
+        return login_shell(&login_form_html(
+            Some("Invalid email or password."),
+            &csrf_field,
+            next,
+            &page,
         ))
         .into_response();
     };
 
     if !verify_password(&form.password, &stored_hash) {
         state.rate_limiter.record_attempt(ip);
-        return Html(modelrelay_web::templates::page_shell(
-            "Log In",
-            "/login",
-            &login_form_html(Some("Invalid email or password."), &csrf_field, next, &page),
-            false,
+        return login_shell(&login_form_html(
+            Some("Invalid email or password."),
+            &csrf_field,
+            next,
+            &page,
         ))
         .into_response();
     }
@@ -265,6 +255,13 @@ pub(super) fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// The login page. Its form has a heading of its own, so the shell adds none.
+fn login_shell(body: &str) -> Html<String> {
+    Html(modelrelay_web::templates::page_shell_custom(
+        "Log In", "/login", body, false, "", "",
+    ))
+}
+
 fn login_form_html(
     error: Option<&str>,
     csrf_field: &str,
@@ -289,11 +286,11 @@ fn login_form_html(
         r#"<div class="auth-split">
   <div class="auth-value">
     <h1 class="auth-value-headline">Welcome back.</h1>
-    <p class="auth-value-sub">Log in to copy your API key for Pi <code>auth.json</code>, inspect connected GPU workers, and check live models on <code>{relay_host}</code>.</p>
+    <p class="auth-value-sub">Your models, your machines and what they cost, on <code>{relay_host}</code>.</p>
     <ul class="auth-benefits">
-      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>One-click API key &amp; Pi <code>auth.json</code> copy</span></li>
-      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Live worker telemetry, load bars, and model lists</span></li>
-      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Pre-filled <code>curl</code> commands and Pi provider setup</span></li>
+      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Every model your keys can call, and what each is doing</span></li>
+      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>The machines you have connected and the GPUs you are renting</span></li>
+      <li><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="9" fill="var(--accent)" opacity="0.18"/><path d="M5.5 9.5l2 2 5-5" stroke="var(--accent-bright)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>API keys, spending limits and routing</span></li>
     </ul>
   </div>
   <div class="auth-form-panel">

@@ -581,6 +581,8 @@ const BASE_CSS: &str = r#"
       color: var(--text-primary); font-size: 0.94rem; line-height: 1.5;
     }
     .auth-benefits li svg { flex-shrink: 0; margin-top: 3px; }
+    /* On a phone the form comes straight after the greeting. */
+    @media (max-width: 767px) { .auth-benefits { display: none; } .auth-value-sub { margin-bottom: 4px; } }
     .auth-benefits li > span { min-width: 0; flex: 1; }
     .auth-form-panel {
       background: var(--bg-surface); border: 1px solid var(--border);

@@ -194,11 +194,11 @@ pub(super) async fn not_found(request: Request) -> impl IntoResponse {
     };
     let body = r#"<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:55vh;text-align:center;padding:2rem">
 <h1 style="font-size:5rem;font-weight:800;color:var(--accent-bright);line-height:1;margin:0">404</h1>
-<h2 style="font-size:1.4rem;font-weight:600;margin:1rem 0 .5rem">Page Not Found</h2>
-<p style="color:var(--text-secondary);max-width:28rem;margin-bottom:2rem">The page you&rsquo;re looking for doesn&rsquo;t exist or has been moved.</p>
+<h2 style="font-size:1.4rem;font-weight:600;margin:1rem 0 .5rem">There is no page here</h2>
+<p style="color:var(--text-secondary);max-width:28rem;margin-bottom:2rem">The address may be mistyped, or the page may have moved.</p>
 <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">
-  <a href="/" class="btn">Back to Overview</a>
-  <a href="/docs" class="btn btn-secondary">Browse Docs</a>
+  <a href="/" class="btn">Go to the front page</a>
+  <a href="/docs" class="btn btn-secondary">Read the docs</a>
 </div>
 </div>"#;
     (
