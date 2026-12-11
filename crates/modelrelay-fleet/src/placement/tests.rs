@@ -392,12 +392,20 @@ fn equivalent_runpod_allocations_keep_their_startup_history() {
     assert_eq!(history(&row).all.timings.seconds, [60]);
     row.min_driver_cuda = None;
     assert_eq!(history(&row).all.timings.seconds.len(), 0);
-    row.cloud = Some(CloudKind::Lium);
     row.image_request = Some(current.image_request.clone());
+    for cloud in [CloudKind::Clore, CloudKind::Lium] {
+        row.cloud = Some(cloud);
+        row.min_driver_cuda = None;
+        assert_eq!(history(&row).all.timings.seconds.len(), 0);
+        row.min_driver_cuda = Some(13);
+        assert_eq!(history(&row).all.timings.seconds, [60]);
+    }
+    row.cloud = Some(CloudKind::Salad);
+    row.min_driver_cuda = None;
     assert_eq!(
         history(&row).all.timings.seconds,
         [60],
-        "Lium uses the same host request after the model learns a driver minimum"
+        "Salad uses the same host request after the model learns a driver minimum"
     );
 }
 

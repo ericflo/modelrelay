@@ -334,7 +334,7 @@ and tier group.
 Startup estimates use rentals with a matching image reference, GPU count,
 CPU, host RAM and disk request. RunPod requests that round to the same
 per-GPU CPU and RAM and allocated disk share observations. A changed CUDA
-driver minimum starts a separate comparison on RunPod and Vast. Backup
+driver minimum starts a separate comparison on RunPod, Vast, Clore and Lium. Backup
 selection checks both rentals in each past race against the current request.
 Older records without the resource request still count toward provider usage
 and the model's observed serving duration.
@@ -739,6 +739,13 @@ response for each model. The next search after completion fetches fresh prices
 and availability. Clore limits authenticated calls to one per second per
 account. [Clore API rate limits](https://clore.ai/api-docs)
 
+Run `benchmark_cold_stream_on_clore_after_driver_failure` to time vLLM and
+SGLang after their serving image reported an old driver on Vast. The local
+Clore market offers two $0.21/hour RTX 3090s, one reporting CUDA 12.6 and
+one reporting 13.0. Each order carries a $0.10 entry fee. The replay uses the
+normal failure report, retry delay and client stream to count the orders
+needed for the first token.
+
 Run `benchmark_cold_stream_after_salad_stockout` to replay a marketplace
 where only the 21st cheapest eligible Salad GPU class has stock. The local
 provider receives a single-replica rental and hands its bootstrap token to
@@ -1037,8 +1044,10 @@ What follows from that:
   12060)` is a driver for CUDA 12.6) and ends the machine as its host's
   failure, not the model's. On subsequent starts the relay requests the next
   CUDA major version or later for that model. Vast.ai filters hosts by their
-  advertised driver. RunPod applies the same minimum to the stock lookup
-  and to pod creation. The relay reads the minimum from failures with the
+  advertised driver. The relay checks Clore's `cuda_version` and Lium's
+  `max_cuda_version` when it compares listings. Hosts with an unknown version
+  stay eligible. RunPod applies the minimum to the stock lookup and to pod
+  creation. The relay reads the minimum from failures with the
   same model configuration across restarts. Changing the serving image lets
   the model try previously excluded drivers again.
 - **A machine that is starting is seen through.** When whoever asked gives up

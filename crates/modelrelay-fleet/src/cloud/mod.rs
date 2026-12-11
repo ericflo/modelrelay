@@ -28,9 +28,12 @@ pub(crate) use runpod::per_gpu_host_minima;
 pub use salad::Salad;
 pub use vast::Vast;
 
-/// Providers that apply a minimum CUDA driver version to a rental search.
+/// Providers whose placement changes when the model has a minimum CUDA version.
 pub(crate) const fn filters_driver(cloud: CloudKind) -> bool {
-    matches!(cloud, CloudKind::Runpod | CloudKind::Vast)
+    matches!(
+        cloud,
+        CloudKind::Vast | CloudKind::Runpod | CloudKind::Clore | CloudKind::Lium
+    )
 }
 
 /// The command every cloud runs to start an instance. The stage-1 script
@@ -68,6 +71,17 @@ pub struct Need {
     /// the model's server has found an older one too old (see
     /// [`crate::driver`]). Applied where the provider can filter by driver.
     pub min_driver_cuda: Option<u32>,
+}
+
+impl Need {
+    /// Clore and Lium advertise CUDA support in their inventory. An absent
+    /// version or a zero placeholder gives no reason to exclude that machine.
+    fn excludes_reported_cuda(&self, listing: &serde_json::Value, field: &str) -> bool {
+        self.min_driver_cuda.is_some_and(|min| {
+            http::num(listing, field)
+                .is_some_and(|version| version >= 1.0 && version < f64::from(min))
+        })
+    }
 }
 
 /// One machine a cloud says can be rented now.

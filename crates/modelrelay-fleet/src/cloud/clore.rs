@@ -188,6 +188,9 @@ fn parse_threads(spec: &str) -> Option<u32> {
 
 fn offer_from(server: &Value, need: &Need) -> Option<Offer> {
     let id = text(server, "id")?;
+    if need.excludes_reported_cuda(server, "cuda_version") {
+        return None;
+    }
     if server
         .get("rented")
         .and_then(Value::as_bool)
@@ -524,6 +527,27 @@ mod tests {
         assert!((offer.hourly_usd - 0.21).abs() < 1e-9);
         assert!((offer.fixed_usd - 0.10).abs() < 1e-9);
         assert_eq!(offer.ask, Some(4.8));
+    }
+
+    #[test]
+    fn marketplace_cuda_version_filters_only_hosts_reporting_an_incompatible_driver() {
+        let mut listing = server();
+        let required = Need {
+            min_driver_cuda: Some(13),
+            ..need()
+        };
+        assert!(offer_from(&listing, &required).is_some());
+        for (reported, fits) in [
+            (json!("12.9"), false),
+            (json!("13.0"), true),
+            (json!(13.1), true),
+            (json!("N/A"), true),
+            (json!("0.0"), true),
+        ] {
+            listing["cuda_version"] = reported;
+            assert!(offer_from(&listing, &need()).is_some());
+            assert_eq!(offer_from(&listing, &required).is_some(), fits);
+        }
     }
 
     #[test]

@@ -245,7 +245,7 @@ pub struct InstanceRecord {
     /// The image and scheduler resources actually requested at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_request: Option<ImageRequest>,
-    /// Minimum CUDA driver major submitted to a provider that supports the filter.
+    /// Minimum CUDA driver major used to select the provider's rental.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_driver_cuda: Option<u32>,
     /// The name it carries on the cloud.

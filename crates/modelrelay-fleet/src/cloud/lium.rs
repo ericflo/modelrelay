@@ -224,6 +224,9 @@ fn pod_to_rental(pod: &Value) -> Option<Rental> {
 
 fn offer_from(executor: &Value, need: &Need) -> Option<Offer> {
     let id = text(executor, "id")?;
+    if need.excludes_reported_cuda(executor, "max_cuda_version") {
+        return None;
+    }
     // Spot nodes can be reclaimed; only the secure tier is rented.
     if text(executor, "tier").as_deref() != Some("secure") {
         return None;
@@ -469,6 +472,28 @@ mod tests {
         assert!(offer_from(&executor(1, 1, &Value::Null), &need(1)).is_some());
         assert!(offer_from(&executor(4, 4, &Value::Null), &need(1)).is_none());
         assert!(offer_from(&executor(4, 4, &Value::Null), &need(4)).is_some());
+    }
+
+    #[test]
+    fn executor_cuda_support_is_compared_only_with_a_learned_minimum() {
+        let mut listing = executor(1, 1, &Value::Null);
+        let required = Need {
+            min_driver_cuda: Some(13),
+            ..need(1)
+        };
+        for (reported, fits) in [
+            (json!(12.9), false),
+            (json!("12.10"), false),
+            (json!(13.0), true),
+            (json!(14), true),
+            (Value::Null, true),
+            (json!("unknown"), true),
+            (json!(0), true),
+        ] {
+            listing["max_cuda_version"] = reported;
+            assert!(offer_from(&listing, &need(1)).is_some());
+            assert_eq!(offer_from(&listing, &required).is_some(), fits);
+        }
     }
 
     #[test]

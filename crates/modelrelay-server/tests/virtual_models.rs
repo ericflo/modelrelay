@@ -392,6 +392,167 @@ async fn benchmark_cold_stream_when_the_last_offer_is_taken() {
 }
 
 #[tokio::test]
+#[ignore = "cold stream after the same serving image has already rejected an older NVIDIA driver"]
+async fn benchmark_cold_stream_on_clore_after_driver_failure() {
+    let runs = tokio::join!(
+        time_clore_driver(RuntimeKind::Vllm),
+        time_clore_driver(RuntimeKind::Sglang)
+    );
+    assert_eq!(runs, (vec![102], vec![102]));
+}
+
+const OLD_DRIVER: &str = "The NVIDIA driver on your system is too old (found version 12060)";
+
+fn clore_driver_market(
+    created: tokio::sync::mpsc::UnboundedSender<(u64, (String, String))>,
+) -> Router {
+    use base64::Engine as _;
+    let orders = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = Arc::clone(&orders);
+    let rented = Arc::clone(&orders);
+    let create_order = move |Json(body): Json<Value>| {
+        let created = created.clone();
+        let rows = Arc::clone(&rented);
+        async move {
+            assert_eq!(body["required_price"], 4.8);
+            let host = body["renting_server"].as_u64().unwrap();
+            let script: String = (0..)
+                .map_while(|i| body["env"][format!("MR_BOOT_{i}")].as_str())
+                .collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(script)
+                .unwrap();
+            let ct = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            rows.lock().await.push(json!({
+                "id":host + 1000, "si":host, "ct":ct, "price":4.8, "currency":"USD-Blockchain"
+            }));
+            created
+                .send((host, launch_fields(std::str::from_utf8(&decoded).unwrap())))
+                .unwrap();
+            Json(json!({"code":0}))
+        }
+    };
+    let marketplace = async || {
+        let rows = [(101, "12.6"), (102, "13.0")].map(|(id, cuda)| json!({
+            "id":id, "cuda_version":cuda, "mrl":24, "price":{"on_demand":{"USD-Blockchain":4.8}},
+            "specs":{"gpu":"1x NVIDIA RTX 3090","gpuram":24,"net":{"down":800}}
+        }));
+        Json(json!({"code":0,"servers":rows}))
+    };
+    Router::new()
+        .route("/marketplace", get(marketplace))
+        .route(
+            "/my_orders",
+            get(move || {
+                let rows = Arc::clone(&listed);
+                async move { Json(json!({"code":0,"orders":*rows.lock().await})) }
+            }),
+        )
+        .route("/create_order", post(create_order))
+        .route(
+            "/cancel_order",
+            post(move |Json(body): Json<Value>| {
+                let rows = Arc::clone(&orders);
+                async move {
+                    rows.lock().await.retain(|r| r["id"] != body["id"]);
+                    Json(json!({"code":0}))
+                }
+            }),
+        )
+}
+
+async fn time_clore_driver(runtime: RuntimeKind) -> Vec<u64> {
+    let store = Arc::new(MemoryFleetStore::new());
+    seed_boot_failure(
+        &store,
+        CloudKind::Vast,
+        "previous-host",
+        runtime,
+        Some(OLD_DRIVER),
+    )
+    .await;
+    let (created, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, clore_driver_market(created))
+            .await
+            .unwrap();
+    });
+    let relay = Relay::start_with_store(
+        false,
+        Duration::from_millis(250),
+        |clouds| {
+            Arc::new(Markets(
+                clouds.clone(),
+                Arc::new(Clore::new(reqwest::Client::new(), &base, "test")),
+            ))
+        },
+        store,
+    )
+    .await;
+    let (status, _) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::PUT,
+            "/admin/fleet/credentials/clore",
+            Some(json!({"api_key":"clore-test-0123456789"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let runpod = relay.runpod().await;
+    runpod.set_offers(vec![runpod.offer("premium", "RTX A6000", 48, 0.34)]);
+    register_benchmark_model(&relay, runtime).await;
+    let mut rented = Vec::new();
+    let boot = async {
+        loop {
+            let (host, (instance, token)) = tokio::select! {
+                launch = launches.recv() => launch.unwrap(),
+                _ = wait_for_launch(&runpod, 0) => panic!("the premium RunPod offer was rented"),
+            };
+            rented.push(host);
+            eprintln!("Clore started host {host} ({runtime:?})");
+            let order = (host + 1000).to_string();
+            let (status, _) = relay
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/v1/fleet/bootstrap?instance={instance}&cloud_id={order}"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, 200);
+            if host == 102 {
+                break (instance, token);
+            }
+            assert_eq!(host, 101);
+            relay
+                .http
+                .post(relay.url("/v1/fleet/report"))
+                .bearer_auth(token)
+                .form(&[
+                    ("phase", "failed"),
+                    ("detail", "the model server exited before it was ready"),
+                    ("log", OLD_DRIVER),
+                    ("cloud_id", order.as_str()),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+    };
+    time_registered_cold_stream(&relay, runtime, boot, 60).await;
+    assert_eq!(runpod.launches().len(), 0);
+    eprintln!("Clore rental hosts {rented:?} ({runtime:?})");
+    rented
+}
+
+#[tokio::test]
 #[ignore = "local cold-stream timing fixture with stale costlier fallback listings"]
 async fn benchmark_cold_stream_with_stale_premium_fallbacks() {
     tokio::join!(
@@ -1014,10 +1175,20 @@ async fn benchmark_cold_stream_with_slow_salad_premium_stock() {
 }
 
 async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str) {
+    seed_boot_failure(store, cloud, host, RuntimeKind::Vllm, None).await;
+}
+
+async fn seed_boot_failure(
+    store: &MemoryFleetStore,
+    cloud: CloudKind,
+    host: &str,
+    runtime: RuntimeKind,
+    reason: Option<&str>,
+) {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let spec: modelrelay_protocol::fleet_api::VirtualModelSpec = serde_json::from_value(json!({
-        "model_id": "acme/chat", "type": "vllm",
+        "model_id": "acme/chat", "type": runtime,
         "source": benchmark_checkpoint().as_deref().unwrap_or("org/model"),
     }))
     .unwrap();
@@ -1035,7 +1206,7 @@ async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str)
         },
         "name": "previous", "token_hash": "previous", "state": "terminated", "cloud": cloud,
         "offer_key": format!("{cloud}:{host}"), "gpu": "RTX 3090", "gpu_count": 1,
-        "vram_gb": 24, "hourly_usd": 0.21, "failed": true,
+        "vram_gb": 24, "hourly_usd": 0.21, "failed": true, "end_reason": reason,
         "created_at": now - 500, "rented_at": now - 490, "ended_at": now - 300
     });
     store
