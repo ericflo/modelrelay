@@ -100,14 +100,77 @@ const DOCS_CSS: &str = r"
   .pager-dir { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); }
   .pager-title { font-size: 0.92rem; font-weight: 600; color: var(--text-strong); }
 
+  /* Narrow screens: the pages become one row of chips that scrolls sideways, so
+     the article starts on the first screen. The other links are in the site's
+     menu and footer. */
   @media (max-width: 860px) {
-    .docs-layout { grid-template-columns: 1fr; gap: 24px; padding: 28px 0 56px; }
-    .docs-sidebar { position: static; }
-    .docs-nav { flex-direction: row; flex-wrap: wrap; }
+    .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 16px 0 56px; }
+    .docs-sidebar {
+      position: static; background: none; border: 0; box-shadow: none; border-radius: 0;
+      padding: 0; margin: 0 -24px; min-width: 0;
+    }
+    .docs-side-label, .docs-side-ext { display: none; }
+    .docs-nav {
+      flex-direction: row; flex-wrap: nowrap; gap: 6px; overflow-x: auto;
+      padding: 2px 24px; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    }
+    .docs-nav::-webkit-scrollbar { display: none; }
+    .docs-nav a {
+      flex: none; white-space: nowrap; padding: 7px 13px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg-surface);
+    }
+    .docs-nav a.active { border-color: var(--accent-border); background: var(--accent-soft); }
     .doc-cards { grid-template-columns: 1fr; }
     .docs-article h1 { font-size: 1.75rem; }
   }
+  @media (max-width: 560px) {
+    .docs-sidebar { margin: 0 -16px; }
+    .docs-nav { padding: 2px 16px; }
+  }
+  /* On a phone a table's rows become cards: the first cell heads the card and
+     the others follow under it, each named for its column where there are
+     more than two. A table three columns wide does not fit otherwise. */
+  @media (max-width: 640px) {
+    .doc-table-wrap { overflow: visible; border: 0; border-radius: 0; }
+    .doc-table, .doc-table tbody, .doc-table tr, .doc-table td { display: block; }
+    .doc-table { background: none; }
+    .doc-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .doc-table tr {
+      border: 1px solid var(--border); border-radius: var(--radius-md);
+      background: var(--bg-surface); padding: 12px 14px; margin-bottom: 8px;
+    }
+    .doc-table td, .doc-table tr:last-child td { padding: 0; border: 0; overflow-wrap: anywhere; }
+    .doc-table td + td { margin-top: 6px; }
+    .doc-table td:first-child { color: var(--text-strong); font-weight: 600; }
+    .doc-table td[data-label]::before {
+      content: attr(data-label); display: block; margin-bottom: 1px;
+      font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-muted);
+    }
+  }
 ";
+
+/// Two things a narrow screen needs. The current page's chip is brought into
+/// view in the row of pages, which may have scrolled it off the side. And each
+/// cell of a table wider than two columns is told its column's name, which
+/// heads it once the rows are shown as cards.
+const DOCS_JS: &str = r"<script>
+(function () {
+  document.querySelectorAll('.doc-table').forEach(function (table) {
+    var heads = Array.prototype.map.call(table.querySelectorAll('thead th'), function (th) { return th.textContent.trim(); });
+    if (heads.length < 3) return;
+    table.querySelectorAll('tbody tr').forEach(function (tr) {
+      Array.prototype.forEach.call(tr.children, function (td, i) {
+        if (i > 0 && heads[i]) td.setAttribute('data-label', heads[i]);
+      });
+    });
+  });
+  var nav = document.querySelector('.docs-nav');
+  var here = nav && nav.querySelector('a.active');
+  if (!here || nav.scrollWidth <= nav.clientWidth) return;
+  nav.scrollLeft = Math.max(0, here.offsetLeft - nav.offsetLeft - (nav.clientWidth - here.offsetWidth) / 2);
+})();
+</script>";
 
 struct DocPage {
     slug: &'static str,
@@ -243,7 +306,7 @@ fn render_doc(idx: usize, logged_in: bool) -> Html<String> {
         &main_html,
         logged_in,
         &extra_head,
-        "",
+        DOCS_JS,
     ))
 }
 
