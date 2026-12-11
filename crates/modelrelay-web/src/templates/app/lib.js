@@ -1,0 +1,593 @@
+// What the dashboard's pages share: names, small components, charts, and the
+// things more than one page does with a rented machine.
+(function() {
+  'use strict';
+  var MR = window.MR;
+  if (!MR) return;
+  var el = MR.el, clear = MR.clear, fmt = MR.fmt;
+  var L = MR.lib = {};
+
+  var RUNTIMES = { vllm: 'vLLM', sglang: 'SGLang', llama_cpp: 'llama.cpp', dockerfile: 'Dockerfile' };
+  var CLOUDS = { runpod: 'RunPod', vast: 'Vast.ai', lium: 'Lium', salad: 'SaladCloud', clore: 'Clore.ai', huggingface: 'Hugging Face' };
+  L.RUNTIMES = RUNTIMES;
+  L.CLOUDS = CLOUDS;
+  L.runtime = function(key) { return RUNTIMES[key] || key || '—'; };
+  L.cloud = function(key) { return CLOUDS[key] || key || '—'; };
+
+  L.mount = function(view) { return document.getElementById('pg-' + view); };
+
+  // Which connected machines are ones rented for a virtual model.
+  L.rentedWorkers = function() {
+    var ids = {}, names = {};
+    (MR.data('instances') || []).forEach(function(i) {
+      if (i.state === 'terminated') return;
+      if (i.worker_id) ids[i.worker_id] = true;
+      if (i.name) names[i.name] = true;
+    });
+    return function(w) { return !!(ids[w.worker_id] || names[w.worker_name]); };
+  };
+  L.ms = function(ms) {
+    ms = Number(ms);
+    if (!(ms > 0)) return '';
+    return ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 2) + 's' : Math.round(ms) + 'ms';
+  };
+  L.chips = function(names, limit) {
+    var box = el('div', 'chips');
+    names.slice(0, limit).forEach(function(n) {
+      var chip = el('span', 'chip', n);
+      chip.title = n;
+      box.appendChild(chip);
+    });
+    if (names.length > limit) {
+      var more = el('span', 'chip', '+' + (names.length - limit));
+      more.title = names.slice(limit).join(', ');
+      box.appendChild(more);
+    }
+    return box;
+  };
+
+  // Draw into `node` only when what it shows has changed. Pages are asked to
+  // draw every few seconds; what is the same is left alone, with its focus,
+  // its scroll and whatever is open in it.
+  L.draw = function(node, key, build) {
+    var k = typeof key === 'string' ? key : JSON.stringify(key);
+    if (node.__mrKey === k) return;
+    node.__mrKey = k;
+    clear(node);
+    var made = build();
+    [].concat(made || []).forEach(function(child) { if (child) node.appendChild(child); });
+  };
+  // A number that changes twice a minute, for what says "5m ago".
+  L.beat = function() { return Math.floor(Date.now() / 30000); };
+
+  L.link = function(href, text, cls) {
+    var a = el('a', cls || null, text);
+    a.href = href;
+    return a;
+  };
+  L.status = function(tone, text, title) {
+    var s = el('span', 'status' + (tone ? ' ' + tone : ''), text);
+    if (title) s.title = title;
+    return s;
+  };
+  L.tag = function(text, tone, title) {
+    var t = el('span', 'tag' + (tone ? ' ' + tone : ''), text);
+    if (title) t.title = title;
+    return t;
+  };
+  L.callout = function(tone, strong, text, action) {
+    var box = el('div', 'callout' + (tone ? ' ' + tone : ''));
+    var body = el('div', 'callout-body');
+    if (strong) body.appendChild(el('strong', null, strong + ' '));
+    body.appendChild(document.createTextNode(text || ''));
+    box.appendChild(body);
+    if (action) box.appendChild(action);
+    return box;
+  };
+  L.empty = function(title, text, actions) {
+    var box = el('div', 'empty');
+    if (title) box.appendChild(el('div', 'empty-title', title));
+    if (text) box.appendChild(el('p', null, text));
+    if (actions && actions.length) {
+      var row = el('div', 'empty-actions');
+      actions.forEach(function(a) { row.appendChild(a); });
+      box.appendChild(row);
+    }
+    return box;
+  };
+  L.skeleton = function() {
+    var box = el('div', 'panel-body');
+    ['w70', 'w45', 'w30'].forEach(function(w) { box.appendChild(el('div', 'skel ' + w)); });
+    return box;
+  };
+
+  // panel({ title, sub, link: [href, text], flush }) → { node, body, count, tools }
+  L.panel = function(opts) {
+    var node = el('section', 'panel' + (opts.cls ? ' ' + opts.cls : ''));
+    var head = el('div', 'panel-head');
+    var titles = el('div', 'panel-titles');
+    var title = el('h2', 'panel-title', opts.title);
+    var count = el('span', 'count');
+    title.appendChild(count);
+    titles.appendChild(title);
+    if (opts.sub) titles.appendChild(el('p', 'panel-sub', opts.sub));
+    head.appendChild(titles);
+    var tools = el('div', 'panel-tools');
+    if (opts.link) tools.appendChild(L.link(opts.link[0], opts.link[1], 'panel-link'));
+    head.appendChild(tools);
+    node.appendChild(head);
+    var body = el('div', opts.flush === false ? 'panel-body' : 'panel-body flush');
+    node.appendChild(body);
+    return {
+      node: node, head: head, body: body, tools: tools,
+      count: function(n) { count.textContent = n ? String(n) : ''; }
+    };
+  };
+
+  // A figure with a label: { label, value, unit, sub, meter: 0–100, tone, href }
+  L.stat = function(o) {
+    var node = el(o.href ? 'a' : 'div', 'stat');
+    if (o.href) node.href = o.href;
+    node.appendChild(el('div', 'stat-label', o.label));
+    var value = el('div', 'stat-value', o.value);
+    if (o.unit) value.appendChild(el('small', null, o.unit));
+    node.appendChild(value);
+    if (o.meter !== undefined && o.meter !== null) node.appendChild(L.meter(o.meter, o.tone, o.label));
+    node.appendChild(el('div', 'stat-sub', o.sub || ''));
+    return node;
+  };
+  L.meter = function(pct, tone, label) {
+    pct = Math.max(0, Math.min(100, Number(pct) || 0));
+    var m = el('div', 'meter' + (tone ? ' ' + tone : ''));
+    m.setAttribute('role', 'meter');
+    m.setAttribute('aria-valuemin', '0');
+    m.setAttribute('aria-valuemax', '100');
+    m.setAttribute('aria-valuenow', String(Math.round(pct)));
+    if (label) m.setAttribute('aria-label', label);
+    var fill = el('span');
+    fill.style.width = pct + '%';
+    m.appendChild(fill);
+    return m;
+  };
+  // How much of something is used, as a meter with its numbers beside it.
+  L.load = function(used, cap) {
+    var wrap = el('div', 'load');
+    var pct = cap > 0 ? (used / cap) * 100 : 0;
+    wrap.appendChild(L.meter(pct, pct >= 100 ? 'warn' : null, 'In use'));
+    wrap.appendChild(el('span', 'load-text num', used + ' / ' + cap));
+    return wrap;
+  };
+
+  function put(parent, cell) {
+    if (cell === null || cell === undefined || cell === '') { parent.appendChild(document.createTextNode('—')); return; }
+    if (cell instanceof Node) { parent.appendChild(cell); return; }
+    if (Array.isArray(cell)) { cell.forEach(function(c) { if (c) put(parent, c); }); return; }
+    if (typeof cell === 'object') {
+      parent.appendChild(el('span', 'cell-main' + (cell.mono ? ' mono' : ''), cell.main));
+      if (cell.sub) parent.appendChild(el('span', 'cell-sub', cell.sub));
+      return;
+    }
+    parent.appendChild(document.createTextNode(String(cell)));
+  }
+  // table([{ label, r, lead, cls }], [[cell…]…]) — a table on a wide screen and
+  // a list of cards on a phone, where each cell says what it is. The `lead`
+  // column heads the card.
+  L.table = function(cols, rows) {
+    var wrap = el('div', 'dtable-wrap');
+    var t = el('table', 'dtable cards');
+    var thead = el('thead');
+    var head = el('tr');
+    cols.forEach(function(col) {
+      var th = el('th', col.r ? 'r' : null, col.label || '');
+      th.scope = 'col';
+      if (!col.label) th.setAttribute('aria-label', col.name || 'Actions');
+      head.appendChild(th);
+    });
+    thead.appendChild(head);
+    t.appendChild(thead);
+    var tbody = el('tbody');
+    rows.forEach(function(cells) {
+      var tr = el('tr');
+      cells.forEach(function(cell, i) {
+        var col = cols[i] || {};
+        var td = el('td', [col.r ? 'r' : '', col.cls || '', col.lead ? 'lead' : ''].join(' ').trim() || null);
+        var box = el('div', 'cell');
+        put(box, cell);
+        if (col.label && !col.lead) td.setAttribute('data-label', col.label);
+        if (!col.label) td.className = (td.className + ' acts').trim();
+        td.appendChild(box);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    t.appendChild(tbody);
+    wrap.appendChild(t);
+    return wrap;
+  };
+
+  // Do something, say that it is done, and show what it changed.
+  L.act = function(call, done, sources) {
+    return Promise.resolve().then(call).then(function() {
+      if (done) MR.toast(done, false);
+      return MR.refresh(sources || []).then(function() { return true; });
+    }, function(e) {
+      MR.toast(e && e.message ? e.message : 'That did not work.', true);
+      return false;
+    });
+  };
+
+  // ── Whether this relay rents machines at all ──
+  // null when it does; otherwise why not. `missing` when the relay has no
+  // virtual models to offer, which no setting here changes.
+  L.fleetProblem = function() {
+    var got = MR.data('models');
+    var err = MR.failure('models');
+    if (!got && err) {
+      if (err.status === 404) return { missing: true, text: 'This relay does not have virtual models. Update modelrelay-server to use them.' };
+      if (err.status === 401 || err.status === 403) return { missing: true, text: 'This account may not manage virtual models here.' };
+      return { text: 'Could not reach the relay just now.' };
+    }
+    if (got && got.fleet && got.fleet.enabled === false) {
+      return { off: true, text: got.fleet.reason || 'Renting is not set up on this relay.' };
+    }
+    return null;
+  };
+  L.virtualModels = function() {
+    var got = MR.data('models');
+    return (got && got.data) || [];
+  };
+
+  // ── Everything a key can call ──
+  // The models the account's machines serve and its virtual models, as one
+  // list: what each is, how it is doing, and one line on why.
+  var MODEL_STATE = {
+    ready: ['ok', 'Ready'], starting: ['busy', 'Starting'], cold: ['off', 'Cold'],
+    blocked: ['err', 'Blocked'], disabled: ['off', 'Off']
+  };
+  var MODEL_RANK = { blocked: 0, starting: 1, ready: 2, cold: 4, disabled: 5 };
+  L.allModels = function() {
+    var routing = MR.data('routing');
+    var stats = MR.data('stats');
+    var depth = (stats && stats.queue_depth) || {};
+    var byId = {}, list = [];
+    L.virtualModels().forEach(function(v) {
+      byId[v.model_id] = { id: v.model_id, virtual: v, live: null };
+      list.push(byId[v.model_id]);
+    });
+    ((routing && routing.live_models) || []).forEach(function(lm) {
+      var m = byId[lm.model_id];
+      if (m) { m.live = lm; return; }
+      m = byId[lm.model_id] = { id: lm.model_id, virtual: null, live: lm };
+      list.push(m);
+    });
+    list.forEach(function(m) {
+      var ws = (m.live && m.live.workers) || [];
+      var up = ws.filter(function(w) { return !w.is_draining; });
+      m.workers = ws;
+      m.inFlight = ws.reduce(function(t, w) { return t + (Number(w.in_flight) || 0); }, 0);
+      m.cap = up.reduce(function(t, w) { return t + (Number(w.max_concurrent) || 0); }, 0);
+      m.queued = Number(depth[m.id]) || 0;
+      var load = m.inFlight ? m.inFlight + ' of ' + m.cap + ' slots in use' : 'idle';
+      if (m.virtual) {
+        var st = m.virtual.status || {};
+        var known = MODEL_STATE[st.state] || MODEL_STATE.cold;
+        m.kind = 'Virtual';
+        m.tone = known[0];
+        m.state = known[1];
+        m.queued = Math.max(m.queued, st.queued_requests || 0);
+        m.rank = MODEL_RANK[st.state] === undefined ? 4 : MODEL_RANK[st.state];
+        var parts = [];
+        if (st.state === 'blocked') parts.push(st.last_error || 'No machine can be rented for it.');
+        else if (st.state === 'disabled') parts.push('Requests for it are refused');
+        else if (st.state === 'cold') parts.push('Rents a machine when a request arrives');
+        else {
+          if (st.instances_ready) parts.push(st.instances_ready + ' rented');
+          if (st.instances_starting) parts.push(st.instances_starting + ' starting');
+          if (st.state === 'ready') parts.push(st.in_flight_requests ? fmt.plural(st.in_flight_requests, 'request') + ' in flight' : 'idle');
+        }
+        if (m.queued && st.state !== 'blocked') parts.push(m.queued + (st.waiting_for_slot ? ' waiting for a rental slot' : ' waiting'));
+        m.summary = parts.join(' · ');
+      } else {
+        m.kind = m.live.is_unified_pool ? 'Pool' : '';
+        if (!up.length) { m.tone = 'warn'; m.state = 'Draining'; m.rank = 3; }
+        else if (m.cap > 0 && m.inFlight >= m.cap) { m.tone = 'busy'; m.state = 'Busy'; m.rank = 2; }
+        else { m.tone = 'ok'; m.state = 'Ready'; m.rank = 3; }
+        m.summary = fmt.plural(ws.length, 'machine') + ' · ' + load + (m.queued ? ' · ' + m.queued + ' queued' : '');
+      }
+    });
+    list.sort(function(a, b) {
+      return a.rank - b.rank || b.inFlight - a.inFlight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    });
+    return list;
+  };
+
+  // ── Rented machines ──
+  var INSTANCE_STATE = {
+    requested: ['busy', 'Finding a machine'], provisioning: ['busy', 'Renting'], booting: ['busy', 'Booting'],
+    ready: ['ok', 'Serving'], draining: ['warn', 'Draining'], terminating: ['warn', 'Ending'],
+    terminated: ['off', 'Ended']
+  };
+  L.gpu = function(i) {
+    if (!i.gpu) return 'No machine yet';
+    return (i.gpu_count > 1 ? i.gpu_count + '× ' : '') + i.gpu + (i.vram_gb ? ' ' + i.vram_gb + ' GB' : '');
+  };
+  L.isLive = function(i) { return i.state !== 'terminated'; };
+  L.liveInstances = function() {
+    return (MR.data('instances') || []).filter(L.isLive)
+      .sort(function(a, b) { return (a.created_at || 0) - (b.created_at || 0); });
+  };
+  L.endedInstances = function() {
+    return (MR.data('instances') || []).filter(function(i) { return !L.isLive(i); })
+      .sort(function(a, b) { return (b.ended_at || 0) - (a.ended_at || 0); });
+  };
+  L.instanceState = function(i) {
+    if (i.state === 'terminated') {
+      return { tone: i.failed ? 'err' : 'off', text: i.failed ? 'Failed' : 'Ended', sub: i.end_reason || '' };
+    }
+    var known = INSTANCE_STATE[i.state] || ['', i.state];
+    var sub = [i.phase, i.detail].filter(Boolean).join(': ');
+    if (i.state === 'ready') {
+      sub = i.in_flight ? fmt.plural(i.in_flight, 'request') + ' in flight' : 'idle';
+      if (i.outdated) sub += ' · being replaced';
+    }
+    return { tone: known[0], text: known[1], sub: sub };
+  };
+  L.upFor = function(i) {
+    var start = i.rented_at || i.created_at;
+    return fmt.duration((i.ended_at || fmt.now()) - start);
+  };
+  L.endInstance = function(i) {
+    return MR.confirm({
+      title: 'End this machine?',
+      body: 'The ' + L.gpu(i) + ' rented for ' + i.model_id + ' is given back. Requests it is serving are sent elsewhere or fail, and it stops being charged.',
+      confirm: 'End machine', danger: true
+    }).then(function(sure) {
+      if (!sure) return false;
+      return L.act(function() { return MR.fleet('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); },
+        'Ending the machine.', ['instances', 'spend', 'models']);
+    });
+  };
+  L.instanceDialog = function(i) {
+    var body = el('div', 'stack-sm');
+    var st = L.instanceState(i);
+    var top = el('div', 'kv-top');
+    top.appendChild(L.status(st.tone, st.text));
+    if (st.sub) top.appendChild(el('span', 'muted', st.sub));
+    body.appendChild(top);
+    var dl = el('dl', 'kv');
+    [
+      ['Model', i.model_id], ['Served by', L.runtime(i.runtime)],
+      ['Machine', i.gpu ? L.gpu(i) : null], ['Cloud', i.cloud ? L.cloud(i.cloud) : null], ['Region', i.region],
+      ['Price', i.hourly_usd ? fmt.rate(i.hourly_usd) + (i.fixed_usd ? ' + ' + fmt.money(i.fixed_usd) + ' per rental' : '') : null],
+      ['Cost so far', fmt.money(i.cost_usd)],
+      ['Asked for', fmt.clock(i.created_at)], ['Rented', i.rented_at ? fmt.clock(i.rented_at) : null],
+      ['Serving since', i.ready_at ? fmt.clock(i.ready_at) : null],
+      ['Ended', i.ended_at ? fmt.clock(i.ended_at) + (i.end_reason ? ' — ' + i.end_reason : '') : null],
+      ['Instance', i.id], ['Name', i.name], ['Cloud ID', i.cloud_instance_id], ['Worker', i.worker_id]
+    ].forEach(function(row) {
+      if (!row[1]) return;
+      dl.appendChild(el('dt', null, row[0]));
+      dl.appendChild(el('dd', null, row[1]));
+    });
+    body.appendChild(dl);
+    if (i.log_tail) {
+      body.appendChild(el('div', 'field-label', 'Last lines of its log'));
+      var log = el('pre', 'log', i.log_tail);
+      log.tabIndex = 0;
+      body.appendChild(log);
+    }
+    var actions = [];
+    if (L.isLive(i) && i.state !== 'terminating') {
+      actions.push({ label: 'End machine', cls: 'btn btn-sm btn-quiet-danger', onClick: function(dlg) {
+        dlg.close();
+        L.endInstance(i);
+      } });
+      actions.push({ spacer: true });
+    }
+    actions.push({ label: 'Close', primary: true, cls: 'btn btn-sm btn-secondary' });
+    MR.dialog({ title: (i.gpu ? L.gpu(i) : 'Machine') + (i.cloud ? ' on ' + L.cloud(i.cloud) : ''), size: 'md', body: body, actions: actions });
+  };
+  // The rented machines as rows: [title, sub, state, rate] for a short list.
+  L.instanceMenu = function(i) {
+    return MR.kebab('Actions for the ' + i.model_id + ' machine', function() {
+      return [
+        { label: 'Details and log', onClick: function() { L.instanceDialog(i); } },
+        L.isLive(i) && i.state !== 'terminating' ? { sep: true } : null,
+        L.isLive(i) && i.state !== 'terminating' ? { label: 'End machine', danger: true, onClick: function() { L.endInstance(i); } } : null
+      ];
+    });
+  };
+
+  // ── What happened ──
+  function eventTone(ev) {
+    var text = (ev.kind || '') + ' ' + (ev.message || '');
+    if (/fail|refus|reject|never |timed out|blocked|error/i.test(text)) return 'err';
+    if (/reclaim|budget|limit|waiting/i.test(text)) return 'warn';
+    if (/serving|ready|accepted/i.test(text)) return 'ok';
+    return '';
+  }
+  L.events = function(events, limit) {
+    var list = el('ol', 'events');
+    events.slice().sort(function(a, b) { return b.id - a.id; }).slice(0, limit).forEach(function(ev) {
+      var row = el('li', 'event ' + eventTone(ev));
+      var text = el('div', 'event-text');
+      if (ev.model_id && ev.message.indexOf(ev.model_id) < 0) text.appendChild(el('strong', 'mono', ev.model_id + ' '));
+      text.appendChild(document.createTextNode(ev.message));
+      row.appendChild(text);
+      var t = el('time', 'event-time', fmt.clock(ev.at));
+      t.dateTime = new Date(ev.at * 1000).toISOString();
+      row.appendChild(t);
+      list.appendChild(row);
+    });
+    return list;
+  };
+
+  // ── Charts ──
+  function dayName(key, long) {
+    return new Date(key + 'T00:00:00Z').toLocaleDateString(undefined,
+      long ? { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' } : { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+  function dayDetail(d) {
+    return [fmt.plural(d.launches, 'launch', 'launches'), (Number(d.instance_hours) || 0).toFixed(1) + ' machine-hours'];
+  }
+  function hover(target, anchor, value, lines) {
+    function show() { MR.tip.show(anchor(), value, lines); }
+    target.addEventListener('pointerenter', show);
+    target.addEventListener('focus', show);
+    target.addEventListener('pointerleave', MR.tip.hide);
+    target.addEventListener('blur', MR.tip.hide);
+  }
+  // A scale that ends on a round number, with at most four steps.
+  function scale(max) {
+    if (!(max > 0)) return { top: 1, step: 1 };
+    var rough = max / 4;
+    var pow = Math.pow(10, Math.floor(Math.log(rough) / Math.LN10));
+    var step = [1, 2, 2.5, 5, 10].map(function(m) { return m * pow; }).filter(function(s) { return s >= rough; })[0];
+    return { top: Math.ceil(max / step - 1e-9) * step, step: step };
+  }
+  function axisMoney(n, step) {
+    if (step >= 1) return '$' + Math.round(n).toLocaleString('en-US');
+    return '$' + n.toFixed(step >= 0.1 ? 1 : 2);
+  }
+
+  // Spend per day as columns. `budget` draws the daily budget across them.
+  L.dailyChart = function(days, budget) {
+    var wrap = el('figure', 'chart');
+    var max = Math.max.apply(null, days.map(function(d) { return Number(d.usd) || 0; }).concat([0]));
+    // The budget is drawn when it is near enough to what was spent that
+    // drawing it leaves the days readable.
+    var showBudget = budget > 0 && budget <= Math.max(max, 0.01) * 4;
+    var sc = scale(Math.max(max, showBudget ? budget : 0));
+    var plot = el('div', 'chart-plot');
+    for (var v = 0; v <= sc.top + 1e-9; v += sc.step) {
+      var tick = el('div', 'chart-tick');
+      tick.style.bottom = (v / sc.top) * 100 + '%';
+      tick.appendChild(el('span', null, axisMoney(v, sc.step)));
+      plot.appendChild(tick);
+    }
+    var cols = el('div', 'chart-cols');
+    var peak = days.reduce(function(best, d, i) { return d.usd > days[best].usd ? i : best; }, 0);
+    days.forEach(function(d, i) {
+      var usd = Number(d.usd) || 0;
+      var col = el('div', 'chart-col');
+      col.tabIndex = 0;
+      col.setAttribute('role', 'img');
+      col.setAttribute('aria-label', dayName(d.key, true) + ': ' + fmt.money(usd) + ', ' + dayDetail(d).join(', '));
+      var pct = usd > 0 ? Math.max((usd / sc.top) * 100, 1.2) : 0;
+      var bar = el('div', 'chart-bar');
+      bar.style.height = pct + '%';
+      // Only the highest day and today carry their number; the rest are a
+      // hover or the table away.
+      if (usd > 0 && (i === peak || i === days.length - 1)) {
+        var cap = el('span', 'chart-cap' + (i === peak ? '' : ' is-today'), fmt.money(usd));
+        cap.style.bottom = 'calc(' + pct + '% + 4px)';
+        col.appendChild(cap);
+      }
+      col.appendChild(bar);
+      hover(col, function() { return bar.offsetHeight ? bar : col; }, fmt.money(usd), [dayName(d.key, true)].concat(dayDetail(d)));
+      cols.appendChild(col);
+    });
+    plot.appendChild(cols);
+    if (showBudget) {
+      var ref = el('div', 'chart-ref');
+      ref.style.bottom = (budget / sc.top) * 100 + '%';
+      ref.appendChild(el('span', null, 'Daily budget ' + fmt.money(budget)));
+      plot.appendChild(ref);
+    }
+    wrap.appendChild(plot);
+    var axis = el('div', 'chart-axis');
+    var stride = days.length <= 16 ? 2 : 7;
+    days.forEach(function(d, i) {
+      // A date under every seventh day, counted back from today.
+      // A date under every seventh day counted back from today, or under
+      // every other day when there are few enough to fit.
+      var back = days.length - 1 - i;
+      var slot = el('span');
+      if (back % stride === 0) {
+        var first = back + stride > days.length - 1;
+        slot.appendChild(el('i', null, stride === 7 || back === 0 || first || d.key.slice(8) === '01' || d.key.slice(8) === '02'
+          ? dayName(d.key) : String(Number(d.key.slice(8)))));
+      }
+      axis.appendChild(slot);
+    });
+    wrap.appendChild(axis);
+    return wrap;
+  };
+
+  // The same days with nothing but their shape, for a corner of a page.
+  L.spark = function(days) {
+    var wrap = el('div', 'spark');
+    var max = Math.max.apply(null, days.map(function(d) { return Number(d.usd) || 0; }).concat([0]));
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', 'Spend per day, last ' + days.length + ' days');
+    days.forEach(function(d) {
+      var usd = Number(d.usd) || 0;
+      var col = el('div', 'spark-col');
+      col.tabIndex = 0;
+      col.setAttribute('role', 'img');
+      col.setAttribute('aria-label', dayName(d.key, true) + ': ' + fmt.money(usd));
+      var bar = el('div', 'spark-bar');
+      bar.style.height = (max > 0 && usd > 0 ? Math.max((usd / max) * 100, 4) : 0) + '%';
+      col.appendChild(bar);
+      hover(col, function() { return bar.offsetHeight ? bar : col; }, fmt.money(usd), [dayName(d.key, true)].concat(dayDetail(d)));
+      wrap.appendChild(col);
+    });
+    return wrap;
+  };
+
+  // Amounts by name, largest first, as bars with the amount at the tip.
+  L.barList = function(buckets, name) {
+    var rows = (buckets || []).filter(function(b) { return b.usd > 0 || b.launches > 0; })
+      .sort(function(a, b) { return b.usd - a.usd; }).slice(0, 8);
+    if (!rows.length) return el('p', 'muted pad', 'Nothing spent yet.');
+    var max = Math.max.apply(null, rows.map(function(b) { return b.usd; })) || 1;
+    var total = rows.reduce(function(t, b) { return t + b.usd; }, 0) || 1;
+    var list = el('div', 'hbars');
+    rows.forEach(function(b) {
+      var label = name ? name(b.key) : b.key;
+      var row = el('div', 'hbar');
+      row.tabIndex = 0;
+      row.setAttribute('role', 'img');
+      var detail = [Math.round((b.usd / total) * 100) + '% of the total'].concat(dayDetail(b));
+      row.setAttribute('aria-label', label + ': ' + fmt.money(b.usd) + ', ' + detail.join(', '));
+      var lab = el('div', 'hbar-label' + (name ? '' : ' mono'), label);
+      lab.title = label;
+      row.appendChild(lab);
+      var track = el('div', 'hbar-track');
+      var bar = el('div', 'hbar-bar');
+      // Room is kept for the amount, which sits at the bar's tip.
+      bar.style.width = 'calc((100% - 72px) * ' + (b.usd / max).toFixed(4) + ')';
+      track.appendChild(bar);
+      track.appendChild(el('span', 'hbar-val num', fmt.money(b.usd)));
+      row.appendChild(track);
+      hover(row, function() { return bar; }, fmt.money(b.usd), [label].concat(detail));
+      list.appendChild(row);
+    });
+    return list;
+  };
+
+  L.dayName = dayName;
+
+  // ── What the navigation counts ──
+  function count(view, text, warn) {
+    ['nav-count-', 'sheet-count-'].forEach(function(prefix) {
+      var node = document.getElementById(prefix + view);
+      if (!node) return;
+      node.textContent = text || '';
+      node.classList.toggle('is-warn', !!warn);
+    });
+  }
+  MR.on('workers', function(ws) { count('machines', ws && ws.length ? String(ws.length) : ''); });
+  MR.on('spend', function(sp) {
+    count('spend', sp && sp.current_hourly_usd > 0 ? fmt.rate(sp.current_hourly_usd) : '');
+  });
+  MR.on(['models', 'routing'], function() {
+    var n = L.allModels().length;
+    count('models', n ? String(n) : '');
+  });
+  MR.on('creds', function(creds) {
+    var refused = (creds || []).filter(function(c) { return c.configured && c.enabled && c.last_check && !c.last_check.ok; }).length;
+    var working = (creds || []).filter(function(c) { return c.provider !== 'huggingface' && c.configured && c.enabled; }).length;
+    count('clouds', refused ? refused + ' refused' : working ? String(working) : '', refused > 0);
+  });
+})();

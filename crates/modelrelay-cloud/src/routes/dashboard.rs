@@ -230,7 +230,12 @@ pub async fn page(uri: Uri, session: Session, State(state): State<Arc<CloudState
         csrf_token: &csrf_token,
         fleet_base: FLEET_PROXY_BASE,
         views: &views,
-        always: &["workers", "stats"],
+        // What the navigation counts, wherever the account is.
+        always: if entitled {
+            &["workers", "stats", "spend"]
+        } else {
+            &[]
+        },
         head: &head,
         scripts: &scripts,
     }))

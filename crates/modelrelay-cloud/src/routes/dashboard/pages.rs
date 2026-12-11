@@ -46,12 +46,12 @@ pub(super) fn dashboard_views(view: &DashboardView<'_>) -> Vec<(AppView, String)
     let mut views = vec![(AppView::Overview, overview_page(view))];
     if let Some(fleet) = view.fleet {
         views.push((AppView::Models, models_page(view, fleet)));
-        views.push((AppView::Machines, machines_page(fleet)));
-        views.push((AppView::Spend, spend_page(fleet)));
+        views.push((AppView::Machines, machines_page()));
+        views.push((AppView::Spend, spend_page()));
     }
     views.push((AppView::Keys, keys_page(view)));
-    if let Some(fleet) = view.fleet {
-        views.push((AppView::Clouds, clouds_page(fleet)));
+    if view.fleet.is_some() {
+        views.push((AppView::Clouds, clouds_page()));
     }
     views.push((AppView::Settings, settings_page(view)));
     if let Some(accounts) = view.accounts_panel_html {
@@ -109,63 +109,18 @@ fn mask_key_short(raw: &str) -> String {
 
 // ── Overview ────────────────────────────────────────────────────────────────
 
-fn overview_page(view: &DashboardView<'_>) -> String {
-    let mut out = page_head("Overview", "", CONNECT_MACHINE);
-    out.push_str(
-        r#"<div class="fleet-strip">
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Machines</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="kpi-workers">&mdash;</span>
-                  <span class="fleet-meta" id="kpi-workers-sub">checking</span>
-                </div>
-              </div>
-            </div>
-            <div class="fleet-cell fleet-cell--meter">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">GPU Slots</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="kpi-slots">&mdash;</span>
-                  <span class="fleet-meta" id="kpi-slots-sub">loading</span>
-                </div>
-              </div>
-              <div class="fleet-meter" aria-hidden="true"><span class="fleet-meter-fill" id="kpi-slots-fill"></span></div>
-            </div>
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Queue</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="kpi-queue">&mdash;</span>
-                </div>
-              </div>
-              <span class="fleet-pill" id="kpi-queue-tag">Checking</span>
-            </div>
-            <div class="fleet-cell">
-              <div class="fleet-cell-left">
-                <span class="fleet-label">Live Models</span>
-                <div class="fleet-val-row">
-                  <span class="fleet-val" id="kpi-models">&mdash;</span>
-                  <span class="fleet-meta" id="kpi-models-sub">discovering</span>
-                </div>
-              </div>
-            </div>
-          </div>
+/// Where a page's script draws. Until it has, the page shows that
+/// something is coming.
+fn mount(view: AppView, attrs: &str) -> String {
+    format!(
+        r#"<div class="stack" id="pg-{id}"{attrs}><div class="panel"><div class="panel-body"><div class="skel w70"></div><div class="skel w45"></div><div class="skel w30"></div></div></div></div>"#,
+        id = view.id(),
+    )
+}
 
-          <div class="panel">
-            <div class="panel-head">
-              <h2 class="panel-title">Connected machines <span class="count" id="dash-machines-count"></span></h2>
-              <a href="/dashboard/machines" class="panel-link">All machines &rarr;</a>
-            </div>
-            <div class="panel-body">
-              <div id="dash-machines" class="js-machines">
-                <div class="skel w70"></div>
-                <div class="skel w45"></div>
-              </div>
-            </div>
-          </div>"#,
-    );
+fn overview_page(view: &DashboardView<'_>) -> String {
     if !view.entitled {
+        let mut out = page_head("Overview", "", "");
         out.push_str(
             "<div class=\"panel\"><div class=\"empty\">\
                <div class=\"empty-title\">Start routing inference requests</div>\
@@ -176,7 +131,14 @@ fn overview_page(view: &DashboardView<'_>) -> String {
                </div>\
              </div></div>",
         );
+        return out;
     }
+    let mut out = page_head("Overview", "", CONNECT_MACHINE);
+    let keys = view.keys.len() + view.other_keys.len();
+    out.push_str(&mount(
+        AppView::Overview,
+        &format!(r#" data-keys="{keys}""#),
+    ));
     out
 }
 
@@ -193,46 +155,34 @@ fn models_page(view: &DashboardView<'_>, fleet: &FleetPanelAssets) -> String {
     out
 }
 
-fn machines_page(fleet: &FleetPanelAssets) -> String {
+fn machines_page() -> String {
     let mut out = page_head(
         "Machines",
-        "The machines of your own that are connected, and the ones rented for virtual models.",
+        "Your own machines that are connected, and the GPUs rented for virtual models.",
         CONNECT_MACHINE,
     );
-    out.push_str(
-        r#"<div class="panel">
-            <div class="panel-head">
-              <h2 class="panel-title">Connected now <span class="count" id="dash-machines-all-count"></span></h2>
-            </div>
-            <div class="panel-body">
-              <div id="dash-machines-all" class="js-machines">
-                <div class="skel w70"></div>
-                <div class="skel w45"></div>
-              </div>
-            </div>
-          </div>"#,
-    );
-    out.push_str(&fleet.machines);
+    out.push_str(&mount(AppView::Machines, ""));
     out
 }
 
-fn spend_page(fleet: &FleetPanelAssets) -> String {
+fn spend_page() -> String {
     let mut out = page_head(
         "Spend",
-        "What the machines rented for virtual models cost, and the limits on it.",
-        "",
+        "What the GPUs rented for virtual models cost. Your own machines cost nothing here.",
+        // The off switch for renting is put here by the page's script.
+        r#"<span id="spend-actions"></span>"#,
     );
-    out.push_str(&fleet.spend);
+    out.push_str(&mount(AppView::Spend, ""));
     out
 }
 
-fn clouds_page(fleet: &FleetPanelAssets) -> String {
+fn clouds_page() -> String {
     let mut out = page_head(
         "GPU Clouds",
-        "The keys virtual models rent machines with. They are stored on the relay and never shown again; the relay takes the cheapest machine that fits, across every cloud with a working key.",
+        "The accounts virtual models rent GPUs from. A key is stored on the relay and never shown again.",
         "",
     );
-    out.push_str(&fleet.clouds);
+    out.push_str(&mount(AppView::Clouds, ""));
     out
 }
 
@@ -584,47 +534,6 @@ pub(super) fn dashboard_css() -> &'static str {
       --dash-shadow: 0 0 #0000;
     }
 
-    /* ── Compact Single-Row Fleet Status Strip ── */
-    .fleet-strip {
-      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-      background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
-      border-radius: 12px; overflow: hidden;
-    }
-    .fleet-cell {
-      padding: 11px 16px; min-width: 0;
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    }
-    .fleet-cell + .fleet-cell { border-left: 1px solid var(--dash-hairline); }
-    .fleet-cell-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-    .fleet-label { font-size: 12px; font-weight: 550; color: var(--text-secondary); white-space: nowrap; }
-    .fleet-val-row { display: flex; align-items: baseline; gap: 7px; flex-wrap: nowrap; min-width: 0; }
-    .fleet-val {
-      font-size: 20px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.15;
-      color: var(--text-strong); font-variant-numeric: tabular-nums; white-space: nowrap;
-    }
-    .fleet-meta {
-      font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .fleet-meter {
-      width: 48px; height: 5px; border-radius: 999px;
-      background: var(--track); overflow: hidden; flex-shrink: 0;
-    }
-    .fleet-meter-fill {
-      display: block; height: 100%; border-radius: 999px; width: 0%;
-      background: var(--mark); transition: width 0.35s ease;
-    }
-    .fleet-meter-fill.warn { background: var(--warning); }
-    .fleet-pill {
-      font-size: 11.5px; font-weight: 650; padding: 2px 7px; border-radius: 999px;
-      background: var(--success-soft); color: var(--success-fg);
-      border: 1px solid rgba(5, 150, 105, 0.28); white-space: nowrap; flex-shrink: 0;
-    }
-    .fleet-pill.warn {
-      background: var(--warning-soft); color: var(--warning-fg);
-      border-color: rgba(217, 119, 6, 0.28);
-    }
-
     /* ── Surfaces of the older panels ── */
     .dash-surface {
       background: var(--dash-surface); border: 1px solid var(--dash-surface-border);
@@ -698,16 +607,9 @@ pub(super) fn dashboard_css() -> &'static str {
     .empty-msg { color: var(--muted); font-size: 13px; margin: 0; }
 
     @media (max-width: 960px) {
-      .fleet-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .fleet-cell + .fleet-cell { border-left: none; }
-      .fleet-cell:nth-child(2n) { border-left: 1px solid var(--dash-hairline); }
-      .fleet-cell:nth-child(n+3) { border-top: 1px solid var(--dash-hairline); }
       .dash-keys-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 767px) {
-      .fleet-cell { padding: 10px 12px; }
-      .fleet-cell--meter { flex-direction: column; align-items: stretch; gap: 6px; }
-      .fleet-cell--meter .fleet-meter { width: 100%; }
       .key-make-form { width: 100%; }
       .key-make-form .input { flex: 1 1 140px; width: auto; padding: 8px 10px; }
       .key-row { grid-template-columns: minmax(0, 1fr); }
@@ -800,116 +702,6 @@ pub(super) fn dashboard_shared_js() -> &'static str {
         .finally(function() { pingBtn.disabled = false; });
     });
   }
-
-  // The status strip
-  function updateFleetPulse(workers, liveModels) {
-    var ws = workers || [];
-    var used = 0, cap = 0;
-    ws.forEach(function(w) {
-      used += Number(w.in_flight_count) || 0;
-      cap += Number(w.max_concurrent) || 0;
-    });
-    var pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
-
-    var wKpi = document.getElementById('kpi-workers');
-    if (wKpi) wKpi.textContent = String(ws.length);
-    var wSub = document.getElementById('kpi-workers-sub');
-    if (wSub) wSub.textContent = ws.length > 0 ? 'online' : 'none connected';
-
-    var slotsVal = document.getElementById('kpi-slots');
-    if (slotsVal) slotsVal.textContent = cap > 0 ? (used + ' / ' + cap) : '0';
-    var slotsSub = document.getElementById('kpi-slots-sub');
-    if (slotsSub) slotsSub.textContent = cap > 0 ? (pct + '% busy') : 'idle';
-    var slotsFill = document.getElementById('kpi-slots-fill');
-    if (slotsFill) {
-      slotsFill.style.width = pct + '%';
-      slotsFill.className = 'fleet-meter-fill' + (pct >= 85 ? ' warn' : '');
-    }
-
-    if (liveModels) {
-      var mKpi = document.getElementById('kpi-models');
-      var mSub = document.getElementById('kpi-models-sub');
-      var pools = liveModels.filter(function(m) { return m.is_unified_pool; }).length;
-      if (mKpi) mKpi.textContent = String(liveModels.length);
-      if (mSub) {
-        if (pools > 0) mSub.textContent = pools + ' pool' + (pools === 1 ? '' : 's');
-        else if (liveModels.length > 0) mSub.textContent = 'ready';
-        else mSub.textContent = 'none live';
-      }
-    }
-  }
-
-  function updateQueuePulse(d) {
-    var qd = (d && d.queue_depth) || {};
-    var total = 0;
-    Object.keys(qd).forEach(function(k) { total += Number(qd[k]) || 0; });
-    var kq = document.getElementById('kpi-queue');
-    var kqTag = document.getElementById('kpi-queue-tag');
-    if (kq) kq.textContent = String(total);
-    if (kqTag) {
-      kqTag.textContent = total > 0 ? 'Queued' : 'Instant';
-      kqTag.className = total > 0 ? 'fleet-pill warn' : 'fleet-pill';
-    }
-  }
-
-  // The account's connected machines, with what routing knows of each
-  var boxes = Array.prototype.slice.call(document.querySelectorAll('.js-machines'));
-  var routingState = window.__mrLastRoutingState || null;
-
-  function renderMachines() {
-    var raw = MR.data('workers');
-    var rtWorkers = (routingState && routingState.workers) || [];
-    var rtMap = {};
-    rtWorkers.forEach(function(rw) { rtMap[rw.worker_id] = rw; });
-
-    var merged;
-    if (raw) {
-      merged = raw.map(function(w) {
-        var rw = rtMap[w.worker_id];
-        return Object.assign({}, w, rw ? {
-          avg_ttft_ms: rw.avg_ttft_ms,
-          warm_prefix_count: rw.warm_prefix_count,
-          provider: w.provider || rw.provider
-        } : {});
-      });
-    } else if (rtWorkers.length) {
-      merged = rtWorkers;
-    } else if (MR.failure('workers')) {
-      boxes.forEach(function(box) {
-        box.textContent = '';
-        var p = document.createElement('p');
-        p.className = 'empty-msg';
-        p.textContent = 'Could not load connected machines right now.';
-        box.appendChild(p);
-      });
-      return;
-    } else {
-      return;
-    }
-
-    ['dash-machines-count', 'dash-machines-all-count', 'nav-count-machines', 'sheet-count-machines'].forEach(function(id) {
-      var node = document.getElementById(id);
-      if (node) node.textContent = merged.length ? String(merged.length) : '';
-    });
-    updateFleetPulse(merged, routingState ? routingState.live_models : null);
-
-    if (typeof window.__mrRenderWorkerCards === 'function') {
-      boxes.forEach(function(box) {
-        window.__mrRenderWorkerCards(box, merged, {
-          emptyText: 'No machines are connected right now. Start ModelRelay Desktop or modelrelay-worker on a machine with a GPU.',
-          emptyCtaHref: '/setup',
-          emptyCtaLabel: 'Connect a machine →'
-        });
-      });
-    }
-  }
-
-  window.addEventListener('mr:routing-updated', function(ev) {
-    routingState = ev.detail || null;
-    renderMachines();
-  });
-  MR.on('workers', renderMachines);
-  MR.on('stats', function(d) { updateQueuePulse(d); });
 })();
 </script>"
 }
@@ -1030,12 +822,17 @@ mod tests {
             assert!(models.contains(r#"id="mr-fl-models""#));
             // What is rented and what it cost each have a page of their
             // own, not a tab inside another.
-            assert!(page(views, AppView::Machines).contains(r#"id="mr-fl-live""#));
-            assert!(page(views, AppView::Machines).contains(r#"id="dash-machines-all""#));
-            assert!(page(views, AppView::Spend).contains(r#"id="mr-fl-kpis""#));
-            assert!(page(views, AppView::Spend).contains(r#"id="mr-fl-limits""#));
-            assert!(page(views, AppView::Clouds).contains(r#"id="mr-fl-clouds""#));
-            assert!(page(views, AppView::Overview).contains(r#"id="dash-machines""#));
+            for view in [
+                AppView::Overview,
+                AppView::Machines,
+                AppView::Spend,
+                AppView::Clouds,
+            ] {
+                let mount = format!(r#"id="pg-{}""#, view.id());
+                assert!(page(views, view).contains(&mount), "{mount}");
+            }
+            // The off switch for renting has its place at the top of Spend.
+            assert!(page(views, AppView::Spend).contains(r#"id="spend-actions""#));
             assert!(page(views, AppView::Keys).contains(r#"action="/dashboard/keys/generate""#));
         }
         assert!(fleet.js.contains(r#""apiBase":"/dashboard/fleet""#));

@@ -1038,16 +1038,7 @@ mod tests {
             ),
             (
                 "fleet pages",
-                [
-                    fleet.css,
-                    fleet.models,
-                    fleet.machines,
-                    fleet.spend,
-                    fleet.clouds,
-                    fleet.overlays,
-                    fleet.js,
-                ]
-                .concat(),
+                [fleet.css, fleet.models, fleet.overlays, fleet.js].concat(),
             ),
             ("routing panel", routing.css + &routing.html + &routing.js),
             ("Pi extension", PI_EXTENSION_TS.to_string()),

@@ -37,7 +37,8 @@
     down: ['M4 6l4 4 4-4'],
     ext: ['M6.5 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5', 'M9.5 2.5h4v4M13.5 2.5L7.5 8.5'],
     warn: ['M8 2.5l6 10.5H2L8 2.5Z', 'M8 6.5v3M8 11.2h.01'],
-    info: ['M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12Z', 'M8 7.2v3.6M8 5.2h.01']
+    info: ['M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12Z', 'M8 7.2v3.6M8 5.2h.01'],
+    alert: ['M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12Z', 'M8 5v3.6M8 11h.01']
   };
   function icon(name) {
     var svg = document.createElementNS(SVG_NS, 'svg');

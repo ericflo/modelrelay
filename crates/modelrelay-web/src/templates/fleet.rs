@@ -32,12 +32,6 @@ pub struct FleetPanelAssets {
     pub css: String,
     /// The virtual models, for the Models page.
     pub models: String,
-    /// What is rented, what was, and what happened, for the Machines page.
-    pub machines: String,
-    /// What it cost and the limits on it, for the Spend page.
-    pub spend: String,
-    /// The GPU cloud keys, for the GPU Clouds page.
-    pub clouds: String,
     /// The dialog the pages share, for the end of the document.
     pub overlays: String,
     /// Inline `<script>` blocks that configure and drive the pages.
@@ -53,9 +47,6 @@ pub fn render_fleet_panel(config: &FleetPanelConfig) -> FleetPanelAssets {
     FleetPanelAssets {
         css: format!("<style>{FLEET_CSS}</style>"),
         models: FLEET_MODELS_HTML.to_string(),
-        machines: FLEET_MACHINES_HTML.to_string(),
-        spend: FLEET_SPEND_HTML.to_string(),
-        clouds: FLEET_CLOUDS_HTML.to_string(),
         overlays: FLEET_OVERLAYS_HTML.to_string(),
         js: format!(
             "<script>window.__mrFleetPanelConfig = {config_json};</script>\n<script>{FLEET_JS}</script>"
@@ -78,40 +69,6 @@ const FLEET_MODELS_HTML: &str = r#"
       <div id="mr-fl-models"><div class="mr-fl-empty">Loading virtual models&hellip;</div></div>
     </div>
   </div>
-</div>
-"#;
-
-const FLEET_MACHINES_HTML: &str = r#"
-<div class="mr-fl-section stack">
-  <div class="panel">
-    <div class="panel-head"><h2 class="panel-title">Rented now <span class="count" id="mr-fl-count-fleet"></span></h2></div>
-    <div class="panel-body"><div id="mr-fl-live"><div class="mr-fl-empty">Loading instances&hellip;</div></div></div>
-  </div>
-  <div class="panel">
-    <div class="panel-head"><h2 class="panel-title">Launch history</h2></div>
-    <div class="panel-body"><div id="mr-fl-history"></div></div>
-  </div>
-  <div class="panel">
-    <div class="panel-head"><h2 class="panel-title">Activity</h2></div>
-    <div class="panel-body"><div id="mr-fl-events"></div></div>
-  </div>
-</div>
-"#;
-
-const FLEET_SPEND_HTML: &str = r#"
-<div class="mr-fl-section stack">
-  <div class="mr-fl-kpis" id="mr-fl-kpis"></div>
-  <div id="mr-fl-spend"></div>
-  <div class="panel">
-    <div class="panel-head"><h2 class="panel-title">Spending limits</h2></div>
-    <div class="panel-body"><div id="mr-fl-limits"><div class="mr-fl-empty">Loading limits&hellip;</div></div></div>
-  </div>
-</div>
-"#;
-
-const FLEET_CLOUDS_HTML: &str = r#"
-<div class="mr-fl-section">
-  <div id="mr-fl-clouds"><div class="mr-fl-empty">Loading GPU clouds&hellip;</div></div>
 </div>
 "#;
 
@@ -1129,132 +1086,6 @@ const FLEET_JS: &str = r#"
     }
   }
 
-  // ── GPU clouds ──
-  function renderClouds() {
-    var container = clear($('mr-fl-clouds'));
-    var creds = state.creds || [];
-    var working = creds.filter(function(c) { return c.configured && c.enabled && c.provider !== 'huggingface'; }).length;
-    var cloudCount = $('nav-count-clouds');
-    if (cloudCount) cloudCount.textContent = working ? String(working) : '';
-    var list = el('div', 'mr-fl-list');
-    creds.forEach(function(c) {
-      var item = el('div', 'mr-fl-item');
-      var top = el('div', 'mr-fl-item-top');
-      var id = el('div', 'mr-fl-item-id');
-      id.appendChild(el('strong', null, c.title));
-      if (!c.configured) id.appendChild(el('span', 'badge', 'No key'));
-      else if (!c.enabled) id.appendChild(el('span', 'badge badge-warn', 'Disabled'));
-      else if (c.last_check && !c.last_check.ok) id.appendChild(el('span', 'badge badge-cancel', 'Key rejected'));
-      else if (c.last_check) id.appendChild(el('span', 'badge badge-active', 'Verified'));
-      else id.appendChild(el('span', 'badge badge-accent', 'Saved'));
-      if (c.key_hint) id.appendChild(el('span', 'mr-fl-mono', c.key_hint));
-      top.appendChild(id);
-      item.appendChild(top);
-      if (c.note) item.appendChild(el('div', 'mr-fl-line muted', c.note));
-      if (c.last_check) {
-        var check = c.last_check;
-        var text = check.message + (check.balance_usd !== undefined && check.balance_usd !== null ? ' · balance ' + money(check.balance_usd) : '') + ' · checked ' + ago(check.checked_at);
-        item.appendChild(el('div', 'mr-fl-line ' + (check.ok ? 'muted' : 'err'), text));
-      }
-
-      var form = el('div', 'mr-fl-cloud-form');
-      var key = input('mr-fl-key-' + c.provider, '', { type: 'password', mono: true, placeholder: c.configured ? 'Replace the stored key' : 'API key' });
-      key.setAttribute('aria-label', c.title + ' API key');
-      form.appendChild(key);
-      var org = null, project = null;
-      if (c.provider === 'salad') {
-        org = input('mr-fl-org-' + c.provider, c.organization, { placeholder: 'Organization' });
-        org.setAttribute('aria-label', 'SaladCloud organization');
-        project = input('mr-fl-project-' + c.provider, c.project, { placeholder: 'Project' });
-        project.setAttribute('aria-label', 'SaladCloud project');
-        form.appendChild(org);
-        form.appendChild(project);
-      }
-      var enabledWrap = el('label', 'mr-fl-check');
-      var enabled = el('input');
-      enabled.type = 'checkbox';
-      enabled.checked = c.configured ? c.enabled : true;
-      enabledWrap.appendChild(enabled);
-      enabledWrap.appendChild(document.createTextNode('Enabled'));
-      form.appendChild(enabledWrap);
-      form.appendChild(button('Save', 'btn btn-sm', function() {
-        var payload = { enabled: enabled.checked };
-        if (key.value.trim()) payload.api_key = key.value.trim();
-        if (org) payload.organization = org.value.trim();
-        if (project) payload.project = project.value.trim();
-        if (!c.configured && !payload.api_key) { showToast('Paste the ' + c.title + ' key first.', true); return; }
-        act(function() {
-          return api('PUT', '/fleet/credentials/' + c.provider, payload).then(function() {
-            return api('POST', '/fleet/credentials/' + c.provider + '/verify').catch(function() {});
-          });
-        }, 'Saved the ' + c.title + ' key.');
-      }));
-      if (c.configured) {
-        form.appendChild(button('Verify', null, function() {
-          act(function() { return api('POST', '/fleet/credentials/' + c.provider + '/verify'); }, null);
-        }));
-        form.appendChild(button('Remove', 'btn btn-sm btn-danger', function() {
-          MR.confirm({
-            title: 'Remove the ' + c.title + ' key?',
-            body: 'Nothing more is rented from ' + c.title + ' until a key is stored again.',
-            confirm: 'Remove key', danger: true
-          }).then(function(sure) {
-            if (sure) act(function() { return api('DELETE', '/fleet/credentials/' + c.provider); }, 'Removed the ' + c.title + ' key.');
-          });
-        }));
-      }
-      item.appendChild(form);
-      list.appendChild(item);
-    });
-    container.appendChild(list);
-  }
-
-  function renderLimits() {
-    var container = clear($('mr-fl-limits'));
-    var s = state.settings;
-    if (!s) return;
-    var box = el('div', 'mr-fl-limits');
-    var grid = el('div', 'mr-fl-grid');
-    grid.appendChild(field('Instances at once', input('mr-fl-l-max', s.max_instances, { type: 'number', min: 0 })));
-    grid.appendChild(field('Total $/h', input('mr-fl-l-hourly', s.max_hourly_usd, { type: 'number', min: 0, step: '0.01' })));
-    grid.appendChild(field('$/h per instance', input('mr-fl-l-each', s.max_instance_hourly_usd, { type: 'number', min: 0, step: '0.01' })));
-    grid.appendChild(field('Budget per day ($)', input('mr-fl-l-daily', s.daily_budget_usd, { type: 'number', min: 0, step: '0.01', placeholder: 'no limit' })));
-    box.appendChild(grid);
-    var foot = el('div', 'mr-fl-limits-foot');
-    var onWrap = el('label', 'mr-fl-check');
-    var on = el('input');
-    on.type = 'checkbox';
-    on.checked = !!s.enabled;
-    onWrap.appendChild(on);
-    onWrap.appendChild(document.createTextNode('Rent machines for virtual models'));
-    foot.appendChild(onWrap);
-    foot.appendChild(button('Save Limits', 'btn btn-sm', function() {
-      var next = {
-        enabled: on.checked, max_instances: num('mr-fl-l-max'), max_hourly_usd: num('mr-fl-l-hourly'),
-        max_instance_hourly_usd: num('mr-fl-l-each')
-      };
-      var daily = num('mr-fl-l-daily');
-      if (daily !== null) next.daily_budget_usd = daily;
-      if (hasBadNumber(next) || next.max_instances === null || next.max_hourly_usd === null || next.max_instance_hourly_usd === null) {
-        showToast('Fill in the three limits with numbers.', true);
-        return;
-      }
-      var save = function() { act(function() { return api('PUT', '/fleet/settings', next); }, 'Saved the spending limits.'); };
-      if (!on.checked && s.enabled) {
-        MR.confirm({
-          title: 'Turn renting off?',
-          body: 'Every machine rented for this account is ended, and requests for its virtual models are refused.',
-          confirm: 'Turn renting off', danger: true
-        }).then(function(sure) { if (sure) save(); });
-      } else {
-        save();
-      }
-    }));
-    box.appendChild(foot);
-    box.appendChild(el('div', 'mr-fl-help', 'Unticking the box is the off switch: nothing new is rented and what is running is given back.'));
-    container.appendChild(box);
-  }
-
   // ── Fleet and spend ──
   function table(headers, rows, numericCols) {
     var wrap = el('div', 'mr-fl-table-wrap');
@@ -1282,276 +1113,6 @@ const FLEET_JS: &str = r#"
     wrap.appendChild(t);
     return wrap;
   }
-  function cell(main, sub) {
-    var frag = document.createDocumentFragment();
-    frag.appendChild(el('strong', null, main));
-    if (sub) frag.appendChild(el('span', 'mr-fl-cell-sub', sub));
-    return frag;
-  }
-  function gpuText(i) {
-    if (!i.gpu) return 'not rented yet';
-    return (i.gpu_count > 1 ? i.gpu_count + '× ' : '') + i.gpu + (i.vram_gb ? ' · ' + i.vram_gb + ' GB' : '');
-  }
-
-  function renderKpis() {
-    var box = clear($('mr-fl-kpis'));
-    var s = state.spend;
-    if (!s) return;
-    $('mr-fl-count-fleet').textContent = s.active_instances ? String(s.active_instances) : '';
-    var spendCount = $('nav-count-spend');
-    if (spendCount) spendCount.textContent = s.current_hourly_usd > 0 ? rate(s.current_hourly_usd) : '';
-    [
-      ['Rented now', String(s.active_instances), s.active_instances === 1 ? 'instance' : 'instances'],
-      ['Burning', rate(s.current_hourly_usd), 'right now'],
-      ['Today', money(s.today_usd), 'since midnight UTC'],
-      ['7 days', money(s.last_7d_usd), ''],
-      ['30 days', money(s.last_30d_usd), ''],
-      ['All time', money(s.total_usd), s.total_launches + ' launches' + (s.failed_launches ? ', ' + s.failed_launches + ' failed' : '')]
-    ].forEach(function(k) {
-      var tile = el('div', 'mr-fl-kpi');
-      tile.appendChild(el('div', 'mr-fl-kpi-label', k[0]));
-      tile.appendChild(el('div', 'mr-fl-kpi-val', k[1]));
-      if (k[2]) tile.appendChild(el('div', 'mr-fl-kpi-sub', k[2]));
-      box.appendChild(tile);
-    });
-  }
-
-  function instanceDetail(i) {
-    var wrap = el('div');
-    var dl = el('dl');
-    [
-      ['Instance', i.id], ['Name', i.name], ['Cloud ID', i.cloud_instance_id], ['Region', i.region],
-      ['Worker', i.worker_id], ['Requested', clock(i.created_at)], ['Ready', i.ready_at ? clock(i.ready_at) : null],
-      ['Ended', i.ended_at ? clock(i.ended_at) + (i.end_reason ? ' — ' + i.end_reason : '') : null]
-    ].forEach(function(row) {
-      if (!row[1]) return;
-      dl.appendChild(el('dt', null, row[0]));
-      dl.appendChild(el('dd', null, row[1]));
-    });
-    wrap.appendChild(dl);
-    if (i.log_tail) wrap.appendChild(el('pre', 'mr-fl-log', i.log_tail));
-    return wrap;
-  }
-
-  function instanceTable(list, live) {
-    var wrap = el('div', 'mr-fl-table-wrap');
-    var t = el('table', 'mr-fl-table');
-    var head = el('tr');
-    var headers = live
-      ? ['Model', 'Machine', 'State', 'Up', 'Rate', 'Cost', '']
-      : ['Model', 'Machine', 'Ended', 'Ran', 'Rate', 'Cost', ''];
-    headers.forEach(function(h, idx) {
-      var th = el('th', idx >= 3 && idx <= 5 ? 'num' : null, h);
-      th.scope = 'col';
-      head.appendChild(th);
-    });
-    var thead = el('thead');
-    thead.appendChild(head);
-    t.appendChild(thead);
-    var tbody = el('tbody');
-    list.forEach(function(i) {
-      var tr = el('tr');
-      var model = el('td');
-      model.appendChild(cell(i.model_id, label(RUNTIMES, i.runtime)));
-      tr.appendChild(model);
-      var machine = el('td');
-      machine.appendChild(cell(i.cloud ? label(CLOUDS, i.cloud) : '—', gpuText(i)));
-      tr.appendChild(machine);
-      var st = el('td');
-      if (live) {
-        st.appendChild(el('span', INSTANCE_BADGE[i.state] || 'badge', i.state));
-        var sub = [i.phase, i.detail].filter(Boolean).join(': ');
-        if (i.state === 'ready') sub = i.in_flight + ' in flight' + (i.outdated ? ' · the model as it was, until its replacement serves' : '');
-        if (sub) st.appendChild(el('span', 'mr-fl-cell-sub', sub));
-      } else {
-        st.appendChild(el('span', i.failed ? 'badge badge-cancel' : 'badge', i.failed ? 'Failed' : 'Ended'));
-        st.appendChild(el('span', 'mr-fl-cell-sub', clock(i.ended_at) + (i.end_reason ? ' · ' + i.end_reason : '')));
-      }
-      tr.appendChild(st);
-      var start = i.rented_at || i.created_at;
-      tr.appendChild(el('td', 'num', duration((i.ended_at || nowSecs()) - start)));
-      tr.appendChild(el('td', 'num', rate(i.hourly_usd)));
-      tr.appendChild(el('td', 'num', money(i.cost_usd)));
-      var actions = el('td', 'num');
-      var open = state.openInstance === i.id;
-      var more = el('button', 'mr-fl-linkbtn', open ? 'Hide' : 'Details');
-      more.type = 'button';
-      more.setAttribute('aria-expanded', open ? 'true' : 'false');
-      more.addEventListener('click', function() {
-        state.openInstance = open ? null : i.id;
-        renderFleet();
-      });
-      actions.appendChild(more);
-      if (live && i.state !== 'terminating') {
-        actions.appendChild(document.createTextNode(' · '));
-        var end = el('button', 'mr-fl-linkbtn', 'End');
-        end.type = 'button';
-        end.style.color = 'var(--danger-fg)';
-        end.addEventListener('click', function() {
-          MR.confirm({
-            title: 'End this ' + i.model_id + ' machine?',
-            body: 'Requests it is serving are sent elsewhere or fail. The rental stops being charged.',
-            confirm: 'End machine', danger: true
-          }).then(function(sure) {
-            if (sure) act(function() { return api('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); }, 'Ending the machine.');
-          });
-        });
-        actions.appendChild(end);
-      }
-      tr.appendChild(actions);
-      tbody.appendChild(tr);
-      if (open) {
-        var detail = el('tr', 'mr-fl-detail');
-        var td = el('td');
-        td.colSpan = headers.length;
-        td.appendChild(instanceDetail(i));
-        detail.appendChild(td);
-        tbody.appendChild(detail);
-      }
-    });
-    t.appendChild(tbody);
-    wrap.appendChild(t);
-    return wrap;
-  }
-
-  function showTip(target, value, lines) { MR.tip.show(target, value, lines); }
-  function hideTip() { MR.tip.hide(); }
-
-  function barList(title, buckets, names) {
-    var card = el('div', 'mr-fl-card');
-    card.appendChild(el('div', 'mr-fl-card-title', title));
-    var rows = (buckets || []).filter(function(b) { return b.usd > 0 || b.launches > 0; })
-      .sort(function(a, b) { return b.usd - a.usd; }).slice(0, 8);
-    if (!rows.length) { card.appendChild(el('div', 'mr-fl-line muted', 'Nothing spent yet.')); return card; }
-    var max = Math.max.apply(null, rows.map(function(b) { return b.usd; })) || 1;
-    var bars = el('div', 'mr-fl-bars');
-    rows.forEach(function(b) {
-      var name = names ? label(names, b.key) : b.key;
-      var row = el('div', 'mr-fl-bar-row');
-      row.tabIndex = 0;
-      var detail = [b.launches + (b.launches === 1 ? ' launch' : ' launches'), b.instance_hours.toFixed(1) + ' instance-hours'];
-      row.setAttribute('role', 'img');
-      row.setAttribute('aria-label', name + ': ' + money(b.usd) + ', ' + detail.join(', '));
-      var lab = el('div', 'mr-fl-bar-label', name);
-      lab.title = name;
-      row.appendChild(lab);
-      var track = el('div', 'mr-fl-bar-track');
-      var bar = el('div', 'mr-fl-bar');
-      // Room is kept for the number that sits at the bar's tip.
-      bar.style.width = 'calc((100% - 64px) * ' + (b.usd / max).toFixed(4) + ')';
-      track.appendChild(bar);
-      track.appendChild(el('span', 'mr-fl-bar-val', money(b.usd)));
-      row.appendChild(track);
-      function show() { showTip(bar, money(b.usd), [name].concat(detail)); }
-      row.addEventListener('pointerenter', show);
-      row.addEventListener('focus', show);
-      row.addEventListener('pointerleave', hideTip);
-      row.addEventListener('blur', hideTip);
-      bars.appendChild(row);
-    });
-    card.appendChild(bars);
-    return card;
-  }
-
-  function dailyFigure(days) {
-    var card = el('div', 'mr-fl-card wide');
-    card.appendChild(el('div', 'mr-fl-card-title', 'Spend per day, last ' + days.length + ' days'));
-    var max = Math.max.apply(null, days.map(function(d) { return d.usd; }));
-    if (!(max > 0)) { card.appendChild(el('div', 'mr-fl-line muted', 'Nothing spent in this period.')); return card; }
-    var cols = el('div', 'mr-fl-cols');
-    var axis = el('div', 'mr-fl-col-axis');
-    var peak = days.reduce(function(best, d, i) { return d.usd > days[best].usd ? i : best; }, 0);
-    days.forEach(function(d, i) {
-      var col = el('div', 'mr-fl-col');
-      col.tabIndex = 0;
-      col.setAttribute('role', 'img');
-      var when = new Date(d.key + 'T00:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
-      var detail = [d.launches + (d.launches === 1 ? ' launch' : ' launches'), d.instance_hours.toFixed(1) + ' instance-hours'];
-      col.setAttribute('aria-label', when + ': ' + money(d.usd) + ', ' + detail.join(', '));
-      var pct = (d.usd / max) * 100;
-      var mark = el('div', 'mr-fl-col-mark');
-      mark.style.height = (d.usd > 0 ? Math.max(pct, 1.5) : 0) + '%';
-      // Only the peak and the latest day carry a number; the rest are a hover away.
-      if (d.usd > 0 && (i === peak || i === days.length - 1)) {
-        var cap = el('span', 'mr-fl-col-cap', money(d.usd));
-        cap.style.bottom = 'calc(' + Math.max(pct, 1.5) + '% + 3px)';
-        col.appendChild(cap);
-      }
-      col.appendChild(mark);
-      function show() { showTip(mark.offsetHeight ? mark : col, money(d.usd), [when].concat(detail)); }
-      col.addEventListener('pointerenter', show);
-      col.addEventListener('focus', show);
-      col.addEventListener('pointerleave', hideTip);
-      col.addEventListener('blur', hideTip);
-      cols.appendChild(col);
-      axis.appendChild(el('span', null, i % 2 === (days.length - 1) % 2 ? String(Number(d.key.slice(8))) : ''));
-    });
-    card.appendChild(cols);
-    card.appendChild(axis);
-    card.appendChild(el('p', 'mr-fl-figure-note', 'Days are UTC. Cost is each instance’s hourly price for the time it was rented, plus any fixed fee; the cloud’s own bill is the final word.'));
-    var view = el('details', 'mr-fl-tableview');
-    view.appendChild(el('summary', null, 'Show as a table'));
-    view.appendChild(table(['Day', 'Spend', 'Launches', 'Instance-hours'], days.slice().reverse().map(function(d) {
-      return [d.key, money(d.usd), d.launches, d.instance_hours.toFixed(1)];
-    }), [1, 2, 3]));
-    card.appendChild(view);
-    return card;
-  }
-
-  function renderFleet() {
-    renderKpis();
-    hideTip();
-    var all = state.instances || [];
-    var live = all.filter(function(i) { return i.state !== 'terminated'; });
-    var ended = all.filter(function(i) { return i.state === 'terminated'; })
-      .sort(function(a, b) { return (b.ended_at || 0) - (a.ended_at || 0); });
-    var liveBox = clear($('mr-fl-live'));
-    if (live.length) liveBox.appendChild(instanceTable(live, true));
-    else liveBox.appendChild(el('div', 'mr-fl-empty', 'Nothing is rented right now, so nothing is being spent.'));
-    var historyBox = clear($('mr-fl-history'));
-    var SHORT = 8;
-    if (ended.length) {
-      historyBox.appendChild(instanceTable(state.allHistory ? ended : ended.slice(0, SHORT), false));
-      if (ended.length > SHORT) {
-        var more = el('div', 'mr-fl-more');
-        var toggle = el('button', 'mr-fl-linkbtn', state.allHistory ? 'Show fewer' : 'Show all ' + ended.length);
-        toggle.type = 'button';
-        toggle.addEventListener('click', function() { state.allHistory = !state.allHistory; renderFleet(); });
-        more.appendChild(toggle);
-        historyBox.appendChild(more);
-      }
-    } else {
-      historyBox.appendChild(el('div', 'mr-fl-empty', 'No instance has been launched yet.'));
-    }
-
-    var spendBox = clear($('mr-fl-spend'));
-    if (state.spend) {
-      var grid = el('div', 'mr-fl-spend');
-      grid.appendChild(dailyFigure(state.spend.daily || []));
-      grid.appendChild(barList('By cloud', state.spend.by_cloud, CLOUDS));
-      grid.appendChild(barList('By model', state.spend.by_model, null));
-      spendBox.appendChild(grid);
-    }
-
-    var eventsBox = clear($('mr-fl-events'));
-    var events = (state.events || []).slice().sort(function(a, b) { return b.id - a.id; }).slice(0, 80);
-    if (!events.length) {
-      eventsBox.appendChild(el('div', 'mr-fl-empty', 'Nothing has happened yet.'));
-    } else {
-      var listEl = el('div', 'mr-fl-events');
-      events.forEach(function(ev) {
-        var row = el('div', 'mr-fl-event');
-        var t = el('time', null, clock(ev.at));
-        t.dateTime = new Date(ev.at * 1000).toISOString();
-        row.appendChild(t);
-        var named = ev.model_id && ev.message.indexOf(ev.model_id) < 0;
-        row.appendChild(el('span', null, (named ? ev.model_id + ' — ' : '') + ev.message));
-        listEl.appendChild(row);
-      });
-      eventsBox.appendChild(listEl);
-    }
-  }
-
   // ── Loading ──
   async function loadModels() {
     var got = await api('GET', '/virtual-models');
@@ -1560,49 +1121,14 @@ const FLEET_JS: &str = r#"
     renderBanner();
     renderModels();
   }
-  async function loadClouds() {
-    var got = await api('GET', '/fleet/credentials');
-    state.creds = (got && got.data) || [];
-    state.cloudsLoaded = true;
-    renderClouds();
-  }
-  async function loadLimits() {
-    state.settings = await api('GET', '/fleet/settings');
-    state.limitsLoaded = true;
-    renderLimits();
-  }
-  async function loadFleet() {
-    var got = await Promise.all([
-      api('GET', '/fleet/instances?include_ended=true&limit=300'),
-      api('GET', '/fleet/spend'),
-      api('GET', '/fleet/events?limit=120')
-    ]);
-    state.instances = (got[0] && got[0].data) || [];
-    state.spend = got[1];
-    state.events = (got[2] && got[2].data) || [];
-    renderFleet();
-  }
-
-  // Each page asks for what it shows, and only while it is the one showing.
-  function viewBox(view) {
-    return view === 'models' ? $('mr-fl-models') : view === 'clouds' ? $('mr-fl-clouds') : $('mr-fl-live');
-  }
   async function refresh(force) {
-    var view = MR.view();
-    if (state.busy || ['models', 'clouds', 'machines', 'spend'].indexOf(view) < 0) return;
+    if (state.busy || MR.view() !== 'models') return;
     if (!force && (document.hidden || !$('mr-fl-backdrop').hidden || MR.dialogOpen())) return;
     state.busy = true;
     try {
-      if (view === 'models') await loadModels();
-      // The key forms are not redrawn under someone typing in them.
-      else if (view === 'clouds') { if (force || !state.cloudsLoaded) await loadClouds(); }
-      else {
-        await loadFleet();
-        if (view === 'spend' && (force || !state.limitsLoaded)) await loadLimits();
-      }
+      await loadModels();
     } catch (e) {
-      var blank = view === 'models' ? !state.models : view === 'clouds' ? !state.creds : !state.instances;
-      if (blank || e.status === 401 || e.status === 403) gate(viewBox(view), e);
+      if (!state.models || e.status === 401 || e.status === 403) gate($('mr-fl-models'), e);
     } finally {
       state.busy = false;
     }
@@ -1637,23 +1163,12 @@ mod tests {
     fn each_page_gets_its_part_of_the_fleet_and_the_script_its_config() {
         let panel = render_fleet_panel(&config());
         assert!(panel.models.contains(r#"id="mr-fl-models""#));
-        assert!(panel.machines.contains(r#"id="mr-fl-live""#));
-        assert!(panel.machines.contains(r#"id="mr-fl-history""#));
-        assert!(panel.spend.contains(r#"id="mr-fl-kpis""#));
-        assert!(panel.spend.contains(r#"id="mr-fl-limits""#));
-        assert!(panel.clouds.contains(r#"id="mr-fl-clouds""#));
         assert!(panel.overlays.contains(r#"id="mr-fl-backdrop""#));
         assert!(panel.js.contains(r#""apiBase":"/dashboard/fleet""#));
         assert!(!panel.js.contains("allScopes"));
         // One account, and never a choice of which: a signed-in user sees
         // their own.
-        let markup = [
-            &panel.models,
-            &panel.machines,
-            &panel.spend,
-            &panel.clouds,
-            &panel.overlays,
-        ];
+        let markup = [&panel.models, &panel.overlays];
         for gone in [
             "scope=all",
             "account_id=",

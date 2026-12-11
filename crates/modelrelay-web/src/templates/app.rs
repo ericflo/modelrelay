@@ -15,6 +15,15 @@ use super::{BASE_CSS, THEME_INIT_JS, html_escape};
 
 const APP_CSS: &str = include_str!("app/app.css");
 const CORE_JS: &str = include_str!("app/core.js");
+/// What the pages share, then each page. A page whose section the account
+/// does not have finds nothing to draw into and does nothing.
+const PAGE_JS: [&str; 5] = [
+    include_str!("app/lib.js"),
+    include_str!("app/overview.js"),
+    include_str!("app/machines.js"),
+    include_str!("app/spend.js"),
+    include_str!("app/clouds.js"),
+];
 
 /// A section of the dashboard, with a page and an address of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +309,11 @@ pub fn app_shell(shell: &AppShell<'_>) -> String {
     let more_icon = svg("", ICON_MORE);
     let head = shell.head;
     let scripts = shell.scripts;
+    let page_scripts = PAGE_JS
+        .iter()
+        .map(|js| format!("<script>{js}</script>"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
     let title = active.label();
     let view_id = active.id();
 
@@ -393,6 +407,7 @@ pub fn app_shell(shell: &AppShell<'_>) -> String {
   <div class="toasts" id="app-toasts" aria-live="polite"></div>
   <script>window.__mrApp = {config};</script>
   <script>{CORE_JS}</script>
+  {page_scripts}
   {scripts}
 </body>
 </html>"##,
@@ -499,18 +514,38 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_script_writes_no_markup_and_keeps_no_credential() {
-        for gone in ["innerHTML", "insertAdjacentHTML", "document.write"] {
-            assert!(!CORE_JS.contains(gone), "{gone}");
+    fn the_scripts_write_no_markup_and_keep_no_credential() {
+        let scripts = || std::iter::once(CORE_JS).chain(PAGE_JS);
+        for js in scripts() {
+            for gone in [
+                "innerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "Authorization",
+                "Bearer",
+                "/admin",
+            ] {
+                assert!(!js.contains(gone), "{gone}");
+            }
+            // The one thing kept in the browser is the theme.
+            for line in js.lines().filter(|line| line.contains("localStorage")) {
+                assert!(line.contains("mr_theme"), "{line}");
+            }
         }
         assert!(CORE_JS.contains("credentials: 'same-origin'"));
         assert!(CORE_JS.contains("headers['X-CSRF-Token'] = cfg.csrfToken"));
-        for gone in ["Authorization", "Bearer", "/admin"] {
-            assert!(!CORE_JS.contains(gone), "{gone}");
+        // The pages talk to the relay through the shell, which is what sends
+        // the session's token with a write.
+        for js in PAGE_JS {
+            assert!(!js.contains("fetch("), "a page asks the relay itself");
         }
-        // The one thing kept in the browser is the theme.
-        for line in CORE_JS.lines().filter(|line| line.contains("localStorage")) {
-            assert!(line.contains("mr_theme"), "{line}");
+    }
+
+    #[test]
+    fn every_page_script_is_in_the_document() {
+        let html = shell_with(&all(), AppView::Overview);
+        for js in PAGE_JS {
+            assert!(html.contains(js.lines().next().unwrap_or_default()));
         }
     }
 }
