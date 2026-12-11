@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A failed Vast machine no longer sidelines listings that only identify the same seller. Host startup estimates also follow the GPU, VRAM and service tier of the current listing when a machine is relisted.
+
 - A queued cold start now counts a rental that failed before serving as a missed deadline. This helps the fleet choose a more reliable machine at the same hourly rate and entry fee. Early cancellations and relay timeouts still count as uncertain outcomes.
 
 - Cold placement recognizes a change in host or GPU startup speed, paid startup time or reliability after five comparable outcomes in the last day. Recovered low-cost machines can displace a pricier rental. Stable and infrequently rented machines keep up to a week of history.

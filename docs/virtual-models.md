@@ -303,10 +303,12 @@ concurrently. For a regular launch it starts with the lowest quoted first-hour
 bill, including one-time fees. A smaller card wins when quotes and expected
 startup times are comparable. The relay learns from the last seven days of this
 account's launches of the same model configuration, including the runtime. It
-uses host observations first, then that cloud's GPU, memory size and service
-tier. Three completed boots give a median. With five outcomes, failed boots
-and machines stopped when another served first also contribute the time spent
-waiting as a lower bound. For an infrastructure failure, the relay also
+uses a host's observations for the offered GPU, VRAM and service tier first,
+then pools other machines in that same group. A new listing for the same
+hardware can reuse its host's history. Three completed boots give a median.
+With five outcomes, failed boots and machines stopped when another served
+first also contribute the time spent waiting as a lower bound. For an
+infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
 After five boot outcomes on a host in the past 24 hours, the relay compares
@@ -326,6 +328,14 @@ driver minimum starts a separate comparison on RunPod and Vast. Backup
 selection checks both rentals in each past race against the current request.
 Older records without the resource request still count toward provider usage
 and the model's observed serving duration.
+
+On Vast.ai, `machine_id` identifies the machine and `host_id` identifies the
+seller. When a listing omits the machine ID, the relay tracks its startup
+and cooldown by listing ID. Other listings from the seller remain eligible.
+When deciding whether to search another page, the relay counts named machines,
+then sellers without a named machine on the page. It keeps individual quotes
+for listings that identify neither. Older records stored one untyped number. They can still
+match an explicit machine ID until that history expires. [Vast.ai offer fields](https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml)
 
 Vast.ai can return a limited set of the cheapest listings. The fleet remembers
 the GPU names it sees and asks Vast to exclude names that cannot serve the
@@ -623,6 +633,11 @@ Run `benchmark_cold_stream_after_provider_recovery` for the same two offers
 with unchanged model and resource settings. Twenty older launches per
 provider favor the A6000. Five launches per provider in the last day favor
 the cheaper RTX 3090.
+
+Run `benchmark_cold_stream_with_vast_seller_id` to replay a failed Vast
+machine alongside a $0.21/hour listing with only a seller ID and a
+$0.34/hour fallback. It uses the real relay and worker on loopback, with
+simulated startup delays of 95 ms and 265 ms, respectively.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090

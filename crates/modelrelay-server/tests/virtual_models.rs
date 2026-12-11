@@ -836,11 +836,30 @@ async fn time_changed_market(runtime: RuntimeKind, change: MarketChange) -> (Clo
 #[ignore = "local cold-stream timing fixture with a full page of ineligible Vast listings"]
 async fn benchmark_cold_stream_after_vast_page_exclusions() {
     for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
-        time_vast_page_exclusions(runtime).await;
+        assert_eq!(
+            time_vast_listings(runtime, VastListings::CrowdedPage).await,
+            201
+        );
     }
 }
 
-async fn time_vast_page_exclusions(runtime: RuntimeKind) {
+#[tokio::test]
+#[ignore = "local cold-stream replay with multiple Vast listings belonging to one host user"]
+async fn benchmark_cold_stream_with_vast_seller_id() {
+    let (vllm, sglang) = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::SameSeller),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::SameSeller)
+    );
+    assert_eq!((vllm, sglang), (201, 201));
+}
+
+#[derive(Clone, Copy)]
+enum VastListings {
+    CrowdedPage,
+    SameSeller,
+}
+
+async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> u64 {
     use axum::{extract::Path, routing::put};
 
     let store = Arc::new(MemoryFleetStore::new());
@@ -850,7 +869,15 @@ async fn time_vast_page_exclusions(runtime: RuntimeKind) {
     let listed = Arc::clone(&instances);
     let rented = Arc::clone(&instances);
     let api = Router::new()
-        .route("/api/v0/bundles/", post(async |Json(q): Json<Value>| {
+        .route("/api/v0/bundles/", post(async move |Json(q): Json<Value>| {
+            if matches!(market, VastListings::SameSeller) {
+                // The first machine is cooling down. The second listing names only its seller.
+                return Json(json!({"offers":[
+                    {"id":200, "machine_id":700, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.18},
+                    {"id":201, "host_id":700, "gpu_name":"RTX 3090", "gpu_ram":24576, "dph_total":0.21},
+                    {"id":202, "machine_id":800, "host_id":800, "gpu_name":"RTX A6000", "gpu_ram":49152, "dph_total":0.34}
+                ]}));
+            }
             let excluded = q["id"]["notin"].as_array();
             let rows = (1..=202)
                 .filter(|id| !excluded.is_some_and(|ids| ids.contains(&json!(id))))
@@ -872,10 +899,10 @@ async fn time_vast_page_exclusions(runtime: RuntimeKind) {
             let rows = Arc::clone(&rented);
             let created = created.clone();
             async move {
-                assert_eq!(id, 201);
-                rows.lock().await.push(json!({"id":500, "label":body["label"], "actual_status":"running", "dph_total":0.21}));
-                created.send(launch_fields(body["onstart"].as_str().unwrap())).unwrap();
-                Json(json!({"success":true,"new_contract":500}))
+                let rate = match id { 200 => 0.18, 201 => 0.21, 202 => 0.34, _ => panic!("unexpected ask {id}") };
+                rows.lock().await.push(json!({"id":1000+id, "label":body["label"], "actual_status":"running", "dph_total":rate}));
+                created.send((id, launch_fields(body["onstart"].as_str().unwrap()))).unwrap();
+                Json(json!({"success":true,"new_contract":1000+id}))
             }
         }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -902,8 +929,22 @@ async fn time_vast_page_exclusions(runtime: RuntimeKind) {
         )
         .await;
     assert_eq!(status, 200);
-    time_cold_stream_with_launch(&relay, runtime, async { launches.recv().await.unwrap() }).await;
-    assert_eq!(instances.lock().await.len(), 1);
+    time_cold_stream_with_launch(&relay, runtime, async {
+        let (id, launch) = launches.recv().await.unwrap();
+        if matches!(market, VastListings::SameSeller) {
+            sleep(Duration::from_millis(if id == 201 { 95 } else { 265 })).await;
+        }
+        launch
+    })
+    .await;
+    let rows = instances.lock().await;
+    assert_eq!(rows.len(), 1);
+    let ask = rows[0]["id"].as_u64().unwrap() - 1000;
+    eprintln!(
+        "Vast ask {ask} at ${}/hour ({runtime:?})",
+        rows[0]["dph_total"]
+    );
+    ask
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

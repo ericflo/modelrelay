@@ -193,6 +193,43 @@ fn relisted_cards_keep_separate_histories_for_vllm_sglang_and_service_tier() {
 }
 
 #[test]
+fn a_relisted_host_uses_only_boots_on_comparable_hardware_to_price_a_premium() {
+    let cheap = offer(CloudKind::Vast, "machine", 24);
+    let sibling = offer(CloudKind::Vast, "other-machine", 24);
+    let mut premium = offer(CloudKind::Runpod, "premium", 48);
+    premium.hourly_usd += 0.02;
+    let quotes = VecDeque::from([cheap.clone(), premium.clone()]);
+    for field in ["gpu", "vram", "tier", "missing tier"] {
+        let mut previous = cheap.clone();
+        match field {
+            "gpu" => previous.gpu = "different GPU".into(),
+            "vram" => previous.vram_gb = 48,
+            "tier" => previous.trust = Some("datacenter".into()),
+            "missing tier" => previous.trust = None,
+            _ => unreachable!(),
+        }
+        let rows: Vec<_> = [900, 1800, 2700, 3600, 2 * DAY, 3 * DAY]
+            .into_iter()
+            .flat_map(|ago| {
+                [(&previous, 620), (&sibling, 75), (&premium, 90)].map(|(o, secs)| {
+                    let mut r = boot(o, ago, secs);
+                    r.ended_at = r.ready_at.map(|t| t + 600);
+                    r
+                })
+            })
+            .collect();
+        let history = read(&rows);
+        let mut relisted = previous.clone();
+        relisted.id = "new-ask".into();
+        assert_eq!(history.prediction(0, &relisted).ready_secs, 620, "{field}");
+        assert_eq!(history.prediction(0, &cheap).ready_secs, 75, "{field}");
+        for explore in [false, true] {
+            assert_eq!(history.peer(&quotes, &[], explore), 0, "{field}");
+        }
+    }
+}
+
+#[test]
 fn timing_samples_expire_and_are_private_to_this_model_configuration() {
     let a = offer(CloudKind::Vast, "a", 16);
     let valid = boot(&a, 1000, 50);

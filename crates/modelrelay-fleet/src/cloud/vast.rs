@@ -1,6 +1,6 @@
 //! Vast.ai: a marketplace of individual machines, each rented by its ask.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 
@@ -149,12 +149,7 @@ impl Vast {
         if let Some(rank) = rank {
             offers = rank(offers).await;
         }
-        let mut hosts = HashSet::new();
-        let representatives: HashSet<&str> = offers
-            .iter()
-            .filter(|offer| hosts.insert(offer.host.as_deref().unwrap_or(&offer.id)))
-            .map(|offer| offer.id.as_str())
-            .collect();
+        let representatives = representative_asks(&offers, &first);
         let sparse = representatives.len() < super::RENT_ATTEMPTS;
         if !offers.is_empty()
             && (!sparse || (!full && wanted.is_empty()) || Instant::now() >= optional_until)
@@ -232,6 +227,41 @@ impl Vast {
             Ok(None)
         }
     }
+}
+
+// Keep the first ranked ask per machine. For an ask without a machine ID,
+// its seller can establish diversity on a crowded page, but cannot identify
+// which machine was rented. Several asks from one seller may be one machine.
+fn representative_asks<'a>(offers: &'a [Offer], rows: &[Value]) -> HashSet<&'a str> {
+    let mut machines = HashSet::new();
+    let mut representatives = HashSet::new();
+    for offer in offers {
+        if offer.host.as_ref().is_some_and(|id| machines.insert(id)) {
+            representatives.insert(offer.id.as_str());
+        }
+    }
+    if offers.iter().all(|offer| offer.host.is_some()) {
+        return representatives;
+    }
+    let sellers: HashMap<_, _> = rows
+        .iter()
+        .filter_map(|row| Some((text(row, "id")?, text(row, "host_id")?)))
+        .collect();
+    let mut represented: HashSet<_> = offers
+        .iter()
+        .filter(|o| o.host.is_some())
+        .filter_map(|o| sellers.get(&o.id))
+        .collect();
+    for offer in offers.iter().filter(|o| o.host.is_none()) {
+        // With neither identity, retain the independent ask for repricing.
+        if sellers
+            .get(&offer.id)
+            .is_none_or(|id| represented.insert(id))
+        {
+            representatives.insert(offer.id.as_str());
+        }
+    }
+    representatives
 }
 
 /// One page of the account's instances, after the cursor `after` if any.
@@ -365,7 +395,7 @@ fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
         region: country,
         trust: Some(if datacenter { "datacenter" } else { "verified" }.to_string()),
         availability: None,
-        host: text(ask, "machine_id").or_else(|| text(ask, "host_id")),
+        host: text(ask, "machine_id"),
         ask: Some(hourly),
         max_hours: None,
         id,
@@ -601,6 +631,37 @@ mod tests {
             max_hourly_usd: 2.0,
             min_driver_cuda: None,
         }
+    }
+
+    #[test]
+    fn a_seller_can_supply_multiple_machines_and_asks() {
+        let rows = vec![
+            json!({"id":1,"machine_id":77,"host_id":9,"dph_total":0.20}),
+            json!({"id":2,"machine_id":77,"host_id":9,"dph_total":0.20}),
+            json!({"id":3,"machine_id":85,"host_id":9,"dph_total":0.20}),
+            json!({"id":4,"host_id":9,"dph_total":0.20}),
+            json!({"id":77,"host_id":77,"dph_total":0.20}),
+            json!({"id":78,"host_id":77,"dph_total":0.20}),
+            json!({"id":79,"dph_total":0.20}),
+        ];
+        let offers: Vec<_> = rows
+            .iter()
+            .map(|r| offer_from(r, &need()).unwrap())
+            .collect();
+        assert_eq!(offers[0].cooldown_key(), "vast:77"); // Historical physical machine key.
+        assert_eq!(offers[0].cooldown_key(), offers[1].cooldown_key());
+        assert_ne!(offers[0].cooldown_key(), offers[2].cooldown_key());
+        assert!(offers[3..].iter().all(|o| o.host.is_none()));
+        assert_eq!(offers[4].cooldown_key(), "vast:ask:77");
+        assert_ne!(offers[4].cooldown_key(), offers[5].cooldown_key());
+        assert_eq!(
+            representative_asks(&offers, &rows),
+            HashSet::from(["1", "3", "77", "79"])
+        );
+        assert_eq!(
+            representative_asks(&offers[6..], &rows[6..]),
+            HashSet::from(["79"])
+        );
     }
 
     #[test]

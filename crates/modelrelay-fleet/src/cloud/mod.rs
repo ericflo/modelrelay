@@ -139,6 +139,10 @@ impl Offer {
     /// A key that identifies this offer across listings, for cooldowns.
     #[must_use]
     pub fn cooldown_key(&self) -> String {
+        // Vast's ask numbers and machine numbers are independent ID spaces.
+        if self.cloud == CloudKind::Vast && self.host.is_none() {
+            return format!("vast:ask:{}", self.id);
+        }
         format!(
             "{}:{}",
             self.cloud,

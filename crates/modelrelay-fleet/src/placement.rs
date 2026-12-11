@@ -81,6 +81,28 @@ struct Starts {
 }
 
 impl Starts {
+    /// Stable machines and infrequently rented machines keep their week.
+    fn include_older(&mut self, mut earlier: Self) {
+        if self.timings.bounds.len() >= 5 {
+            if earlier.timings.bounds.len() < 5 {
+                return;
+            }
+            self.sort();
+            earlier.sort();
+            if self.differs_from(&earlier) {
+                return;
+            }
+        }
+        earlier.last = earlier.last.max(self.last);
+        earlier.last_success = earlier.last_success.max(self.last_success);
+        earlier.last_observation = earlier.last_observation.max(self.last_observation);
+        earlier.failures += self.failures;
+        earlier.timings.seconds.append(&mut self.timings.seconds);
+        earlier.timings.bounds.append(&mut self.timings.bounds);
+        earlier.billed_bounds.append(&mut self.billed_bounds);
+        *self = earlier;
+    }
+
     fn sort(&mut self) {
         self.timings.sort();
         self.billed_bounds.sort_unstable();
@@ -293,40 +315,7 @@ fn comparable_startup(seconds: u64) -> u64 {
     seconds.saturating_add((seconds / 10).max(5))
 }
 
-#[derive(Default)]
-struct MachineStarts {
-    hosts: HashMap<String, Starts>,
-    cards: HashMap<Card, Starts>,
-}
-
-/// Prefer the last day after a change in speed, billing or reliability.
-/// Stable machines and infrequently rented machines keep their week.
-fn include_older<K: Eq + std::hash::Hash>(
-    recent: &mut HashMap<K, Starts>,
-    older: HashMap<K, Starts>,
-) {
-    for (key, mut earlier) in older {
-        let current = recent.entry(key).or_default();
-        if current.timings.bounds.len() >= 5 {
-            if earlier.timings.bounds.len() < 5 {
-                continue;
-            }
-            current.sort();
-            earlier.sort();
-            if current.differs_from(&earlier) {
-                continue;
-            }
-        }
-        earlier.last = earlier.last.max(current.last);
-        earlier.last_success = earlier.last_success.max(current.last_success);
-        earlier.last_observation = earlier.last_observation.max(current.last_observation);
-        earlier.failures += current.failures;
-        earlier.timings.seconds.append(&mut current.timings.seconds);
-        earlier.timings.bounds.append(&mut current.timings.bounds);
-        earlier.billed_bounds.append(&mut current.billed_bounds);
-        *current = earlier;
-    }
-}
+type MachineStarts = HashMap<Card, ByHost<Starts>>;
 
 #[derive(Default)]
 pub(crate) struct StartupHistory {
@@ -359,13 +348,21 @@ impl StartupHistory {
         for instance in instances {
             history.record_instance(instance, key, profile, &mut older);
         }
-        include_older(&mut history.machines.hosts, older.hosts);
-        include_older(&mut history.machines.cards, older.cards);
+        for (card, earlier) in older {
+            let current = history.machines.entry(card).or_default();
+            current.all.include_older(earlier.all);
+            for (host, samples) in earlier.hosts {
+                current
+                    .hosts
+                    .entry(host)
+                    .or_default()
+                    .include_older(samples);
+            }
+        }
         for starts in history
             .machines
-            .hosts
             .values_mut()
-            .chain(history.machines.cards.values_mut())
+            .flat_map(ByHost::groups_mut)
             .chain([&mut history.all])
         {
             starts.sort();
@@ -491,10 +488,10 @@ impl StartupHistory {
         };
         observe(&mut self.all);
         let machines = if recent { &mut self.machines } else { older };
-        observe(machines.cards.entry(card).or_default());
-        if let Some(host) = &instance.offer_key {
-            observe(machines.hosts.entry(host.clone()).or_default());
-        }
+        machines
+            .entry(card)
+            .or_default()
+            .observe(instance.offer_key.as_ref(), observe);
     }
 
     pub(crate) fn take(
@@ -514,14 +511,15 @@ impl StartupHistory {
 
     fn prediction<'a>(&'a self, index: usize, offer: &'a Offer) -> Peer<'a> {
         let host_id = offer.cooldown_key();
-        let host = self.machines.hosts.get(&host_id);
         let card_key = (
             offer.cloud,
             offer.gpu.clone(),
             offer.vram_gb,
             offer.trust.clone(),
         );
-        let card = self.machines.cards.get(&card_key);
+        let group = self.machines.get(&card_key);
+        let card = group.map(|g| &g.all);
+        let host = group.and_then(|g| g.hosts.get(&host_id));
         let contacts = self.contacts.get(&card_key);
         let retry_secs = self
             .all
