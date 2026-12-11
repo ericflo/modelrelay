@@ -534,7 +534,7 @@
         if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
         openDialogs.splice(openDialogs.indexOf(dlg), 1);
         if (!openDialogs.length) document.body.style.overflow = '';
-        if (before && before.focus && document.contains(before)) before.focus();
+        refocus(before);
         if (opts.onClose) opts.onClose(result);
       }
     };
@@ -610,12 +610,32 @@
 
   // ── Menus ──
   var openMenu = null;
+  // Give the keyboard back to what had it. A list is redrawn every few
+  // seconds, so the button that opened a menu or a dialog may have been
+  // replaced by one just like it: that one takes the focus, and it is never
+  // left at the top of the page.
+  function current(node) {
+    if (!node || document.contains(node)) return node || null;
+    if (node.id) return document.getElementById(node.id);
+    var label = node.getAttribute && node.getAttribute('aria-label');
+    if (!label) return null;
+    return Array.prototype.filter.call(document.getElementsByTagName(node.tagName), function(n) {
+      return n.getAttribute('aria-label') === label && n.className === node.className;
+    })[0] || null;
+  }
+  function refocus(node) {
+    node = current(node);
+    if (node && node.focus) node.focus();
+  }
+  MR.refocus = refocus;
+
   function closeMenu() {
     if (!openMenu) return;
     var m = openMenu;
     openMenu = null;
     if (m.node.parentNode) m.node.parentNode.removeChild(m.node);
-    m.anchor.setAttribute('aria-expanded', 'false');
+    var was = current(m.anchor) || m.anchor;
+    was.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', m.onDown, true);
     document.removeEventListener('keydown', m.onKey, true);
     window.removeEventListener('scroll', m.place, true);
@@ -623,7 +643,7 @@
   }
   // menu(anchor, [{ label, onClick, danger, disabled } | { sep: true }])
   MR.menu = function(anchor, items) {
-    if (openMenu && openMenu.anchor === anchor) { closeMenu(); return; }
+    if (openMenu && current(openMenu.anchor) === anchor) { closeMenu(); return; }
     closeMenu();
     var node = el('div', 'menu');
     node.setAttribute('role', 'menu');
@@ -634,15 +654,21 @@
       b.type = 'button';
       b.setAttribute('role', 'menuitem');
       if (item.disabled) b.disabled = true;
-      b.addEventListener('click', function() { closeMenu(); if (document.contains(anchor)) anchor.focus(); item.onClick(); });
+      b.addEventListener('click', function() { closeMenu(); refocus(anchor); item.onClick(); });
       node.appendChild(b);
     });
     document.body.appendChild(node);
     // The menu stays with its button as the page scrolls, and closes only
     // once the button has left the screen. A list that is redrawn under an
-    // open menu leaves the menu where it is.
+    // open menu leaves the menu open.
     function place() {
-      if (!document.contains(anchor)) return;
+      if (!document.contains(anchor)) {
+        // Redrawn: the menu goes on with the button that took its place.
+        var now = current(anchor);
+        if (!now) return;
+        anchor = entry.anchor = now;
+        anchor.setAttribute('aria-expanded', 'true');
+      }
       var a = anchor.getBoundingClientRect();
       if (a.bottom < 0 || a.top > window.innerHeight) { closeMenu(); return; }
       var m = node.getBoundingClientRect();
@@ -660,10 +686,13 @@
       onKey: function(e) {
         var list = Array.prototype.slice.call(node.querySelectorAll('.menu-item:not(:disabled)'));
         var at = list.indexOf(document.activeElement);
-        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); anchor.focus(); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); refocus(anchor); }
+        else if (e.key === 'Tab') closeMenu();
+        else if (!list.length) return;
         else if (e.key === 'ArrowDown') { e.preventDefault(); list[(at + 1) % list.length].focus(); }
         else if (e.key === 'ArrowUp') { e.preventDefault(); list[(at - 1 + list.length) % list.length].focus(); }
-        else if (e.key === 'Tab') closeMenu();
+        else if (e.key === 'Home') { e.preventDefault(); list[0].focus(); }
+        else if (e.key === 'End') { e.preventDefault(); list[list.length - 1].focus(); }
       }
     };
     openMenu = entry;
