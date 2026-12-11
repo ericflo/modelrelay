@@ -218,6 +218,8 @@
     var never = !!sp && !(sp.total_usd > 0);
     split.hidden = never;
     seg.hidden = never;
+    // Nor are five figures of $0.00 worth showing.
+    stats.hidden = never && !live.length;
 
     // ── Per day ──
     var days = (sp && sp.daily) || [];

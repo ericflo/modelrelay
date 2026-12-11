@@ -158,6 +158,8 @@
     var all = MR.data('instances') || [];
     history.node.hidden = MR.loaded('instances') && !all.some(function(i) { return !L.isLive(i); });
     activity.node.hidden = MR.loaded('events') && !(MR.data('events') || []).length;
+    // With no virtual model there is nothing that could be rented.
+    rented.node.hidden = MR.loaded('instances') && MR.loaded('models') && !live.length && !L.virtualModels().length;
 
     rented.count(live.length);
     L.draw(rented.body, [live, (workers || []).map(function(w) { return [w.worker_id, w.in_flight_count, w.max_concurrent]; }), MR.loaded('instances'), beat], function() {
