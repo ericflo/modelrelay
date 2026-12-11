@@ -20,6 +20,7 @@ reqwest.workspace = true
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
+serde_urlencoded = "0.7"
 sha2 = "0.11"
 tokio.workspace = true
 tracing.workspace = true

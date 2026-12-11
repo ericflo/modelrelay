@@ -1,6 +1,6 @@
 //! Exercise the offer adapters over HTTP, including how many independent
 //! requests are in flight while a cold caller waits for a price comparison.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use modelrelay_fleet::cloud::{Cloud, CloudError, Need, RunPod, Salad, Vast};
+use modelrelay_fleet::cloud::rank::rank;
+use modelrelay_fleet::cloud::{Cloud, CloudError, Launch, Need, RunPod, Salad, Vast};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -273,6 +274,10 @@ async fn runpod_reads_both_catalogs_and_preserves_their_quotes() {
     let app = Router::new().route(
         "/catalog/gpus",
         get(async |Query(query): Query<HashMap<String, String>>| {
+            assert_eq!(query["count"], "1");
+            assert_eq!(query["minRamPerGpu"], "16");
+            assert_eq!(query["minVcpuCountPerGpu"], "4");
+            assert!(!query.contains_key("minCudaVersion"));
             let tier = &query["cloud"];
             Json(json!({"gpus": [{
                 "id": tier, "name": "RTX 4090", "memory": 24, "availability": "HIGH",
@@ -294,6 +299,67 @@ async fn runpod_reads_both_catalogs_and_preserves_their_quotes() {
     );
     assert_eq!(requests.count.load(Ordering::Relaxed), 2);
     assert_eq!(requests.peak.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn runpod_ranks_stock_for_the_pod_it_will_create() {
+    let app = Router::new()
+        .route(
+            "/catalog/gpus",
+            get(async |Query(q): Query<HashMap<String, String>>| {
+                let requested = q.get("count").map(String::as_str) == Some("4")
+                    && q.get("minVcpuCountPerGpu").map(String::as_str) == Some("3")
+                    && q.get("minRamPerGpu").map(String::as_str) == Some("17")
+                    && q.get("minCudaVersion").map(String::as_str) == Some("13.0");
+                // The cheaper type has individual cards free, spread across hosts.
+                Json(json!({"gpus":[
+                    {"id":"singletons", "name":"RTX 4060 Ti", "memory":16,
+                     "availability": if requested { "NONE" } else { "HIGH" },
+                     "price":{"secure":0.12,"community":0.10}},
+                    {"id":"together", "name":"RTX A4000", "memory":16,
+                     "availability":"LOW", "price":{"secure":0.23,"community":0.16}}
+                ]}))
+            }),
+        )
+        .route(
+            "/pods",
+            post(async |Json(body): Json<Value>| {
+                assert_eq!(body["cloud"], "COMMUNITY");
+                assert_eq!(
+                    body["gpu"],
+                    json!({
+                        "id": "together", "count": 4, "minRamPerGpu": 17,
+                        "minVcpuCountPerGpu": 3, "minCudaVersion": "13.0"
+                    })
+                );
+                Json(json!({"id":"pod"}))
+            }),
+        );
+    let (base, requests) = serve(app).await;
+    let cloud = RunPod::new(reqwest::Client::new(), &base, "test");
+    let launch = Launch {
+        name: "cold-test".into(),
+        image: "runtime".into(),
+        script: "true".into(),
+        env: BTreeMap::new(),
+        need: Need {
+            gpu_count: 4,
+            min_cpu_cores: 10,
+            min_ram_gb: 65,
+            min_driver_cuda: Some(13),
+            ..need()
+        },
+    };
+    let offers = rank(
+        cloud.offers(&launch.need).await.unwrap(),
+        &launch.need,
+        &[],
+        &|_| false,
+    );
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[0].hourly_usd, 0.64);
+    assert_eq!(cloud.rent(&offers[0], &launch).await.unwrap().id, "pod");
+    assert_eq!(requests.count.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

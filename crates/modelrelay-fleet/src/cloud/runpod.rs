@@ -1,5 +1,7 @@
 //! `RunPod`: pods rented by GPU type from the secure or community cloud.
 
+use std::num::NonZeroU32;
+
 use async_trait::async_trait;
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
@@ -12,6 +14,31 @@ use super::{
 };
 
 const MAX_LIST_PAGES: usize = 50;
+
+// RunPod filters stock and places pods using the same per-GPU requirements.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GpuRequirements {
+    count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_ram_per_gpu: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_vcpu_count_per_gpu: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_cuda_version: Option<String>,
+}
+
+impl From<&Need> for GpuRequirements {
+    fn from(need: &Need) -> Self {
+        let count = need.gpu_count.max(1);
+        Self {
+            count,
+            min_ram_per_gpu: NonZeroU32::new(need.min_ram_gb.div_ceil(count)),
+            min_vcpu_count_per_gpu: NonZeroU32::new(need.min_cpu_cores.div_ceil(count)),
+            min_cuda_version: need.min_driver_cuda.map(|major| format!("{major}.0")),
+        }
+    }
+}
 
 /// A `RunPod` account.
 #[derive(Debug)]
@@ -34,11 +61,12 @@ impl RunPod {
         }
     }
 
-    async fn catalog(&self, cloud: &str) -> Result<Vec<Value>, CloudError> {
+    async fn catalog(&self, cloud: &str, filters: &str) -> Result<Vec<Value>, CloudError> {
+        let separator = if filters.is_empty() { "" } else { "&" };
         let body = self
             .api
             .get(&format!(
-                "/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}"
+                "/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}{separator}{filters}"
             ))
             .await?;
         body.get("gpus")
@@ -109,8 +137,13 @@ impl Cloud for RunPod {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        let (secure, community) =
-            tokio::try_join!(self.catalog("SECURE"), self.catalog("COMMUNITY"))?;
+        let gpu_requirements = GpuRequirements::from(need);
+        let filters = serde_urlencoded::to_string(&gpu_requirements)
+            .map_err(|error| CloudError::Decode(format!("RunPod GPU requirements: {error}")))?;
+        let (secure, community) = tokio::try_join!(
+            self.catalog("SECURE", &filters),
+            self.catalog("COMMUNITY", &filters)
+        )?;
         let mut offers = Vec::new();
         for (catalog, price_key) in [(secure, "secure"), (community, "community")] {
             for gpu in catalog {
@@ -136,13 +169,13 @@ impl Cloud for RunPod {
                 offers.push(Offer {
                     cloud: CloudKind::Runpod,
                     gpu: short_gpu(&name),
-                    gpu_count: need.gpu_count,
+                    gpu_count: gpu_requirements.count,
                     vram_gb: to_u32(num(&gpu, "memory").unwrap_or(0.0)),
-                    // The catalog prices a GPU type, not a machine. CPU and
-                    // memory are asked for at rental instead.
+                    // The catalog checks the requested minima across hosts.
+                    // The concrete allocation is known only after rental.
                     cpu_cores: None,
                     ram_gb: None,
-                    hourly_usd: price * f64::from(need.gpu_count),
+                    hourly_usd: price * f64::from(gpu_requirements.count),
                     fixed_usd: 0.0,
                     region: None,
                     trust: Some(price_key.to_string()),
@@ -158,7 +191,8 @@ impl Cloud for RunPod {
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {
-        let gpus = launch.need.gpu_count.max(1);
+        let mut gpu = json!(GpuRequirements::from(&launch.need));
+        gpu["id"] = json!(offer.id);
         let mut env = serde_json::Map::new();
         for (key, value) in &launch.env {
             env.insert(key.clone(), Value::String(value.clone()));
@@ -171,12 +205,7 @@ impl Cloud for RunPod {
             "name": launch.name,
             "image": launch.image,
             "cloud": offer.trust.as_deref().unwrap_or("secure").to_ascii_uppercase(),
-            "gpu": {
-                "id": offer.id,
-                "count": gpus,
-                "minRamPerGpu": launch.need.min_ram_gb.div_ceil(gpus),
-                "minVcpuCountPerGpu": launch.need.min_cpu_cores.div_ceil(gpus),
-            },
+            "gpu": gpu,
             "disk": launch.need.disk_gb.max(20),
             "env": env,
             "entrypoint": ["bash", "-c"],
@@ -271,7 +300,7 @@ impl Cloud for RunPod {
     }
 
     async fn check(&self) -> Result<Account, CloudError> {
-        self.catalog("SECURE").await?;
+        self.catalog("SECURE", "").await?;
         self.api.get("/pods?limit=1").await?;
         Ok(Account {
             balance_usd: None,

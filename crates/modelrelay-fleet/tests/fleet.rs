@@ -872,6 +872,32 @@ async fn a_model_whose_server_found_a_driver_too_old_is_rented_a_newer_one_from_
 }
 
 #[tokio::test]
+async fn a_new_serving_image_can_try_cheaper_drivers_again() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("first", "RTX 4090", 24, 0.35)]);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.unwrap();
+    let mut failure = report("failed");
+    failure.detail = SERVER_EXITED.into();
+    failure.log = DRIVER_TOO_OLD_LOG.into();
+    h.fleet.report(&token, failure).await;
+    h.fleet.tick().await;
+    assert!(h.only_instance().await.failed);
+
+    let mut changed = spec("m");
+    changed.image = Some("vllm/vllm-openai:older".into());
+    h.fleet.put_model(&home(), changed, false).await.unwrap();
+    runpod.set_offers(vec![runpod.offer("second", "RTX 3090", 24, 0.16)]);
+    h.advance(601);
+    h.fleet.tick().await;
+    assert_eq!(drivers_asked(&h, &runpod, "m").await, [None, None]);
+}
+
+#[tokio::test]
 async fn an_instance_let_go_before_it_called_home_counts_against_its_host_when_it_had_long_enough()
 {
     let h = Harness::new().await;

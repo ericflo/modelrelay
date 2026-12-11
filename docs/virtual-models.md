@@ -840,13 +840,12 @@ What follows from that:
   weights are down. The relay reads the driver the server names from the end
   of its log (`The NVIDIA driver on your system is too old (found version
   12060)` is a driver for CUDA 12.6) and ends the machine as its host's
-  failure, not the model's. From then on it asks Vast.ai, which lists the
-  driver of every host, only for machines whose driver is for the next major
-  CUDA version or later: a driver runs what was built with any CUDA of its
-  own major version, so one found too old is a major version behind. This
-  holds for that model alone, and is read from the stored history of its
-  machines, so a restart does not forget it. No other cloud is asked for a
-  driver; there the host is passed over as any that starts badly.
+  failure, not the model's. On subsequent starts the relay requests the next
+  CUDA major version or later for that model. Vast.ai filters hosts by their
+  advertised driver. RunPod applies the same minimum to the stock lookup
+  and to pod creation. The relay reads the minimum from failures with the
+  same model configuration across restarts. Changing the serving image lets
+  the model try previously excluded drivers again.
 - **A machine that is starting is seen through.** When whoever asked gives up
   and nobody asks again, a model with nothing serving keeps the machine it is
   furthest along with until that one serves, and for the idle timeout after.
@@ -925,7 +924,7 @@ What follows from that:
 
 | Cloud | Worth knowing |
 |---|---|
-| RunPod | Per-second billing. The relay reads the Secure and Community catalogs concurrently and compares both sets of quotes. |
+| RunPod | Per-second billing. The relay checks Secure and Community concurrently for the requested GPU count, host RAM, CPU cores and any learned CUDA minimum. It compares each available tier's per-GPU quote multiplied by the requested count. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. For a model or an offers preview, the relay checks stock on the six cheapest eligible GPU classes, up to three at once per client. |

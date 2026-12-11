@@ -1167,14 +1167,6 @@ impl Fleet {
                     })
                     .collect::<Vec<_>>();
                 let slow_cloud = beside.and_then(|(_, cloud)| cloud);
-                // The driver the model's server has shown it needs, by
-                // failing on a machine with an older one.
-                let driver = driver::floor(
-                    inner
-                        .instances
-                        .values()
-                        .filter(|instance| instance.owner == key.0 && instance.model_id == key.1),
-                );
                 Some((
                     model,
                     cap,
@@ -1182,13 +1174,11 @@ impl Fleet {
                     cooling,
                     aside,
                     slow_cloud,
-                    driver,
                     inner.fleet_id.clone(),
                 ))
             })
             .await;
-        let Some((model, cap, clouds, cooling, aside, slow_cloud, driver, fleet_id)) = prepared
-        else {
+        let Some((model, cap, clouds, cooling, aside, slow_cloud, fleet_id)) = prepared else {
             return;
         };
         let spec = &model.spec;
@@ -1203,6 +1193,19 @@ impl Fleet {
         let plan = match runtime::plan(spec) {
             Ok(plan) => plan,
             Err(reason) => return self.fail_launch(&key, reason).await,
+        };
+        let fingerprint = fingerprint(spec);
+        let driver = {
+            let inner = self.state.lock().await;
+            driver::floor(inner.instances.values().filter(|instance| {
+                instance.owner == key.0
+                    && instance.model_id == key.1
+                    && instance.fingerprint == fingerprint
+                    && instance
+                        .image_request
+                        .as_ref()
+                        .is_none_or(|req| req.image == plan.image)
+            }))
         };
         let need = Need {
             gpu_count: spec.constraints.gpu_count,
@@ -1289,7 +1292,7 @@ impl Fleet {
                 format!("no cloud has a matching machine under ${cap:.2}/h (asked {searched})");
             if let Some(major) = need.min_driver_cuda {
                 reason = format!(
-                    "{reason}; where a cloud lists its machines' NVIDIA drivers, only one for \
+                    "{reason}; where a cloud can filter by NVIDIA driver, only one for \
                      CUDA {major} or later will do, since the model's server found an older one \
                      too old"
                 );
@@ -1311,7 +1314,6 @@ impl Fleet {
             env: BTreeMap::new(),
             need: need.clone(),
         };
-        let fingerprint = fingerprint(spec);
         let profile = StartupProfile {
             fingerprint: &fingerprint,
             runtime: spec.runtime,
