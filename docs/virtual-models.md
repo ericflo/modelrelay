@@ -375,8 +375,13 @@ premium must fit within a quarter of the cheaper machine's lower-quartile paid
 startup time, capped at two minutes of rent. When even the faster quarter
 of cheap boots takes five minutes, the relay can use successive requested
 launches to test alternatives. A slow cohort can be sampled again after a day.
-If an offer sells out, the relay tries the remaining offers in price order
-with the same policy. See [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
+If an offer sells out, the relay tries the remaining offers with the same
+policy. For ten minutes it skips the rejected listing for that account in
+placement and in offer previews. A fresh Vast listing on the same physical
+host is eligible immediately. On RunPod the rejection applies to the GPU
+type, tier, GPU count, per-GPU CPU and RAM, disk, and requested CUDA minimum.
+Other accounts and requests for different capacity can still use that GPU.
+Boot failures have their own [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
 
 `scaling` says how many and for how long.
 
@@ -568,6 +573,10 @@ regular dispatch path.
 cargo test -p modelrelay-server --test virtual_models benchmark_cold_stream_first_output \
   -- --ignored --nocapture
 ```
+
+Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
+to time a one-GPU vLLM request immediately after the mock provider rejects
+a four-GPU SGLang request for the same GPU type and tier.
 
 To include a checkpoint transfer in client TTFT, set
 `MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a

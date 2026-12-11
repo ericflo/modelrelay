@@ -10,7 +10,8 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector};
+use modelrelay_fleet::cloud::CloudError;
+use modelrelay_fleet::cloud::mock::{MockCloud, MockConnector, MockRent};
 use modelrelay_fleet::{Fleet, FleetConfig, MemoryFleetStore, SecretBox};
 use modelrelay_protocol::fleet_api::CloudKind;
 use modelrelay_server::{
@@ -276,6 +277,38 @@ async fn spawn_backend() -> SocketAddr {
 async fn benchmark_cold_stream_first_output() {
     let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
     let cloud = relay.runpod().await;
+    time_cold_stream(&relay, &cloud, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture after a capacity rejection"]
+async fn benchmark_cold_stream_after_four_gpu_capacity_miss() {
+    let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
+    let cloud = relay.runpod().await;
+    let mut four = cloud.offer("a", "RTX 4090", 24, 0.80);
+    four.gpu_count = 4;
+    cloud.set_offers(vec![four]);
+    cloud.push_rent(MockRent::Fail(CloudError::NoRoom(
+        "no four cards on one host".into(),
+    )));
+    let (status, body) = relay
+        .admin_for(
+            ACCOUNT,
+            reqwest::Method::POST,
+            "/admin/virtual-models",
+            Some(json!({
+                "model_id": "large", "type": "sglang", "source": "org/model",
+                "constraints": {"gpu_count": 4}, "scaling": {"min_instances": 1}
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    first_launch(&cloud).await;
+    cloud.set_offers(vec![cloud.offer("a", "RTX 4090", 24, 0.20)]);
+    time_cold_stream(&relay, &cloud, 1).await;
+}
+
+async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {
     let checkpoint = std::env::var("MODELRELAY_BENCH_CHECKPOINT_URL")
         .or_else(|_| std::env::var("MODELRELAY_BENCH_HUB_REPO"))
         .ok();
@@ -288,10 +321,10 @@ async fn benchmark_cold_stream_first_output() {
         .await;
     // Let the configuration wakes settle before admitting a cold request.
     sleep(Duration::from_millis(650)).await;
-    assert_eq!(cloud.launches().len(), 0);
+    assert_eq!(cloud.launches().len(), prior_attempts);
 
     let boot = async {
-        let (instance, token) = first_launch(&cloud).await;
+        let (instance, token) = launch_at(cloud, prior_attempts).await;
         if let Some(url) = &checkpoint {
             let (status, script) = relay
                 .call(
@@ -326,7 +359,7 @@ async fn benchmark_cold_stream_first_output() {
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
-        tokio::spawn(worker(&relay, addr, &token, &["acme/chat", "*"]).run()).abort_handle()
+        tokio::spawn(worker(relay, addr, &token, &["acme/chat", "*"]).run()).abort_handle()
     };
     let request = async {
         let started = std::time::Instant::now();
@@ -360,7 +393,7 @@ async fn benchmark_cold_stream_first_output() {
     .await
     .unwrap();
     worker.abort();
-    assert_eq!(cloud.launches().len(), 1);
+    assert_eq!(cloud.launches().len(), prior_attempts + 1);
     eprintln!("Client cold TTFT {ttft:?}");
 }
 

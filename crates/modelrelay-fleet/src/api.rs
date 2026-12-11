@@ -12,7 +12,6 @@ use modelrelay_protocol::fleet_api::{
     VirtualModelsResponse,
 };
 
-use crate::cloud::rank::rank;
 use crate::cloud::{Need, caps_of};
 use crate::fleet::{Fleet, Inner, RETIRED_PREFIX, Write, event_key};
 use crate::runtime;
@@ -1113,11 +1112,9 @@ impl Fleet {
                 Err(reason) => skipped.push(SkippedCloud { cloud, reason }),
             }
         }
-        // What would be rented: hosts set aside for a bad start are left out.
-        let aside = self.state.lock().await.hosts_set_aside(self.now());
-        let ranked = rank(offers, &need, &constraints.gpu_models, &|offer| {
-            aside.contains(&offer.cooldown_key())
-        });
+        let ranked = self
+            .rank_offers(owner, offers, &need, &constraints.gpu_models, None)
+            .await;
         // A preview has constraints but no model. Apply the same preference
         // for a smaller fitting card without incorporating boot samples.
         OffersResponse {

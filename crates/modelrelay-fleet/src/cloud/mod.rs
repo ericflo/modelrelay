@@ -97,7 +97,36 @@ pub struct Offer {
     pub max_hours: Option<u32>,
 }
 
+/// The capacity a provider rejected before accepting a rental.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum StockKey {
+    Listing(CloudKind, String),
+    Runpod {
+        id: String,
+        tier: String,
+        gpu: runpod::GpuRequirements,
+        disk_gb: u32,
+    },
+}
+
 impl Offer {
+    pub(crate) fn stock_key(&self, need: &Need) -> StockKey {
+        if self.cloud == CloudKind::Runpod {
+            StockKey::Runpod {
+                id: self.id.clone(),
+                tier: self
+                    .trust
+                    .as_deref()
+                    .unwrap_or("secure")
+                    .to_ascii_lowercase(),
+                gpu: need.into(),
+                disk_gb: need.disk_gb.max(20),
+            }
+        } else {
+            StockKey::Listing(self.cloud, self.id.clone())
+        }
+    }
+
     /// A key that identifies this offer across listings, for cooldowns.
     #[must_use]
     pub fn cooldown_key(&self) -> String {

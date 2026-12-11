@@ -23,7 +23,7 @@ use crate::bootstrap::{self, BootSpec};
 use crate::cloud::rank::{rank, rank_hedge};
 use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, RENT_ATTEMPTS, Rental,
-    RentalState, caps_of, rents_hosts,
+    RentalState, StockKey, caps_of, rents_hosts,
 };
 use crate::diagnose::LOG_TAIL_CHARS;
 use crate::driver;
@@ -242,7 +242,7 @@ pub(crate) struct Inner {
     pub(crate) notes: HashMap<ModelKey, ModelNote>,
     pub(crate) outlooks: HashMap<ModelKey, Outlook>,
     pub(crate) queued: HashMap<ModelKey, u32>,
-    pub(crate) offer_cooldowns: HashMap<String, u64>,
+    stock_cooldowns: HashMap<Scope, HashMap<StockKey, u64>>,
     pub(crate) cloud_cooldowns: HashMap<(Scope, CloudKind), u64>,
     /// Per model and cloud: rentals in a row that ended before the instance
     /// ever called home, and the time until which the cloud is set aside.
@@ -445,16 +445,6 @@ impl Inner {
         }
     }
 
-    /// The hosts nothing is rented from at `now`, for how they started the
-    /// last time. See [`hosts::track`].
-    pub(crate) fn hosts_set_aside(&self, now: u64) -> Vec<String> {
-        hosts::track(self.instances.values(), now)
-            .into_iter()
-            .filter(|(_, record)| record.set_aside(now))
-            .map(|(host, _)| host)
-            .collect()
-    }
-
     /// Says so when the end of an instance sets its host aside: the instance
     /// failed there, or was let go before it ever called home after long
     /// enough to have. The record itself is read off the stored instances
@@ -615,6 +605,39 @@ fn system_now() -> u64 {
 }
 
 impl Fleet {
+    /// Rank fresh quotes after excluding failed hosts and the specific stock this
+    /// account recently tried to rent. The price sort runs outside the fleet lock.
+    pub(crate) async fn rank_offers(
+        &self,
+        owner: &Scope,
+        offers: Vec<Offer>,
+        need: &Need,
+        gpu_models: &[String],
+        beside: Option<&str>,
+    ) -> Vec<Offer> {
+        let now = self.now();
+        let (mut avoid, misses) = {
+            let mut inner = self.state.lock().await;
+            inner.stock_cooldowns.retain(|_, misses| {
+                misses.retain(|_, until| now < *until);
+                !misses.is_empty()
+            });
+            let hosts = hosts::track(inner.instances.values(), now)
+                .into_iter()
+                .filter(|(_, record)| record.set_aside(now))
+                .map(|(host, _)| host)
+                .collect::<BTreeSet<_>>();
+            (hosts, inner.stock_cooldowns.get(owner).cloned())
+        };
+        avoid.extend(beside.map(str::to_owned));
+        rank(offers, need, gpu_models, &|offer| {
+            (!avoid.is_empty() && avoid.contains(&offer.cooldown_key()))
+                || misses
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains_key(&offer.stock_key(need)))
+        })
+    }
+
     /// Loads the fleet's records from `store`.
     ///
     /// # Errors
@@ -1140,22 +1163,12 @@ impl Fleet {
                     // fleet could not watch an instance there.
                     .filter(|cloud| !inner.list_failed_at.contains_key(&(key.0.clone(), *cloud)))
                     .collect::<Vec<_>>();
-                inner.offer_cooldowns.retain(|_, until| *until > now);
                 // The instance this one is rented beside, which is slow to
                 // start: its host is no place for a second try.
                 let beside = hedge_for
                     .as_deref()
                     .and_then(|id| inner.instances.get(id))
                     .map(|slow| (slow.offer_key.clone(), slow.cloud));
-                // Offers someone else just took, and hosts that started
-                // badly for the fleet before.
-                let cooling = inner
-                    .offer_cooldowns
-                    .keys()
-                    .cloned()
-                    .chain(inner.hosts_set_aside(now))
-                    .chain(beside.as_ref().and_then(|(host, _)| host.clone()))
-                    .collect::<Vec<_>>();
                 let aside = clouds
                     .iter()
                     .copied()
@@ -1166,19 +1179,19 @@ impl Fleet {
                             .is_some_and(|(_, until)| now < *until)
                     })
                     .collect::<Vec<_>>();
-                let slow_cloud = beside.and_then(|(_, cloud)| cloud);
+                let (beside_host, slow_cloud) = beside.unwrap_or_default();
                 Some((
                     model,
                     cap,
                     clouds,
-                    cooling,
+                    beside_host,
                     aside,
                     slow_cloud,
                     inner.fleet_id.clone(),
                 ))
             })
             .await;
-        let Some((model, cap, clouds, cooling, aside, slow_cloud, fleet_id)) = prepared else {
+        let Some((model, cap, clouds, beside_host, aside, slow_cloud, fleet_id)) = prepared else {
             return;
         };
         let spec = &model.spec;
@@ -1271,9 +1284,15 @@ impl Fleet {
                 }
             }
         }
-        let mut ranked = rank(offers, &need, &spec.constraints.gpu_models, &|offer| {
-            cooling.contains(&offer.cooldown_key())
-        });
+        let mut ranked = self
+            .rank_offers(
+                owner,
+                offers,
+                &need,
+                &spec.constraints.gpu_models,
+                beside_host.as_deref(),
+            )
+            .await;
         // A machine rented beside a slow one goes to another cloud when one
         // has a machine at a like price: what slows one host of a cloud
         // often slows its neighbours.
@@ -1498,23 +1517,20 @@ impl Fleet {
                 }
                 Err(CloudError::NoRoom(detail)) => {
                     last_error = format!("{}: {detail}", offer.cloud.title());
-                    self.with(|inner| {
-                        inner
-                            .offer_cooldowns
-                            .insert(offer.cooldown_key(), rented_at + OFFER_COOLDOWN_SECS);
-                    })
-                    .await;
+                    let miss = offer.stock_key(&need);
+                    ranked.retain(|remaining| remaining.stock_key(&need) != miss);
+                    self.state
+                        .lock()
+                        .await
+                        .stock_cooldowns
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(miss, rented_at + OFFER_COOLDOWN_SECS);
                 }
                 Err(error) => {
                     last_error = format!("{}: {error}", offer.cloud.title());
                     ranked.retain(|remaining| remaining.cloud != offer.cloud);
                     self.cloud_trouble(owner, offer.cloud, &error).await;
-                    self.with(|inner| {
-                        inner
-                            .offer_cooldowns
-                            .insert(offer.cooldown_key(), rented_at + OFFER_COOLDOWN_SECS);
-                    })
-                    .await;
                 }
             }
         }

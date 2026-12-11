@@ -10,7 +10,7 @@ use modelrelay_fleet::cloud::{CloudError, RentalState};
 use modelrelay_fleet::diagnose::SERVER_EXITED;
 use modelrelay_fleet::{
     ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, Relay,
-    RelayView, Report, Route, Scopes, SecretBox, WorkerLoad,
+    RelayView, Report, Route, Scope, Scopes, SecretBox, WorkerLoad,
 };
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialInput, CredentialProvider, FleetSettings, InstanceState, InstanceView,
@@ -158,9 +158,13 @@ impl Harness {
     }
 
     async fn key(&self, cloud: CloudKind) -> MockCloud {
+        self.key_for(&home(), cloud).await
+    }
+
+    async fn key_for(&self, owner: &Scope, cloud: CloudKind) -> MockCloud {
         self.fleet
             .put_credential(
-                &home(),
+                owner,
                 cloud.into(),
                 CredentialInput {
                     api_key: Some(format!("{cloud}-key-0123456789")),
@@ -437,6 +441,68 @@ async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
     let instance = h.only_instance().await;
     assert_eq!(instance.cloud, Some(CloudKind::Vast));
     assert_eq!(instance.state, InstanceState::Provisioning);
+}
+
+#[tokio::test]
+async fn a_runpod_capacity_miss_is_specific_to_account_tier_and_requested_resources() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let other = "other".to_string();
+    h.key_for(&other, CloudKind::Runpod).await;
+    let mut model = spec("four");
+    model.constraints.gpu_count = 4;
+    model.constraints.min_cpu_cores = 7;
+    let mut constraints = model.constraints.clone();
+    h.fleet.put_model(&home(), model, true).await.unwrap();
+    let mut community = runpod.offer("card", "RTX 3090", 24, 0.80);
+    community.gpu_count = 4;
+    community.trust = Some("community".into());
+    runpod.set_offers(vec![community.clone()]);
+    runpod.push_rent(MockRent::Fail(CloudError::NoRoom("no capacity".into())));
+    h.relay.queue("four", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    let mut secure = community.clone();
+    secure.trust = Some("secure".into());
+    secure.hourly_usd = 1.20;
+    runpod.set_offers(vec![community, secure]);
+
+    // Both CPU totals ask for two vCPUs per GPU at the provider.
+    constraints.min_cpu_cores = 8;
+    let remaining = h.fleet.offers(&home(), &constraints).await.data;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].trust.as_deref(), Some("secure"));
+    assert_eq!(h.fleet.offers(&other, &constraints).await.data.len(), 2);
+    constraints.min_cpu_cores = 4;
+    assert_eq!(h.fleet.offers(&home(), &constraints).await.data.len(), 2);
+    constraints.min_cpu_cores = 8;
+    h.advance(600);
+    assert_eq!(h.fleet.offers(&home(), &constraints).await.data.len(), 2);
+    assert_eq!(runpod.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rejected_vast_listing_can_be_replaced_on_the_same_host() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let mut ask = vast.offer("old-ask", "RTX 3090", 24, 0.25);
+    ask.host = Some("machine".into());
+    vast.set_offers(vec![ask.clone(), ask.clone()]);
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("no_such_ask".into())));
+    h.model("first").await;
+    h.relay.queue("first", 1);
+    h.fleet.tick().await;
+    assert_eq!(vast.launches().len(), 1, "the duplicate is the same ask");
+    let mut fresh = ask.clone();
+    fresh.id = "new-ask".into();
+    fresh.hourly_usd = 0.26;
+    vast.set_offers(vec![ask, fresh]);
+    h.model("second").await;
+    h.relay.queue("second", 1);
+    h.fleet.tick().await;
+    let launches = vast.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].0.id, "new-ask");
 }
 
 #[tokio::test]

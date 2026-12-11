@@ -16,9 +16,9 @@ use super::{
 const MAX_LIST_PAGES: usize = 50;
 
 // RunPod filters stock and places pods using the same per-GPU requirements.
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GpuRequirements {
+pub(crate) struct GpuRequirements {
     count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_ram_per_gpu: Option<NonZeroU32>,

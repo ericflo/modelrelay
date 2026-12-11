@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed four-GPU RunPod rental no longer hides the same GPU type from a one-GPU request or another account. A vanished Vast listing no longer hides a fresh offer on the same machine. Offer previews also honor the account's recent capacity rejections.
+
 - A cold request can wait within its existing timeout when another on-demand model holds the account's last rental slot. The dashboard shows this wait and labels an earlier launch failure while a replacement starts.
 
 ## [0.1.18] — 2026-12-10
