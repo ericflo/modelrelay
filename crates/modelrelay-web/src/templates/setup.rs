@@ -635,30 +635,30 @@ pub fn setup_wizard_page_with_urls(
     const pollUrl = cloudCfg && cloudCfg.workersPollUrl;
     if (!pollUrl) {{
       statusDot.className = 'status-dot';
-      statusText.textContent = 'Sign in (or use Fetch live models below) to check live workers.';
+      statusText.textContent = 'Sign in to see connected machines, or use List models with an API key.';
       return;
     }}
     statusDot.className = 'status-dot searching';
-    statusText.textContent = 'Checking connected workers…';
+    statusText.textContent = 'Checking…';
     try {{
       const r = await fetch(pollUrl, {{ credentials: 'same-origin' }});
       if (!r.ok) {{
         statusDot.className = 'status-dot';
         statusText.textContent = r.status === 401 || r.status === 403
-          ? 'Sign in (or use Fetch live models below) to check live workers.'
-          : 'Worker status returned HTTP ' + r.status;
+          ? 'Sign in to see connected machines, or use List models with an API key.'
+          : 'The check answered HTTP ' + r.status;
         return;
       }}
       const d = await r.json();
       const workers = d.workers || [];
       if (workers.length === 0) {{
         statusDot.className = 'status-dot';
-        statusText.textContent = 'No workers connected yet — start modelrelay-worker and click Refresh.';
+        statusText.textContent = 'No machine is connected yet. Start modelrelay-worker, then check again.';
         return;
       }}
       statusDot.className = 'status-dot connected';
       const names = workers.map(w => w.worker_name || w.worker_id).join(', ');
-      statusText.textContent = workers.length + ' worker' + (workers.length === 1 ? '' : 's') + ' connected: ' + names;
+      statusText.textContent = workers.length + ' machine' + (workers.length === 1 ? '' : 's') + ' connected: ' + names;
       const firstModel = workers.flatMap(w => w.models || []).find(m => m && m !== '*');
       if (firstModel && !testModelInput.value.trim()) {{
         testModelInput.value = firstModel;
@@ -666,7 +666,7 @@ pub fn setup_wizard_page_with_urls(
       }}
     }} catch (err) {{
       statusDot.className = 'status-dot';
-      statusText.textContent = 'Could not check workers: ' + err.message;
+      statusText.textContent = 'Could not check: ' + err.message;
     }}
   }}
   if (checkWorkerBtn) checkWorkerBtn.addEventListener('click', checkWorkers);
@@ -690,7 +690,7 @@ pub fn setup_wizard_page_with_urls(
       const key = keyInput.value.trim();
       if (!key) {{
         testOutput.className = 'test-output visible';
-        testOutput.textContent = 'Enter your API key above to fetch live models.';
+        testOutput.textContent = 'Enter an API key above to list models.';
         return;
       }}
       discoverBtn.disabled = true;
@@ -707,11 +707,11 @@ pub fn setup_wizard_page_with_urls(
         const entries = (payload.data || []).filter(x => x && x.id);
         if (entries.length === 0) {{
           testOutput.className = 'test-output visible';
-          testOutput.textContent = 'Connected to ' + sv() + '/v1/models, but no workers are advertising models yet.';
+          testOutput.textContent = 'Reached ' + sv() + '/v1/models, but no machine is offering a model yet.';
           return;
         }}
         statusDot.className = 'status-dot connected';
-        statusText.textContent = entries.length + ' live model' + (entries.length === 1 ? '' : 's') + ' available on ' + sv();
+        statusText.textContent = entries.length + ' model' + (entries.length === 1 ? '' : 's') + ' on ' + sv();
         entries.forEach(entry => {{
           const chip = document.createElement('button');
           chip.type = 'button';
@@ -751,12 +751,12 @@ pub fn setup_wizard_page_with_urls(
       const key = keyInput.value.trim();
       testOutput.className = 'test-output visible';
       if (!key) {{
-        testOutput.textContent = 'Enter your API key above to send a test request.';
+        testOutput.textContent = 'Enter an API key above to send a test request.';
         return;
       }}
       testBtn.disabled = true;
       testBtn.textContent = 'Sending…';
-      testOutput.textContent = 'Sending test chat completion to ' + sv() + '/v1/chat/completions…';
+      testOutput.textContent = 'Sending a test request to ' + sv() + '/v1/chat/completions…';
       try {{
         const headers = {{ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }};
         const r = await fetch(sv() + '/v1/chat/completions', {{
@@ -784,7 +784,7 @@ pub fn setup_wizard_page_with_urls(
         testOutput.textContent = 'Connection failed: ' + err.message;
       }} finally {{
         testBtn.disabled = false;
-        testBtn.textContent = 'Send Test Request';
+        testBtn.textContent = 'Send a test request';
       }}
     }});
   }}
@@ -805,28 +805,28 @@ pub fn setup_wizard_page_with_urls(
 
     let body = format!(
         r##"<div class="setup-hero">
-      <div class="sec-eyebrow">GPU Worker Setup</div>
-      <h1>Serve Your Local LLM on <code>{esc_relay_host}</code></h1>
-      <p>Connect any machine running <strong>llama.cpp</strong>, <strong>vLLM</strong>, <strong>LM Studio</strong>, <strong>Ollama</strong>, or <strong>SGLang</strong> &mdash; outbound WebSocket only, zero open ports, live <code>/v1/models</code> metadata pass-through.</p>
+      <div class="sec-eyebrow">Connect a machine</div>
+      <h1>Put this machine&rsquo;s models on <code>{esc_relay_host}</code></h1>
+      <p>For a machine running <strong>llama.cpp</strong>, <strong>vLLM</strong>, <strong>LM Studio</strong>, <strong>Ollama</strong> or <strong>SGLang</strong>. A small worker beside it dials out to the relay, so there are no ports to open, and offers whatever models that server has.</p>
       <div class="setup-jump">
-        <a href="#agent-setup" class="btn">Agentic Setup (Recommended) &darr;</a>
-        <a href="#manual" class="btn btn-secondary">Manual CLI &amp; Service</a>
-        <a href="/downloads" class="btn btn-secondary">Desktop App</a>
+        <a href="#agent-setup" class="btn">Have your coding agent do it &darr;</a>
+        <a href="#desktop" class="btn btn-secondary">Use the desktop app</a>
+        <a href="#manual" class="btn btn-secondary">Do it by hand</a>
       </div>
     </div>
 
     <div id="setup-cloud-banner" class="cloud-banner">
-      <span>Logged in &mdash; your relay endpoint and active API key are pre-filled in every terminal command below.</span>
-      <a href="/dashboard" style="color:var(--success-fg);font-weight:600;">Manage keys &rarr;</a>
+      <span>You are signed in, so the commands below already have your relay&rsquo;s address and your API key in them.</span>
+      <a href="/dashboard/keys" style="color:var(--success-fg);font-weight:600;">Your API keys &rarr;</a>
     </div>
 
     <!-- ═══ 1. Agentic Bootstrap (matches homepage Serve an LLM) ═══ -->
     <section class="agent-banner" id="agent-setup">
       <div class="agent-top">
         <div>
-          <div class="eyebrow">Agent-First Setup &middot; {esc_site_host}/AGENTS.md</div>
-          <h2>Let Claude Code, Codex, or Pi set up this GPU box</h2>
-          <p>Paste this prompt or run a one-liner on your GPU machine. Your agent detects your local LLM server, installs <code>modelrelay-worker</code>, authenticates via browser OAuth (never paste API keys into chat), and offers to set up permanent startup persistence.</p>
+          <div class="eyebrow">Set up by your coding agent &middot; {esc_site_host}/AGENTS.md</div>
+          <h2>Have Claude Code, Codex or Pi set this machine up</h2>
+          <p>Paste this prompt, or run one command, on the machine with the GPU. The agent finds your model server, installs <code>modelrelay-worker</code>, signs in through your browser so no API key is pasted into a chat, and offers to start the worker at boot.</p>
         </div>
         <div class="agent-links">
           <a href="/AGENTS.md" class="btn btn-sm">Read AGENTS.md &rarr;</a>
@@ -841,11 +841,11 @@ pub fn setup_wizard_page_with_urls(
 <pre><code id="setup-prompt-serve">Read {esc_site_url}/AGENTS.md and set up this machine to serve its local LLM to {esc_relay_url}. Detect my running local LLM server (llama-server, Ollama, vLLM, LM Studio, SGLang, etc.), install modelrelay-worker with models=["*"], authenticate via ModelRelay's local loopback OAuth flow without asking me to paste an API key into chat (or direct me to {esc_site_url}/setup if headless), offer to configure it to start permanently on boot for whatever platform this machine is running (systemd on Linux, launchd on macOS, Scheduled Task on Windows, or Docker), and verify GET /v1/models and a streaming chat completion end-to-end.</code></pre>
         </div>
         <div class="prompt-note">
-          <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on your <strong>GPU machine</strong>.</span>
-          <span>Browser OAuth (no keys in chat) &middot; Startup service for Linux, macOS &amp; Windows</span>
+          <span>Paste into an existing <strong>Claude Code</strong>, <strong>Codex</strong>, or <strong>Pi</strong> session on the <strong>machine with the GPU</strong>.</span>
+          <span>Signs in through your browser &middot; starts at boot on Linux, macOS and Windows</span>
         </div>
         <div class="agent-oneliners">
-          <div class="agent-oneliners-label">Or run a CLI one-liner on your GPU machine</div>
+          <div class="agent-oneliners-label">Or run one command on the machine with the GPU</div>
           <div class="oneliner-list">
             <div class="oneliner-row">
               <span class="oneliner-client">Claude Code</span>
@@ -870,12 +870,12 @@ pub fn setup_wizard_page_with_urls(
     <!-- ═══ 2. Desktop App Shortcut ═══ -->
     <div class="desktop-shortcut" id="desktop">
       <div>
-        <h2>Prefer a native desktop tray app?</h2>
-        <p>Install <strong>ModelRelay Desktop</strong> on macOS, Linux, or Windows &mdash; visual connection status, live models, Launch at Login, and signed auto-updates with zero terminal commands.</p>
+        <h2>Or use the desktop app</h2>
+        <p><strong>ModelRelay Desktop</strong> for macOS, Linux and Windows does the same without a terminal. It shows whether the machine is connected and which models it is serving, starts at login and updates itself.</p>
       </div>
       <div class="desktop-actions">
-        <a id="setup-dl-btn" href="/download/desktop/macos" class="btn">Download Desktop App &rarr;</a>
-        <a href="/downloads" class="btn btn-secondary">All Platforms</a>
+        <a id="setup-dl-btn" href="/download/desktop/macos" class="btn">Download the desktop app &rarr;</a>
+        <a href="/downloads" class="btn btn-secondary">All platforms</a>
       </div>
     </div>
 
@@ -883,15 +883,15 @@ pub fn setup_wizard_page_with_urls(
     <section class="setup-section" id="manual">
       <div class="sec-head">
         <div>
-          <div class="sec-eyebrow">Manual &amp; Headless Terminal Setup</div>
-          <h2>Install, Configure &amp; Run on Boot</h2>
+          <div class="sec-eyebrow">By hand, or on a server with no screen</div>
+          <h2>Install the worker, configure it, start it at boot</h2>
         </div>
-        <span class="badge">Every command updates live below</span>
+        <span class="badge">The commands change as you choose</span>
       </div>
 
       <div class="config-card">
         <div class="pill-group">
-          <span class="pill-label">1. GPU Machine OS / Runtime</span>
+          <span class="pill-label">This machine runs</span>
           <div class="pill-bar">
             <button type="button" class="pill-btn active" data-os-pill="linux-amd64">Linux x86_64</button>
             <button type="button" class="pill-btn" data-os-pill="linux-arm64">Linux arm64</button>
@@ -902,7 +902,7 @@ pub fn setup_wizard_page_with_urls(
         </div>
 
         <div class="pill-group" style="margin-bottom:0;">
-          <span class="pill-label">2. Local LLM Server</span>
+          <span class="pill-label">Its model server</span>
           <div class="pill-bar">
             <button type="button" class="pill-btn active" data-backend-pill="llamacpp">llama.cpp (:8000)</button>
             <button type="button" class="pill-btn" data-backend-pill="vllm">vLLM (:8000)</button>
@@ -914,7 +914,7 @@ pub fn setup_wizard_page_with_urls(
 
         <div class="config-grid">
           <div class="cfg-field">
-            <label for="cfg-server-url">Relay Endpoint</label>
+            <label for="cfg-server-url">Relay address</label>
             <input id="cfg-server-url" type="text" placeholder="{esc_relay_url}">
           </div>
           <div class="cfg-field">
@@ -925,11 +925,11 @@ pub fn setup_wizard_page_with_urls(
             </div>
           </div>
           <div class="cfg-field">
-            <label for="cfg-worker-name">Worker Name</label>
+            <label for="cfg-worker-name">Name for this machine</label>
             <input id="cfg-worker-name" type="text" placeholder="my-gpu-box">
           </div>
           <div class="cfg-field">
-            <label for="cfg-backend-url">Local Backend URL</label>
+            <label for="cfg-backend-url">Model server address</label>
             <input id="cfg-backend-url" type="text" placeholder="http://127.0.0.1:8000">
           </div>
         </div>
@@ -942,7 +942,7 @@ pub fn setup_wizard_page_with_urls(
             <span class="step-num">1</span>
             <h3>Install <code>modelrelay-worker</code></h3>
           </div>
-          <p>Download the standalone worker binary (or pull the Docker image). It connects outbound over WebSocket &mdash; no open firewall ports required.</p>
+          <p>Download the worker binary, or pull the Docker image. It only ever connects outward, so no firewall port needs opening.</p>
           <div class="code-shell">
             <div class="code-shell-header">
               <span id="install-shell-title">Linux x86_64</span>
@@ -951,11 +951,11 @@ pub fn setup_wizard_page_with_urls(
             <pre><code id="install-cmd" class="code-text"></code></pre>
           </div>
           <details class="opt-box">
-            <summary>Need to start your local LLM server first?</summary>
+            <summary>Model server not running yet?</summary>
             <div class="opt-body">
-              <p>Start your selected backend locally (verify with <code>curl http://127.0.0.1:&lt;port&gt;/v1/models</code>):</p>
+              <p>Start the server you chose above, and check it with <code>curl http://127.0.0.1:&lt;port&gt;/v1/models</code>:</p>
               <div class="code-shell">
-                <div class="code-shell-header"><span>local LLM server command</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
+                <div class="code-shell-header"><span>start the model server</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code id="backend-start-cmd" class="code-text"></code></pre>
               </div>
             </div>
@@ -966,14 +966,14 @@ pub fn setup_wizard_page_with_urls(
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">2</span>
-            <h3>Write <code>worker.toml</code> (<code>chmod 600</code>) &amp; Start</h3>
+            <h3>Write <code>worker.toml</code> and start the worker</h3>
           </div>
-          <p>The worker joins the relay with an API key of your account (<code>api_key</code>) &mdash; sign in and copy one from your <a href="/dashboard">dashboard</a>. <code>models = ["*"]</code> automatically discovers your local backend&rsquo;s live models and passes through context windows, reasoning efforts, and vision support to clients.</p>
+          <p>The worker signs in with one of your account&rsquo;s API keys (<code>api_key</code>): copy one from <a href="/dashboard/keys">API keys</a> in your dashboard. <code>models = ["*"]</code> offers every model the server has, along with each one&rsquo;s context window, reasoning efforts and vision support. The file holds a key, so it is written readable by you alone.</p>
           <div class="tab-group">
             <div class="tab-bar">
-              <button type="button" class="tab-btn active" data-tab="cfg-oneline">1-Command Terminal Paste</button>
+              <button type="button" class="tab-btn active" data-tab="cfg-oneline">One command</button>
               <button type="button" class="tab-btn" data-tab="cfg-toml">worker.toml</button>
-              <button type="button" class="tab-btn" data-tab="cfg-env">Environment Vars</button>
+              <button type="button" class="tab-btn" data-tab="cfg-env">Environment variables</button>
             </div>
             <div class="tab-panel active" data-tab="cfg-oneline">
               <div class="code-shell">
@@ -992,7 +992,7 @@ pub fn setup_wizard_page_with_urls(
               </div>
             </div>
             <div class="tab-panel" data-tab="cfg-env">
-              <p class="tab-note">Or pass configuration via environment variables and run <code>modelrelay-worker</code>:</p>
+              <p class="tab-note">Or set these environment variables and run <code>modelrelay-worker</code>:</p>
               <div class="code-shell">
                 <div class="code-shell-header"><span>shell environment</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code id="config-env" class="code-text"></code></pre>
@@ -1005,9 +1005,9 @@ pub fn setup_wizard_page_with_urls(
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">3</span>
-            <h3>Keep It Running Permanently on Boot</h3>
+            <h3>Start it at boot</h3>
           </div>
-          <p id="persist-note">Runs automatically on startup using <code>~/.config/modelrelay/worker.toml</code>.</p>
+          <p id="persist-note">Starts the worker whenever the machine does, from <code>~/.config/modelrelay/worker.toml</code>.</p>
           <div class="code-shell">
             <div class="code-shell-header">
               <span id="persist-shell-title">Startup Service</span>
@@ -1021,16 +1021,16 @@ pub fn setup_wizard_page_with_urls(
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">4</span>
-            <h3>Verify Connection &amp; Test Inference</h3>
+            <h3>Check that it works</h3>
           </div>
-          <p>Confirm your worker is online, inspect its live models, and send a test chat completion directly from your browser or via <code>curl</code>.</p>
+          <p>See that the machine is connected, list its models, and send a test request from this page or with <code>curl</code>.</p>
 
           <div class="verify-row">
-            <button type="button" class="btn btn-sm btn-secondary" id="check-workers-btn">Check connected workers</button>
-            <button type="button" class="btn btn-sm btn-secondary" id="setup-discover-btn">Fetch live models</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="check-workers-btn">Check connected machines</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="setup-discover-btn">List models</button>
             <span class="status-pill">
               <span class="status-dot" id="worker-dot"></span>
-              <span id="worker-status-text">Ready to verify</span>
+              <span id="worker-status-text">Not checked yet</span>
             </span>
           </div>
 
@@ -1038,24 +1038,24 @@ pub fn setup_wizard_page_with_urls(
 
           <div class="test-row">
             <input id="test-model" type="text" placeholder="Model ID (e.g. qwen3.5-27b)">
-            <button type="button" class="btn" id="test-btn">Send Test Request</button>
+            <button type="button" class="btn" id="test-btn">Send a test request</button>
           </div>
 
           <div id="test-result" class="test-output"></div>
 
           <div class="code-shell">
-            <div class="code-shell-header"><span>curl verification</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
+            <div class="code-shell-header"><span>the same request with curl</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code id="curl-test" class="code-text"></code></pre>
           </div>
         </div>
       </div>
 
       <div class="next-banner">
-        <h3>Ready to connect your laptop or dev machine?</h3>
-        <p>Set up Pi Coding Agent (with browser OAuth &amp; zero <code>models.json</code> config), Codex CLI, or Claude Code in one minute.</p>
+        <h3>Next: call your models</h3>
+        <p>Point Pi, Codex CLI, Claude Code, or anything that speaks the OpenAI or Anthropic API, at the relay.</p>
         <div class="next-actions">
-          <a href="/integrate#pi" class="btn">Connect Pi, Codex &amp; Claude &rarr;</a>
-          <a href="/dashboard" class="btn btn-secondary">Open Dashboard</a>
+          <a href="/integrate" class="btn">Set up a client &rarr;</a>
+          <a href="/dashboard" class="btn btn-secondary">Open your dashboard</a>
         </div>
       </div>
     </section>"##
@@ -1065,7 +1065,7 @@ pub fn setup_wizard_page_with_urls(
     let extra_body_end = format!("{cloud_cfg_script}<script>{setup_js}</script>");
 
     page_shell_custom(
-        "Worker Setup",
+        "Connect a machine",
         "/setup",
         &body,
         logged_in,

@@ -61,25 +61,25 @@ pub(crate) fn cloud_config_script(config: Option<&CloudWizardConfig>) -> String 
 fn meta_description_for(title: &str, path: &str) -> &'static str {
     let t = title.to_lowercase();
     if t.contains("sign up") {
-        "Create your ModelRelay account. Run local GPU workers, get an API key in minutes, and route OpenAI / Anthropic / Responses API traffic through your own hardware."
+        "Create your ModelRelay account: one OpenAI- and Anthropic-compatible endpoint for the models on your own machines and on GPUs rented on demand."
     } else if t.contains("log in") {
-        "Log in to ModelRelay to manage your workers, API keys, and subscription."
+        "Log in to ModelRelay to see your models, machines, spend and API keys."
     } else if t.contains("integrat") || t.contains("pi & api") || path.starts_with("/integrate") {
-        "Drop-in OpenAI, Anthropic, and Responses API endpoints at api.modelrelay.io. Set up Pi coding agent as a dynamic provider and test with curl."
+        "Call your models through the OpenAI and Anthropic APIs at api.modelrelay.io. Set up Pi, Claude Code or Codex, and test with curl."
     } else if t.contains("download") || path.starts_with("/downloads") {
         "Download ModelRelay Desktop for macOS, Linux, and Windows, plus pre-built worker and server CLI binaries and Docker images."
     } else if t.contains("docs") || t.contains("documentation") || path.starts_with("/docs") {
         "ModelRelay documentation — api.modelrelay.io reference, Pi coding agent provider setup, desktop app, GPU workers, self-hosting, and architecture."
     } else if t.contains("pricing") || path == "/pricing" {
-        "Simple, transparent pricing for ModelRelay. $20/month flat rate — unlimited workers, unlimited requests, no per-request fees."
+        "ModelRelay pricing: the hosted relay is a flat $20 a month for any number of machines, models and requests. Self-hosting is free and MIT licensed."
     } else if t.contains("setup") || path.starts_with("/setup") {
-        "Install and run a ModelRelay worker on your GPU box in minutes. Step-by-step setup for macOS, Linux, and Windows."
+        "Connect a machine to ModelRelay: have your coding agent set it up, use the desktop app, or install the worker by hand on macOS, Linux or Windows."
     } else if t.contains("dashboard") || path.starts_with("/dashboard") {
-        "Your ModelRelay dashboard — manage workers, API keys, live models, and subscription billing."
+        "Your ModelRelay dashboard: models, machines, spend, API keys and billing."
     } else if t.contains("checkout") || t.contains("billing") {
         "Manage your ModelRelay subscription, billing, and payment method."
     } else {
-        "ModelRelay — Run your local GPU workers behind a managed cloud relay. OpenAI, Anthropic, and Responses API compatible."
+        "ModelRelay: one OpenAI- and Anthropic-compatible endpoint for every GPU you own or rent. Machines connect out; nothing of yours is exposed."
     }
 }
 
@@ -964,13 +964,13 @@ mod tests {
     #[test]
     fn page_shell_uses_integrate_specific_description() {
         let html = page_shell("Integrate", "/integrate", "<p>body</p>", true);
-        assert!(html.contains("Drop-in OpenAI"));
+        assert!(html.contains("Call your models through the OpenAI and Anthropic APIs"));
     }
 
     #[test]
     fn page_shell_uses_default_description_for_unknown_title() {
         let html = page_shell("Random Page", "/random", "<p>body</p>", false);
-        assert!(html.contains("Run your local GPU workers"));
+        assert!(html.contains("for every GPU you own or rent"));
     }
 
     #[test]
