@@ -36,6 +36,12 @@ const DOCS_CSS: &str = r"
   }
 
   .docs-article { min-width: 0; }
+  /* A long URL or command in a sentence breaks where the line ends; it does
+     not push the page wider than the screen. */
+  .docs-article p code, .docs-article li code {
+    overflow-wrap: break-word;
+    -webkit-box-decoration-break: clone; box-decoration-break: clone;
+  }
   .docs-eyebrow {
     font-size: 0.74rem; font-weight: 700; text-transform: uppercase;
     letter-spacing: 0.09em; color: var(--accent-bright); margin-bottom: 8px;
@@ -120,8 +126,12 @@ const DOCS_CSS: &str = r"
       border: 1px solid var(--border); background: var(--bg-surface);
     }
     .docs-nav a.active { border-color: var(--accent-border); background: var(--accent-soft); }
-    .doc-cards { grid-template-columns: 1fr; }
     .docs-article h1 { font-size: 1.75rem; }
+  }
+  /* With the sidebar gone the article has the whole width: the cards stay
+     two across until a phone. */
+  @media (max-width: 640px) {
+    .doc-cards { grid-template-columns: 1fr; }
   }
   @media (max-width: 560px) {
     .docs-sidebar { margin: 0 -16px; }
