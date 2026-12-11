@@ -245,6 +245,13 @@ pub struct CloudCaps {
 pub enum CloudError {
     /// That offer is gone. The next offer may do.
     NoRoom(String),
+    /// The provider refused this ask before accepting the rental. Inventory may have a new price.
+    PriceChanged {
+        /// The refusal reported by the provider.
+        detail: String,
+        /// Updated dollars per GPU-hour, when the rent endpoint supplies the new quote.
+        usd_per_gpu_hour: Option<serde_json::Number>,
+    },
     /// The executor refused this GPU count. A different count may still fit.
     GpuCountUnavailable(String),
     /// The executor allows rentals of the whole node only.
@@ -278,6 +285,7 @@ impl fmt::Display for CloudError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom(detail) => write!(f, "no room: {detail}"),
+            Self::PriceChanged { detail, .. } => write!(f, "price changed: {detail}"),
             Self::GpuCountUnavailable(detail) => write!(f, "GPU count unavailable: {detail}"),
             Self::WholeNodeOnly(detail) => write!(f, "whole node required: {detail}"),
             Self::ImageRejected(detail) => write!(f, "image rejected: {detail}"),

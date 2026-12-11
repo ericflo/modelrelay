@@ -151,6 +151,15 @@ fn rent_error(reply: &Reply) -> CloudError {
         | (409, Some("idempotency_in_progress" | "idempotency_outcome_unknown")) => {
             CloudError::Ambiguous(detail)
         }
+        (409, Some("price_changed")) => CloudError::PriceChanged {
+            detail,
+            usd_per_gpu_hour: reply
+                .json
+                .get("message")
+                .and_then(|message| num(message, "price_per_gpu_hour"))
+                .filter(|price| valid_price(*price))
+                .and_then(serde_json::Number::from_f64),
+        },
         (400, Some("gpu_count_invalid")) => CloudError::GpuCountUnavailable(detail),
         (400, Some("gpu_split_not_allowed")) => CloudError::WholeNodeOnly(detail),
         _ if image_refused(reply) => CloudError::ImageRejected(detail),
@@ -478,6 +487,31 @@ mod tests {
             CloudError::WholeNodeOnly(_)
         ));
         assert!(matches!(error("node_unavailable"), CloudError::NoRoom(_)));
+    }
+
+    #[test]
+    fn price_conflicts_read_only_a_positive_structured_gpu_rate() {
+        for (value, expected) in [
+            (json!(0.21), Some(0.21)),
+            (json!("0.22"), Some(0.22)),
+            (Value::Null, None),
+            (json!(-1), None),
+            (json!("inf"), None),
+        ] {
+            let error = rent_error(&Reply {
+                status: 409,
+                json: json!({
+                    "error": {"code":"price_changed"}, "message": {"price_per_gpu_hour": value}
+                }),
+            });
+            let CloudError::PriceChanged {
+                usd_per_gpu_hour, ..
+            } = error
+            else {
+                panic!("expected a price conflict");
+            };
+            assert_eq!(usd_per_gpu_hour.and_then(|n| n.as_f64()), expected);
+        }
     }
 
     #[test]

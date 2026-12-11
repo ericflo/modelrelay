@@ -422,7 +422,12 @@ Other accounts and requests for different capacity can still use that GPU.
 On Lium, a GPU-count refusal applies to that count on that executor. If Lium
 requires a whole-node rental, the relay skips partial allocations and can
 still try the advertised whole node. An offline executor is skipped at every
-GPU count.
+GPU count. A price change retires only the refused per-GPU ask for that account.
+When the remaining machines cost more, the relay compares fresh quotes up to the
+cheapest remaining hourly rate. With no fallback, the updated rate from the
+rent response or the fresh listing sets the ceiling. If neither supplies a
+usable rate, the relay keeps the previous ceiling. The request's spending
+limit and the original entry-fee limit apply throughout.
 If Lium refuses the image or its registry credentials, the relay tries the
 next provider for this launch. Other launches can still rent those Lium
 hosts. If Lium says the rent may already be in progress, the relay checks
@@ -665,6 +670,11 @@ Run `benchmark_cold_stream_after_lium_gpu_count_refusal` to time a single-GPU
 request after Lium refuses four GPUs on the same host. The replay offers one
 RTX 3090 there for $0.20/hour, two stale Lium listings, and a RunPod RTX A6000
 for $0.34/hour. Both runtimes use Lium's normal client-side rental throttle.
+
+Run `benchmark_cold_stream_after_lium_price_change` to time both runtimes when a
+Lium RTX 3090 moves from $0.18/hour to $0.20/hour. Two other Lium listings
+are stale, and RunPod offers an RTX A6000 at $0.34/hour. The replay verifies
+the price sent on the successful rental and counts the machines rented.
 
 Run `benchmark_cold_stream_after_lium_image_refusal` to time vLLM and
 SGLang with three Lium RTX 3090 listings sharing an inaccessible image and

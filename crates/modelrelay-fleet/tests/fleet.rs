@@ -685,6 +685,135 @@ async fn a_repriced_fallback_competes_at_its_new_price() {
 }
 
 #[tokio::test]
+async fn a_lium_price_change_competes_again_at_the_all_gpu_rate() {
+    // Two GPUs at $0.18 each were refused. The fallback is $0.46/hour when the model permits it.
+    for (listed, live, cap, winner) in [
+        (0.18, Some(0.20), 0.50, Some((CloudKind::Lium, 0.40))),
+        (0.21, Some(0.20), 0.50, Some((CloudKind::Lium, 0.42))),
+        (0.21, None, 0.50, Some((CloudKind::Lium, 0.42))),
+        (0.18, None, 0.50, Some((CloudKind::Runpod, 0.46))),
+        (0.18, Some(0.24), 0.50, Some((CloudKind::Runpod, 0.46))),
+        (0.18, Some(0.24), 0.45, None),
+    ] {
+        let h = Harness::new().await;
+        let lium = h.key(CloudKind::Lium).await;
+        let runpod = h.key(CloudKind::Runpod).await;
+        let quote = |per_gpu| {
+            let mut offer = lium.offer("shared", "RTX 3090", 24, 2.0 * per_gpu);
+            offer.gpu_count = 2;
+            offer.ask = Some(per_gpu);
+            offer
+        };
+        lium.push_offers(vec![quote(0.18), quote(0.18)]);
+        lium.set_offers(vec![quote(listed)]);
+        lium.push_rent(MockRent::Fail(CloudError::PriceChanged {
+            detail: "changed".into(),
+            usd_per_gpu_hour: live.and_then(serde_json::Number::from_f64),
+        }));
+        let mut fallback = runpod.offer("fallback", "RTX A6000", 48, 0.46);
+        fallback.gpu_count = 2;
+        runpod.set_offers(vec![fallback]);
+        let mut model = spec("two");
+        model.constraints.gpu_count = 2;
+        model.constraints.max_hourly_usd = Some(cap);
+        h.fleet.put_model(&home(), model, true).await.unwrap();
+        h.relay.queue("two", 1);
+        h.fleet.tick().await;
+        let instance = h.only_instance().await;
+        assert_eq!(
+            lium.live().len() + runpod.live().len(),
+            usize::from(winner.is_some())
+        );
+        if let Some((cloud, rate)) = winner {
+            assert_eq!(instance.cloud, Some(cloud));
+            assert!((instance.hourly_usd - rate).abs() < 1e-9);
+            if cloud == CloudKind::Lium {
+                let attempts = lium.launches();
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[1].0.ask, Some(rate / 2.0));
+                assert_eq!(token_of(&lium, 0), token_of(&lium, 1));
+            } else {
+                assert_eq!(lium.launches().len(), 1);
+            }
+        } else {
+            assert!(instance.failed);
+            assert_eq!(lium.launches().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn losing_the_only_ask_checks_other_clouds_within_the_confirmed_rate() {
+    // A new listing for the refused executor can also establish the current rate.
+    for (live, catalog, new_rate, expected) in [
+        (Some(0.20), None, 0.19, Some(CloudKind::Vast)),
+        (Some(0.20), None, 0.21, None),
+        (None, Some(0.20), 0.19, Some(CloudKind::Vast)),
+        (None, Some(0.20), 0.21, Some(CloudKind::Lium)),
+        (None, None, 0.19, None),
+    ] {
+        let h = Harness::new().await;
+        let lium = h.key(CloudKind::Lium).await;
+        lium.push_offers(vec![lium.offer("gone", "RTX 3090", 24, 0.18)]);
+        lium.set_offers(
+            catalog
+                .into_iter()
+                .map(|rate| lium.offer("gone", "RTX 3090", 24, rate))
+                .collect(),
+        );
+        lium.push_rent(MockRent::Fail(CloudError::PriceChanged {
+            detail: "repriced".into(),
+            usd_per_gpu_hour: live.and_then(serde_json::Number::from_f64),
+        }));
+        let vast = h.key(CloudKind::Vast).await;
+        vast.push_offers(Vec::new());
+        vast.set_offers(vec![vast.offer("new", "RTX 3090", 24, new_rate)]);
+        h.model("chat").await;
+        h.relay.queue("chat", 1);
+        h.fleet.tick().await;
+        let lium_wins = usize::from(expected == Some(CloudKind::Lium));
+        assert_eq!(lium.launches().len(), 1 + lium_wins);
+        assert_eq!(lium.live().len(), lium_wins);
+        assert_eq!(
+            vast.live().len(),
+            usize::from(expected == Some(CloudKind::Vast))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_per_gpu_ask_expires_and_other_asks_remain_available() {
+    let h = Harness::new().await;
+    let lium = h.key(CloudKind::Lium).await;
+    let other = "other".to_string();
+    h.key_for(&other, CloudKind::Lium).await;
+    let mut two = lium.offer("shared", "RTX 3090", 24, 0.36);
+    two.gpu_count = 2;
+    two.ask = Some(0.18);
+    lium.set_offers(vec![two]);
+    lium.push_rent(MockRent::Fail(CloudError::PriceChanged {
+        detail: "changed".into(),
+        usd_per_gpu_hour: None,
+    }));
+    let mut model = spec("two");
+    model.constraints.gpu_count = 2;
+    h.fleet.put_model(&home(), model, true).await.unwrap();
+    h.relay.queue("two", 1);
+    h.fleet.tick().await;
+    assert_eq!(lium.launches().len(), 1);
+    let constraints = ResourceConstraints::default();
+    lium.set_offers(vec![
+        lium.offer("shared", "RTX 3090", 24, 0.18),
+        lium.offer("shared", "RTX 3090", 24, 0.20),
+        lium.offer("neighbor", "RTX 3090", 24, 0.18),
+    ]);
+    assert_eq!(h.fleet.offers(&home(), &constraints).await.data.len(), 2);
+    assert_eq!(h.fleet.offers(&other, &constraints).await.data.len(), 3);
+    h.advance(600);
+    assert_eq!(h.fleet.offers(&home(), &constraints).await.data.len(), 3);
+}
+
+#[tokio::test]
 async fn new_bargains_leave_one_rental_attempt_for_a_known_fallback() {
     let h = Harness::new().await;
     let vast = h.key(CloudKind::Vast).await;

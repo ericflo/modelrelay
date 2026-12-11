@@ -62,19 +62,21 @@ const ERROR_COOLDOWN_SECS: u64 = 60;
 /// counts as a stray.
 const STRAY_GRACE_SECS: u64 = 180;
 
-/// Which allocations a provider actually refused on a listing.
+/// The part of a listing a provider refused before accepting a rental.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CapacityMiss {
+enum OfferMiss {
     Listing,
     Count(u32),
+    Ask(u64),
     PartialNode { refused_as_whole: Option<u32> },
 }
 
-impl CapacityMiss {
+impl OfferMiss {
     fn excludes(self, offer: &Offer) -> bool {
         match self {
             Self::Listing => true,
             Self::Count(count) => offer.gpu_count == count,
+            Self::Ask(bits) => offer.ask.unwrap_or(offer.hourly_usd).to_bits() == bits,
             Self::PartialNode { refused_as_whole } => {
                 offer.host_gpu_count != Some(offer.gpu_count)
                     || refused_as_whole == Some(offer.gpu_count)
@@ -83,31 +85,30 @@ impl CapacityMiss {
     }
 }
 
-type StockCooldowns = HashMap<StockKey, HashMap<CapacityMiss, u64>>;
+type StockCooldowns = HashMap<StockKey, HashMap<OfferMiss, u64>>;
+
+/// Apply the rent endpoint's newer rate only to a fresh listing that still carries
+/// the exact refused ask. A changed catalog price takes precedence.
+fn update_stale_ask(candidate: &mut Offer, refused: &Offer, live_rate: f64) {
+    if candidate.cloud == refused.cloud
+        && candidate.id == refused.id
+        && candidate.ask == refused.ask
+        && refused.ask.is_some_and(|old| live_rate > old)
+    {
+        candidate.ask = Some(live_rate);
+        candidate.hourly_usd = live_rate * f64::from(candidate.gpu_count);
+    }
+}
 
 /// Look for stock that appeared after an affordable quote was taken.
-/// All working markets share one read deadline and the lost quote's price ceilings.
+/// All working markets share one read deadline and the replacement price ceilings.
 async fn replacement_quotes(
     clients: &HashMap<CloudKind, Arc<dyn Cloud>>,
     need: &Need,
     gpu_models: &[String],
-    lost: &Offer,
-    missed: &HashSet<StockKey>,
-    rank: &RankCandidates<'_>,
+    affordable: &RankCandidates<'_>,
     deadline: tokio::time::Instant,
 ) -> Vec<Offer> {
-    let need = &Need {
-        max_hourly_usd: need.max_hourly_usd.min(lost.hourly_usd),
-        ..need.clone()
-    };
-    let affordable = &|mut offers: Vec<Offer>| {
-        offers.retain(|o| {
-            o.hourly_usd <= need.max_hourly_usd
-                && o.fixed_usd <= lost.fixed_usd
-                && !missed.contains(&o.stock_key(need))
-        });
-        rank(offers)
-    };
     let batches = join_all(clients.iter().map(|(&cloud, client)| async move {
         match client
             .launch_offers(need, gpu_models, deadline, affordable)
@@ -1620,6 +1621,7 @@ impl Fleet {
                 }
                 Err(
                     error @ (CloudError::NoRoom(_)
+                    | CloudError::PriceChanged { .. }
                     | CloudError::GpuCountUnavailable(_)
                     | CloudError::WholeNodeOnly(_)
                     | CloudError::ImageRejected(_)),
@@ -1632,20 +1634,24 @@ impl Fleet {
                         clients.remove(&offer.cloud);
                     } else {
                         let miss = offer.stock_key(&need);
-                        ranked.retain(|remaining| remaining.stock_key(&need) != miss);
-                        missed.insert(miss.clone());
-                        let allocation = match error {
-                            CloudError::GpuCountUnavailable(_) => {
-                                CapacityMiss::Count(need.gpu_count)
+                        let rejected = match error {
+                            CloudError::PriceChanged { .. } => {
+                                OfferMiss::Ask(offer.ask.unwrap_or(offer.hourly_usd).to_bits())
                             }
-                            CloudError::WholeNodeOnly(_) => CapacityMiss::PartialNode {
+                            CloudError::GpuCountUnavailable(_) => OfferMiss::Count(need.gpu_count),
+                            CloudError::WholeNodeOnly(_) => OfferMiss::PartialNode {
                                 // Inventory can misreport even the refused allocation as whole.
                                 refused_as_whole: offer
                                     .host_gpu_count
                                     .filter(|&n| n == need.gpu_count),
                             },
-                            _ => CapacityMiss::Listing,
+                            _ => OfferMiss::Listing,
                         };
+                        ranked.retain(|o| o.stock_key(&need) != miss);
+                        if !matches!(rejected, OfferMiss::Ask(_)) {
+                            // The GPU count stays the same throughout this launch.
+                            missed.insert(miss.clone());
+                        }
                         self.state
                             .lock()
                             .await
@@ -1654,7 +1660,7 @@ impl Fleet {
                             .or_default()
                             .entry(miss)
                             .or_default()
-                            .insert(allocation, rented_at + OFFER_COOLDOWN_SECS);
+                            .insert(rejected, rented_at + OFFER_COOLDOWN_SECS);
                     }
                     if attempt == RENT_ATTEMPTS || clients.is_empty() {
                         break;
@@ -1701,19 +1707,68 @@ impl Fleet {
                     if wait.is_zero() {
                         continue;
                     }
+                    // A corrected quote competes up to the cheapest remaining fallback.
+                    // With no fallback or rate in the refusal, the fresh listing sets the ceiling.
+                    let (ceiling, live_rate) = match &error {
+                        CloudError::PriceChanged {
+                            usd_per_gpu_hour, ..
+                        } => {
+                            let rate = usd_per_gpu_hour
+                                .as_ref()
+                                .and_then(serde_json::Number::as_f64);
+                            let live_total = rate
+                                .map(|price| price * f64::from(offer.gpu_count))
+                                .filter(|price| price.is_finite() && *price > offer.hourly_usd);
+                            (
+                                ranked
+                                    .iter()
+                                    .map(|o| o.hourly_usd)
+                                    .min_by(f64::total_cmp)
+                                    .or(live_total),
+                                rate,
+                            )
+                        }
+                        _ => (Some(offer.hourly_usd), None),
+                    };
+                    let mut hourly_limit = ceiling
+                        .unwrap_or(need.max_hourly_usd)
+                        .min(need.max_hourly_usd);
+                    let refresh_need = Need {
+                        max_hourly_usd: hourly_limit,
+                        ..need.clone()
+                    };
+                    let affordable = |mut offers: Vec<Offer>| {
+                        offers.retain_mut(|candidate| {
+                            if let Some(rate) = live_rate {
+                                update_stale_ask(candidate, &offer, rate);
+                            }
+                            candidate.hourly_usd <= hourly_limit
+                                && candidate.fixed_usd <= offer.fixed_usd
+                                && !missed.contains(&candidate.stock_key(&refresh_need))
+                        });
+                        rank(offers)
+                    };
                     let lookup_start = tokio::time::Instant::now();
                     let mut fresh = replacement_quotes(
                         &clients,
-                        &need,
+                        &refresh_need,
                         &spec.constraints.gpu_models,
-                        &offer,
-                        &missed,
-                        &rank,
+                        &affordable,
                         lookup_start + wait,
                     )
                     .await;
+                    if ceiling.is_none() {
+                        let stock = offer.stock_key(&need);
+                        hourly_limit = fresh
+                            .iter()
+                            .filter(|o| o.stock_key(&need) == stock)
+                            .map(|o| o.hourly_usd)
+                            .min_by(f64::total_cmp)
+                            .unwrap_or(offer.hourly_usd);
+                        fresh.retain(|o| o.hourly_usd <= hourly_limit);
+                    }
                     tracing::info!(%instance_id, model = %key.1, lost_cloud = %offer.cloud,
-                        hourly_limit = offer.hourly_usd, fee_limit = offer.fixed_usd,
+                        hourly_limit, fee_limit = offer.fixed_usd,
                         refresh_ms = lookup_start.elapsed().as_millis(),
                         known_fallbacks = ranked.len(), replacement_offers = fresh.len(), "virtual model stock refresh");
                     if exhausted {

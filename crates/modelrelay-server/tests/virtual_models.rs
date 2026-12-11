@@ -523,13 +523,45 @@ async fn time_lium_image_refusal(runtime: RuntimeKind) -> (usize, usize) {
 #[ignore = "local cold-stream timing fixture after a four-GPU Lium refusal"]
 async fn benchmark_cold_stream_after_lium_gpu_count_refusal() {
     let (vllm, sglang) = tokio::join!(
-        time_lium_gpu_count_refusal(RuntimeKind::Vllm),
-        time_lium_gpu_count_refusal(RuntimeKind::Sglang)
+        time_lium_market_change(RuntimeKind::Vllm, LiumChange::Count),
+        time_lium_market_change(RuntimeKind::Sglang, LiumChange::Count)
     );
     assert_eq!((vllm, sglang), (CloudKind::Lium, CloudKind::Lium));
 }
 
-fn lium_count_market(
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture after a provider changes its quote"]
+async fn benchmark_cold_stream_after_lium_price_change() {
+    let (vllm, sglang) = tokio::join!(
+        time_lium_market_change(RuntimeKind::Vllm, LiumChange::Price),
+        time_lium_market_change(RuntimeKind::Sglang, LiumChange::Price)
+    );
+    assert_eq!((vllm, sglang), (CloudKind::Lium, CloudKind::Lium));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiumChange {
+    Count,
+    Price,
+}
+
+fn lium_inventory(shared_rate: f64) -> [Value; 3] {
+    let executor = |id: &str, total, rate| {
+        json!({
+            "id": id, "tier": "secure", "price_per_gpu": rate, "gpu_count": total,
+            "min_gpu_count_for_rental": 1, "available_gpu_count": total,
+            "specs": {"gpu": {"details": [{"name": "RTX 3090", "capacity": 24576}]}}
+        })
+    };
+    [
+        executor("shared", 4, shared_rate),
+        executor("stale-a", 1, 0.21),
+        executor("stale-b", 1, 0.22),
+    ]
+}
+
+fn lium_market(
+    change: LiumChange,
     attempts: Arc<Mutex<Vec<(String, u64)>>>,
     pods: Arc<Mutex<Vec<Value>>>,
     accepted: tokio::sync::mpsc::UnboundedSender<(String, String)>,
@@ -541,18 +573,17 @@ fn lium_count_market(
     let templates = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let created = Arc::clone(&templates);
     let rented = Arc::clone(&pods);
-    let executor = |id: &str, total, rate| {
-        json!({
-            "id": id, "tier": "secure", "price_per_gpu": rate, "gpu_count": total,
-            "min_gpu_count_for_rental": 1, "available_gpu_count": total,
-            "specs": {"gpu": {"details": [{"name": "RTX 3090", "capacity": 24576}]}}
-        })
+    let repriced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let catalog = Arc::clone(&repriced);
+    let inventory = move || {
+        let rate =
+            if change == LiumChange::Price && !catalog.load(std::sync::atomic::Ordering::Relaxed) {
+                0.18
+            } else {
+                0.20
+            };
+        std::future::ready(Json(lium_inventory(rate)))
     };
-    let inventory = [
-        executor("shared", 4, 0.20),
-        executor("stale-a", 1, 0.21),
-        executor("stale-b", 1, 0.22),
-    ];
     let template = move |Json(body): Json<Value>| {
         let created = Arc::clone(&created);
         async move {
@@ -570,10 +601,23 @@ fn lium_count_market(
         let attempts = Arc::clone(&attempts);
         let pods = Arc::clone(&rented);
         let accepted = accepted.clone();
+        let repriced = Arc::clone(&repriced);
         let refusal = refusal.clone();
         async move {
             let count = body["gpu_count"].as_u64().unwrap();
             attempts.lock().await.push((id.clone(), count));
+            if id == "shared"
+                && change == LiumChange::Price
+                && body["expected_price_per_gpu_hour"] == json!(0.18)
+            {
+                repriced.store(true, std::sync::atomic::Ordering::Relaxed);
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "success": false, "error": {"code":"price_changed"}, "message":{"price_per_gpu_hour":0.20}
+                    })),
+                );
+            }
             let code = if count == 4 {
                 assert_eq!(id, "shared");
                 refusal.send(()).unwrap();
@@ -608,10 +652,7 @@ fn lium_count_market(
                 async move { Json(pods.lock().await.clone()) }
             }),
         )
-        .route(
-            "/executors",
-            get(move || std::future::ready(Json(inventory.clone()))),
-        )
+        .route("/executors", get(inventory))
         .route("/templates", post(template))
         .route(
             "/templates/{id}",
@@ -620,35 +661,42 @@ fn lium_count_market(
         .route("/executors/{id}/rent", post(rent))
 }
 
-async fn time_lium_gpu_count_refusal(runtime: RuntimeKind) -> CloudKind {
+async fn time_lium_market_change(runtime: RuntimeKind, change: LiumChange) -> CloudKind {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let pods = Arc::new(Mutex::new(Vec::new()));
     let (accepted, mut launches) = tokio::sync::mpsc::unbounded_channel();
     let (refusal, mut refused) = tokio::sync::mpsc::unbounded_channel();
-    let api = lium_count_market(Arc::clone(&attempts), Arc::clone(&pods), accepted, refusal);
+    let api = lium_market(
+        change,
+        Arc::clone(&attempts),
+        Arc::clone(&pods),
+        accepted,
+        refusal,
+    );
     let relay = relay_with_lium(api).await;
     let runpod = relay.runpod().await;
     let fallback = runpod.offer("fallback", "RTX A6000", 48, 0.34);
     runpod.set_offers(vec![fallback]);
-    let (status, body) = relay
-        .admin_for(
-            ACCOUNT,
-            reqwest::Method::POST,
-            "/admin/virtual-models",
-            Some(
-                json!({"model_id":"large","source":"org/large","type":runtime,
+    if change == LiumChange::Count {
+        let (status, body) = relay
+            .admin_for(
+                ACCOUNT,
+                reqwest::Method::POST,
+                "/admin/virtual-models",
+                Some(
+                    json!({"model_id":"large","source":"org/large","type":runtime,
                     "constraints":{"gpu_count":4},"scaling":{"min_instances":1}}),
-            ),
-        )
-        .await;
-    assert_eq!(status, 201, "{body}");
-    timeout(Duration::from_secs(10), refused.recv())
-        .await
-        .unwrap()
-        .unwrap();
+                ),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        timeout(Duration::from_secs(10), refused.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sleep(Duration::from_secs(2)).await; // Let the setup rent interval elapse.
+    }
     register_benchmark_model(&relay, runtime).await;
-    // Allow the preparation request's two-second rent interval to elapse before timing.
-    sleep(Duration::from_secs(2)).await;
     let mut selected = CloudKind::Lium;
     let boot = async {
         tokio::select! {
@@ -664,7 +712,13 @@ async fn time_lium_gpu_count_refusal(runtime: RuntimeKind) -> CloudKind {
     if selected == CloudKind::Lium {
         assert_eq!(
             attempts.as_slice(),
-            [("shared".into(), 4), ("shared".into(), 1)]
+            [
+                (
+                    "shared".into(),
+                    if change == LiumChange::Count { 4 } else { 1 }
+                ),
+                ("shared".into(), 1)
+            ]
         );
     }
     eprintln!("Selected {selected}, Lium rent calls {attempts:?} ({runtime:?})");
