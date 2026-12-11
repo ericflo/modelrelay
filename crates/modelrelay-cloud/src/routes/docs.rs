@@ -210,10 +210,10 @@ fn render_doc(idx: usize, logged_in: bool) -> Html<String> {
         {sidebar_links}
       </nav>
       <div class="docs-side-ext">
-        <a href="/AGENTS.md" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">AGENTS.md (For Coding Agents) &rarr;</a>
-        <a href="/integrate" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">Interactive Pi &amp; API Tool &rarr;</a>
+        <a href="/AGENTS.md" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">AGENTS.md, for coding agents &rarr;</a>
+        <a href="/integrate" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">Call your models &rarr;</a>
         <a href="/downloads" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">Downloads &rarr;</a>
-        <a href="https://github.com/ericflo/modelrelay" target="_blank" rel="noopener" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">GitHub Repository &nearr;</a>
+        <a href="https://github.com/ericflo/modelrelay" target="_blank" rel="noopener" class="nav-item" style="font-size:0.84rem;padding:7px 10px;">GitHub &nearr;</a>
       </div>
     </aside>
 
@@ -318,7 +318,7 @@ const DOC_OVERVIEW: &str = r#"
 </div>
 
 <h3>3. Register ModelRelay as a provider in Pi</h3>
-<p>Follow the <a href="/docs/pi">Pi Coding Agent Setup</a> (or the interactive <a href="/integrate#pi">Pi &amp; API page</a> with your API key pre-filled) to drop <code>~/.pi/agent/extensions/modelrelay.ts</code> and add your token to <code>~/.pi/agent/auth.json</code>. Every model loaded on your workers then appears automatically in <code>/model</code>.</p>
+<p>Follow the <a href="/docs/pi">Pi Coding Agent Setup</a> (or <a href="/integrate#pi">Call your models</a>, which fills in your API key) to drop <code>~/.pi/agent/extensions/modelrelay.ts</code> and add your token to <code>~/.pi/agent/auth.json</code>. Every model loaded on your workers then appears automatically in <code>/model</code>.</p>
 "#;
 
 const DOC_API: &str = r#"

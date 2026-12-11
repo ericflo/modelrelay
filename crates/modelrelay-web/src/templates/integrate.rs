@@ -1,12 +1,12 @@
 use super::{CloudWizardConfig, PI_EXTENSION_TS, cloud_config_script, page_shell_custom};
 
-/// Build the Pi & API integration page (signed out).
+/// Build the page on calling your models (signed out).
 #[must_use]
 pub fn integrate_page() -> String {
     integrate_page_with_config(None)
 }
 
-/// Build the Pi & API integration page, pre-filled with a signed-in account's
+/// Build the page on calling your models, pre-filled with a signed-in account's
 /// relay URL and API key when `cloud_config` is given.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -315,23 +315,23 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
       const url = sv();
       const key = keyInput.value.trim();
       if (!key) {
-        discoverStatus.textContent = 'Enter your API key above to fetch live models.';
+        discoverStatus.textContent = 'Enter an API key above to list models.';
         return;
       }
       discoverBtn.disabled = true;
-      discoverStatus.textContent = 'Querying ' + url + '/v1/models…';
+      discoverStatus.textContent = 'Asking ' + url + '/v1/models…';
       discoverChips.textContent = '';
       try {
         const headers = { 'Authorization': 'Bearer ' + key };
         const res = await fetch(url + '/v1/models', { headers });
         if (!res.ok) {
-          discoverStatus.textContent = 'HTTP ' + res.status + (res.status === 401 ? ' — check your API key.' : ' — could not fetch models.');
+          discoverStatus.textContent = 'HTTP ' + res.status + (res.status === 401 ? ': check your API key.' : ': could not list models.');
           return;
         }
         const payload = await res.json();
         const entries = (payload.data || []).filter(x => x && x.id);
         if (entries.length === 0) {
-          discoverStatus.textContent = 'Connected, but no workers are advertising models right now.';
+          discoverStatus.textContent = 'Reached the relay, but no machine is offering a model right now.';
           return;
         }
         discoverStatus.textContent = entries.length + ' live model' + (entries.length === 1 ? '' : 's') + ' (click to select):';
@@ -416,8 +416,8 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
     const key = keyInput.value.trim();
     const model = modelInput.value.trim();
     const prompt = pgPrompt.value.trim();
-    if (!key) { pgOutput.innerHTML = '<span class="pg-placeholder">Enter your API key above to send a live request.</span>'; return; }
-    if (!model) { pgOutput.innerHTML = '<span class="pg-placeholder">Enter a model name (or click "Fetch live models") above first.</span>'; return; }
+    if (!key) { pgOutput.innerHTML = '<span class="pg-placeholder">Enter an API key above to send a request.</span>'; return; }
+    if (!model) { pgOutput.innerHTML = '<span class="pg-placeholder">Enter a model ID above first, or use List models.</span>'; return; }
     if (!prompt) return;
 
     const format = pgFormat.value;
@@ -556,25 +556,26 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
 
     let body = format!(
         r##"<div class="int-hero">
-      <div class="sec-eyebrow">Connect Clients</div>
-      <h1>Pi Coding Agent &amp; <code>api.modelrelay.io</code></h1>
-      <p>Every GPU worker you connect appears behind one authenticated HTTPS endpoint. ModelRelay passes through each model&rsquo;s live metadata from <code>/v1/models</code> so Pi picks up context limits and reasoning efforts automatically.</p>
+      <div class="sec-eyebrow">Call your models</div>
+      <h1>Point any client at <code>api.modelrelay.io</code></h1>
+      <p>Every model you can call, on your own machines or on rented GPUs, is behind this one address and one API key. It speaks the OpenAI and Anthropic APIs, and tells a client each model&rsquo;s context window and reasoning efforts, so there is nothing to tune by hand.</p>
       <div class="int-jump">
-        <a href="#pi" class="btn">Jump to Pi Setup &darr;</a>
-        <a href="#endpoint" class="btn btn-secondary">api.modelrelay.io &amp; curl</a>
-        <a href="#playground" class="btn btn-secondary">Try It Live</a>
+        <a href="#pi" class="btn">Set up Pi &darr;</a>
+        <a href="#clients" class="btn btn-secondary">Codex and Claude Code</a>
+        <a href="#endpoint" class="btn btn-secondary">The API, with curl</a>
+        <a href="#playground" class="btn btn-secondary">Try it here</a>
       </div>
     </div>
 
     <div id="int-cloud-banner" class="cloud-banner">
-      <span>Logged in &mdash; your relay endpoint and active API key are pre-filled in every snippet below.</span>
-      <a href="/dashboard" style="color:var(--success-fg);font-weight:600;">Manage keys &rarr;</a>
+      <span>You are signed in, so the snippets below already have your relay&rsquo;s address and your API key in them.</span>
+      <a href="/dashboard/keys" style="color:var(--success-fg);font-weight:600;">Your API keys &rarr;</a>
     </div>
 
     <div class="config-card">
       <div class="config-grid">
         <div class="cfg-field">
-          <label for="int-server-url">Relay Endpoint</label>
+          <label for="int-server-url">Relay address</label>
           <input id="int-server-url" type="text" placeholder="https://api.modelrelay.io">
         </div>
         <div class="cfg-field">
@@ -590,8 +591,8 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
         </div>
       </div>
       <div class="discover-row">
-        <button type="button" class="btn btn-sm btn-secondary" id="discover-models-btn">Fetch live models</button>
-        <span class="discover-status" id="discover-status">Queries <code>GET /v1/models</code> on your relay to inspect live models, context windows, and reasoning efforts.</span>
+        <button type="button" class="btn btn-sm btn-secondary" id="discover-models-btn">List models</button>
+        <span class="discover-status" id="discover-status">Asks your relay for <code>GET /v1/models</code>: the models you can call, with their context windows and reasoning efforts.</span>
         <div class="discover-chips" id="discover-chips"></div>
       </div>
     </div>
@@ -600,72 +601,72 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
     <section class="int-section" id="endpoint">
       <div class="sec-head">
         <div>
-          <div class="sec-eyebrow">Part 1 &mdash; HTTP API</div>
-          <h2>The <code>api.modelrelay.io</code> Endpoint</h2>
+          <div class="sec-eyebrow">The API</div>
+          <h2>What <code>api.modelrelay.io</code> answers</h2>
         </div>
-        <span class="badge badge-cyan">TLS &middot; SSE Streaming &middot; End-to-End Cancel</span>
+        <span class="badge badge-cyan">Streams &middot; cancels at the GPU</span>
       </div>
       <p style="color:var(--text-secondary);margin-bottom:18px;max-width:760px;">
-        <code>https://api.modelrelay.io</code> is a single OpenAI- and Anthropic-compatible gateway in front of your connected workers. Send your API key via <code>Authorization: Bearer &lt;key&gt;</code> (or <code>x-api-key</code> for Anthropic Messages). Requests queue automatically if workers are busy, stream SSE chunks without buffering, and cancel on the backend if the client disconnects.
+        <code>https://api.modelrelay.io</code> speaks the OpenAI and Anthropic APIs in front of every machine you have connected or rented. Send your API key as <code>Authorization: Bearer &lt;key&gt;</code>, or as <code>x-api-key</code> for Anthropic Messages. A request waits in a queue while every machine is busy, streams without buffering, and stops on the machine when the client disconnects.
       </p>
 
       <div class="ep-grid">
         <div class="ep-card">
           <div class="ep-line"><span class="http-verb verb-get">GET</span><span class="ep-path">/v1/models</span></div>
-          <p>Returns live models across your workers, preserving backend metadata (context length, max tokens, reasoning efforts, and modalities).</p>
+          <p>Every model you can call, with what its server reports: context length, max tokens, reasoning efforts and modalities.</p>
         </div>
         <div class="ep-card">
           <div class="ep-line"><span class="http-verb verb-post">POST</span><span class="ep-path">/v1/chat/completions</span></div>
-          <p>Standard OpenAI Chat Completions (streaming and non-streaming). Works with llama.cpp, Ollama, vLLM, and LM Studio.</p>
+          <p>OpenAI Chat Completions, streamed or not.</p>
         </div>
         <div class="ep-card">
           <div class="ep-line"><span class="http-verb verb-post">POST</span><span class="ep-path">/v1/responses</span></div>
-          <p>OpenAI Responses API format with streaming event pass-through.</p>
+          <p>OpenAI Responses, with its streaming events passed through.</p>
         </div>
         <div class="ep-card">
           <div class="ep-line"><span class="http-verb verb-post">POST</span><span class="ep-path">/v1/messages</span></div>
-          <p>Anthropic Messages API format using <code>x-api-key</code> and <code>anthropic-version</code> headers.</p>
+          <p>Anthropic Messages, with the <code>x-api-key</code> and <code>anthropic-version</code> headers.</p>
         </div>
       </div>
 
       <div class="tab-group">
         <div class="tab-bar">
-          <button type="button" class="tab-btn active" data-tab="c-models">List Models</button>
-          <button type="button" class="tab-btn" data-tab="c-chat">Chat Completions</button>
-          <button type="button" class="tab-btn" data-tab="c-stream">Streaming SSE</button>
-          <button type="button" class="tab-btn" data-tab="c-responses">Responses API</button>
-          <button type="button" class="tab-btn" data-tab="c-messages">Anthropic Messages</button>
+          <button type="button" class="tab-btn active" data-tab="c-models">List models</button>
+          <button type="button" class="tab-btn" data-tab="c-chat">Chat</button>
+          <button type="button" class="tab-btn" data-tab="c-stream">Streaming</button>
+          <button type="button" class="tab-btn" data-tab="c-responses">Responses</button>
+          <button type="button" class="tab-btn" data-tab="c-messages">Messages</button>
         </div>
         <div class="tab-panel active" data-tab="c-models">
-          <p class="tab-note">Verify your API key and inspect live models plus metadata relayed from your workers:</p>
+          <p class="tab-note">Check your API key and see every model you can call:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; GET /v1/models</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_models}"></code></pre>
           </div>
         </div>
         <div class="tab-panel" data-tab="c-chat">
-          <p class="tab-note">Send a standard OpenAI Chat Completions request routed by the <code>model</code> field:</p>
+          <p class="tab-note">An OpenAI Chat Completions request. The <code>model</code> field decides which machine answers:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; POST /v1/chat/completions</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_chat}"></code></pre>
           </div>
         </div>
         <div class="tab-panel" data-tab="c-stream">
-          <p class="tab-note">Pass <code>-N</code> to disable curl buffering and watch SSE deltas stream straight from your GPU. Press <code>Ctrl+C</code> mid-stream to cancel generation on the worker:</p>
+          <p class="tab-note"><code>-N</code> stops curl buffering, so the tokens appear as the GPU makes them. Press <code>Ctrl+C</code> part-way and the machine stops generating:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; Streaming SSE</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_stream}"></code></pre>
           </div>
         </div>
         <div class="tab-panel" data-tab="c-responses">
-          <p class="tab-note">Route OpenAI Responses API calls through the same endpoint and API key:</p>
+          <p class="tab-note">OpenAI Responses, at the same address with the same key:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; POST /v1/responses</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_responses}"></code></pre>
           </div>
         </div>
         <div class="tab-panel" data-tab="c-messages">
-          <p class="tab-note">Use the Anthropic Messages endpoint when your backend or client speaks Anthropic format:</p>
+          <p class="tab-note">Anthropic Messages, for a client or a model server that speaks it:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>curl &mdash; POST /v1/messages</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code class="code-text" data-tpl="{t_messages}"></code></pre>
@@ -678,28 +679,28 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
     <section class="int-section" id="pi">
       <div class="sec-head">
         <div>
-          <div class="sec-eyebrow">Part 2 &mdash; Recommended Client</div>
-          <h2>Pi Coding Agent Setup</h2>
+          <div class="sec-eyebrow">Pi coding agent</div>
+          <h2>Set up Pi</h2>
         </div>
-        <span class="badge badge-accent">Zero-Config Dynamic Discovery</span>
+        <span class="badge badge-accent">Finds your models itself</span>
       </div>
 
       <p style="color:var(--text-secondary);margin-bottom:18px;max-width:760px;">
-        Install one small provider extension and put your API key in <code>~/.pi/agent/auth.json</code>. ModelRelay passes through your server&rsquo;s <code>/v1/models</code> metadata, so Pi picks up context limits, max output tokens, reasoning efforts, and vision support dynamically &mdash; no manual tuning or static model lists.
+        Install one small provider extension and sign in. Pi then reads each model&rsquo;s context limit, max output tokens, reasoning efforts and vision support from the relay, so there is no model list to keep by hand.
       </p>
 
       <div class="pi-why">
         <div class="pi-why-item">
-          <strong>Auto-discovered metadata</strong>
-          <span>Reads context window, max output tokens, reasoning efforts, and vision modalities straight from <code>GET /v1/models</code>.</span>
+          <strong>Models found, not listed</strong>
+          <span>Context window, max output tokens, reasoning efforts and vision support come straight from <code>GET /v1/models</code>.</span>
         </div>
         <div class="pi-why-item">
-          <strong>Dynamic <code>/thinking</code> levels</strong>
-          <span>Maps your server&rsquo;s advertised <code>reasoning_efforts</code> (or <code>thinkingLevelMap</code>) directly into Pi&rsquo;s <code>/thinking</code> picker.</span>
+          <strong><code>/thinking</code> levels that fit the model</strong>
+          <span>Whatever your server offers as <code>reasoning_efforts</code> (or <code>thinkingLevelMap</code>) is what Pi&rsquo;s <code>/thinking</code> picker shows.</span>
         </div>
         <div class="pi-why-item">
-          <strong>Clean credentials in <code>auth.json</code></strong>
-          <span>No API keys in config files. Supports <code>~/.pi/agent/auth.json</code>, <code>/login modelrelay</code>, or keychain <code>!command</code> lookups.</span>
+          <strong>The key stays out of config files</strong>
+          <span>It lives in <code>~/.pi/agent/auth.json</code>, comes from <code>/login modelrelay</code>, or is looked up from a keychain with a <code>!command</code>.</span>
         </div>
       </div>
 
@@ -742,14 +743,14 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
         <div class="pi-step">
           <div class="pi-step-head">
             <span class="pi-num">2</span>
-            <h3>Enable Live Model Discovery (1 command)</h3>
+            <h3>Add the ModelRelay provider</h3>
           </div>
-          <p>Zero <code>models.json</code> config required &mdash; one command installs our hosted provider file so Pi pulls live models, runtime context windows, reasoning efforts, and vision support dynamically from your server APIs, out of the box for <strong>llama.cpp</strong> (<code>/props</code> &amp; router mode), <strong>vLLM</strong> (<code>max_model_len</code>), <strong>LM Studio</strong> (<code>/api/v1/models</code> &amp; <code>/api/v0/models</code>), <strong>Ollama</strong> (<code>/api/show</code>), and custom OpenAI-compatible servers (self-hosting? Export <code>MODELRELAY_BASE_URL</code>):</p>
+          <p>One command installs the provider file, and no <code>models.json</code> is needed. Pi then reads the models, their context windows, reasoning efforts and vision support from your model servers. It knows <strong>llama.cpp</strong> (<code>/props</code> &amp; router mode), <strong>vLLM</strong> (<code>max_model_len</code>), <strong>LM Studio</strong> (<code>/api/v1/models</code> &amp; <code>/api/v0/models</code>), <strong>Ollama</strong> (<code>/api/show</code>), and any other OpenAI-compatible server. For a relay of your own, set <code>MODELRELAY_BASE_URL</code> first:</p>
 
           <div class="tab-group" style="margin-bottom:0;">
             <div class="tab-bar">
-              <button type="button" class="tab-btn active" data-tab="pi-ext-cmd">One-line install</button>
-              <button type="button" class="tab-btn" data-tab="pi-ext-file">Inspect modelrelay.ts</button>
+              <button type="button" class="tab-btn active" data-tab="pi-ext-cmd">One command</button>
+              <button type="button" class="tab-btn" data-tab="pi-ext-file">Read modelrelay.ts</button>
             </div>
             <div class="tab-panel active" data-tab="pi-ext-cmd" style="padding:14px;">
               <div class="code-shell" style="margin:0;">
@@ -770,39 +771,39 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
         <div class="pi-step">
           <div class="pi-step-head">
             <span class="pi-num">3</span>
-            <h3>Sign In (Browser OAuth or 1-Command Paste)</h3>
+            <h3>Sign in</h3>
           </div>
-          <p>Run <code>/login modelrelay</code> inside Pi for one-click browser OAuth &mdash; or paste the pre-filled command directly into your terminal (never paste API keys into an LLM chat).</p>
+          <p>Run <code>/login modelrelay</code> inside Pi and approve it in your browser, or paste the command below into a terminal. Never paste an API key into a chat with a model.</p>
           <div class="tab-group" style="margin-bottom:0;">
             <div class="tab-bar">
-              <button type="button" class="tab-btn active" data-tab="auth-login">/login modelrelay (OAuth)</button>
-              <button type="button" class="tab-btn" data-tab="auth-shell">1-Command Terminal Paste</button>
+              <button type="button" class="tab-btn active" data-tab="auth-login">/login modelrelay</button>
+              <button type="button" class="tab-btn" data-tab="auth-shell">One command</button>
               <button type="button" class="tab-btn" data-tab="auth-file">~/.pi/agent/auth.json</button>
-              <button type="button" class="tab-btn" data-tab="auth-cmd">Keychain / Secret Manager</button>
+              <button type="button" class="tab-btn" data-tab="auth-cmd">Keychain or secret manager</button>
             </div>
             <div class="tab-panel active" data-tab="auth-login" style="padding:14px;">
-              <p class="tab-note">Start Pi and run <code>/login modelrelay</code>. The provider opens ModelRelay in your browser, approves via PKCE OAuth, and writes <code>~/.pi/agent/auth.json</code> automatically &mdash; zero key copy-paste:</p>
+              <p class="tab-note">Start Pi and run <code>/login modelrelay</code>. It opens ModelRelay in your browser, and once you approve it writes <code>~/.pi/agent/auth.json</code> itself, so no key is copied anywhere:</p>
               <div class="code-shell" style="margin:0;">
                 <div class="code-shell-header"><span>inside Pi TUI</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code class="code-text">/login modelrelay</code></pre>
               </div>
             </div>
             <div class="tab-panel" data-tab="auth-shell" style="padding:14px;">
-              <p class="tab-note">Paste directly into your local terminal to merge your pre-filled key into <code>~/.pi/agent/auth.json</code> (<code>chmod 600</code>, preserves existing providers):</p>
+              <p class="tab-note">Paste into a terminal. It adds your key to <code>~/.pi/agent/auth.json</code>, keeps the providers already there, and leaves the file readable by you alone:</p>
               <div class="code-shell" style="margin:0;">
                 <div class="code-shell-header"><span>run in your terminal</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code class="code-text" data-tpl="{t_pi_auth_shell}"></code></pre>
               </div>
             </div>
             <div class="tab-panel" data-tab="auth-file" style="padding:14px;">
-              <p class="tab-note">Or merge this entry manually into <code>~/.pi/agent/auth.json</code> (<code>chmod 600 ~/.pi/agent/auth.json</code>):</p>
+              <p class="tab-note">Or add this entry to <code>~/.pi/agent/auth.json</code> yourself, then <code>chmod 600 ~/.pi/agent/auth.json</code>:</p>
               <div class="code-shell" style="margin:0;">
                 <div class="code-shell-header"><span>~/.pi/agent/auth.json</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code class="code-text" data-tpl="{t_pi_auth}"></code></pre>
               </div>
             </div>
             <div class="tab-panel" data-tab="auth-cmd" style="padding:14px;">
-              <p class="tab-note">Prefix <code>key</code> with <code>!</code> to resolve your ModelRelay API key from macOS Keychain, 1Password CLI, or any command at startup without saving plaintext secrets:</p>
+              <p class="tab-note">Start <code>key</code> with <code>!</code> and Pi runs the command for the key when it starts: macOS Keychain, the 1Password CLI, or anything else. Nothing secret is saved in the file:</p>
               <div class="code-shell" style="margin:0;">
                 <div class="code-shell-header"><span>~/.pi/agent/auth.json</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
                 <pre><code class="code-text" data-tpl="{t_pi_keychain}"></code></pre>
@@ -815,7 +816,7 @@ pub fn integrate_page_with_config(cloud_config: Option<&CloudWizardConfig>) -> S
         <div class="pi-step">
           <div class="pi-step-head">
             <span class="pi-num">4</span>
-            <h3>Launch Pi &amp; Pick a Model</h3>
+            <h3>Start Pi and pick a model</h3>
           </div>
           <p>Start interactive <code>pi</code> and open <code>/model</code> &mdash; Pi loads <code>modelrelay.ts</code> on startup and whenever <code>/model</code> opens, automatically refreshing your live models, context windows, and thinking levels into <code>~/.pi/agent/models-store.json</code> (note: <code>pi update --models</code> only refreshes built-in providers and does not load user extensions):</p>
           <div class="code-shell" style="margin-bottom:0;">
@@ -828,7 +829,7 @@ pi --list-models modelrelay</code></pre>
       </div>
 
       <details class="opt-box">
-        <summary>Prefer zero extensions? Configure a static model in <code>~/.pi/agent/models.json</code></summary>
+        <summary>Without the extension: one fixed model in <code>~/.pi/agent/models.json</code></summary>
         <div class="opt-body">
           <p>If you only serve one fixed model and don&rsquo;t need live <code>/v1/models</code> discovery, skip Step 2 and declare the model statically in <code>~/.pi/agent/models.json</code> (note: Pi&rsquo;s <code>models.json</code> does not query <code>/v1/models</code>, so you specify the model ID and limits manually). See <a href="/docs/pi">Pi Docs &rarr;</a>.</p>
           <div class="code-shell" style="margin-bottom:0;">
@@ -843,13 +844,13 @@ pi --list-models modelrelay</code></pre>
     <section class="int-section" id="clients">
       <div class="sec-head">
         <div>
-          <div class="sec-eyebrow">Other Coding Agents &mdash; Pre-Filled Copy-Paste</div>
-          <h2>Codex CLI &amp; Claude Code</h2>
+          <div class="sec-eyebrow">Other coding agents</div>
+          <h2>Codex CLI and Claude Code</h2>
         </div>
-        <span class="badge">Keeps commercial providers intact</span>
+        <span class="badge">Your other providers stay as they are</span>
       </div>
       <p style="color:var(--text-secondary);margin-bottom:16px;max-width:760px;">
-        Copy and run directly in your local terminal (your key is pre-filled when logged in and saved to <code>~/.config/modelrelay/api_key</code> with <code>chmod 600</code> &mdash; no need to paste keys into an LLM chat).
+        Copy these into a terminal and run them. When you are signed in they already hold your key, which they save to <code>~/.config/modelrelay/api_key</code>, readable by you alone. Never paste a key into a chat with a model.
       </p>
       <div class="tab-group">
         <div class="tab-bar">
@@ -857,14 +858,14 @@ pi --list-models modelrelay</code></pre>
           <button type="button" class="tab-btn" data-tab="client-claude">Claude Code</button>
         </div>
         <div class="tab-panel active" data-tab="client-codex">
-          <p class="tab-note">Adds a separate <code>modelrelay</code> provider to <code>~/.codex/config.toml</code> while leaving plain <code>codex</code> on commercial OpenAI:</p>
+          <p class="tab-note">Adds a <code>modelrelay</code> provider to <code>~/.codex/config.toml</code>. Plain <code>codex</code> goes on using OpenAI:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>run in your terminal &mdash; Codex CLI</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code id="client-codex-code" class="code-text" data-tpl="{t_codex_setup}"></code></pre>
           </div>
         </div>
         <div class="tab-panel" data-tab="client-claude">
-          <p class="tab-note">Adds a separate <code>claude-local</code> helper function while leaving plain <code>claude</code> on commercial Anthropic (requires a backend supporting <code>/v1/messages</code>, such as recent <code>llama-server</code>):</p>
+          <p class="tab-note">Adds a <code>claude-local</code> shell function. Plain <code>claude</code> goes on using Anthropic. The model server has to answer <code>/v1/messages</code>, as a recent <code>llama-server</code> does:</p>
           <div class="code-shell">
             <div class="code-shell-header"><span>run in your terminal &mdash; Claude Code (replace ~/.zshrc with ~/.bashrc on bash)</span><button type="button" class="copy-btn copy-code-btn">Copy</button></div>
             <pre><code id="client-claude-code" class="code-text" data-tpl="{t_claude_setup}"></code></pre>
@@ -877,10 +878,10 @@ pi --list-models modelrelay</code></pre>
     <section class="int-section" id="playground">
       <div class="sec-head">
         <div>
-          <div class="sec-eyebrow">Interactive Verification</div>
-          <h2>Try <code>api.modelrelay.io</code> Live</h2>
+          <div class="sec-eyebrow">Try it</div>
+          <h2>Send a request from this page</h2>
         </div>
-        <span class="badge">Runs directly from your browser</span>
+        <span class="badge">Sent straight from your browser</span>
       </div>
       <div class="playground">
         <div class="pg-controls">
@@ -889,11 +890,11 @@ pi --list-models modelrelay</code></pre>
             <option value="responses">POST /v1/responses</option>
             <option value="messages">POST /v1/messages (Anthropic)</option>
           </select>
-          <label class="pg-toggle"><input type="checkbox" id="pg-stream" checked> Stream SSE</label>
+          <label class="pg-toggle"><input type="checkbox" id="pg-stream" checked> Stream</label>
         </div>
         <div class="pg-input-row">
           <input id="pg-prompt" type="text" value="Say hello from my local GPU in one crisp sentence." placeholder="Enter a test prompt…">
-          <button type="button" id="pg-send" class="btn">Send Request</button>
+          <button type="button" id="pg-send" class="btn">Send request</button>
           <button type="button" id="pg-stop" class="btn btn-danger" style="display:none;">Cancel</button>
         </div>
         <div id="pg-output" class="pg-output"><span class="pg-placeholder">Response will stream here&hellip;</span></div>
@@ -909,7 +910,7 @@ pi --list-models modelrelay</code></pre>
     let extra_body_end = format!("{cloud_cfg_script}<script>{integrate_js}</script>");
 
     page_shell_custom(
-        "Pi & API Integration",
+        "Call your models",
         "/integrate",
         &body,
         logged_in,
