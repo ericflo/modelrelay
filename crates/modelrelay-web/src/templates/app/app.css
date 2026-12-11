@@ -859,12 +859,15 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
   .dtable.cards td[data-label] .cell { display: flex; flex-direction: column; align-items: flex-end; min-width: 0; }
   .dtable.cards td.clip { max-width: none; }
   .dtable.cards .chips { justify-content: flex-end; }
-  /* The figures of a card sit side by side, each under its name. */
-  .dtable.cards td.r[data-label] {
+  /* Figures next to each other sit side by side, each under its name. One
+     figure on its own is a line like any other. */
+  .dtable.cards td.r[data-label]:has(+ td.r[data-label]),
+  .dtable.cards td.r[data-label] + td.r[data-label] {
     display: inline-flex; flex-direction: column; align-items: flex-start; gap: 0;
     width: 32%; padding-top: 6px; vertical-align: top;
   }
-  .dtable.cards td.r[data-label] .cell { align-items: flex-start; color: var(--text-primary); }
+  .dtable.cards td.r[data-label]:has(+ td.r[data-label]) .cell,
+  .dtable.cards td.r[data-label] + td.r[data-label] .cell { align-items: flex-start; color: var(--text-primary); }
   .chart-cap.is-today { display: none; }
 }
 
