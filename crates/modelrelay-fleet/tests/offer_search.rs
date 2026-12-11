@@ -1634,6 +1634,70 @@ impl SaladInventory {
 }
 
 #[tokio::test]
+async fn salad_uses_live_stock_to_resolve_catalog_resource_limits() {
+    let catalog = get(async || {
+        let mut items = Vec::new();
+        for (id, limits) in [
+            ("a", json!({"max_vcpu":3})),
+            ("b", json!({"max_ram":16383})),
+            ("c", json!({"max_storage":(80_u64 << 30) - 1})),
+            ("d", json!({"max_vcpu":1})),
+            (
+                "e",
+                json!({"max_vcpu":4, "max_ram":16384, "max_storage":80_u64 << 30}),
+            ),
+            (
+                "f",
+                json!({"max_vcpu":0, "max_ram":null, "max_storage":"unknown"}),
+            ),
+        ] {
+            let mut row = limits;
+            row["id"] = json!(id);
+            row["name"] = json!("RTX 4060 Ti (16 GB)");
+            row["prices"] = json!([{"priority":"high","price":if id < "e" {0.20} else {0.27}}]);
+            items.push(row);
+        }
+        Json(json!({"items":items}))
+    });
+    for reply in ["zero", "positive", "unknown", "stalled"] {
+        let app = Router::new()
+            .route("/organizations/org/gpu-classes", catalog.clone())
+            .route(
+                "/organizations/org/availability/sce-gpu-availability",
+                post(move |Json(body): Json<Value>| async move {
+                    let ids = body["gpu_classes"].as_array().unwrap();
+                    assert_eq!(body["cpu"], 4);
+                    assert_eq!(body["memory"], 16384);
+                    assert_eq!(body["storage_amount"], 80_u64 << 30);
+                    if ids.len() > 1 {
+                        assert_eq!(body["gpu_classes"], json!(["a", "b", "c", "d"]));
+                        return match reply {
+                            "positive" => Json(json!({"available_gpu_high":1})),
+                            "unknown" => Json(json!({})),
+                            "stalled" => std::future::pending().await,
+                            _ => Json(json!({"available_gpu_high":0})),
+                        };
+                    }
+                    let free = ids[0] == "e" || (ids[0] == "b" && reply != "zero");
+                    Json(json!({"available_gpu_high":u32::from(free)}))
+                }),
+            );
+        let (base, requests) = serve(app).await;
+        let cloud = Salad::new(reqwest::Client::new(), &base, "test", "org", "project");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let offers = cloud.offers_until(&need(), &[], deadline).await.unwrap();
+        let ids: Vec<_> = offers.iter().map(|o| o.id.as_str()).collect();
+        if reply == "zero" {
+            assert_eq!(ids, ["e"]);
+            assert_eq!(requests.count.load(Ordering::Relaxed), 4);
+        } else {
+            assert_eq!(ids, ["b", "e"], "{reply}");
+            assert_eq!(requests.count.load(Ordering::Relaxed), 8, "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn salad_finds_individually_available_classes_beyond_sold_out_offers() {
     use SaladInventory::{NoGroupCounts, SoldOut, Sparse, StockMoved};
     let revision = Arc::new(std::sync::Mutex::new(Sparse));

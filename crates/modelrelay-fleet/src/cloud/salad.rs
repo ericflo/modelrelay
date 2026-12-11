@@ -1,6 +1,6 @@
 //! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -38,6 +38,15 @@ impl StockDeadlines {
             required: deadline,
             pricier: deadline,
         }
+    }
+
+    /// Leave at least half the remaining lookup time for individual checks.
+    fn group_probe_deadline(self, now: Instant) -> Instant {
+        let mut until = now + super::OPTIONAL_QUOTE_WAIT;
+        if let Some(required) = self.required {
+            until = until.min(now + required.saturating_duration_since(now) / 2);
+        }
+        self.pricier.map_or(until, |optional| until.min(optional))
     }
 }
 
@@ -265,6 +274,22 @@ fn high_priority_price(class: &Value) -> Option<f64> {
         .filter(|price| valid_price(*price))
 }
 
+/// A catalog limit is a hint about where to check stock. The availability
+/// request uses these same units and can still confirm a class above its limit.
+fn exceeds_class_limits(class: &Value, need: &Need) -> bool {
+    [
+        ("max_vcpu", u64::from(need.min_cpu_cores.max(1))),
+        ("max_ram", u64::from(need.min_ram_gb.max(1)) * 1024),
+        ("max_storage", u64::from(need.disk_gb.max(1)) << 30),
+    ]
+    .into_iter()
+    .any(|(key, requested)| {
+        class[key]
+            .as_u64()
+            .is_some_and(|max| max > 0 && max < requested)
+    })
+}
+
 fn group_state(group: &Value) -> (RentalState, String) {
     let current = group.get("current_state");
     let status = current
@@ -311,11 +336,28 @@ impl Salad {
         deadlines: StockDeadlines,
     ) -> Result<Vec<Offer>, CloudError> {
         let read = self.candidates(need, gpu_models, rank);
-        let candidates = match deadlines.required {
+        let (candidates, limited_prefix) = match deadlines.required {
             Some(until) => super::by_quote_deadline(until, read).await?,
             None => read.await?,
         };
-        self.find_stock(&candidates, need, deadlines).await
+        // More than one wave of cheap individual checks can be replaced by a
+        // single live zero. Reserve time for the normal search if the group
+        // check stalls, and never skip a class on the catalog hint alone.
+        let mut remaining = candidates.as_slice();
+        if limited_prefix > STOCK_CONCURRENCY {
+            let now = Instant::now();
+            let until = deadlines.group_probe_deadline(now);
+            let (limited, rest) = remaining.split_at(limited_prefix);
+            if until > now
+                && matches!(
+                    stock_before(Some(until), self.stock(limited, need)).await,
+                    Ok(Some(0))
+                )
+            {
+                remaining = rest;
+            }
+        }
+        self.find_stock(remaining, need, deadlines).await
     }
 
     async fn candidates(
@@ -323,14 +365,14 @@ impl Salad {
         need: &Need,
         gpu_models: Option<&[String]>,
         rank: Option<&RankCandidates<'_>>,
-    ) -> Result<Vec<Offer>, CloudError> {
+    ) -> Result<(Vec<Offer>, usize), CloudError> {
         // A Salad container holds one GPU and has fixed ceilings.
         if need.gpu_count != 1
             || need.min_cpu_cores > MAX_CPU
             || need.min_ram_gb > MAX_RAM_GB
             || need.disk_gb > MAX_DISK_GB
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let body = self
             .api
@@ -341,6 +383,7 @@ impl Salad {
             .and_then(Value::as_array)
             .ok_or_else(|| CloudError::Decode("Salad GPU classes has no `items`".to_string()))?;
 
+        let mut limited_classes = HashSet::new();
         let mut candidates = classes
             .iter()
             .filter_map(|class| {
@@ -350,6 +393,9 @@ impl Salad {
                     return None;
                 }
                 let price = high_priority_price(class)?;
+                if exceeds_class_limits(class, need) {
+                    limited_classes.insert(id.clone());
+                }
                 (price <= need.max_hourly_usd).then(|| Offer {
                     cloud: CloudKind::Salad,
                     gpu: short_gpu(&card),
@@ -380,7 +426,11 @@ impl Salad {
         } else {
             candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
         }
-        Ok(candidates)
+        let limited_prefix = candidates
+            .iter()
+            .take_while(|offer| limited_classes.contains(&offer.id))
+            .count();
+        Ok((candidates, limited_prefix))
     }
 }
 

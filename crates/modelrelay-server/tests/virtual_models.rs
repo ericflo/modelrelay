@@ -1402,7 +1402,17 @@ async fn cold_stream_uses_boot_history_across_equally_priced_salad_batches() {
         time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::TiedClasses, 0),
         time_salad_stock_search(RuntimeKind::Sglang, SaladMarket::TiedClasses, 0),
     );
-    assert_eq!([vllm.as_str(), sglang.as_str()], ["class-7"; 2]);
+    assert_eq!([vllm.0.as_str(), sglang.0.as_str()], ["class-7"; 2]);
+}
+
+#[tokio::test]
+async fn cold_stream_checks_resource_limited_salad_classes_together() {
+    let (vllm, sglang) = tokio::join!(
+        time_salad_stock_search(RuntimeKind::Vllm, SaladMarket::ResourceLimits, 0),
+        time_salad_stock_search(RuntimeKind::Sglang, SaladMarket::ResourceLimits, 0),
+    );
+    assert_eq!(vllm, ("class-21".into(), 5));
+    assert_eq!(sglang, vllm);
 }
 
 async fn seed_failed_gpu(store: &MemoryFleetStore, cloud: CloudKind, host: &str) {
@@ -1909,6 +1919,7 @@ enum SaladMarket {
     FailedClass,
     SlowPremium,
     TiedClasses,
+    ResourceLimits,
 }
 
 fn salad_class(id: usize, name: &str, price: f64) -> Value {
@@ -1939,7 +1950,16 @@ fn salad_market_classes(market: SaladMarket) -> Vec<Value> {
             } else {
                 i
             };
-            salad_class(usize::from(i), "RTX 3090 (24 GB)", f64::from(cents) / 100.0)
+            let mut class =
+                salad_class(usize::from(i), "RTX 3090 (24 GB)", f64::from(cents) / 100.0);
+            if market == SaladMarket::ResourceLimits && i <= 20 {
+                match i % 3 {
+                    0 => class["max_vcpu"] = json!(2),
+                    1 => class["max_ram"] = json!(8192),
+                    _ => class["max_storage"] = json!(40_u64 << 30),
+                }
+            }
+            class
         })
         .collect()
 }
@@ -2089,7 +2109,7 @@ async fn time_salad_stock_search(
     runtime: RuntimeKind,
     market: SaladMarket,
     previews: usize,
-) -> String {
+) -> (String, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let store = Arc::new(MemoryFleetStore::new());
@@ -2105,7 +2125,7 @@ async fn time_salad_stock_search(
     let groups = Arc::new(Mutex::new(Vec::<Value>::new()));
     let checks = Arc::new(AtomicUsize::new(0));
     let first_check = Arc::new(tokio::sync::Notify::new());
-    let delay = if previews > 0 {
+    let delay = if previews > 0 || market == SaladMarket::ResourceLimits {
         Duration::from_millis(75)
     } else {
         Duration::ZERO
@@ -2160,10 +2180,8 @@ async fn time_salad_stock_search(
         assert_eq!(quote.data.len(), 1);
         assert_eq!(quote.data[0].hourly_usd.to_bits(), 0.21_f64.to_bits());
     }
-    eprintln!(
-        "Salad stock checks: {} ({runtime:?})",
-        checks.load(Ordering::Relaxed)
-    );
+    let checks = checks.load(Ordering::Relaxed);
+    eprintln!("Salad stock checks: {checks} ({runtime:?})");
     let groups = groups.lock().await;
     assert_eq!(groups.len(), 1);
     let class = groups[0]["container"]["resources"]["gpu_classes"][0]
@@ -2174,7 +2192,7 @@ async fn time_salad_stock_search(
     } else {
         assert_eq!(class, "class-21");
     }
-    class.to_owned()
+    (class.to_owned(), checks)
 }
 
 async fn time_cold_stream(relay: &Relay, cloud: &MockCloud, prior_attempts: usize) {

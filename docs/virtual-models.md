@@ -813,6 +813,12 @@ where only the 21st cheapest eligible Salad GPU class has stock. The local
 provider receives a single-replica rental and hands its bootstrap token to
 the worker. The benchmark times the client through its first generated text.
 
+Run `cold_stream_checks_resource_limited_salad_classes_together` to replay
+a cold start where the cheapest 20 classes advertise too little CPU, host
+RAM, or disk for the request. One live availability check can cover that
+whole group. The fixture gives each check a 75 ms round trip and measures
+both runtimes through first text on the same $0.21/hour RTX 3090.
+
 Run `benchmark_cold_stream_after_salad_class_failure` to replay a vLLM
 start with a recent failed boot on a class that still reports stock. Another
 class offers the same GPU for $0.21/hour, alongside a $0.24/hour alternative.
@@ -1201,6 +1207,12 @@ What follows from that:
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
 | SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. The relay applies the request's cooldowns and excludes a stalled primary’s class when choosing a backup, then checks the six cheapest eligible classes. If all six report zero stock, it searches the remaining classes in price order, skipping ranges that report zero and checking individual classes before quoting them. If a search batch ends inside the cheapest available price tier, the fleet also checks the remaining classes at that price. Only individually confirmed peers join the comparison. A pending rental uses the time left in its two-second optional lookup window for those checks. Each client runs up to three stock checks at once. [GPU availability API](https://docs.salad.com/reference/saladcloud-api/organizations/get-gpu-availability) |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
+
+When four or more consecutive classes at the start of Salad's price ranking
+advertise less CPU, RAM, or disk than the container requests, the relay checks
+them together. A live zero lets it move on. A positive count, missing answer,
+or timeout sends the classes through the usual individual stock checks.
+Missing or zero catalog limits leave a class eligible. [Salad GPU class fields](https://github.com/SaladTechnologies/salad-cloud-sdk-python/blob/main/documentation/models/GpuClass.md)
 
 ## Limits
 
