@@ -43,6 +43,10 @@ impl Relay {
     }
 
     async fn start_with(ephemeral: bool) -> Self {
+        Self::start_with_tick(ephemeral, Duration::from_millis(40)).await
+    }
+
+    async fn start_with_tick(ephemeral: bool, tick: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let core = Arc::new(Mutex::new(ProxyServerCore::new()));
@@ -52,7 +56,7 @@ impl Relay {
             FleetConfig {
                 public_url: Some(format!("http://{addr}")),
                 ephemeral,
-                tick: Duration::from_millis(40),
+                tick,
                 listing_secs: 0,
                 ..FleetConfig::default()
             },
@@ -213,12 +217,16 @@ impl Relay {
     /// Registers a virtual model for the account `account`, as the
     /// dashboard service does.
     async fn register_for(&self, account: &str, model_id: &str) {
+        self.register_source(account, model_id, "org/model").await;
+    }
+
+    async fn register_source(&self, account: &str, model_id: &str, source: &str) {
         let (status, body) = self
             .admin_for(
                 account,
                 reqwest::Method::POST,
                 "/admin/virtual-models",
-                Some(json!({"model_id": model_id, "type": "vllm", "source": "org/model"})),
+                Some(json!({"model_id": model_id, "type": "vllm", "source": source})),
             )
             .await;
         assert_eq!(status, 201, "{body}");
@@ -254,6 +262,176 @@ async fn first_launch(cloud: &MockCloud) -> (String, String) {
 /// A model server that answers chat completions.
 async fn spawn_backend() -> SocketAddr {
     spawn_backend_saying("hello from the GPU").await
+}
+
+/// Time a cold streaming request at the client, through the real relay and
+/// worker. The cloud records a rental in memory and the model loads in a
+/// fixed 100 ms. Run explicitly so CI load does not become a latency target.
+#[tokio::test]
+#[ignore = "local cold-stream timing fixture"]
+async fn benchmark_cold_stream_first_output() {
+    let relay = Relay::start_with_tick(false, FleetConfig::default().tick).await;
+    let cloud = relay.runpod().await;
+    let checkpoint = std::env::var("MODELRELAY_BENCH_CHECKPOINT_URL")
+        .or_else(|_| std::env::var("MODELRELAY_BENCH_HUB_REPO"))
+        .ok();
+    relay
+        .register_source(
+            ACCOUNT,
+            "acme/chat",
+            checkpoint.as_deref().unwrap_or("org/model"),
+        )
+        .await;
+    // Let the configuration wakes settle before admitting a cold request.
+    sleep(Duration::from_millis(650)).await;
+    assert_eq!(cloud.launches().len(), 0);
+
+    let boot = async {
+        let (instance, token) = first_launch(&cloud).await;
+        if let Some(url) = &checkpoint {
+            let (status, script) = relay
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/v1/fleet/bootstrap?instance={instance}"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, 200);
+            prepare_stream_checkpoint(script.as_str().unwrap(), url).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Router::new()
+            .route(
+                "/v1/models",
+                get(async || Json(json!({"data": [{"id":"acme/chat"}]}))),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(async || {
+                    (
+                        [("content-type", "text/event-stream")],
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    )
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+        tokio::spawn(worker(&relay, addr, &token, &["acme/chat", "*"]).run()).abort_handle()
+    };
+    let request = async {
+        let started = std::time::Instant::now();
+        let mut response = relay
+            .http
+            .post(relay.url("/v1/chat/completions"))
+            .bearer_auth(&relay.key)
+            .json(&json!({
+                "model": "acme/chat", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut bytes = Vec::new();
+        let marker = b"\"content\":\"hello\"";
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+            if bytes.windows(marker.len()).any(|part| part == marker) {
+                return started.elapsed();
+            }
+        }
+        panic!("the stream ended before generated output");
+    };
+    let deadline = if checkpoint.is_some() { 120 } else { 10 };
+    let (worker, ttft) = timeout(Duration::from_secs(deadline), async {
+        tokio::join!(boot, request)
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert_eq!(cloud.launches().len(), 1);
+    eprintln!("Client cold TTFT {ttft:?}");
+}
+
+/// Run only checkpoint preparation on the test machine. The mock cloud and
+/// simulated GPU load still keep this client timing independent of a rental.
+async fn prepare_stream_checkpoint(script: &str, source: &str) {
+    use modelrelay_fleet::source::{ModelSource, parse_source};
+
+    let plan = modelrelay_fleet::runtime::plan(
+        &serde_json::from_value(json!({
+            "model_id": "acme/chat", "runtime": "vllm", "source": source,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (repo, revision) = match parse_source(source).unwrap() {
+        ModelSource::HuggingFace {
+            repo,
+            revision,
+            file: None,
+            ..
+        } => (repo, revision.unwrap_or_else(|| "main".into())),
+        _ => (String::new(), String::new()),
+    };
+    let baseline = std::env::var_os("MODELRELAY_BENCH_BASELINE")
+        .map(|p| std::fs::read_to_string(p).expect("read the baseline bootstrap"));
+    // A baseline that predates blob reuse had no preparation step for this
+    // vLLM repo. Run its own loader against its empty working cache.
+    let prepare = if !repo.is_empty()
+        && baseline
+            .as_ref()
+            .is_some_and(|s| !s.contains("mr_reuse_hub_blobs()"))
+    {
+        ""
+    } else {
+        &plan.prepare
+    };
+    let script = baseline.as_deref().unwrap_or(script);
+    let start = script
+        .find("# Downloads URL to DEST")
+        .expect("download helpers");
+    let end = script[start..]
+        .find("# Work on whichever disk")
+        .expect("end of download helpers")
+        + start;
+    let bash = format!(
+        r#"set -u
+MR_DATA=$(mktemp -d) || exit 1
+trap 'rm -rf "$MR_DATA"' EXIT
+MR_IMAGE_HUB_CACHE="${{HF_HOME:-${{XDG_CACHE_HOME:-$HOME/.cache}}/huggingface}}/hub"
+export HF_HOME="$MR_DATA/hf"
+mr_phase() {{ :; }}
+mr_log() {{ :; }}
+mr_fail() {{ echo "$*" >&2; exit 1; }}
+{}
+{prepare}
+if [ -n "$1" ]; then
+  python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], revision=sys.argv[2])' "$1" "$2"
+fi
+"#,
+        &script[start..end]
+    );
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("bash")
+            .args(["-c", &bash, "bootstrap", &repo, &revision])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "checkpoint preparation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    })
+    .await
+    .unwrap();
 }
 
 /// A model server that answers chat completions with `content`, to tell
@@ -455,6 +633,23 @@ async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() 
     assert_eq!(status, 200);
     let script = script.as_str().expect("a script");
     assert!(script.contains("vllm serve 'org/model' --served-model-name 'acme/chat'"));
+    assert!(script.contains("MR_BOOT_REPORTED=0\n"));
+    // A new launch reports its boot even if the provider exposes no rental ID.
+    let (status, acknowledged) = relay
+        .call(
+            reqwest::Method::GET,
+            &format!("{bootstrap}&cloud_id="),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        acknowledged
+            .as_str()
+            .expect("a script")
+            .contains("MR_BOOT_REPORTED=1\n")
+    );
     for wrong in [
         None,
         Some(relay.key.as_str()),

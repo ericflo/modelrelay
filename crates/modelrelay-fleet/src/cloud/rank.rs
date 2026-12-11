@@ -1,8 +1,7 @@
 //! Choosing among offers: which are fit, and in what order to try them.
 
-use modelrelay_protocol::fleet_api::CloudKind;
-
 use super::{Need, Offer};
+use modelrelay_protocol::fleet_api::CloudKind;
 
 /// Countries the fleet does not rent in.
 const BLOCKED_REGIONS: [&str; 9] = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"];
@@ -19,6 +18,9 @@ const UNFIT_GPU_WORDS: [&str; 15] = [
 pub fn unfit_reason(offer: &Offer, need: &Need, gpu_models: &[String]) -> Option<&'static str> {
     if !offer.hourly_usd.is_finite() || offer.hourly_usd <= 0.0 {
         return Some("no usable price");
+    }
+    if !offer.fixed_usd.is_finite() || offer.fixed_usd < 0.0 {
+        return Some("no usable one-time fee");
     }
     if offer.hourly_usd > need.max_hourly_usd {
         return Some("above the price limit");
@@ -80,22 +82,25 @@ fn is_unfit_gpu(normalized: &str) -> bool {
         || matches!(normalized, "T4" | "TESLAT4" | "P4" | "TESLAP4")
 }
 
-/// The price to compare offers by: the hourly rate, the one-time fee spread
-/// over a first hour, and a markup for what the listing does not show.
+/// The quoted cost of a first hour, including one-time charges.
 #[must_use]
 pub fn effective_price(offer: &Offer) -> f64 {
-    // Salad runs on home machines: image pulls are slow and nodes come and go.
-    let cloud_factor = if offer.cloud == CloudKind::Salad {
-        1.5
-    } else {
-        1.0
-    };
-    let trust_factor = match offer.trust.as_deref() {
-        Some("secure" | "datacenter") => 1.0,
-        Some("verified") => 1.05,
-        _ => 1.15,
-    };
-    (offer.hourly_usd + offer.fixed_usd) * cloud_factor * trust_factor
+    offer.hourly_usd + offer.fixed_usd
+}
+
+/// Price the first interval of a backup race, including the whole entry fee.
+/// Favor an independent cloud within 50% of both the race quote and hourly rate.
+pub(crate) fn rank_hedge(offers: &mut [Offer], slow_cloud: CloudKind, hedge_secs: u64) {
+    let hours = std::time::Duration::from_secs(hedge_secs.clamp(1, 3600)).as_secs_f64() / 3600.0;
+    let cost = |o: &Offer| o.fixed_usd + o.hourly_usd * hours;
+    offers.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
+    if let Some(first) = offers.first() {
+        let ceiling = cost(first) * 1.5;
+        let hourly_ceiling = first.hourly_usd * 1.5;
+        offers.sort_by_key(|o| {
+            o.cloud == slow_cloud || cost(o) > ceiling || o.hourly_usd > hourly_ceiling
+        });
+    }
 }
 
 /// Keeps the fit offers that are not cooling down, best first.
@@ -113,7 +118,8 @@ pub fn rank(
     fit.sort_by(|a, b| {
         effective_price(a)
             .total_cmp(&effective_price(b))
-            .then_with(|| b.vram_gb.cmp(&a.vram_gb))
+            .then_with(|| a.hourly_usd.total_cmp(&b.hourly_usd))
+            .then_with(|| a.vram_gb.cmp(&b.vram_gb))
             .then_with(|| a.cloud.cmp(&b.cloud))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -154,6 +160,20 @@ mod tests {
             ask: None,
             max_hours: None,
         }
+    }
+
+    #[test]
+    fn a_short_backup_race_includes_the_full_entry_fee() {
+        let local = offer(CloudKind::Runpod, "RTX 4090", 24, 0.30);
+        let mut fee = offer(CloudKind::Clore, "RTX 4090", 24, 0.20);
+        fee.fixed_usd = 0.10;
+        let independent = offer(CloudKind::Salad, "RTX 4090", 24, 0.32);
+        let mut offers = [fee.clone(), local.clone(), independent.clone()];
+        rank_hedge(&mut offers, CloudKind::Runpod, 420);
+        assert_eq!(offers, [independent, local.clone(), fee.clone()]);
+        let mut offers = [fee.clone(), local.clone()];
+        rank_hedge(&mut offers, CloudKind::Runpod, 420);
+        assert_eq!(offers, [local, fee]);
     }
 
     #[test]
@@ -266,10 +286,9 @@ mod tests {
             &[],
             &|candidate| candidate.id == cooling_id,
         );
-        // Salad's 0.30 is marked up to 0.45, so RunPod's 0.40 goes first.
         assert_eq!(
             ranked.iter().map(|o| o.cloud).collect::<Vec<_>>(),
-            vec![CloudKind::Runpod, CloudKind::Salad]
+            vec![CloudKind::Salad, CloudKind::Runpod]
         );
     }
 

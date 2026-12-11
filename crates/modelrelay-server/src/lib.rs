@@ -1,4 +1,5 @@
 pub mod api_keys;
+mod cold_start;
 pub mod fleet_http;
 #[cfg(feature = "postgres")]
 pub mod fleet_store;
@@ -24,7 +25,7 @@ use modelrelay_protocol::{
     DEFAULT_MAX_WS_MESSAGE_BYTES, HeaderMap, LEGACY_MAX_WS_MESSAGE_BYTES, MAX_MODEL_METADATA_BYTES,
     MAX_MODEL_METADATA_ENTRIES, ModelMetadataMap, ModelsUpdateMessage, PongMessage,
     ProviderRouting, RegisterAck, RegisterMessage, RequestMessage, ResponseCompleteMessage,
-    encoded_request_ws_bytes,
+    ServerToWorkerMessage, encoded_request_ws_bytes,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -1042,9 +1043,13 @@ impl ProxyServerCore {
             });
         }
 
-        let queue_timeout = self
-            .on_demand_admission(owner_key_id.as_str(), &model)
-            .map(|admission| admission.queue_timeout);
+        let admission = self.on_demand_admission(owner_key_id.as_str(), &model);
+        let cold_output = if is_streaming && admission.as_ref().is_some_and(|a| !a.served) {
+            cold_start::FirstOutput::for_endpoint(&endpoint_path)
+        } else {
+            None
+        };
+        let queue_timeout = admission.map(|a| a.queue_timeout);
         let request = RequestRecord {
             request_id,
             provider,
@@ -1062,6 +1067,7 @@ impl ProxyServerCore {
             provider_routing,
             routing_hints,
             requeue_count: 0,
+            cold_output,
             queue_timeout,
         };
         self.active_requests.insert(
@@ -1521,6 +1527,18 @@ impl ProxyServerCore {
                 return Some(None);
             };
 
+            if let Some(chunk) = chunk
+                && cold_start::FirstOutput::observe(&mut request.cold_output, chunk)
+            {
+                tracing::info!(
+                    request_id, worker_id, model = %request.model,
+                    instance_id = self.workers.get(worker_id).and_then(|w| w.managed_instance.as_deref()),
+                    cold_ttft_ms = now.duration_since(request.queued_at).as_millis(),
+                    queue_ms = dispatched_at.duration_since(request.queued_at).as_millis(),
+                    dispatch_to_token_ms = now.duration_since(*dispatched_at).as_millis(),
+                    "first generated output for a cold virtual model"
+                );
+            }
             let ttft_record = if *has_emitted_chunk {
                 None
             } else {
@@ -1863,6 +1881,34 @@ impl ProxyServerCore {
         );
         let _ = self.finish_request(worker_id, request_id);
         true
+    }
+
+    /// Registration has just assigned queued work under this same lock. A
+    /// small first request can share the ack's socket write. Leave larger
+    /// envelopes for the normal sender so the acknowledgment gets out promptly.
+    fn take_registration_request(&mut self, worker_id: &str) -> Option<String> {
+        let limit = self.worker_max_ws_message_bytes(worker_id)?.min(16 * 1024);
+        let pending = self.pending_worker_requests.get_mut(worker_id)?;
+        let first = pending.front()?;
+        let ActiveRequestState::InFlight {
+            request,
+            cancellation: None,
+            ..
+        } = self.active_requests.get(&first.request_id)?
+        else {
+            return None;
+        };
+        // Routing can rewrite the model name and body after the admission
+        // size check. Skip a large alias before cloning or encoding it here.
+        if request.encoded_ws_bytes > limit || first.model.len() + first.body.len() > limit {
+            return None;
+        }
+        let frame = serde_json::to_string(&ServerToWorkerMessage::Request(first.clone())).ok()?;
+        if frame.len() > limit {
+            return None;
+        }
+        pending.pop_front();
+        Some(frame)
     }
 
     #[must_use]
@@ -2925,6 +2971,7 @@ impl ProxyServerCore {
             provider_routing: None,
             routing_hints: RequestRoutingHints::default(),
             requeue_count: 0,
+            cold_output: None,
             queue_timeout: None,
         };
         let (tx, rx) = oneshot::channel();
@@ -4114,6 +4161,7 @@ struct RequestRecord {
     provider_routing: Option<ProviderRouting>,
     routing_hints: RequestRoutingHints,
     requeue_count: usize,
+    cold_output: Option<Box<cold_start::FirstOutput>>,
     /// Overrides the provider's queue timeout. Set for on-demand models,
     /// whose requests wait for a worker to boot, and for no others: it is
     /// kept in step with the set of on-demand models while the request waits.
@@ -4284,6 +4332,72 @@ mod tests {
             endpoint_prefixes: vec![],
             model_metadata: ModelMetadataMap::new(),
             max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
+        }
+    }
+
+    #[test]
+    fn cold_stream_observation_spans_queueing_and_skips_warm_requests() {
+        let mut core = ProxyServerCore::new();
+        core.set_on_demand_models(
+            [(
+                ("acct".into(), "m".into()),
+                super::OnDemandModel {
+                    queue_timeout: Duration::from_secs(30),
+                    blocked: None,
+                    listed: true,
+                    starting: false,
+                    listing: super::OnDemandListing::default(),
+                },
+            )]
+            .into(),
+        );
+        let submit = |core: &mut ProxyServerCore| {
+            core.submit_http_streaming_request_for_owner(
+                "local",
+                "m",
+                "/v1/chat/completions",
+                "POST",
+                "{}",
+                HeaderMap::new(),
+                None,
+                "acct".into(),
+            )
+            .unwrap()
+        };
+        let first = submit(&mut core);
+        let worker = core.register_managed_worker(
+            "local",
+            register_message("w", &["m"], 4, None),
+            "acct".into(),
+            "i",
+            "m",
+        );
+        let warm = submit(&mut core);
+        let observing = |core: &ProxyServerCore, id: &str| {
+            let super::ActiveRequestState::InFlight { request, .. } = &core.active_requests[id]
+            else {
+                panic!("should be dispatched")
+            };
+            request.cold_output.is_some()
+        };
+        assert!(observing(&core, &first.request_id));
+        assert!(!observing(&core, &warm.request_id));
+        for (chunk, pending) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                true,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                false,
+            ),
+        ] {
+            let _ = core.prepare_stream_chunk_sender_with_chunk(
+                &worker.worker_id,
+                &first.request_id,
+                chunk,
+            );
+            assert_eq!(observing(&core, &first.request_id), pending);
         }
     }
 

@@ -2765,3 +2765,71 @@ async fn worker_daemon_retries_transient_pre_response_drop_and_reports_detailed_
     h1.abort();
     h2.abort();
 }
+
+#[test]
+fn cli_version_probe_runs_without_the_serving_runtime() {
+    // Tokio rejects a pool size of zero if the serving runtime is built.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_modelrelay-worker"))
+        .env("TOKIO_WORKER_THREADS", "0")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        concat!("modelrelay-worker ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[tokio::test]
+async fn cli_discovers_the_model_once_before_registration() {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (relay, core, key) = spawn_proxy_server("local").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = backend.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { axum::Json(json!({"data":[{"id":"m","max_model_len":1234}]})) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(backend, app).await.unwrap() });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_modelrelay-worker"))
+        .args([
+            "--proxy-url",
+            &format!("http://{relay}"),
+            "--backend-url",
+            &format!("http://{addr}"),
+            "--models",
+            "m,*",
+            "--provider",
+            "local",
+            "--models-poll-interval",
+            "0",
+        ])
+        .env("MODELRELAY_API_KEY", key)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let registered = timeout(Duration::from_secs(5), async {
+        while core
+            .lock()
+            .await
+            .worker_ids_for_provider("local")
+            .is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let _ = child.kill();
+    child.wait().unwrap();
+    registered.expect("worker registered");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

@@ -14,6 +14,7 @@ use axum::{
     http::request::Parts,
     routing::get,
 };
+use futures_util::{SinkExt, stream};
 use modelrelay_fleet::{Fleet, JOIN_TOKEN_PREFIX};
 use modelrelay_protocol::{
     CancelMessage, CancelReason, DEFAULT_MAX_WS_MESSAGE_BYTES, GracefulShutdownMessage,
@@ -506,7 +507,7 @@ async fn handle_authenticated_socket(
         .as_ref()
         .and(state.fleet.as_ref())
         .map(|(fleet, _)| Arc::clone(fleet));
-    let Ok((worker_id, payload, notify)) =
+    let Ok((worker_id, frames, notify)) =
         register_authenticated_worker(&mut socket, &state, provider, owner, managed).await
     else {
         tracing::warn!("worker registration failed or timed out");
@@ -519,8 +520,17 @@ async fn handle_authenticated_socket(
         return;
     };
 
-    if send_ws_text(&mut socket, payload).await.is_err() {
-        tracing::warn!(worker_id = %worker_id, "failed to send RegisterAck to worker");
+    let write_timeout = ws_send_timeout_for_bytes(frames.iter().map(String::len).sum());
+    let mut messages = stream::iter(
+        frames
+            .into_iter()
+            .map(|frame| Ok(Message::Text(frame.into()))),
+    );
+    if !matches!(
+        timeout(write_timeout, socket.send_all(&mut messages)).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(worker_id = %worker_id, "failed to send worker registration frames");
         disconnect_worker(&state, &worker_id).await;
         return;
     }
@@ -722,7 +732,7 @@ async fn register_authenticated_worker(
     provider: String,
     owner: WorkerOwner,
     managed: Option<ManagedWorker>,
-) -> Result<(String, String, Arc<Notify>), ()> {
+) -> Result<(String, Vec<String>, Arc<Notify>), ()> {
     let deadline = tokio::time::Instant::now() + REGISTRATION_TIMEOUT;
     let payload = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -746,7 +756,7 @@ async fn register_authenticated_worker(
     }
 
     let notify = Arc::new(Notify::new());
-    let registered = {
+    let (registered, first_request) = {
         let mut core = state.core.lock().await;
         let registered = match managed {
             Some(managed) => core.register_managed_worker(
@@ -761,14 +771,17 @@ async fn register_authenticated_worker(
         if let Some(key_id) = &owner.joined_key_id {
             core.set_worker_join_key(&registered.worker_id, key_id);
         }
+        let first_request = core.take_registration_request(&registered.worker_id);
         core.register_worker_notifier(&registered.worker_id, Arc::clone(&notify));
-        registered
+        (registered, first_request)
     };
     let worker_id = registered.worker_id;
     let payload = serde_json::to_string(&ServerToWorkerMessage::RegisterAck(registered.ack))
         .map_err(|_| ())?;
 
-    Ok((worker_id, payload, notify))
+    let mut frames = vec![payload];
+    frames.extend(first_request);
+    Ok((worker_id, frames, notify))
 }
 
 async fn disconnect_worker(state: &WorkerSocketState, worker_id: &str) {

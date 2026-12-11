@@ -714,13 +714,26 @@ fn plain_text(status: StatusCode, body: impl Into<Body>) -> Response {
     response
 }
 
+#[derive(Deserialize)]
+struct BootstrapQuery {
+    cloud_id: Option<String>,
+}
+
 /// Stage 2 of an instance's boot: the script that serves the model and
 /// starts its worker.
-async fn bootstrap_handler(State(state): State<FleetState>, headers: HeaderMap) -> Response {
+async fn bootstrap_handler(
+    State(state): State<FleetState>,
+    Query(query): Query<BootstrapQuery>,
+    headers: HeaderMap,
+) -> Response {
     let Some(token) = join_token(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match state.fleet.bootstrap(token).await {
+    match state
+        .fleet
+        .bootstrap_with_cloud_id(token, query.cloud_id.as_deref())
+        .await
+    {
         Some(script) => plain_text(StatusCode::OK, script),
         None => StatusCode::NOT_FOUND.into_response(),
     }

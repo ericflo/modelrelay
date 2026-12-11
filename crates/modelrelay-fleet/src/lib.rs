@@ -13,6 +13,7 @@ pub mod dockerfile;
 pub mod driver;
 pub mod fleet;
 pub mod hosts;
+mod placement;
 pub mod planner;
 pub mod runtime;
 pub mod secrets;

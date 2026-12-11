@@ -248,6 +248,17 @@ pub trait Cloud: Send + Sync {
     /// need, priced all in. The caller still filters and ranks them.
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError>;
 
+    /// Gives a cloud that samples only a few GPU classes the model's GPU
+    /// constraints before it spends those checks. Clouds with full catalogs
+    /// leave filtering to the caller's final ranking.
+    async fn offers_for_model(
+        &self,
+        need: &Need,
+        _gpu_models: &[String],
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.offers(need).await
+    }
+
     /// Rents one machine. This call spends money and is never retried here.
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError>;
 

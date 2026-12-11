@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 use crate::bootstrap::{self, BootSpec};
-use crate::cloud::rank::{effective_price, rank};
+use crate::cloud::rank::{rank, rank_hedge};
 use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, Offer, Rental, RentalState,
     caps_of, rents_hosts,
@@ -28,6 +28,7 @@ use crate::cloud::{
 use crate::diagnose::LOG_TAIL_CHARS;
 use crate::driver;
 use crate::hosts;
+use crate::placement::{StartupHistory, StartupProfile};
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
 use crate::runtime::{self, fingerprint};
 use crate::secrets::{SecretBox, random_hex, sha256_hex};
@@ -50,9 +51,6 @@ const MAX_HISTORY: usize = 3000;
 const RENT_ATTEMPTS: usize = 5;
 /// How long an offer that was just taken by someone else is skipped.
 const OFFER_COOLDOWN_SECS: u64 = 600;
-/// How much more than the cheapest machine one on another cloud may cost
-/// and still be preferred, when it is rented beside a slow one.
-const HEDGE_PRICE_STRETCH: f64 = 1.5;
 /// Rentals in a row that a cloud may fail to start for a model before the
 /// cloud is set aside for it.
 const CLOUD_STRIKES: u32 = 2;
@@ -805,13 +803,21 @@ impl Fleet {
     /// a relay that restarts finds them again.
     pub async fn run(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         tokio::pin!(shutdown);
+        let mut next_wake = tokio::time::Instant::now();
         loop {
             self.tick().await;
             tokio::select! {
                 () = &mut shutdown => return,
-                () = self.waker.notified() => {
-                    // Let a burst of requests arrive as one wake.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                () = async {
+                    // During a burst, leave the notification pending so
+                    // further arrivals share the same pass. An idle loop
+                    // can take the first notification immediately.
+                    if next_wake > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(next_wake).await;
+                    }
+                    self.waker.notified().await;
+                } => {
+                    next_wake = tokio::time::Instant::now() + Duration::from_millis(250);
                 }
                 () = tokio::time::sleep(self.config.tick) => {}
             }
@@ -1218,29 +1224,41 @@ impl Fleet {
         // Ask every cloud at once.
         let owner = &key.0;
         let need_ref = &need;
+        let instance_id = random_hex(6);
+        let lookup_start = std::time::Instant::now();
         let answers = join_all(clouds.iter().map(|cloud| async move {
-            let client = match self.client(owner, *cloud).await {
-                Ok(client) => client,
-                Err(error) => return (*cloud, Err(CloudError::Rejected(error))),
+            let answer = match self.client(owner, *cloud).await {
+                Ok(client) => {
+                    let lookup = client.offers_for_model(need_ref, &spec.constraints.gpu_models);
+                    tokio::time::timeout(CLOUD_TIMEOUT, lookup)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(CloudError::Transport(
+                                "the cloud did not answer in time".to_string(),
+                            ))
+                        })
+                        .map(|offers| (client, offers))
+                }
+                Err(error) => Err(CloudError::Rejected(error)),
             };
-            let offers = tokio::time::timeout(CLOUD_TIMEOUT, client.offers(need_ref))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CloudError::Transport(
-                        "the cloud did not answer in time".to_string(),
-                    ))
-                });
-            (*cloud, offers.map(|offers| (client, offers)))
+            (*cloud, answer, lookup_start.elapsed())
         }))
         .await;
         let mut clients: HashMap<CloudKind, Arc<dyn Cloud>> = HashMap::new();
         let mut offers = Vec::new();
         let mut problems = Vec::new();
-        for (cloud, answer) in answers {
+        for (cloud, answer, elapsed) in answers {
+            tracing::info!(
+                %instance_id, model = %key.1, %cloud,
+                offer_lookup_ms = elapsed.as_millis(),
+                returned_offers = answer.as_ref().ok().map(|(_, offers)| offers.len()),
+                success = answer.is_ok(),
+                "virtual model offer lookup"
+            );
             match answer {
                 Ok((client, found)) => {
                     clients.insert(cloud, client);
-                    offers.extend(found);
+                    offers.extend(found.into_iter().filter(|offer| offer.cloud == cloud));
                 }
                 Err(error) => {
                     problems.push(format!("{}: {error}", cloud.title()));
@@ -1254,12 +1272,8 @@ impl Fleet {
         // A machine rented beside a slow one goes to another cloud when one
         // has a machine at a like price: what slows one host of a cloud
         // often slows its neighbours.
-        if let (Some(slow_cloud), Some(cheapest)) =
-            (slow_cloud, ranked.first().map(effective_price))
-        {
-            ranked.sort_by_key(|offer| {
-                offer.cloud == slow_cloud || effective_price(offer) > cheapest * HEDGE_PRICE_STRETCH
-            });
+        if let Some(slow_cloud) = slow_cloud {
+            rank_hedge(&mut ranked, slow_cloud, spec.scaling.hedge_after_secs);
         }
         // A cloud set aside for this model is tried only after the others.
         ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
@@ -1286,7 +1300,6 @@ impl Fleet {
 
         // Write the instance down before any money is spent, so a crash
         // between here and the cloud's answer leaves a record to reconcile.
-        let instance_id = random_hex(6);
         let token = format!("{JOIN_TOKEN_PREFIX}{}", random_hex(24));
         let name = format!("mr-{fleet_id}-{instance_id}");
         let launch = Launch {
@@ -1296,13 +1309,26 @@ impl Fleet {
             env: BTreeMap::new(),
             need: need.clone(),
         };
+        let fingerprint = fingerprint(spec);
+        let profile = StartupProfile {
+            fingerprint: &fingerprint,
+            runtime: spec.runtime,
+            gpu_count: need.gpu_count,
+            image_request: crate::state::ImageRequest {
+                image: launch.image.clone(),
+                min_cpu_cores: need.min_cpu_cores,
+                min_ram_gb: need.min_ram_gb,
+                disk_gb: need.disk_gb,
+            },
+        };
         self.with(|inner| {
             let record = InstanceRecord {
                 id: instance_id.clone(),
                 owner: key.0.clone(),
                 model_id: key.1.clone(),
                 runtime: spec.runtime,
-                fingerprint: fingerprint(spec),
+                fingerprint: fingerprint.clone(),
+                image_request: Some(profile.image_request.clone()),
                 name,
                 token_hash: sha256_hex(&token),
                 cloud: None,
@@ -1316,9 +1342,11 @@ impl Fleet {
                 gpu_count: need.gpu_count,
                 vram_gb: None,
                 region: None,
+                offer_tier: None,
                 hourly_usd: 0.0,
                 fixed_usd: 0.0,
                 created_at: now,
+                rent_requested_at: None,
                 rented_at: None,
                 contact_at: None,
                 ready_at: None,
@@ -1347,21 +1375,54 @@ impl Fleet {
         })
         .await;
 
-        let mut skip = Vec::new();
+        let history = if hedge_for.is_none() && ranked.len() > 1 {
+            let inner = self.state.lock().await;
+            Some(StartupHistory::read(
+                inner.instances.values(),
+                &key,
+                &profile,
+                now,
+                (spec.scaling.min_instances == 0).then_some(spec.scaling.idle_timeout_secs),
+            ))
+        } else {
+            None
+        };
+        let explore = rand::random_ratio(1, 5);
+        let mut ranked = VecDeque::from(ranked);
         let mut last_error = "no offer could be rented".to_string();
-        let mut attempts = 0;
-        for offer in ranked {
-            if attempts >= RENT_ATTEMPTS {
-                break;
-            }
-            let Some(client) = clients
-                .get(&offer.cloud)
-                .filter(|_| !skip.contains(&offer.cloud))
-            else {
-                continue;
+        for _ in 0..RENT_ATTEMPTS {
+            let Some(front) = ranked.front() else { break };
+            let first_ranked_cloud = front.cloud;
+            let first_ranked_hourly = front.hourly_usd;
+            let first_ranked_fee = front.fixed_usd;
+            let next = match &history {
+                Some(history) => history.take(&mut ranked, &aside, explore),
+                None => ranked.pop_front().map(|o| {
+                    (
+                        o,
+                        if hedge_for.is_some() {
+                            "backup_race"
+                        } else {
+                            "only_offer"
+                        },
+                    )
+                }),
             };
-            attempts += 1;
-            self.with(|inner| inner.aim(&instance_id, &offer)).await;
+            let Some((offer, placement_reason)) = next else {
+                break;
+            };
+            tracing::info!(
+                %instance_id, model = %key.1, runtime = ?spec.runtime, %first_ranked_cloud, first_ranked_hourly, first_ranked_fee,
+                cloud = %offer.cloud, gpu = %offer.gpu, vram_gb = offer.vram_gb,
+                tier = offer.trust.as_deref(),
+                hourly_usd = offer.hourly_usd, fixed_usd = offer.fixed_usd,
+                placement_reason, hedge = hedge_for.is_some(),
+                "virtual model placement"
+            );
+            let client = &clients[&offer.cloud];
+            let requested_at = self.now();
+            self.with(|inner| inner.aim(&instance_id, &offer, requested_at))
+                .await;
             let outcome = tokio::time::timeout(RENT_TIMEOUT, client.rent(&offer, &launch))
                 .await
                 .unwrap_or_else(|_| {
@@ -1411,7 +1472,7 @@ impl Fleet {
                 }
                 Err(error) => {
                     last_error = format!("{}: {error}", offer.cloud.title());
-                    skip.push(offer.cloud);
+                    ranked.retain(|remaining| remaining.cloud != offer.cloud);
                     self.cloud_trouble(owner, offer.cloud, &error).await;
                     self.with(|inner| {
                         inner
@@ -1488,12 +1549,22 @@ impl Fleet {
     /// the instance when it should not be running. `None` when the token is
     /// not one of this fleet's.
     pub async fn bootstrap(&self, token: &str) -> Option<String> {
+        self.bootstrap_with_cloud_id(token, None).await
+    }
+
+    /// Fetch stage 2 and record the provider ID reported by stage 1. An
+    /// empty ID is a boot report from a container whose provider ID is unknown.
+    pub async fn bootstrap_with_cloud_id(
+        &self,
+        token: &str,
+        cloud_id: Option<&str>,
+    ) -> Option<String> {
         let now = self.now();
         let hash = sha256_hex(token);
         let found = self
             .with(|inner| {
                 let id = inner.tokens.get(&hash)?.clone();
-                let alive = inner.call_home(&id, now, None);
+                let alive = inner.call_home(&id, now, cloud_id.unwrap_or_default(), None);
                 let instance = inner.instances.get(&id)?.clone();
                 let model = inner.models.get(&instance.model_key()).cloned();
                 let hf = inner
@@ -1515,18 +1586,21 @@ impl Fleet {
             return Some(bootstrap::goodbye());
         };
         let hf_token = hf.and_then(|sealed| self.secrets.open(&sealed).ok());
-        Some(bootstrap::stage2(&BootSpec {
-            relay_url: public_url,
-            token,
-            instance_id: &instance.id,
-            model_id: &instance.model_id,
-            plan: &plan,
-            hf_token: hf_token.as_deref(),
-            worker_urls: &self.config.worker_urls,
-            deadman_secs: self.config.deadman_secs,
-            gpu_count: model.spec.constraints.gpu_count,
-            min_vram_gb: model.spec.constraints.min_vram_gb,
-        }))
+        Some(bootstrap::stage2_for_bootstrap(
+            &BootSpec {
+                relay_url: public_url,
+                token,
+                instance_id: &instance.id,
+                model_id: &instance.model_id,
+                plan: &plan,
+                hf_token: hf_token.as_deref(),
+                worker_urls: &self.config.worker_urls,
+                deadman_secs: self.config.deadman_secs,
+                gpu_count: model.spec.constraints.gpu_count,
+                min_vram_gb: model.spec.constraints.min_vram_gb,
+            },
+            cloud_id.is_some(),
+        ))
     }
 
     /// Takes an instance's report. `Some(true)` tells it to end itself;
@@ -1541,7 +1615,7 @@ impl Fleet {
                     .instances
                     .get(&id)
                     .map(|instance| (instance.state, instance.phase.clone()));
-                let alive = inner.call_home(&id, now, Some(report));
+                let alive = inner.call_home(&id, now, &report.cloud_id, Some(&report));
                 let after = inner
                     .instances
                     .get(&id)
@@ -1784,7 +1858,7 @@ impl Inner {
     /// Handles a call from an instance: its first contact moves it to
     /// booting, and a report updates what it says it is doing. Returns
     /// whether the instance should keep running.
-    fn call_home(&mut self, id: &str, now: u64, report: Option<Report>) -> bool {
+    fn call_home(&mut self, id: &str, now: u64, cloud_id: &str, report: Option<&Report>) -> bool {
         let Some(instance) = self.instances.get_mut(id) else {
             return false;
         };
@@ -1794,12 +1868,11 @@ impl Inner {
         ) {
             // A rental thought lost has turned up, alive. Learn its ID so
             // the cloud can be told to end it.
-            if let Some(report) = &report
-                && instance.cloud_instance_id.is_none()
-                && valid_cloud_id(&report.cloud_id)
+            if instance.cloud_instance_id.is_none()
+                && valid_cloud_id(cloud_id)
                 && instance.cloud.is_some()
             {
-                instance.cloud_instance_id = Some(report.cloud_id.clone());
+                instance.cloud_instance_id = Some(cloud_id.to_string());
                 instance.state = InstanceState::Terminating;
                 instance.rented_at.get_or_insert(instance.created_at);
                 instance.ended_at = None;
@@ -1822,14 +1895,14 @@ impl Inner {
             instance.state = InstanceState::Booting;
             instance.rented_at.get_or_insert(instance.created_at);
             instance.phase = Some("boot".to_string());
-            instance.detail = None;
+            instance.detail = Some("the container is up".to_string());
+            changed = true;
+        }
+        if instance.cloud_instance_id.is_none() && valid_cloud_id(cloud_id) {
+            instance.cloud_instance_id = Some(cloud_id.to_string());
             changed = true;
         }
         if let Some(report) = report {
-            if instance.cloud_instance_id.is_none() && valid_cloud_id(&report.cloud_id) {
-                instance.cloud_instance_id = Some(report.cloud_id);
-                changed = true;
-            }
             let phase = clip(&report.phase, 40);
             if !phase.is_empty() && instance.phase.as_deref() != Some(phase.as_str()) {
                 instance.phase = Some(phase);
@@ -1851,14 +1924,16 @@ impl Inner {
     }
 
     /// Records which offer a launch is about to try.
-    fn aim(&mut self, id: &str, offer: &Offer) {
+    fn aim(&mut self, id: &str, offer: &Offer, now: u64) {
         if let Some(instance) = self.instances.get_mut(id) {
+            instance.rent_requested_at = Some(now);
             instance.cloud = Some(offer.cloud);
             instance.offer_key = Some(offer.cooldown_key());
             instance.gpu = Some(offer.gpu.clone());
             instance.gpu_count = offer.gpu_count;
             instance.vram_gb = Some(offer.vram_gb);
             instance.region.clone_from(&offer.region);
+            instance.offer_tier.clone_from(&offer.trust);
             instance.hourly_usd = offer.hourly_usd;
             instance.fixed_usd = offer.fixed_usd;
             self.save_instance(id);

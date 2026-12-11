@@ -486,7 +486,7 @@ impl WorkerDaemon {
     /// Returns an error when the daemon cannot construct the request, connect,
     /// complete registration, or write to the WebSocket.
     #[allow(clippy::too_many_lines)]
-    async fn run_session(&self) -> Result<SessionOutcome, BoxError> {
+    async fn run_session(&mut self) -> Result<SessionOutcome, BoxError> {
         if self.is_local_shutdown() {
             return Ok(SessionOutcome::LocalShutdown);
         }
@@ -497,13 +497,23 @@ impl WorkerDaemon {
         // immediately without sending unsolicited requests to the backend.
         let mut current_models = self.config.models.clone();
         let mut current_metadata = ModelMetadataMap::new();
-        if self.wildcard_discovery
-            && let Ok((discovered, metadata)) =
-                discover_backend_models(&self.client, &self.config).await
-            && !discovered.is_empty()
-        {
-            current_models = discovered;
-            current_metadata = metadata;
+        if self.wildcard_discovery {
+            match discover_backend_models(&self.client, &self.config).await {
+                Ok((models, metadata)) if !models.is_empty() => {
+                    // Keep the initial resolved catalog as the reconnect
+                    // fallback. The CLI used to probe a second time just to
+                    // get this list before entering its first session.
+                    if self.config.models.iter().any(|m| m.trim() == "*") {
+                        self.config.models.clone_from(&models);
+                    }
+                    current_models = models;
+                    current_metadata = metadata;
+                }
+                Ok(_) => tracing::warn!("backend returned no models during worker registration"),
+                Err(error) => {
+                    tracing::warn!(%error, "model discovery failed during worker registration");
+                }
+            }
         }
 
         self.update_status(|s| {
@@ -999,7 +1009,7 @@ impl WorkerDaemon {
     ///
     /// Returns an error when the daemon cannot connect, authenticate, serialize protocol
     /// messages, or proxy a backend response.
-    pub async fn run(self) -> Result<(), BoxError> {
+    pub async fn run(mut self) -> Result<(), BoxError> {
         self.run_session().await.map(|_| ())
     }
 
@@ -1014,7 +1024,7 @@ impl WorkerDaemon {
     /// Only returns an error if the daemon cannot be configured. Transient network
     /// errors are retried with exponential backoff until local shutdown.
     #[allow(clippy::too_many_lines)]
-    pub async fn run_with_reconnect(self) -> Result<(), BoxError> {
+    pub async fn run_with_reconnect(mut self) -> Result<(), BoxError> {
         let mut backoff_ms: u64 = 1_000;
         let mut attempt: u32 = 0;
 

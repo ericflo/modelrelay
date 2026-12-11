@@ -22,6 +22,7 @@ const START: u64 = 1_800_000_000;
 #[derive(Default)]
 struct TestRelay {
     view: Mutex<RelayView>,
+    observations: AtomicU64,
     routes: Mutex<Vec<Route>>,
     drained: Mutex<Vec<String>>,
     disconnected: Mutex<Vec<String>>,
@@ -77,6 +78,7 @@ impl TestRelay {
 #[async_trait]
 impl Relay for TestRelay {
     async fn observe(&self) -> RelayView {
+        self.observations.fetch_add(1, Ordering::Relaxed);
         self.view
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -226,6 +228,42 @@ fn report(phase: &str) -> Report {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_fleet_starts_on_the_first_wake_and_coalesces_the_burst() {
+    use futures_util::{FutureExt as _, poll};
+
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![cloud.offer("a", "RTX 4090", 24, 0.22)]);
+    h.model("first").await;
+    h.model("second").await;
+    // The initial tick consumes the configuration. Start with an idle loop.
+    let _ = h.fleet.waker().notified().now_or_never();
+    let mut run = Box::pin(h.fleet.clone().run(std::future::pending()));
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(cloud.launches().len(), 0);
+
+    h.relay.queue("first", 1);
+    h.fleet.wake();
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(cloud.launches().len(), 1);
+
+    h.relay.queue("second", 1);
+    for _ in 0..10 {
+        h.fleet.wake();
+        assert!(poll!(&mut run).is_pending());
+    }
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(cloud.launches().len(), 1);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(cloud.launches().len(), 2);
+    tokio::time::advance(Duration::from_millis(251)).await;
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(h.relay.observations.load(Ordering::Relaxed), 3);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_request_boots_an_instance_and_idleness_ends_it() {
@@ -351,6 +389,28 @@ async fn a_request_boots_an_instance_and_idleness_ends_it() {
 }
 
 #[tokio::test]
+async fn a_cold_launch_takes_the_smallest_fitting_card_among_identical_quotes() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    vast.set_offers(vec![vast.offer("large", "A40", 48, 0.30)]);
+    runpod.set_offers(vec![
+        runpod.offer("small", "RTX 4080", 16, 0.20),
+        runpod.offer("fit", "RTX 3090", 24, 0.30),
+    ]);
+    let preview = h
+        .fleet
+        .offers(&home(), &ResourceConstraints::default())
+        .await;
+    assert_eq!(preview.data[0].vram_gb, 24);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches()[0].0.id, "fit");
+    assert_eq!(vast.launches().len(), 0);
+}
+
+#[tokio::test]
 async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;
@@ -377,6 +437,27 @@ async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
     let instance = h.only_instance().await;
     assert_eq!(instance.cloud, Some(CloudKind::Vast));
     assert_eq!(instance.state, InstanceState::Provisioning);
+}
+
+#[tokio::test]
+async fn a_cold_vllm_request_rents_the_cheapest_fitting_card_across_tiers() {
+    let h = Harness::new().await;
+    let salad = h.key(CloudKind::Salad).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let mut cheap = salad.offer("small", "RTX 4060 Ti", 16, 0.30);
+    cheap.trust = Some("community".into());
+    salad.set_offers(vec![cheap]);
+    let mut premium = runpod.offer("large", "RTX A6000", 48, 0.34);
+    premium.trust = Some("secure".into());
+    runpod.set_offers(vec![premium]);
+    let mut model = spec("small-vllm");
+    model.constraints.min_vram_gb = 16;
+    h.fleet.put_model(&home(), model, true).await.unwrap();
+    h.relay.queue("small-vllm", 1);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.cloud, Some(CloudKind::Salad));
+    assert_eq!(salad.launches().len(), 1);
+    assert_eq!(runpod.launches().len(), 0);
 }
 
 #[tokio::test]
@@ -464,6 +545,47 @@ async fn an_unanswered_rental_on_a_cloud_without_names_is_found_when_it_calls_ho
     // Now it can be ended like any other.
     h.fleet
         .end_instance(&Scopes::All, &instance.id)
+        .await
+        .expect("end");
+    assert_eq!(clore.ended(), vec![order]);
+}
+
+#[tokio::test]
+async fn a_bootstrap_fetch_recovers_the_rental_id_and_retries_preserve_progress() {
+    let h = Harness::new().await;
+    let clore = h.key(CloudKind::Clore).await;
+    clore.set_offers(vec![clore.offer("42", "RTX 4090", 24, 0.2)]);
+    clore.push_rent(MockRent::SucceedButReportAmbiguous);
+    h.model("m").await;
+    h.relay.queue("m", 1);
+    h.fleet.tick().await;
+
+    let order = clore.live()[0].id.clone();
+    let token = token_of(&clore, 0);
+    assert!(h.only_instance().await.cloud_instance_id.is_none());
+    h.fleet
+        .bootstrap_with_cloud_id(&token, Some(&order))
+        .await
+        .expect("stage 2");
+    let first = h.only_instance().await;
+    assert_eq!(first.cloud_instance_id.as_ref(), Some(&order));
+    assert_eq!(first.state, InstanceState::Booting);
+    assert_eq!(first.detail.as_deref(), Some("the container is up"));
+
+    let mut progress = report("loading");
+    progress.detail = "loading weights".into();
+    h.fleet.report(&token, progress).await;
+    h.advance(2);
+    h.fleet
+        .bootstrap_with_cloud_id(&token, Some("another-id"))
+        .await
+        .expect("retry");
+    let retried = h.only_instance().await;
+    assert_eq!(retried.cloud_instance_id.as_ref(), Some(&order));
+    assert_eq!(retried.phase.as_deref(), Some("loading"));
+    assert_eq!(retried.detail.as_deref(), Some("loading weights"));
+    h.fleet
+        .end_instance(&Scopes::All, &first.id)
         .await
         .expect("end");
     assert_eq!(clore.ended(), vec![order]);
@@ -2282,4 +2404,47 @@ async fn closing_an_account_ends_its_instances_and_then_forgets_its_keys() {
     h.fleet.tick().await;
     assert_eq!(configured(h.fleet.list_credentials(&tenant).await.data), 0);
     assert_eq!(runpod.launches().len(), 1, "nothing is rented again");
+}
+
+#[tokio::test]
+async fn a_new_vllm_model_uses_stored_image_timings_and_records_its_own_image() {
+    let store = Arc::new(MemoryFleetStore::new());
+    let image = "private.example/vllm:release";
+    for (host, contact) in [("a-slow", 310), ("z-fast", 32)] {
+        for n in 0..5 {
+            let at = START - 1000 - n * 100;
+            let id = format!("previous-{host}-{n}");
+            let record = serde_json::json!({
+                "id":id, "owner":home(), "model_id":"earlier", "runtime":"vllm", "fingerprint":"previous",
+                "name":id, "token_hash":id, "image_request":{"image":image,"min_cpu_cores":4,"min_ram_gb":16,"disk_gb":80}, "state":"terminated",
+                "cloud":"runpod", "offer_key":format!("runpod:{host}"), "gpu":"RTX 4090",
+                "gpu_count":1, "vram_gb":24, "offer_tier":"secure", "created_at":at, "rented_at":at,
+                "rent_requested_at":at, "contact_at":at+contact, "ready_at":at+contact+2,
+                "ending_at":at+contact+10, "ended_at":at+contact+10,
+            });
+            store.put(RecordKind::Instance, &id, &record).await.unwrap();
+        }
+    }
+    let h = Harness::with_store(store.clone(), Arc::new(AtomicU64::new(START))).await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![
+        runpod.offer("a-slow", "RTX 4090", 24, 0.30),
+        runpod.offer("z-fast", "RTX 4090", 24, 0.30),
+    ]);
+    let mut model = spec("first-launch");
+    model.image = Some(image.into());
+    h.fleet.put_model(&home(), model, true).await.unwrap();
+    h.relay.queue("first-launch", 1);
+    h.fleet.tick().await;
+    let launches = runpod.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0.id, "z-fast");
+    let written = store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.kind == RecordKind::Instance && r.value["model_id"] == "first-launch")
+        .unwrap();
+    assert_eq!(written.value["image_request"]["image"], launches[0].1.image);
 }

@@ -209,6 +209,19 @@ pub struct WorkerLoad {
     pub listing: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// Container image and capacity requested from the scheduler before the container starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRequest {
+    /// Container image reference sent to the provider.
+    pub image: String,
+    /// Requested CPU cores.
+    pub min_cpu_cores: u32,
+    /// Requested system RAM in GB.
+    pub min_ram_gb: u32,
+    /// Requested disk space in GB.
+    pub disk_gb: u32,
+}
+
 /// One rented instance, live or historical.
 ///
 /// The fields after `failed` are what the fleet observed this run. They are
@@ -229,6 +242,9 @@ pub struct InstanceRecord {
     pub runtime: RuntimeKind,
     /// The spec fingerprint it was started under.
     pub fingerprint: String,
+    /// The image and scheduler resources actually requested at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_request: Option<ImageRequest>,
     /// The name it carries on the cloud.
     pub name: String,
     /// SHA-256 of its join token.
@@ -265,6 +281,9 @@ pub struct InstanceRecord {
     /// Where the machine is.
     #[serde(default)]
     pub region: Option<String>,
+    /// The listing's service tier, for comparing like rentals on the same cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_tier: Option<String>,
     /// Dollars an hour.
     #[serde(default)]
     pub hourly_usd: f64,
@@ -273,6 +292,9 @@ pub struct InstanceRecord {
     pub fixed_usd: f64,
     /// Unix seconds when the fleet decided to launch it.
     pub created_at: u64,
+    /// Unix seconds just before asking for the selected rental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rent_requested_at: Option<u64>,
     /// Unix seconds when the cloud accepted the rental.
     #[serde(default)]
     pub rented_at: Option<u64>,

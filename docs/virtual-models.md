@@ -14,6 +14,7 @@ Nothing is rented, and nothing is spent, until a request names the model.
 - [Model types](#model-types)
 - [Machine and scaling](#machine-and-scaling)
 - [What a request sees](#what-a-request-sees)
+- [Measuring cold starts](#measuring-cold-starts)
 - [Spending limits and the off switch](#spending-limits-and-the-off-switch)
 - [Accounts](#accounts)
 - [API](#api)
@@ -140,6 +141,19 @@ message that says which line. Push an image and use `FROM` for those.
 Whatever the type, the model server listens on localhost on the rented
 machine. Only the worker talks to it.
 
+With the default SGLang image, the server loads a pinned Hugging Face repository
+using its native `--revision` flag and selects the files its loader needs.
+This also works with `--tool-call-parser`, `--reasoning-parser`,
+`--mem-fraction-static`, `--chunked-prefill-size`, `--context-length`,
+`--max-running-requests` and `--tensor-parallel-size` (aliases `--tp-size` and
+`--tp`). A full commit hash goes straight to the loader. For a branch or tag,
+the boot script uses the Hub's cached path for `config.json` to resolve one
+commit for both weights and tokenizer. Other arguments, a custom image or a
+ModelScope setting use a full local snapshot. Tuned launches also keep the
+local snapshot when the owner configures external SGLang packages, plugins
+or `PYTHONPATH`.
+[SGLang server arguments](https://docs.sglang.io/docs/advanced_features/server_arguments)
+
 ### A model at a URL
 
 A URL can point at three things, and the rented machine works out which:
@@ -155,9 +169,9 @@ A URL can point at three things, and the rented machine works out which:
 How a directory is read depends on what its host offers. These are tried in
 order:
 
-1. A web server's index page, as nginx (`autoindex`), Apache and
-   `python -m http.server` write one: every file the page links to, and those
-   in the directories below it.
+1. A web server's index page, such as one from nginx (`autoindex`), Apache
+   or `python -m http.server`. The bootstrap reads up to six directory indexes
+   at a time. File downloads begin after it has checked the directory layout.
 2. A site's index of all its files, as [NeuralColumn](https://neuralcolumn.com)
    serves one at the root of a site that has no `index.html` of its own. The
    site's private link works as well as its public URL:
@@ -172,6 +186,11 @@ order:
    with listing turned off. It finds only those names, so a `.gguf` in such a
    directory has to be pointed at by its own URL.
 
+Listed checkpoints use up to six concurrent file transfers. When more files are
+queued, the bootstrap starts safetensors, GGUF and standard PyTorch weights,
+then tokenizer data, ahead of configuration and documentation files. It uses
+filenames already in the listing. Unrecognized payloads keep their queue positions.
+
 A query string on the URL, such as a signature, goes on every request. Hidden
 files are skipped, and so is the optimizer state a training run leaves beside
 its weights (`optimizer.pt`, `scheduler.pt`, `rng_state*.pth`,
@@ -180,6 +199,26 @@ directory that holds only other directories, such as a run's `checkpoint-500/`
 and `checkpoint-1000/`, is refused with their names: point the source at the
 one to serve. A directory that holds a single directory is taken to be that
 one.
+
+For a listed HTTP directory with a root `config.json` and an unsharded
+`model.safetensors`, the default vLLM and SGLang loaders also skip DeepSpeed
+ZeRO optimizer partitions under `global_step<number>/`. These files can hold
+several times the size of the exported weights. This applies with the stock
+image, an empty `env`, and default arguments. SGLang's serving options listed
+above also qualify. Training-only layouts and indexed safetensors checkpoints
+retain the partitions.
+
+Under the same stock-loader settings, a root `config.json` and a standalone
+`model.safetensors` or `pytorch_model.bin` also let the bootstrap skip the
+standard TensorFlow and Flax exports at the root. This covers `tf_model.h5`,
+`flax_model.msgpack`, their numbered shards and their index files. A native
+weights file with its own shard index does not qualify as a standalone export.
+
+When curl reports a truncated HTTP checkpoint or a receive error after writing
+data, the worker can request the remaining bytes immediately. It sends
+`If-Range` when the origin supplied a strong ETag, so the origin can signal
+a changed file. A refused range starts a fresh download. Failures that
+transfer no data retain their retry backoff.
 
 A source with no model behind it (nothing at the URL, a directory with no
 weights, a file that is neither a GGUF nor an archive) stops the model as
@@ -258,10 +297,56 @@ serves on as it was started until its replacement serves (see
 | `max_hourly_usd` | account limit | The most this model's machine may cost per hour. |
 | `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
 
-The relay asks every cloud with a working key, and takes the cheapest machine
-that fits. If that one turns out to be gone, it tries the next. A host that
-started badly the last time it was rented is passed over (see
-[How the fleet is kept in line](#how-the-fleet-is-kept-in-line)).
+The first request after a quiet period wakes the fleet immediately. Further
+wakes within 250 ms share a fleet pass. The relay asks every eligible cloud
+concurrently. For a regular launch it starts with the lowest quoted first-hour
+bill, including one-time fees. A smaller card wins when quotes and expected
+startup times are comparable. The relay learns from the last seven days of this
+account's launches of the same model configuration, including the runtime. It
+uses host observations first, then that cloud's GPU, memory size and service
+tier. Three completed boots give a median. With five outcomes, failed boots
+and machines stopped when another served first also contribute the time spent
+waiting as a lower bound. For an infrastructure failure, the relay also
+accounts for the time another boot typically takes before a request can run.
+
+A model on its first launch can borrow one timing from other models in the same
+account. The relay measures from the rental request to the container's first
+contact, before checkpoint preparation. It compares the same runtime, launch
+image reference, GPU count, and CPU, RAM and disk request over the past 24
+hours, using the host first and then the cloud, GPU, VRAM and service tier. Among identical hourly rates and
+fees, a host can win when its upper-quartile contact time beats the selected
+host's lower quartile by at least 30 seconds and 25%. Each side needs five
+outcomes. An interrupted launch contributes the time the caller actually waited.
+Fresh startup measurements for the target model take precedence. After three
+completed boots, exploratory launches can gather the model's own load times on
+other eligible machines.
+
+A recent stall can stop a host from winning on its older fast times. A recent
+fast contact can return a recovering host to ordinary traffic. On exploration
+turns the relay can recheck slower hosts after one to six hours, with longer
+intervals for larger observed delays. These comparisons use ordinary rentals.
+
+A machine with a higher hourly rate can earn regular placements when its upper
+quartile startup time beats the cheaper machine's lower quartile by at least
+60 seconds and 25%. The projected bill must cover the higher rate for the
+longest of one hour, the idle timeout, and recent observed serving durations.
+Savings must also cover any higher entry fee even if the rental ends as soon
+as the machine starts serving. Models configured to keep a machine rented
+continuously keep the cheaper quote. The fleet credits the cheaper machine with
+elapsed compute time only after rental confirmation and the container's first
+contact with the relay. A cloud can accept a rental before its compute billing
+starts. [Salad billing FAQ](https://cloud-support.salad.com/article/483-organizations-billing).
+
+About one in five requested launches explores among comparable quotes and
+under-sampled providers or cards. A nearby rate becomes eligible for a trial
+after repeated slow starts on the cheaper machine. The trial must have the same
+or a lower entry fee, with at most a 10% higher hourly rate. Its projected
+premium must fit within a quarter of the cheaper machine's lower-quartile paid
+startup time, capped at two minutes of rent. When even the faster quarter
+of cheap boots takes five minutes, the relay can use successive requested
+launches to test alternatives. A slow cohort can be sampled again after a day.
+If an offer sells out, the relay tries the remaining offers in price order
+with the same policy. See [host and cloud cooldowns](#how-the-fleet-is-kept-in-line).
 
 `scaling` says how many and for how long.
 
@@ -389,6 +474,134 @@ curl -s https://api.modelrelay.io/v1/models -H "Authorization: Bearer $MODELRELA
    "virtual_model": {"state": "cold"}}
 ]}
 ```
+
+## Measuring cold starts
+
+For streaming requests to chat completions, completions, Responses and Messages,
+the relay logs `cold_ttft_ms` when the first event containing generated text,
+reasoning or tool output arrives. It starts the clock at request admission if
+the account has no connected worker serving that model. The same event gives
+`queue_ms`, `dispatch_to_token_ms`, the model, request ID and managed instance
+ID when available. Use the instance ID to join the sample to its cloud, GPU,
+rental price, contact and ready times in the fleet history.
+
+During a launch, the relay logs `offer_lookup_ms` for each cloud, with the
+same instance ID, the success flag, and the number of offers returned on
+success. The lookups run together. Use the longest lookup to estimate how
+much time the caller spent waiting for the price comparison. A search that
+finds no machine also logs its results under its own ID.
+
+Each attempted rental logs a `virtual model placement` event with the instance
+ID, the first ranked quote, the runtime, selected cloud, GPU, service tier, price, and selection reason.
+To replay placement locally, run
+`cargo test -p modelrelay-fleet --lib mixed_price_markets -- --nocapture`.
+It compares the previous policy, the cheapest first-hour quote, and the
+current selector across 240 synthetic launches each for vLLM and SGLang.
+It reports startup percentiles, modeled bills, and the distribution of rentals.
+
+To replay first launches of previously unseen models, run
+`cargo test -p modelrelay-fleet --lib new_models_across_providers -- --nocapture`.
+The replay uses four equal-price providers, varying availability and one provider
+that recovers during the run. It reports time to ready and provider usage for
+vLLM and SGLang. The placement event records `observed_image_contact` when
+another model's image timings change the selection.
+
+To reproduce the offer lookup timings locally, run
+`cargo test -p modelrelay-fleet --test offer_search -- --nocapture`. The
+fixtures add 75 ms to each local API response and report the elapsed time
+for both RunPod catalogs and a six-class Salad stock check.
+
+To measure the whole relay path from a cold HTTP request to its first
+generated text, run the local streaming benchmark below. It starts a real
+worker only after a mock rental, with 100 ms of simulated model loading.
+It exercises the queue, worker registration, dispatch and streaming on
+loopback. When work is already queued, the relay can send the first request
+in the same socket write as the worker's registration acknowledgment. The
+worker receives the acknowledgment first. Requests over 16 KiB use the
+regular dispatch path.
+
+```bash
+cargo test -p modelrelay-server --test virtual_models benchmark_cold_stream_first_output \
+  -- --ignored --nocapture
+```
+
+To include a checkpoint transfer in client TTFT, set
+`MODELRELAY_BENCH_CHECKPOINT_URL` to the URL of a small checkpoint on a
+local HTTP server. Each mock rental runs the fleet's download script in a
+fresh directory before the simulated load. Run against the same origin and
+set `MODELRELAY_BENCH_BASELINE` to an older `bootstrap.rs` to compare the two.
+
+For a native Hub repository, set `MODELRELAY_BENCH_HUB_REPO` to its ID
+instead. The benchmark runs the installed Python `huggingface_hub` client
+against `HF_ENDPOINT`. Set `HF_HOME` to the prepared image cache's home
+directory to measure reuse. Each trial gets a fresh working cache.
+
+Several callers can wait on one boot. Use the earliest admission for each
+instance when comparing the full cold wait. Compare distinct rentals for the
+same model configuration, and count timed-out requests
+and failed rentals alongside successes. An interrupted stream with no output
+produces no TTFT sample. The relay examines up to 64 KiB of each cold stream's
+opening events. Role announcements, keepalives and HTTP headers leave the clock
+running.
+
+To compare checkpoint preparation locally, the fleet benchmark runs the actual
+boot script against a loopback HTTP server with fresh directories for each
+trial. It reports elapsed time and GET counts for listed shards, an
+eight-component checkpoint with nested indexes, a host with listing disabled,
+a compressed 128 MiB checkpoint, and a directory that redirects to its index.
+The `mixed/` fixture measures transfer order with twelve small configuration
+files, two slower weight files and a slower tokenizer.
+The component fixture retrieves 17 indexes and nine files. The redirect
+fixture includes two links to the tokenizer directory and a hidden cache tree.
+To compare your working tree to a particular commit, save that commit's
+bootstrap and pass its path to the test.
+
+```bash
+git show HEAD:crates/modelrelay-fleet/src/bootstrap.rs > /tmp/baseline-bootstrap.rs
+MODELRELAY_BENCH_BASELINE=/tmp/baseline-bootstrap.rs cargo test -p modelrelay-fleet \
+  --lib benchmark_checkpoint_preparation -- --ignored --nocapture
+```
+
+Use `benchmark_interrupted_checkpoint` in the same command to exercise two
+mid-file disconnects. It reports the time to assemble the verified file,
+request count, and response body bytes with the real retry delays.
+
+For an image you already build, the worker can be installed on its `PATH`.
+A prepopulated Hugging Face Hub cache can be selected with `HF_HUB_CACHE` in
+the model's `env`. Pin the model revision to the commit used to populate it.
+[Hugging Face cache settings](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables)
+
+With default cache settings, vLLM and SGLang can reuse completed files from
+the image's Hub cache when the payload and the fleet's working cache share
+a filesystem that supports cheap hard links, such as ext4 or XFS. The Hub
+client resolves the requested revision and fetches files whose hashes are
+missing. This also works when only some shards match a newer revision.
+Separate mounts and overlay filesystems use the normal download path.
+
+For llama.cpp and vLLM, a source such as
+`org/repo/weights.gguf@<40-hex-commit>` lets the bootstrap open the exact
+file in the Hub snapshot without a download or a working copy. With the
+default cache settings it also checks the image's original Hub cache.
+A missing file, broken link or invalid GGUF signature falls back to the
+source URL. [Hub snapshot layout](https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache)
+
+To measure this path, run the following benchmark. Each trial starts with a
+fresh working directory and a prepared 64 MiB file. The benchmark checks the
+bytes returned and reports elapsed time and transfer size. Set
+`MODELRELAY_BENCH_BASELINE` as above for a paired comparison.
+
+```bash
+cargo test -p modelrelay-fleet --lib benchmark_pinned_gguf_cache -- --ignored --nocapture
+```
+
+For a vLLM image, a compilation cache produced by an existing run with the
+same model, runtime, GPU and serving configuration can be packaged at its
+usual path, `~/.cache/vllm/torch_compile_cache`. Include the matching Triton
+cache if the image sets `TRITON_CACHE_DIR`. Check for a cache hit in the server
+log and include image-pull time and transfer charges in the comparison. A
+larger layer pays off only if it saves more than it costs to deliver.
+[vLLM compilation cache](https://docs.vllm.ai/en/stable/design/torch_compile/#compilation-cache)
+
 
 ## Spending limits and the off switch
 
@@ -556,7 +769,8 @@ What follows from that:
 - **A rental the relay is unsure about is found again.** Every machine is
   named after the relay and the instance, so a rental that succeeded after
   the call timed out is recognised in the next listing, or when it calls
-  home.
+  home. When the machine knows its provider rental ID, it sends it with
+  the boot script request. That request also serves as the first boot report.
 - **Strays are ended.** A machine carrying this relay's name that the relay
   has no record of is ended. Machines without that name are never touched.
 - **Nothing is rented where the fleet cannot look.** While a cloud account's
@@ -597,12 +811,13 @@ What follows from that:
 - **A slow start gets a second machine.** A machine calls home once its
   image is pulled, a few minutes after it is rented on a host with a working
   link. One that has not after `hedge_after_secs` (seven minutes), while a
-  request waits and nothing serves, gets a second machine rented beside it:
-  never on the same host, and on another cloud when one has a machine for no
-  more than half again the price. Whichever serves first is kept and the
-  other is ended at once, as `another machine was ready first`. Two is the
-  most, both count against the account's limits, and for those minutes both
-  are paid for.
+  request waits and nothing serves, gets a second machine on a different host.
+  The relay prices each backup for the configured hedge interval, up to one
+  hour, including its full one-time fee. It prefers another cloud within 50%
+  of both the lowest backup quote for that interval and its hourly rate.
+  Whichever serves first is kept and the other is ended at once, as
+  `another machine was ready first`. Two is the most, both count against the
+  account's limits, and both accrue charges while rented.
 - **A machine is checked against its listing.** Before anything is
   downloaded, the machine's GPUs are counted and their memory read. A machine
   with fewer GPUs than it was rented for, or with a tenth or more less memory
@@ -611,7 +826,8 @@ What follows from that:
   this the model server would find the shortfall only after the weights were
   down, and say the model did not fit.
 - **Weights are downloaded several files at a time.** A model whose source is
-  a directory at a URL has six of its files fetched at once. A host gives
+  a directory at a URL has up to six files in flight. Each freed slot can
+  start the next file immediately. A host gives
   one connection only so much, and the weights are most of what a cold start
   waits for.
 - **A changed model is served as it was until its replacement serves.**
@@ -654,10 +870,10 @@ What follows from that:
 
 | Cloud | Worth knowing |
 |---|---|
-| RunPod | Per-second billing. |
+| RunPod | Per-second billing. The relay reads the Secure and Community catalogs concurrently and compares both sets of quotes. |
 | Vast.ai | A marketplace of hosts of varying quality. Disk is priced separately and is included in the hourly price shown. Its ARM machines, such as the GB10, are left out: see [Limits](#limits). |
 | Lium | Ends every rental after 24 hours at most. A model kept warm is replaced then. Ends a rental that is slow to pull its image: hosts downloading at about 330 Mbps were ended six minutes into pulling the vLLM image, so hosts under 800 Mbps are not rented. |
-| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. |
+| SaladCloud | Needs an organization and a project along with the key. Rents one GPU per instance, on machines that can be reclaimed at any time. For a model or an offers preview, the relay checks stock on the six cheapest eligible GPU classes, up to three at once per client. |
 | Clore.ai | Charges a fixed fee of about $0.10 per rental on top of the hourly price, and ends every rental after 24 hours at most. |
 
 ## Limits

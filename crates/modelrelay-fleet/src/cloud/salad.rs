@@ -1,9 +1,11 @@
 //! `SaladCloud`: container groups on consumer GPUs, rented by GPU class.
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use modelrelay_protocol::fleet_api::CloudKind;
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::http::{Api, encode_script, num, text, valid_price};
 use super::{
@@ -16,8 +18,10 @@ const MAX_CPU: u32 = 16;
 const MAX_RAM_GB: u32 = 60;
 const MAX_DISK_GB: u32 = 250;
 
-/// Stock is asked for one class at a time, so only the cheapest few are asked.
+/// Availability is reported per class. Limit both the number of checks
+/// and the number of simultaneous requests to the organization.
 const MAX_STOCK_CHECKS: usize = 6;
+const STOCK_CONCURRENCY: usize = 3;
 
 /// A `SaladCloud` organization and project.
 #[derive(Debug)]
@@ -25,6 +29,7 @@ pub struct Salad {
     api: Api,
     organization: String,
     project: String,
+    stock_slots: Semaphore,
 }
 
 impl Salad {
@@ -48,6 +53,7 @@ impl Salad {
             ),
             organization: organization.to_string(),
             project: project.to_string(),
+            stock_slots: Semaphore::new(STOCK_CONCURRENCY),
         }
     }
 
@@ -61,6 +67,7 @@ impl Salad {
     /// How many machines of a class are free right now, or `None` when Salad
     /// will not say.
     async fn stock(&self, class_id: &str, need: &Need) -> Option<u32> {
+        let _slot = self.stock_slots.acquire().await.ok()?;
         let body = json!({
             "gpu_classes": [class_id],
             "cpu": need.min_cpu_cores.clamp(1, MAX_CPU),
@@ -136,17 +143,12 @@ fn group_to_rental(group: &Value) -> Option<Rental> {
     })
 }
 
-#[async_trait]
-impl Cloud for Salad {
-    fn kind(&self) -> CloudKind {
-        CloudKind::Salad
-    }
-
-    fn caps(&self) -> CloudCaps {
-        caps_of(CloudKind::Salad)
-    }
-
-    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+impl Salad {
+    async fn available_offers(
+        &self,
+        need: &Need,
+        gpu_models: Option<&[String]>,
+    ) -> Result<Vec<Offer>, CloudError> {
         // A Salad container holds one GPU and has fixed ceilings.
         if need.gpu_count != 1
             || need.min_cpu_cores > MAX_CPU
@@ -191,25 +193,46 @@ impl Cloud for Salad {
                     id,
                 })
             })
+            .filter(|offer| {
+                gpu_models
+                    .is_none_or(|models| super::rank::unfit_reason(offer, need, models).is_none())
+            })
             .collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.hourly_usd.total_cmp(&b.hourly_usd));
         candidates.truncate(MAX_STOCK_CHECKS);
 
-        let mut offers = Vec::with_capacity(candidates.len());
-        for mut offer in candidates {
-            match self.stock(&offer.id, need).await {
-                Some(0) => {}
-                Some(free) => {
-                    offer.availability = Some(format!("{free} free"));
-                    offers.push(offer);
-                }
-                None => {
-                    offer.availability = Some("unknown".to_string());
-                    offers.push(offer);
-                }
-            }
-        }
-        Ok(offers)
+        let checks = candidates.into_iter().map(|mut offer| async move {
+            offer.availability = Some(match self.stock(&offer.id, need).await {
+                Some(0) => return None,
+                Some(free) => format!("{free} free"),
+                None => "unknown".to_string(),
+            });
+            Some(offer)
+        });
+        Ok(join_all(checks).await.into_iter().flatten().collect())
+    }
+}
+
+#[async_trait]
+impl Cloud for Salad {
+    fn kind(&self) -> CloudKind {
+        CloudKind::Salad
+    }
+
+    fn caps(&self) -> CloudCaps {
+        caps_of(CloudKind::Salad)
+    }
+
+    async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        self.available_offers(need, None).await
+    }
+
+    async fn offers_for_model(
+        &self,
+        need: &Need,
+        gpu_models: &[String],
+    ) -> Result<Vec<Offer>, CloudError> {
+        self.available_offers(need, Some(gpu_models)).await
     }
 
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError> {

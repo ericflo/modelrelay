@@ -1089,8 +1089,11 @@ impl Fleet {
         let answers = join_all(asking.into_iter().map(|cloud| async move {
             let offers = match self.client(owner, cloud).await {
                 Ok(client) => {
-                    match tokio::time::timeout(Duration::from_secs(45), client.offers(need_ref))
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_secs(45),
+                        client.offers_for_model(need_ref, &constraints.gpu_models),
+                    )
+                    .await
                     {
                         Ok(result) => result.map_err(|error| error.to_string()),
                         Err(_) => Err("did not answer in time".to_string()),
@@ -1113,6 +1116,8 @@ impl Fleet {
         let ranked = rank(offers, &need, &constraints.gpu_models, &|offer| {
             aside.contains(&offer.cooldown_key())
         });
+        // A preview has constraints but no model. Apply the same preference
+        // for a smaller fitting card without incorporating boot samples.
         OffersResponse {
             data: ranked
                 .into_iter()

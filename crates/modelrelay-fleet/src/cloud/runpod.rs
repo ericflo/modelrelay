@@ -109,9 +109,11 @@ impl Cloud for RunPod {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
+        let (secure, community) =
+            tokio::try_join!(self.catalog("SECURE"), self.catalog("COMMUNITY"))?;
         let mut offers = Vec::new();
-        for (cloud, price_key) in [("SECURE", "secure"), ("COMMUNITY", "community")] {
-            for gpu in self.catalog(cloud).await? {
+        for (catalog, price_key) in [(secure, "secure"), (community, "community")] {
+            for gpu in catalog {
                 let Some(id) = text(&gpu, "id") else {
                     continue;
                 };

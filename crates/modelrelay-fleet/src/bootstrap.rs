@@ -46,6 +46,7 @@ pub struct BootSpec<'a> {
 #[must_use]
 pub fn stage1(relay_url: &str, token: &str, instance_id: &str) -> String {
     STAGE1
+        .replace("@@CLOUD_ID@@", CLOUD_ID)
         .replace("@@RELAY@@", &quote(relay_url))
         .replace("@@TOKEN@@", &quote(token))
         .replace("@@INSTANCE@@", &quote(instance_id))
@@ -81,6 +82,10 @@ fn write_files(dir: &str, files: &BTreeMap<String, String>) -> String {
 /// The stage-2 script for one instance.
 #[must_use]
 pub fn stage2(spec: &BootSpec<'_>) -> String {
+    stage2_for_bootstrap(spec, false)
+}
+
+pub(crate) fn stage2_for_bootstrap(spec: &BootSpec<'_>, boot_reported: bool) -> String {
     let mut exports = String::new();
     if let Some(token) = spec.hf_token.filter(|token| !token.is_empty()) {
         let token = quote(token);
@@ -112,6 +117,8 @@ pub fn stage2(spec: &BootSpec<'_>) -> String {
             "TOKEN" => out.push_str(&quote(spec.token)),
             "INSTANCE" => out.push_str(&quote(spec.instance_id)),
             "MODEL_ID" => out.push_str(&quote(spec.model_id)),
+            "CLOUD_ID" => out.push_str(CLOUD_ID),
+            "BOOT_REPORTED" => out.push(if boot_reported { '1' } else { '0' }),
             "PORT" => out.push_str(&spec.plan.port.to_string()),
             "HEALTH_PATH" => out.push_str(&quote(&spec.plan.health_path)),
             "HEALTH_LENIENT" => out.push(if spec.plan.health_lenient { '1' } else { '0' }),
@@ -152,11 +159,24 @@ fi
 exit 0
 "#;
 
+// A rental can report its provider ID even when the create call lost its reply.
+const CLOUD_ID: &str = r#"MR_CLOUD_ID="${RUNPOD_POD_ID:-${CONTAINER_ID:-}}"
+if [ -z "$MR_CLOUD_ID" ]; then
+  for mr_file in /init-clore-order-*.sh; do
+    if [ -e "$mr_file" ]; then
+      MR_CLOUD_ID="${mr_file#/init-clore-order-}"
+      MR_CLOUD_ID="${MR_CLOUD_ID%.sh}"
+    fi
+  done
+fi
+if (( ${#MR_CLOUD_ID} > 80 )) || [[ "$MR_CLOUD_ID" == *[!a-zA-Z0-9_-]* ]]; then MR_CLOUD_ID=""; fi"#;
+
 const STAGE1: &str = r#"#!/usr/bin/env bash
 # Model Relay fleet bootstrap, stage 1: fetch stage 2 from the relay and run it.
 R=@@RELAY@@
 T=@@TOKEN@@
 I=@@INSTANCE@@
+@@CLOUD_ID@@
 # An image without curl is given one. The install is tried again on every
 # pass: a container's network or package lock is often not ready at its start.
 mr_curl() {
@@ -169,7 +189,8 @@ mr_curl() {
   command -v curl >/dev/null 2>&1
 }
 n=0
-until mr_curl && curl -fsSL -m 60 -H "Authorization: Bearer $T" -o /tmp/mr-stage2.sh "$R/v1/fleet/bootstrap?instance=$I"; do
+until mr_curl && SECONDS=0 && curl -fsSL -m 60 -G --data-urlencode "cloud_id=$MR_CLOUD_ID" \
+  -H "Authorization: Bearer $T" -o /tmp/mr-stage2.sh "$R/v1/fleet/bootstrap?instance=$I"; do
   n=$((n + 1))
   if [ "$n" -ge 60 ]; then
     echo "mr: could not reach $R; giving up"
@@ -183,7 +204,7 @@ until mr_curl && curl -fsSL -m 60 -H "Authorization: Bearer $T" -o /tmp/mr-stage
   fi
   sleep 15
 done
-exec bash /tmp/mr-stage2.sh
+exec bash /tmp/mr-stage2.sh --boot-reported "$MR_CLOUD_ID" "$SECONDS"
 "#;
 
 const STAGE2: &str = r#"#!/usr/bin/env bash
@@ -210,12 +231,7 @@ export MR_MODEL_ID MR_PORT
 # The cloud's own ID for this rental, where the container can tell. If the
 # relay lost track of the rental while it was being made, this is how it
 # finds it again.
-MR_CLOUD_ID="${RUNPOD_POD_ID:-${CONTAINER_ID:-}}"
-if [ -z "$MR_CLOUD_ID" ]; then
-  for mr_file in /init-clore-order-*.sh; do
-    if [ -e "$mr_file" ]; then MR_CLOUD_ID=$(basename "$mr_file" .sh | sed 's/^init-clore-order-//'); fi
-  done
-fi
+@@CLOUD_ID@@
 
 mr_log() { echo "[mr $(date -u +%H:%M:%S)] $*"; }
 
@@ -301,8 +317,10 @@ mr_die() {
 # Returns 2 when the host says the file is not there or not to be had, which
 # asking again would not change, and leaves what it answered in MR_HTTP.
 mr_fetch() {
-  local url="$1" dest="$2" try=0 auth=() code
+  local url="$1" dest="$2" auth=() conditional=() etag="" tag range total size
+  local try offset rc reply result code etag_changed expected="" range_supported=1
   MR_HTTP=""
+  MR_EFFECTIVE_URL=""
   case "$url" in
     https://huggingface.co/* | https://hf.co/*)
       if [ -n "${HF_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $HF_TOKEN"); fi
@@ -310,7 +328,18 @@ mr_fetch() {
   esac
   [ -s "$dest" ] && return 0
   mkdir -p "$(dirname "$dest")"
-  until code=$(curl -fL -sS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} -o "$dest.part" -w '%{http_code}' "$url"); do
+  for ((try = 1; try <= 4; try++)); do
+    offset=0
+    if [ "$range_supported" = 0 ]; then rm -f "$dest.part" || return 1; fi
+    if [ -s "$dest.part" ]; then offset=$(wc -c < "$dest.part"); fi
+    if [ "$offset" = 0 ]; then expected=""; fi
+    conditional=()
+    if [ "$offset" -gt 0 ] && [ -n "$etag" ]; then conditional=(-H "If-Range: $etag"); fi
+    rc=0
+    reply=$(curl -fLsS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} \
+      ${conditional[@]+"${conditional[@]}"} -D - -o "$dest.part" -w '\n%{http_code} %{url_effective}' "$url") || rc=$?
+    result="${reply##*$'\n'}"
+    code="${result%% *}"
     case "$code" in
       401 | 403 | 404 | 410)
         rm -f "$dest.part"
@@ -318,25 +347,102 @@ mr_fetch() {
         return 2
         ;;
     esac
-    try=$((try + 1))
-    if [ "$try" -ge 4 ]; then return 1; fi
-    if [ "$try" -ge 2 ]; then rm -f "$dest.part"; fi
+    tag=""
+    if [ "$offset" -gt 0 ] || [ "$rc" = 18 ] || [ "$rc" = 56 ]; then
+      tag=$(mr_fetch_header etag <<< "$reply")
+    fi
+    etag_changed=0
+    if [ -n "$etag" ] && [ -n "$tag" ] && [ "$tag" != "$etag" ]; then
+      etag_changed=1
+      case "$code" in 200 | 206 | 416) rc=33 ;; esac
+    fi
+    case "$code:$rc" in
+      200:0)
+        # curl can accept a same-length full response to a range request
+        # without writing its body. Reuse it only with a matching validator.
+        if [ "$offset" -gt 0 ] && { [ -z "$etag" ] || [ -z "$tag" ]; }; then
+          rc=33
+        fi
+        ;;
+      206:0 | 206:18 | 206:56)
+        range=$(mr_fetch_header content-range <<< "$reply")
+        total="${range##*/}"
+        if [ "$total" = '*' ]; then total="$expected"; fi
+        if [[ ! "$range" =~ ^bytes\ ([0-9]+)-([0-9]+)/([0-9]+|\*)$ ]] || [ "${BASH_REMATCH[1]}" != "$offset" ]; then
+          rc=33
+        elif [ -n "$expected" ] && [ "$total" != "$expected" ]; then
+          rc=33
+        elif [ "$rc" = 0 ]; then
+          # Some origins cap a range even when curl received that whole
+          # response. Compare the assembled file with the object's size.
+          size=$(wc -c < "$dest.part")
+          if [ "${BASH_REMATCH[2]}" != "$((size - 1))" ]; then
+            rc=33
+          elif [ -n "$total" ] && [ "$size" != "$total" ]; then
+            if [ "$size" -lt "$total" ]; then rc=18; else rc=33; fi
+          fi
+        fi
+        ;;
+      416:0 | 416:22)
+        # curl can report success for an unsatisfied range, including
+        # when the local partial file is longer than the remote object.
+        range=$(mr_fetch_header content-range <<< "$reply")
+        [ "$offset" -gt 0 ] || return 1
+        if [ "$range" = "bytes */$offset" ] && { [ -z "$expected" ] || [ "$expected" = "$offset" ]; } &&
+           [ "$(wc -c < "$dest.part")" = "$offset" ]; then
+          rc=0
+        else
+          rc=33
+        fi
+        ;;
+    esac
+    if [ "$rc" = 0 ]; then
+      if [ "$offset" = 0 ] && [ "$code" = 200 ]; then MR_EFFECTIVE_URL="${result#* }"; fi
+      mv "$dest.part" "$dest"
+      return $?
+    fi
+    if [ "$rc" = 33 ]; then
+      rm -f "$dest.part" || return 1
+      etag=""
+      if [ "$offset" -gt 0 ]; then
+        if [ "$code" = 200 ] && [ "$etag_changed" = 0 ]; then range_supported=0; fi
+        continue
+      fi
+    fi
+    [ "$try" -lt 4 ] || return 1
+    # Resume immediately only after a response body made progress. HTTP
+    # throttling and failures with no new bytes keep their normal backoff.
+    case "$code:$rc" in
+      200:18 | 206:18 | 200:56 | 206:56)
+        if [ "$range_supported" = 1 ] && [ -s "$dest.part" ] && [ "$(wc -c < "$dest.part")" -gt "$offset" ]; then
+          if [ -n "$tag" ]; then etag="$tag"; fi
+          if [ "$code" = 200 ]; then total=$(mr_fetch_header content-length <<< "$reply"); fi
+          if [[ "$total" =~ ^[0-9]+$ ]]; then expected="$total"; fi
+          continue
+        fi
+        ;;
+    esac
+    if [ "$try" -ge 2 ]; then rm -f "$dest.part"; etag=""; fi
     sleep $((try * 5))
   done
-  mv "$dest.part" "$dest"
+  return 1
+}
+
+# Read the final response's header from curl -D, across redirects and retries.
+mr_fetch_header() {
+  awk -v field="$1" '
+    /^HTTP\// { value = "" }
+    index(tolower($0), field ":") == 1 {
+      sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t\r]+$/, "")
+      if (field == "content-range") { $0 = tolower($0); $1 = $1 }
+      if (field == "etag" && $0 !~ /^"[^"[:space:][:cntrl:]]*"$/) $0 = ""
+      value = $0
+    }
+    END { print value }'
 }
 
 # How many files of a directory are downloaded at once.
 MR_FETCHES=6
-
-# Counts which of the given processes are still running.
-mr_alive() {
-  local pid n=0
-  for pid in "$@"; do
-    if kill -0 "$pid" 2>/dev/null; then n=$((n + 1)); fi
-  done
-  echo "$n"
-}
 
 # Downloads the files named on standard input, as paths below BASE, into
 # DIR, several at a time: a host gives one connection only so much, and a
@@ -344,17 +450,28 @@ mr_alive() {
 # there are, for the progress that is reported. Returns 1 with MR_WHY set to
 # the first file that could not be had.
 mr_fetch_all() {
-  local base="$1" query="$2" dir="$3" total="$4" path name pid n=0 pids=() failed="$MR_DATA/fetch-failed"
+  local base="$1" query="$2" dir="$3" total="$4" mode="${5:-required}"
+  local path name pid n=0 pids=() running=() failed="$MR_DATA/fetch-failed"
   mkdir -p "$MR_DATA"
   rm -f "$failed"
   while IFS= read -r path; do
     name=$(mr_decode "$path")
     case "/$name/" in */../* | *//*) continue ;; esac
-    while [ "$(mr_alive ${pids[@]+"${pids[@]}"})" -ge "$MR_FETCHES" ]; do sleep 1; done
+    while [ -n "${pids[0]:-}" ] && [ "${#pids[@]}" -ge "$MR_FETCHES" ]; do
+      running=()
+      for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then running+=("$pid"); fi
+      done
+      pids=(${running[@]+"${running[@]}"})
+      if [ -n "${pids[0]:-}" ] && [ "${#pids[@]}" -ge "$MR_FETCHES" ]; then
+        # Wake as soon as any slot is free. Older bash only waits by PID.
+        wait -n 2>/dev/null || wait "${pids[0]}" 2>/dev/null
+      fi
+    done
     [ -s "$failed" ] && break
     n=$((n + 1))
     mr_phase downloading "$name ($n of $total)"
-    (mr_fetch "$base$path$query" "$dir/$name" || printf '%s\n' "$name" >> "$failed") &
+    (mr_fetch "$base$path$query" "$dir/$name" || [ "$mode" = optional ] || printf '%s\n' "$name" >> "$failed") &
     pids+=("$!")
   done
   for pid in ${pids[@]+"${pids[@]}"}; do
@@ -393,24 +510,57 @@ mr_wanted() {
   grep -vE '(^|/)\.|^/|(^|/)(optimizer|scheduler|scaler)\.(pt|bin)$|(^|/)rng_state[^/]*\.pth$|(^|/)training_args\.bin$' | sort -u
 }
 
-# Prints the files that a web server's index page of a directory links to,
-# and those of the directories below it. Paths come out as links write
-# them, percent-encoded.
-mr_list_html() {
-  local base="$1" query="$2" prefix="$3" depth="$4" href
-  curl -fsSL -m 60 --retry 2 "$base$prefix$query" 2>/dev/null | head -c 8000000 |
+# Prints the relative file and directory links from one HTML index.
+mr_html_links() {
+  local base="$1" query="$2" prefix="$3"
+  if [ -n "${4:-}" ]; then
+    head -c 8000000 "$4"
+  else
+    curl -fsSL -m 60 --retry 2 "$base$prefix$query" 2>/dev/null | head -c 8000000
+  fi |
     grep -oiE "<a [^>]*href=(\"[^\"]*\"|'[^']*')" |
-    sed -E "s/^.*[hH][rR][eE][fF]=.//; s/.\$//; s/&amp;/\\&/g" |
-    while IFS= read -r href; do
-      href="${href#./}"
-      case "$href" in
-        "" | /* | \?* | \#* | ..* | *://* | mailto:* | javascript:* | *\?* | *\#*) continue ;;
+    MR_HTML_PREFIX="$prefix" awk '
+      BEGIN { prefix = ENVIRON["MR_HTML_PREFIX"] }
+      {
+        sub(/^.*[hH][rR][eE][fF]=./, ""); sub(/.$/, ""); gsub(/&amp;/, "\\&"); sub(/^\.\//, "")
+        if ($0 == "" || $0 ~ /^([./]|mailto:|javascript:)/ || $0 ~ /[?#]/ ||
+            index($0, "/.") || index($0, "://")) next
+        if ($0 !~ /\/$/ || !dirs[$0]++) print prefix $0
+      }'
+}
+
+# Split a level between at most SLOTS readers. Each writes to its own pipe
+# so paths from different indexes stay intact even when a page fills a pipe.
+mr_html_level() {
+  local base="$1" query="$2" page="$3" slots="$4" prefix left split
+  shift 4
+  if (( $# < slots )); then slots=$#; fi
+  if (( slots <= 1 )); then
+    for prefix in "$@"; do mr_html_links "$base" "$query" "$prefix" "$page"; done
+    return
+  fi
+  left=$((slots / 2))
+  split=$(($# * left / slots))
+  cat <(mr_html_level "$base" "$query" "" "$left" "${@:1:split}") \
+      <(mr_html_level "$base" "$query" "" "$((slots - left))" "${@:split+1}")
+}
+
+# Traverse one level at a time so nested listings share one concurrency
+# limit. A cached redirect page can supply the root index.
+mr_list_html() {
+  local base="$1" query="$2" page="${3:-}" depth path dirs=("") next=()
+  for ((depth = 0; depth <= 6; depth++)); do
+    next=()
+    while IFS= read -r path; do
+      case "$path" in
+        */) next+=("$path") ;;
+        *) printf '%s\n' "$path" ;;
       esac
-      case "$href" in
-        */) [ "$depth" -ge 6 ] || mr_list_html "$base" "$query" "$prefix$href" $((depth + 1)) ;;
-        *) printf '%s\n' "$prefix$href" ;;
-      esac
-    done
+    done < <(mr_html_level "$base" "$query" "$page" "$MR_FETCHES" "${dirs[@]}")
+    [ -n "${next[0]:-}" ] || break
+    dirs=("${next[@]}")
+    page=""
+  done
 }
 
 # Lists a directory on a host that keeps one index of all its files at its
@@ -538,13 +688,12 @@ mr_probe_dir() {
   fi
   # Whatever else a model directory may hold. Most of these are absent.
   mr_phase downloading "the tokenizer and settings"
-  for name in generation_config.json tokenizer.json tokenizer_config.json special_tokens_map.json \
-    added_tokens.json vocab.json vocab.txt merges.txt tokenizer.model spiece.model \
-    sentencepiece.bpe.model chat_template.jinja chat_template.json preprocessor_config.json \
-    processor_config.json image_processor_config.json video_preprocessor_config.json \
-    params.json tekken.json; do
-    mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null
-  done
+  local settings=(generation_config.json tokenizer.json tokenizer_config.json special_tokens_map.json
+    added_tokens.json vocab.json vocab.txt merges.txt tokenizer.model spiece.model
+    sentencepiece.bpe.model chat_template.jinja chat_template.json preprocessor_config.json
+    processor_config.json image_processor_config.json video_preprocessor_config.json
+    params.json tekken.json)
+  mr_fetch_all "$base" "$query" "$dir" "${#settings[@]}" optional < <(printf '%s\n' "${settings[@]}")
   for name in $(mr_own_code "$dir"); do
     mr_fetch "$base$name$query" "$dir/$name" 2>/dev/null
   done
@@ -567,13 +716,31 @@ mr_download_dir() {
       ;;
   esac
   mr_phase downloading "listing the model's directory"
-  list=$(mr_list_html "$base" "$query" "" 0 | mr_wanted)
+  list=$(mr_list_html "$base" "$query" "${2:-}" | mr_wanted)
+  if [ -n "${2:-}" ]; then rm -f "$2"; fi
   [ -n "$list" ] || list=$(mr_list_site "$base" | mr_wanted)
   [ -n "$list" ] || list=$(mr_list_bucket "$base" | mr_wanted)
   if [ -z "$list" ]; then
     mr_probe_dir "$base" "$query" "$dir" || return 1
     MR_MODEL_PATH="$dir"
     return 0
+  fi
+  if [ "${3:-}" = safetensors-export ] &&
+     [[ "$list" == *"_optim_states.pt"* || "$list" == *tf_model* || "$list" == *flax_model* ]]; then
+    local paths=$'\n'"$list"$'\n' exclude
+    if [[ "$paths" == *$'\nconfig.json\n'* ]]; then
+      # Stock inference loaders can use either native export. The TensorFlow
+      # and Flax files are alternative serializations at the checkpoint root.
+      exclude='^(tf_model\.h5|flax_model\.msgpack)(\.index\.json)?$|^(tf_model-[0-9]{5}-of-[0-9]{5}\.h5|flax_model-[0-9]{5}-of-[0-9]{5}\.msgpack)$'
+      if [[ "$paths" == *$'\nmodel.safetensors\n'* && "$paths" != *$'\nmodel.safetensors.index.json\n'* ]]; then
+        # ZeRO partitions can hold the master weights. Skip these only for
+        # the standalone safetensors case, as before.
+        exclude+='|^global_step[0-9]+/((bf16|fp16)_)?zero_pp_rank_[0-9]+_mp_rank_[0-9]{2,}_optim_states\.pt$'
+        list=$(grep -vE "$exclude" <<< "$list")
+      elif [[ "$paths" == *$'\npytorch_model.bin\n'* && "$paths" != *$'\npytorch_model.bin.index.json\n'* ]]; then
+        list=$(grep -vE "$exclude" <<< "$list")
+      fi
+    fi
   fi
   if ! printf '%s\n' "$list" | grep -qv '/'; then
     tops=$(printf '%s\n' "$list" | cut -d/ -f1 | sort -u)
@@ -583,24 +750,110 @@ mr_download_dir() {
     fi
   fi
   total=$(printf '%s\n' "$list" | wc -l)
+  # Without size hints, give known weights and tokenizer data a head start
+  # over metadata. Leave unfamiliar payloads in their original queue slots.
+  if (( total > MR_FETCHES )); then
+    local ordered
+    if ordered=$(awk -F/ '
+      $NF ~ /\.(safetensors|gguf)$/ || $NF ~ /^pytorch_model(-[0-9]+-of-[0-9]+)?\.bin$/ {
+        weights[++w] = $0; next
+      }
+      $NF ~ /^(tokenizer\.(json|model)|spiece\.model|sentencepiece\.bpe\.model|tekken\.json|vocab\.(json|txt)|merges\.txt)$/ {
+        vocab[++v] = $0; next
+      }
+      $NF ~ /\.(json|txt|md|yaml|yml|toml|jinja|py)$/ || $NF ~ /^(README|LICENSE|NOTICE)$/ {
+        metadata[++m] = $0; next
+      }
+      { fixed[NR] = $0 }
+      END {
+        if (!w) exit 1
+        for (i = 1; i <= NR; i++) {
+          if (i in fixed) print fixed[i]
+          else if (wi < w) print weights[++wi]
+          else if (vi < v) print vocab[++vi]
+          else print metadata[++mi]
+        }
+      }' <<< "$list"); then
+      list="$ordered"
+    fi
+  fi
   mr_fetch_all "$base" "$query" "$dir" "$((total))" < <(printf '%s\n' "$list") || return 1
   MR_MODEL_PATH="$dir"
 }
 
+# Ask tar to recognise a member in a short decompressed prefix. Listing the
+# whole archive first would decompress large weights twice. The full extract
+# still checks the archive. Fall back for older formats and unusual headers.
+mr_is_tar() {
+  local file="$1" magic="$2" decoder
+  case "$magic" in
+    1f8b08*) decoder=gzip ;;
+    425a68*) decoder=bzip2 ;;
+    fd377a58) decoder=xz ;;
+    28b52ffd) decoder=zstd ;;
+    *) tar -tf "$file" >/dev/null 2>&1; return ;;
+  esac
+  (set +o pipefail; "$decoder" -dc < "$file" 2>/dev/null | head -c 65536 |
+    tar -tf - 2>/dev/null | grep -q .) || tar -tf "$file" >/dev/null 2>&1
+}
+
+# Let a native Hub client find the image's completed blobs on the working
+# disk. The client still resolves revisions, file lists and hashes itself.
+mr_reuse_hub_blobs() {
+  [ -n "${MR_IMAGE_HUB_CACHE:-}" ] && [ "${HF_HOME:-}" = "$MR_DATA/hf" ] || return 0
+  [ -z "${HF_HUB_CACHE:-}${HUGGINGFACE_HUB_CACHE:-}" ] || return 0
+  case "${HF_HUB_DISABLE_SYMLINKS:-}" in 1 | [Oo][Nn] | [Yy][Ee][Ss] | [Tt][Rr][Uu][Ee]) return 0 ;; esac
+  local source="$MR_IMAGE_HUB_CACHE/$1/blobs" dest="$HF_HOME/hub/$1/blobs" linked
+  [ -d "$source" ] && ! [ "$source" -ef "$dest" ] || return 0
+  mkdir -p "$dest" 2>/dev/null || return 0
+  # A hard link is metadata-only on these filesystems. OverlayFS may copy
+  # the entire lower-layer file up just to create a hard link.
+  case "$(stat -f -c %T "$dest" 2>/dev/null)" in
+    ext2/ext3 | ext4 | xfs | btrfs | tmpfs | zfs) ;;
+    *) return 0 ;;
+  esac
+  # Link completed regular files by their Git or LFS hash. ln -L follows
+  # image-side blob links. A working-cache prune can then unlink its own
+  # name without following a symlink back into the image. Existing entries
+  # win, and files on other mounts fall through to the usual download.
+  linked=$(LC_ALL=C find -L "$source" -maxdepth 1 -regextype posix-extended -type f -readable \
+    -regex '.*/([0-9a-f]{40}|[0-9a-f]{64})' -exec ln -Lv -t "$dest" -- {} + 2>/dev/null | wc -l)
+  if [ "$linked" -gt 0 ]; then mr_log "made $((linked)) image cache blobs available for $1"; fi
+}
+
 # Downloads the model at URL and sets MR_MODEL_PATH: to the file, to the
 # directory an archive of one unpacked to, or, for the URL of a directory,
-# to a directory holding its files.
+# to a directory holding its files. The optional second argument is a pinned
+# GGUF cache key. The third selects the stock safetensors directory loader.
 mr_download_model() {
   local url="$1" bare name file dir="$MR_DATA/model" magic entries answered
+  # Native GGUF loaders accept the snapshot path directly, including its
+  # siblings for split weights. Leave cached files in place.
+  if [ -n "${2:-}" ]; then
+    local root cached roots=("${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-${HF_HOME:-$MR_DATA/hf}/hub}}")
+    if [ -z "${HF_HUB_CACHE:-}${HUGGINGFACE_HUB_CACHE:-}" ] && [ "${roots[0]}" = "$MR_DATA/hf/hub" ] &&
+       [ -n "${MR_IMAGE_HUB_CACHE:-}" ] && [ "${roots[0]}" != "$MR_IMAGE_HUB_CACHE" ]; then
+      roots+=("$MR_IMAGE_HUB_CACHE")
+    fi
+    for root in "${roots[@]}"; do
+      cached="$root/$2"
+      if [ -f "$cached" ] && [ -r "$cached" ] && [ "$(head -c 4 "$cached" 2>/dev/null)" = GGUF ]; then
+        mr_log "using the pinned GGUF from the Hub cache"
+        MR_MODEL_PATH="$cached"
+        return 0
+      fi
+    done
+  fi
   bare="${url%%[?#]*}"
   case "$bare" in
     */)
-      mr_download_dir "$url" || mr_fail "$MR_WHY"
+      mr_download_dir "$url" "" "${3:-}" || mr_fail "$MR_WHY"
       ;;
     *)
       name=$(basename "$bare")
       [ -n "$name" ] || name=model
-      file="$MR_DATA/download/$name"
+      # A resumed or completed pinned download belongs to this revision.
+      file="$MR_DATA/download/${2:-$name}"
       mr_phase downloading "$name"
       mr_fetch "$url" "$file"
       case $? in
@@ -609,7 +862,7 @@ mr_download_model() {
           # No file by that name. A directory is often written without the
           # slash that ends it.
           answered="$MR_HTTP"
-          if ! mr_download_dir "$bare/${url#"$bare"}"; then
+          if ! mr_download_dir "$bare/${url#"$bare"}" "" "${3:-}"; then
             case "$MR_WHY" in
               "nothing could be listed"*) mr_fail "could not download the model from its source URL: its host answered $answered" ;;
               *) mr_fail "$MR_WHY" ;;
@@ -634,16 +887,22 @@ mr_download_model() {
         mr_fail "could not unpack the model archive"
       rm -f "$file"
       MR_MODEL_PATH="$dir"
-    elif tar -tf "$file" >/dev/null 2>&1; then
+    elif mr_is_tar "$file" "$magic"; then
       mr_phase unpacking "$name"
       mkdir -p "$dir"
       tar -xf "$file" -C "$dir" || mr_fail "could not unpack the model archive"
       rm -f "$file"
       MR_MODEL_PATH="$dir"
     elif head -c 2048 "$file" | grep -qiE '<(!doctype|html|head|title|\?xml|ListBucketResult)'; then
-      # A web page, not a model: the host answered for the directory itself.
-      rm -f "$file"
-      mr_download_dir "$bare/${url#"$bare"}" || mr_fail "$MR_WHY"
+      # A redirect to the directory's own URL already fetched its index.
+      # A different path or query may serve different files.
+      local directory_url="$bare/${url#"$bare"}" first_page=""
+      if [ "$MR_EFFECTIVE_URL" = "${directory_url%%#*}" ]; then
+        first_page="$file"
+      else
+        rm -f "$file"
+      fi
+      mr_download_dir "$directory_url" "$first_page" "${3:-}" || mr_fail "$MR_WHY"
     fi
   fi
   # An archive of one folder is that folder, and so is a directory of one.
@@ -689,9 +948,19 @@ MR_LOG="$MR_DATA/server.log"
 MR_STATE="$MR_DATA/phase"
 : > "$MR_LOG"
 rm -f "$MR_DATA/failure"
+MR_IMAGE_HUB_CACHE="${HF_HOME:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/huggingface}/hub"
 export MR_DATA HF_HOME="$MR_DATA/hf" LLAMA_CACHE="$MR_DATA/llama"
 mr_phase boot "the container is up"
-mr_beat
+# The authenticated script fetch can carry the first report. Check in again
+# after a slow fetch or setup (one boot heartbeat), on replay, or if the
+# provider ID only became visible after the fetch.
+MR_BOOT_REPORTED=@@BOOT_REPORTED@@
+if [[ $MR_BOOT_REPORTED != 1 || ${1:-} != --boot-reported || ${2:-} != "$MR_CLOUD_ID" ||
+      ${3:-} != [0-9] ]] || (( $3 + SECONDS >= 10 || $3 + SECONDS >= MR_DEADMAN_SECS )); then
+  mr_beat
+else
+  MR_LAST_OK=$((MR_LAST_OK - $3))
+fi
 
 # The GPU: what the machine has is checked against what the model asks for,
 # before anything large is downloaded for it. A listing can be wrong, and a
@@ -716,7 +985,8 @@ if [ "$MR_MIN_VRAM_GB" -gt 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 # The worker: one already in the image, or else downloaded.
-mr_worker_ok() { "$1" --version >/dev/null 2>&1; }
+# Older workers start Tokio even for --version. Limit only the probe.
+mr_worker_ok() { TOKIO_WORKER_THREADS=1 "$1" --version >/dev/null 2>&1; }
 MR_WORKER=$(command -v modelrelay-worker 2>/dev/null || true)
 if [ -z "$MR_WORKER" ] || ! mr_worker_ok "$MR_WORKER"; then
   MR_WORKER=""
@@ -1145,6 +1415,58 @@ mod tests {
              {script}"
         ));
         assert_eq!(printed, "stage 2 after 2 installs and 1 waits");
+    }
+
+    #[test]
+    fn stage1_reports_the_same_provider_id_it_passes_to_stage2() {
+        let script = stage1("https://relay.example", "mrj_test", "i-1");
+        let too_long = "x".repeat(81);
+        for (provided, expected) in [("pod-1", "pod-1"), ("bad/id", ""), (&too_long, "")] {
+            let output = bash_prints(&format!(
+                r#"RUNPOD_POD_ID={provided}
+curl() {{
+  while (( $# )); do
+    if [[ $1 == --data-urlencode ]]; then echo "$2"; fi
+    shift
+  done
+}}
+exec() {{
+  if [[ $1 == bash && $2 == /tmp/mr-stage2.sh && $5 == [0-9]* ]]; then
+    echo "$3:$4"
+  fi
+  exit
+}}
+{script}"#
+            ));
+            assert_eq!(
+                output,
+                format!("cloud_id={expected}\n--boot-reported:{expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_acknowledged_boot_report_skips_the_first_heartbeat() {
+        let (_, after_phase) = STAGE2
+            .split_once("mr_phase boot \"the container is up\"")
+            .unwrap();
+        let (check, _) = after_phase.split_once("# The GPU:").unwrap();
+        for (ack, args, elapsed, deadman, expected) in [
+            ("1", "--boot-reported pod-1 1", 2, 1800, " last=99"),
+            ("1", "--boot-reported pod-1 1", 9, 1800, "beat last=100"),
+            ("1", "--boot-reported pod-1 10", 0, 1800, "beat last=100"),
+            ("1", "--boot-reported pod-1 1", 1, 2, "beat last=100"),
+            ("1", "--boot-reported '' 1", 0, 1800, "beat last=100"),
+            ("0", "--boot-reported pod-1 1", 0, 1800, "beat last=100"),
+            ("1", "", 0, 1800, "beat last=100"),
+        ] {
+            let output = bash_prints(&format!(
+                "set -u\nset -- {args}\nMR_CLOUD_ID=pod-1 MR_LAST_OK=100 MR_DEADMAN_SECS={deadman}\n\
+                 mr_beat() {{ printf beat; }}\nSECONDS={elapsed}\n{}\nprintf ' last=%s' \"$MR_LAST_OK\"",
+                check.replace("@@BOOT_REPORTED@@", ack)
+            ));
+            assert_eq!(output, expected, "{ack} {args} {elapsed} {deadman}");
+        }
     }
 
     #[test]

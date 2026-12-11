@@ -16,6 +16,7 @@ use super::STAGE2;
 enum Reply {
     Body(Vec<u8>),
     Moved(String),
+    Raw(String),
 }
 
 // Every route answers with an `Option`; this keeps each of its arms to a line.
@@ -54,6 +55,12 @@ impl Host {
 }
 
 fn host(route: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static) -> Host {
+    host_with_headers(move |path, query, _| route(path, query))
+}
+
+fn host_with_headers(
+    route: impl Fn(&str, &str, &str) -> Option<Reply> + Send + Sync + 'static,
+) -> Host {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -76,7 +83,7 @@ fn host(route: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static) -> 
                 let target = request.split(' ').nth(1).unwrap_or("/").to_string();
                 seen.lock().expect("lock").push(target.clone());
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-                let response = match route(&unescape(path), &unescape(query)) {
+                let response = match route(&unescape(path), &unescape(query), &request) {
                     Some(Reply::Body(body)) => {
                         let mut response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -91,6 +98,7 @@ fn host(route: impl Fn(&str, &str) -> Option<Reply> + Send + Sync + 'static) -> 
                          Connection: close\r\n\r\n"
                     )
                     .into_bytes(),
+                    Some(Reply::Raw(response)) => response.into_bytes(),
                     None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
                         .to_vec(),
                 };
@@ -174,6 +182,17 @@ impl Drop for Downloaded {
 /// Runs the boot script's download of `url` as stage 2 would, in a data
 /// directory of its own, followed by `then` (what a runtime does next).
 fn download(url: &str, then: &str) -> Downloaded {
+    download_with(STAGE2, url, then)
+}
+
+fn download_with(bootstrap: &str, url: &str, then: &str) -> Downloaded {
+    prepare_with(
+        bootstrap,
+        &format!("mr_download_model {}\n{then}", crate::shell::quote(url)),
+    )
+}
+
+fn prepare_with(bootstrap: &str, prepare: &str) -> Downloaded {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let data = std::env::temp_dir().join(format!(
         "mr-download-test-{}-{}",
@@ -181,18 +200,18 @@ fn download(url: &str, then: &str) -> Downloaded {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&data);
-    let from = STAGE2
+    let from = bootstrap
         .find("# Downloads URL to DEST")
         .expect("where the download helpers start");
-    let to = STAGE2
+    let to = bootstrap
         .find("# Work on whichever disk")
         .expect("where the download helpers end");
     let script = format!(
         "set -u\nMR_DATA='{data}'\nmr_log() {{ :; }}\nmr_phase() {{ :; }}\n\
          mr_fail() {{ echo \"FAILED: $*\"; exit 1; }}\n{helpers}\n\
-         mr_download_model '{url}'\n{then}\necho \"PATH: $MR_MODEL_PATH\"\n",
+         {prepare}\necho \"PATH: $MR_MODEL_PATH\"\n",
         data = data.display(),
-        helpers = &STAGE2[from..to],
+        helpers = &bootstrap[from..to],
     );
     let output = Command::new("bash")
         .arg("-c")
@@ -220,6 +239,350 @@ fn download(url: &str, then: &str) -> Downloaded {
                 )
         });
     Downloaded { outcome, data }
+}
+
+/// Serve the wire responses in order. Keep each request to verify the
+/// resume offset and validator that curl actually sent.
+fn fetch_replies(prefix: &str, replies: &[&'static str]) -> (Downloaded, Vec<String>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let replies = replies.to_vec();
+    let web = host_with_headers(move |path, query, request| {
+        let mut seen = seen.lock().unwrap();
+        let index = seen.len();
+        seen.push(request.to_owned());
+        if path != "/weights.gguf" || query != "sig=a/b" {
+            return None;
+        }
+        Some(Reply::Raw(format!("HTTP/1.1 {}", replies.get(index)?)))
+    });
+    let got = prepare_with(
+        STAGE2,
+        &format!(
+            r#"sleep() {{ echo "$1" >> "$MR_DATA/waits"; }}
+mkdir -p "$MR_DATA/download"
+printf '%s' {} > "$MR_DATA/download/weights.gguf.part"
+mr_download_model '{}/weights.gguf?sig=a%2Fb'
+mr_require_model_dir gguf"#,
+            crate::shell::quote(prefix),
+            web.url
+        ),
+    );
+    let requests = requests.lock().unwrap().clone();
+    (got, requests)
+}
+
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()))
+}
+
+const FIRST_DROP: &str = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nGGUF";
+const SECOND_DROP: &str = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 4-11/12\r\nContent-Length: 8\r\n\r\nabcd";
+const LAST_RANGE: &str = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\n\r\nefgh";
+const WHOLE: &str = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nGGUFabcdefgh";
+
+#[test]
+fn interrupted_and_capped_transfers_resume_from_the_last_byte_written() {
+    let capped =
+        "206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\n\r\nabcd";
+    let capped_unknown =
+        "206 Partial Content\r\nContent-Range: bytes 4-7/*\r\nContent-Length: 4\r\n\r\nabcd";
+    for middle in [SECOND_DROP, capped, capped_unknown] {
+        let (got, requests) = fetch_replies("", &[FIRST_DROP, middle, LAST_RANGE]);
+        assert_eq!(got.outcome.as_deref(), Ok("download/weights.gguf"));
+        assert_eq!(
+            std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+            b"GGUFabcdefgh"
+        );
+        let headers: Vec<_> = requests
+            .iter()
+            .map(|r| (header(r, "range"), header(r, "if-range")))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                (None, None),
+                (Some("bytes=4-"), Some("\"v1\"")),
+                (Some("bytes=8-"), Some("\"v1\""))
+            ]
+        );
+        assert!(!got.data.join("waits").exists());
+    }
+}
+
+#[test]
+fn a_range_refusal_or_changed_object_restarts_without_combining_versions() {
+    let changed = "200 OK\r\nETag: \"v2\"\r\nContent-Length: 4\r\n\r\nGGUF";
+    let changed_range = "206 Partial Content\r\nETag: \"v2\"\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\n\r\nnew!";
+    let old_prefix = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nOLD!";
+    for (range_response, full, expected) in [
+        (WHOLE, WHOLE, "GGUFabcdefgh"),
+        (changed, changed, "GGUF"),
+        (changed_range, changed, "GGUF"),
+    ] {
+        let (got, requests) = fetch_replies("", &[old_prefix, range_response, full]);
+        assert!(got.outcome.is_ok(), "{:?}", got.outcome);
+        assert_eq!(
+            std::fs::read_to_string(got.data.join("download/weights.gguf")).unwrap(),
+            expected
+        );
+        assert_eq!(requests.len(), 3);
+        assert_eq!(header(&requests[1], "if-range"), Some("\"v1\""));
+        assert_eq!(header(&requests[2], "range"), None);
+        assert_eq!(header(&requests[2], "if-range"), None);
+        assert!(!got.data.join("waits").exists());
+    }
+    let (got, requests) = fetch_replies("", &[FIRST_DROP, WHOLE, FIRST_DROP, WHOLE]);
+    assert!(got.outcome.is_ok(), "{:?}", got.outcome);
+    let offsets: Vec<_> = requests.iter().map(|r| header(r, "range")).collect();
+    assert_eq!(offsets, [None, Some("bytes=4-"), None, None]);
+    let (got, requests) = fetch_replies("", &[LAST_RANGE, WHOLE]);
+    assert_eq!(
+        std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+        b"GGUFabcdefgh"
+    );
+    assert_eq!(requests.len(), 2);
+    assert_eq!(header(&requests[1], "range"), None);
+}
+
+#[test]
+fn only_a_matching_final_object_length_can_complete_an_unsatisfied_range() {
+    let eof = "416 Range Not Satisfiable\r\nContent-Range: bytes */12\r\nContent-Length: 0\r\n\r\n";
+    for (prefix, reply, count) in [
+        ("GGUFabcdefgh", eof, 1),
+        ("GGUF", eof, 2),
+        ("GGUFabcdefghijkl", eof, 2),
+        (
+            "GGUF",
+            "416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+            2,
+        ),
+    ] {
+        let (got, requests) = fetch_replies(prefix, &[reply, WHOLE]);
+        assert!(got.outcome.is_ok(), "{:?}", got.outcome);
+        assert_eq!(
+            std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+            b"GGUFabcdefgh"
+        );
+        assert_eq!(requests.len(), count);
+        assert!(!got.data.join("waits").exists());
+    }
+    let redirect = "302 Found\r\nLocation: /weights.gguf?sig=a%2Fb\r\nContent-Range: bytes */4\r\nContent-Length: 0\r\n\r\n";
+    let (got, requests) = fetch_replies(
+        "GGUF",
+        &[
+            redirect,
+            "416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+            WHOLE,
+        ],
+    );
+    assert_eq!(
+        std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+        b"GGUFabcdefgh"
+    );
+    assert_eq!(requests.len(), 3);
+}
+
+#[test]
+fn a_stalled_download_keeps_its_backoff_and_attempt_limit() {
+    let empty = "200 OK\r\nContent-Length: 12\r\n\r\n";
+    let (got, requests) = fetch_replies("", &[empty; 4]);
+    assert!(got.outcome.is_err());
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        std::fs::read_to_string(got.data.join("waits")).unwrap(),
+        "5\n10\n15\n"
+    );
+    assert!(!got.data.join("download/weights.gguf").exists());
+}
+
+#[test]
+fn a_native_hub_load_can_reuse_image_blobs_without_importing_a_revision() {
+    let git = "a".repeat(40);
+    let lfs = "b".repeat(64);
+    let dangling = "c".repeat(64);
+    let directory = "d".repeat(40);
+    let setup = format!(
+        r#"
+unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE HF_HUB_DISABLE_SYMLINKS
+# The fixtures are newly created together, including inside container CI.
+stat() {{ echo xfs; }}
+HF_HOME="$MR_DATA/hf"
+MR_IMAGE_HUB_CACHE="$MR_DATA/image hub"
+repo=models--org--model
+src="$MR_IMAGE_HUB_CACHE/$repo"
+dest="$HF_HOME/hub/$repo"
+mkdir -p "$src/blobs/{directory}" "$src/refs" "$src/snapshots/old" "$dest/blobs"
+printf old > "$src/refs/main"
+printf metadata > "$src/blobs/{git}"
+printf weights > "$MR_IMAGE_HUB_CACHE/shared"
+ln -s ../../shared "$src/blobs/{lfs}"
+ln -s missing "$src/blobs/{dangling}"
+touch "$src/blobs/{lfs}.incomplete"
+printf existing > "$dest/blobs/{git}"
+"#
+    );
+    let run = |env: &str| {
+        prepare_with(
+            STAGE2,
+            &format!(
+                "{setup}\n{env}\nmr_reuse_hub_blobs \"$repo\"\nmr_reuse_hub_blobs \"$repo\"\nMR_MODEL_PATH=\"$dest\""
+            ),
+        )
+    };
+    let got = run("");
+    let dest = got.data.join(got.outcome.as_ref().unwrap());
+    let blobs = dest.join("blobs");
+    assert_eq!(std::fs::read(blobs.join(&git)).unwrap(), b"existing");
+    assert!(!blobs.join(&git).is_symlink());
+    assert!(!blobs.join(&lfs).is_symlink());
+    assert_eq!(std::fs::read(blobs.join(&lfs)).unwrap(), b"weights");
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 2);
+    std::fs::remove_file(blobs.join(&lfs)).unwrap();
+    assert_eq!(
+        std::fs::read(got.data.join("image hub/shared")).unwrap(),
+        b"weights"
+    );
+    assert!(!dest.join("refs").exists());
+    assert!(!dest.join("snapshots").exists());
+    for env in [
+        r#"export HF_HUB_CACHE="$MR_DATA/chosen""#,
+        r#"export HUGGINGFACE_HUB_CACHE="$MR_DATA/legacy""#,
+        r#"export HF_HOME="$MR_DATA/other home""#,
+        "export HF_HUB_DISABLE_SYMLINKS=1",
+        "stat() { echo overlayfs; }",
+    ] {
+        let skipped = run(env);
+        assert!(
+            !skipped
+                .data
+                .join(skipped.outcome.as_ref().unwrap())
+                .join("blobs")
+                .join(&lfs)
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn a_committed_gguf_uses_the_selected_snapshot_or_fetches_that_revision() {
+    let web = host(|_, _| body("GGUF from origin"));
+    let key = "models--org--model/snapshots/0123456789abcdef0123456789abcdef01234567/nested/m.gguf";
+    let url = format!("{}/m.gguf", web.url);
+    let fixture = format!(
+        r#"
+        unset HF_HUB_CACHE HUGGINGFACE_HUB_CACHE
+        HF_HOME="$MR_DATA/hf"
+        MR_IMAGE_HUB_CACHE="$MR_DATA/image hub"
+        hf_snapshot="$MR_IMAGE_HUB_CACHE/{key}"
+        mkdir -p "$(dirname "$hf_snapshot")" "$MR_DATA/blobs" "$MR_DATA/download"
+        printf 'GGUF from snapshot' > "$MR_DATA/blobs/weights"
+        ln -s "$MR_DATA/blobs/weights" "$hf_snapshot"
+        printf 'GGUF from a different pin' > "$MR_DATA/download/m.gguf"
+    "#
+    );
+    let run = |setup: &str| {
+        prepare_with(
+            STAGE2,
+            &format!("{fixture}\n{setup}\nmr_download_model '{url}' '{key}'"),
+        )
+    };
+    let cached = run("");
+    assert_eq!(
+        cached.outcome.as_deref(),
+        Ok(format!("image hub/{key}").as_str())
+    );
+    let chosen = run(r#"export HF_HUB_CACHE="$MR_IMAGE_HUB_CACHE""#);
+    assert_eq!(chosen.outcome, cached.outcome);
+    assert_eq!(web.asked().len(), 0);
+
+    for setup in [
+        r#"export HF_HUB_CACHE="$MR_DATA/another hub""#,
+        r#"rm "$MR_DATA/blobs/weights""#,
+        r#"printf 'bad header' > "$MR_DATA/blobs/weights""#,
+    ] {
+        let got = run(setup);
+        let file = got.outcome.as_ref().unwrap();
+        assert_eq!(file, &format!("download/{key}"));
+        assert_eq!(
+            std::fs::read(got.data.join(file)).unwrap(),
+            b"GGUF from origin"
+        );
+    }
+    assert_eq!(web.asked(), vec!["/m.gguf"; 3]);
+}
+
+/// Runs the bootstrap with a 64 MiB GGUF already present in the selected
+/// cache. An older script can be supplied for the same fixture and origin.
+#[test]
+#[ignore = "local pinned GGUF cache benchmark"]
+fn benchmark_pinned_gguf_cache() {
+    let size = 64 * 1024 * 1024;
+    let web = host(move |path, _| {
+        (path == "/m.gguf").then(|| {
+            let mut weights = vec![0; size];
+            weights[..4].copy_from_slice(b"GGUF");
+            Reply::Body(weights)
+        })
+    });
+    let key = "models--org--model/snapshots/0123456789abcdef0123456789abcdef01234567/m.gguf";
+    let prepare = format!(
+        r#"
+        export HF_HUB_CACHE="$MR_DATA/hub"
+        cached="$HF_HUB_CACHE/{key}"
+        mkdir -p "$(dirname "$cached")"
+        printf GGUF > "$cached"
+        truncate -s {size} "$cached"
+        mr_download_model '{url}/m.gguf' '{key}'
+        "#,
+        url = web.url,
+    );
+    let baseline = std::env::var_os("MODELRELAY_BENCH_BASELINE")
+        .map(|p| std::fs::read_to_string(p).expect("read baseline bootstrap.rs"));
+    let mut versions = vec![("current", STAGE2)];
+    if let Some(old) = baseline.as_deref() {
+        versions.push(("baseline", old));
+    }
+    let mut samples = BTreeMap::<_, Vec<_>>::new();
+    for _ in 0..7 {
+        for &(label, script) in &versions {
+            let requests = web.asked().len();
+            let start = std::time::Instant::now();
+            let got = prepare_with(script, &prepare);
+            let elapsed = start.elapsed();
+            let gets = web.asked().len() - requests;
+            let path = got.data.join(got.outcome.as_ref().unwrap());
+            let cached = got.data.join("hub").join(key);
+            assert!(
+                Command::new("cmp")
+                    .arg(&path)
+                    .arg(&cached)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            if label == "current" {
+                assert_eq!(gets, 0);
+                assert_eq!(path, cached);
+            }
+            samples
+                .entry(label)
+                .or_default()
+                .push((elapsed, gets * size));
+        }
+        versions.reverse();
+    }
+    for (label, mut results) in samples {
+        results.sort_unstable();
+        let (elapsed, bytes) = results[results.len() / 2];
+        eprintln!(
+            "pinned GGUF {label} median {elapsed:.2?}, {bytes} bytes fetched (n={})",
+            results.len()
+        );
+    }
 }
 
 #[test]
@@ -290,6 +653,243 @@ fn a_directory_a_web_server_lists_is_downloaded_whole() {
     }
 }
 
+#[test]
+fn only_a_stock_unsharded_export_skips_zero_optimizer_partitions() {
+    use serde_json::json;
+
+    const OPTIM: &str = "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt";
+    const MODEL: &str = "zero_pp_rank_0_mp_rank_00_model_states.pt";
+    const OTHER: &str = "custom_optim_states.pt";
+    for (layout, mut model, skip) in [
+        ("export", json!({"runtime":"vllm"}), true),
+        (
+            "export",
+            json!({"runtime":"sglang","args":["--mem-fraction-static=0.85"]}),
+            true,
+        ),
+        ("training", json!({"runtime":"vllm"}), false),
+        ("indexed", json!({"runtime":"vllm"}), false),
+        ("no-config", json!({"runtime":"sglang"}), false),
+        (
+            "export",
+            json!({"runtime":"vllm","image":"custom/loader"}),
+            false,
+        ),
+        (
+            "export",
+            json!({"runtime":"sglang","args":["--load-format=pt"]}),
+            false,
+        ),
+        (
+            "export",
+            json!({"runtime":"vllm","env":{"PYTHONPATH":"/custom"}}),
+            false,
+        ),
+    ] {
+        let web = host(move |path, query| {
+            if query != "sig=demo" {
+                return None;
+            }
+            match path {
+                "/ckpt/" => {
+                    let mut names = vec!["global_step10/"];
+                    if layout != "no-config" {
+                        names.push("config.json");
+                    }
+                    if layout != "training" {
+                        names.push("model.safetensors");
+                    }
+                    if layout == "indexed" {
+                        names.push("model.safetensors.index.json");
+                    }
+                    let mut index = String::new();
+                    for name in names {
+                        write!(index, r#"<a href="{name}">file</a>"#).unwrap();
+                    }
+                    body(&index)
+                }
+                "/ckpt/global_step10/" => body(&format!(
+                    r#"<a href="{OPTIM}">optimizer</a><a href="{MODEL}">model</a><a href="{OTHER}">other</a>"#
+                )),
+                path => body(path),
+            }
+        });
+        model["model_id"] = json!("acme/chat");
+        model["source"] = json!(format!("{}/ckpt/?sig=demo", web.url));
+        let spec = serde_json::from_value(model).unwrap();
+        let got = prepare_with(STAGE2, &crate::runtime::plan(&spec).unwrap().prepare);
+        assert_eq!(got.outcome.as_deref(), Ok("model"));
+        let asked = web.asked();
+        let files = got.files();
+        for (name, expected) in [(OPTIM, !skip), (MODEL, true), (OTHER, true)] {
+            let path = format!("global_step10/{name}");
+            assert_eq!(
+                files.contains_key(&path),
+                expected,
+                "{spec:?} {layout} {name}"
+            );
+            assert_eq!(asked.contains(&format!("/ckpt/{path}")), expected);
+        }
+        if layout == "export" {
+            assert_eq!(files["model.safetensors"], "/ckpt/model.safetensors");
+        }
+    }
+}
+
+#[test]
+fn stock_native_exports_skip_only_root_tensorflow_and_flax_weights() {
+    use serde_json::json;
+
+    const FOREIGN: [&str; 6] = [
+        "tf_model.h5",
+        "tf_model.h5.index.json",
+        "tf_model-00001-of-00002.h5",
+        "flax_model.msgpack",
+        "flax_model.msgpack.index.json",
+        "flax_model-00002-of-00002.msgpack",
+    ];
+    const KEEP: [&str; 4] = [
+        "tf_model.custom.h5",
+        "flax_model.extra.msgpack",
+        "tokenizer.json",
+        "component/tf_model.h5",
+    ];
+    for (native, mut spec, skip) in [
+        (
+            &["config.json", "model.safetensors", "pytorch_model.bin"][..],
+            json!({"runtime":"vllm"}),
+            true,
+        ),
+        (
+            &["config.json", "pytorch_model.bin"][..],
+            json!({"runtime":"sglang"}),
+            true,
+        ),
+        (&["config.json"][..], json!({"runtime":"vllm"}), false),
+        (
+            &["pytorch_model.bin"][..],
+            json!({"runtime":"sglang"}),
+            false,
+        ),
+        (
+            &[
+                "config.json",
+                "model.safetensors",
+                "model.safetensors.index.json",
+            ][..],
+            json!({"runtime":"vllm"}),
+            false,
+        ),
+        (
+            &[
+                "config.json",
+                "pytorch_model.bin",
+                "pytorch_model.bin.index.json",
+            ][..],
+            json!({"runtime":"vllm"}),
+            false,
+        ),
+        (
+            &["config.json", "model.safetensors"][..],
+            json!({"runtime":"sglang","image":"custom/loader"}),
+            false,
+        ),
+        (
+            &["config.json", "pytorch_model.bin"][..],
+            json!({"runtime":"vllm","args":["--load-format","pt"]}),
+            false,
+        ),
+    ] {
+        let mut listing = String::new();
+        for name in native.iter().copied().chain(FOREIGN).chain(KEEP) {
+            writeln!(listing, r#"<a href="{name}">{name}</a>"#).unwrap();
+        }
+        let web = host(move |path, query| {
+            if query != "sig=trial" {
+                return None;
+            }
+            if path == "/m/" {
+                return body(&listing);
+            }
+            body(path.strip_prefix("/m/")?)
+        });
+        spec["model_id"] = json!("acme/chat");
+        spec["source"] = json!(format!("{}/m/?sig=trial", web.url));
+        let planned = crate::runtime::plan(&serde_json::from_value(spec).unwrap()).unwrap();
+        let got = prepare_with(STAGE2, &planned.prepare);
+        assert_eq!(got.outcome.as_deref(), Ok("model"));
+        let files: BTreeMap<String, String> = native
+            .iter()
+            .copied()
+            .chain(KEEP)
+            .chain(FOREIGN.into_iter().filter(|_| !skip))
+            .map(|name| (name.into(), name.into()))
+            .collect();
+        assert_eq!(got.files(), files);
+        assert_eq!(web.asked().len(), files.len() + 1);
+    }
+}
+
+/// Eight component directories, each with a nested index, as well as a
+/// root config that makes this one checkpoint.
+fn component_tree(path: &str, query: &str) -> Option<Reply> {
+    if query != "sig=a/b" {
+        return None;
+    }
+    let path = path.strip_prefix("/components/")?;
+    if path.is_empty() {
+        let mut index = String::from(r#"<a href="config.json">config</a>"#);
+        for i in 0..8 {
+            write!(
+                index,
+                r#"<a href="part-{i}/">part</a><a href="./part-{i}/">again</a>"#
+            )
+            .unwrap();
+        }
+        return body(&index);
+    }
+    if path == "config.json" {
+        return body("{}");
+    }
+    let (_, child) = path.split_once('/')?;
+    match child {
+        "" => body(r#"<a href="state/">state</a><a href=".cache/">cache</a>"#),
+        "state/" => body(r#"<a href="model.safetensors">weights</a>"#),
+        "state/model.safetensors" => body(path),
+        _ => None,
+    }
+}
+
+#[test]
+fn nested_checkpoint_indexes_share_one_request_limit() {
+    let active = AtomicUsize::new(0);
+    let peak = Arc::new(AtomicUsize::new(0));
+    let measured = Arc::clone(&peak);
+    let web = host(move |path, query| {
+        if path.ends_with('/') {
+            measured.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
+        component_tree(path, query)
+    });
+    let got = download(
+        &format!("{}/components/?sig=a%2Fb", web.url),
+        "mr_require_model_dir",
+    );
+    assert_eq!(got.outcome.as_deref(), Ok("model"));
+    let mut files = BTreeMap::from([("config.json".into(), "{}".into())]);
+    for i in 0..8 {
+        let path = format!("part-{i}/state/model.safetensors");
+        files.insert(path.clone(), path);
+    }
+    assert_eq!(got.files(), files);
+    // Seventeen indexes and nine files. Duplicates, hidden links and an
+    // unsigned request would all show up here.
+    assert_eq!(web.asked().len(), 26);
+    assert!((2..=6).contains(&peak.load(Ordering::SeqCst)));
+}
+
 /// A web server that lists `/m/` with six weights files, each of which it
 /// takes a while to send, and counts how many it is sending at once.
 fn slow_weights(missing: Option<&'static str>) -> (Host, Arc<AtomicUsize>) {
@@ -320,6 +920,51 @@ fn slow_weights(missing: Option<&'static str>) -> (Host, Arc<AtomicUsize>) {
         body(&format!("weights, part {part}"))
     });
     (web, most)
+}
+
+#[test]
+fn listed_weights_take_the_first_free_download_slots() {
+    // A single slot makes the request order observable without timing assertions.
+    let names = [
+        "merged.gguf",
+        "extra-weights.opaque",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "pytorch_model-00001-of-00001.bin",
+        "pytorch_model.bin",
+        "tokenizer.json",
+        "config.json",
+        "model.safetensors.index.json",
+        "notes.txt",
+    ];
+    let mut index = String::new();
+    for name in names.iter().rev() {
+        writeln!(index, r#"<a href="{name}">{name}</a>"#).unwrap();
+    }
+    let web = host(move |path, query| {
+        if query != "sig=trial" {
+            return None;
+        }
+        if path == "/m/" {
+            return body(&index);
+        }
+        body(path.strip_prefix("/m/")?)
+    });
+    let got = prepare_with(
+        STAGE2,
+        &format!("MR_FETCHES=1\nmr_download_model '{}/m/?sig=trial'", web.url),
+    );
+    assert_eq!(got.outcome.as_deref(), Ok("model"));
+    assert_eq!(
+        web.asked(),
+        std::iter::once("/m/".to_string())
+            .chain(names.map(|name| format!("/m/{name}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        got.files(),
+        names.map(|name| (name.into(), name.into())).into()
+    );
 }
 
 #[test]
@@ -608,22 +1253,56 @@ fn a_directory_no_host_will_list_is_fetched_by_the_names_a_model_uses() {
     );
 }
 
-#[test]
-fn a_directory_named_without_its_slash_is_still_a_directory() {
-    // A web server sends the browser on to the directory's own page.
-    let web = host(|path, _| match path {
-        "/ckpt" => Some(Reply::Moved("/ckpt/".to_string())),
+/// A directory with a signed query, two links to the tokenizer, and the
+/// metadata tree left by the tool that downloaded the checkpoint.
+fn indexed_checkpoint(path: &str, query: &str) -> Option<Reply> {
+    if query != "sig=a/b" {
+        return None;
+    }
+    match path {
+        "/ckpt" => Some(Reply::Moved("/ckpt/?sig=a%2Fb".to_string())),
         "/ckpt/" => body(
             "<!DOCTYPE html><html><body><a href=\"config.json\">config.json</a>\
-             <a href=\"model.safetensors\">model.safetensors</a></body></html>",
+             <a href=\"model.safetensors\">model.safetensors</a>\
+             <a href=\"tokenizer/\">text</a><a href=\"./tokenizer/\">icon</a>\
+             <a href=\".cache/\">metadata</a></body></html>",
         ),
         "/ckpt/config.json" => body("{}"),
         "/ckpt/model.safetensors" => body("weights"),
+        "/ckpt/tokenizer/" => body("<a href=\"vocab.txt\">vocabulary</a>"),
+        "/ckpt/tokenizer/vocab.txt" => body("vocabulary"),
+        "/ckpt/.cache/" => body("<a href=\"huggingface/\">huggingface</a>"),
+        "/ckpt/.cache/huggingface/" => body("<a href=\"download/\">download</a>"),
+        "/ckpt/.cache/huggingface/download/" => body("<a href=\"weights.metadata\">metadata</a>"),
         _ => None,
-    });
-    let got = download(&format!("{}/ckpt", web.url), "mr_require_model_dir");
+    }
+}
+
+#[test]
+fn a_directory_named_without_its_slash_is_still_a_directory() {
+    let web = host(indexed_checkpoint);
+    let got = download(
+        &format!("{}/ckpt?sig=a%2Fb", web.url),
+        "mr_require_model_dir",
+    );
     assert_eq!(got.outcome.as_deref(), Ok("model"));
-    assert_eq!(got.names(), ["config.json", "model.safetensors"]);
+    assert_eq!(
+        got.names(),
+        ["config.json", "model.safetensors", "tokenizer/vocab.txt"]
+    );
+    let mut requests = web.asked();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "/ckpt",
+            "/ckpt/",
+            "/ckpt/config.json",
+            "/ckpt/model.safetensors",
+            "/ckpt/tokenizer/",
+            "/ckpt/tokenizer/vocab.txt"
+        ]
+    );
 
     // A bucket has nothing by the directory's name alone.
     let bare = unlisted(&[("model.safetensors", "all of it")]);
@@ -636,6 +1315,28 @@ fn a_directory_named_without_its_slash_is_still_a_directory() {
     assert_eq!(
         got.outcome.clone().expect_err("refused"),
         "could not download the model from its source URL: its host answered 404"
+    );
+}
+
+#[test]
+fn a_different_redirect_query_cannot_supply_the_directory_index() {
+    let web = host(|path, query| match (path, query) {
+        ("/ckpt", _) => Some(Reply::Moved("/ckpt/?view=public".to_string())),
+        ("/ckpt/", "view=public") => body("<html><a href=\"other\">other</a></html>"),
+        ("/ckpt/", "view=pinned") => body("<html><a href=\"chosen\">chosen</a></html>"),
+        ("/ckpt/chosen", "view=pinned") => body("correct bytes"),
+        _ => None,
+    });
+    let got = download(&format!("{}/ckpt?view=pinned", web.url), "");
+    assert_eq!(got.files()["chosen"], "correct bytes");
+    assert_eq!(
+        web.asked_in_full(),
+        [
+            "/ckpt?view=pinned",
+            "/ckpt/?view=public",
+            "/ckpt/?view=pinned",
+            "/ckpt/chosen?view=pinned"
+        ]
     );
 }
 
@@ -705,8 +1406,10 @@ fn a_single_file_and_an_archive_download_as_before() {
     assert!(made.success());
     let archive = std::fs::read(scratch.join("step-900.tar.gz")).expect("archive");
     let _ = std::fs::remove_dir_all(&scratch);
-    let store = host(move |path, _| {
-        (path == "/runs/step-900.tar.gz").then(|| Reply::Body(archive.clone()))
+    let store = host(move |path, _| match path {
+        "/runs/step-900.tar.gz" => Some(Reply::Body(archive.clone())),
+        "/runs/truncated" => Some(Reply::Body(archive[..archive.len() - 8].to_vec())),
+        _ => None,
     });
     let got = download(
         &format!("{}/runs/step-900.tar.gz", store.url),
@@ -717,4 +1420,200 @@ fn a_single_file_and_an_archive_download_as_before() {
         got.names(),
         ["step-900/config.json", "step-900/model.safetensors"]
     );
+    let corrupt = download(
+        &format!("{}/runs/truncated", store.url),
+        "mr_require_model_dir",
+    );
+    assert_eq!(
+        corrupt
+            .outcome
+            .as_ref()
+            .expect_err("incomplete gzip refused"),
+        "could not unpack the model archive"
+    );
+}
+
+/// Use real backoff and the same origin behavior for both bootstraps.
+#[test]
+#[ignore = "local interrupted checkpoint benchmark"]
+fn benchmark_interrupted_checkpoint() {
+    let baseline = std::env::var_os("MODELRELAY_BENCH_BASELINE")
+        .map(|p| std::fs::read_to_string(p).expect("read baseline bootstrap"));
+    for (label, bootstrap) in [("baseline", baseline.as_deref()), ("current", Some(STAGE2))] {
+        let Some(bootstrap) = bootstrap else { continue };
+        let count = AtomicUsize::new(0);
+        let sent = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::clone(&sent);
+        let web = host_with_headers(move |_, _, req| {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            let reply = match (attempt, header(req, "range")) {
+                (0, None) => FIRST_DROP,
+                (1, Some("bytes=4-")) => SECOND_DROP,
+                (_, Some("bytes=8-")) => LAST_RANGE,
+                (_, None) => WHOLE,
+                _ => return None,
+            };
+            bytes.fetch_add(
+                reply.split_once("\r\n\r\n").unwrap().1.len(),
+                Ordering::SeqCst,
+            );
+            Some(Reply::Raw(format!("HTTP/1.1 {reply}")))
+        });
+        let start = std::time::Instant::now();
+        let got = download_with(
+            bootstrap,
+            &format!("{}/weights.gguf", web.url),
+            "mr_require_model_dir gguf",
+        );
+        assert_eq!(got.outcome.as_deref(), Ok("download/weights.gguf"));
+        assert_eq!(
+            std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+            b"GGUFabcdefgh"
+        );
+        eprintln!(
+            "{label} {:?}, {} GETs, {} body bytes",
+            start.elapsed(),
+            web.asked().len(),
+            sent.load(Ordering::SeqCst)
+        );
+    }
+}
+
+/// A listed checkpoint with twelve small configs, two weights and a tokenizer.
+fn mixed_checkpoint(path: &str) -> Option<Reply> {
+    if path == "/mixed/" {
+        let mut index = String::new();
+        for i in 0..12 {
+            writeln!(index, r#"<a href="config-{i}.json">configuration</a>"#).unwrap();
+        }
+        for name in [
+            "model-1.safetensors",
+            "model-2.safetensors",
+            "tokenizer.json",
+        ] {
+            writeln!(index, r#"<a href="{name}">data</a>"#).unwrap();
+        }
+        return body(&index);
+    }
+    // A fixed service time per payload models a per-connection bandwidth cap.
+    if path.ends_with(".safetensors") || path.ends_with("tokenizer.json") {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    body(path)
+}
+
+fn assert_mixed_checkpoint(download: &Downloaded, requests: usize) {
+    let files = download.files();
+    assert_eq!(files.len(), 15);
+    assert_eq!(requests, 1 + files.len());
+    for (name, contents) in files {
+        assert_eq!(contents, format!("/mixed/{name}"));
+    }
+}
+
+/// A local paired benchmark. An optional older bootstrap.rs runs against the
+/// very same origin and files. Every trial starts with an empty model cache.
+#[test]
+#[ignore = "local checkpoint preparation benchmark"]
+fn benchmark_checkpoint_preparation() {
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("mr-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = 128 * 1024 * 1024;
+    std::fs::File::create(dir.join("weights"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let archive = Command::new("tar")
+        .current_dir(&dir)
+        .args(["-czf", "-", "weights"])
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let mut listing = String::new();
+    for i in 0..24 {
+        writeln!(listing, "<a href=\"part-{i}\">part</a>").unwrap();
+    }
+    let web = host(move |path, query| {
+        std::thread::sleep(Duration::from_millis(50));
+        match path {
+            "/listed/" => body(&listing),
+            p if p.starts_with("/listed/part-") => body("shard"),
+            p if p.starts_with("/mixed/") => mixed_checkpoint(p),
+            "/unlisted/config.json" => body("{}"),
+            "/unlisted/model.safetensors" => body("shard"),
+            p if p.starts_with("/components/") => component_tree(path, query),
+            "/checkpoint" => Some(Reply::Body(archive.stdout.clone())),
+            _ => indexed_checkpoint(path, query),
+        }
+    });
+    let baseline = std::env::var_os("MODELRELAY_BENCH_BASELINE")
+        .map(|path| std::fs::read_to_string(path).expect("read baseline bootstrap.rs"));
+    let mut versions = vec![("current", STAGE2)];
+    if let Some(old) = baseline.as_deref() {
+        versions.push(("baseline", old));
+    }
+    for source in [
+        "components/?sig=a%2Fb",
+        "ckpt?sig=a%2Fb",
+        "listed/",
+        "mixed/",
+        "unlisted/",
+        "checkpoint",
+    ] {
+        let mut samples = BTreeMap::<_, Vec<_>>::new();
+        for _ in 0..3 {
+            for &(label, script) in &versions {
+                let requests = web.asked().len();
+                let start = Instant::now();
+                let got = download_with(
+                    script,
+                    &format!("{}/{source}", web.url),
+                    "mr_require_model_dir",
+                );
+                let elapsed = start.elapsed();
+                assert_eq!(got.outcome.as_deref(), Ok("model"));
+                match source {
+                    "checkpoint" => assert_eq!(
+                        std::fs::metadata(got.data.join("model/weights"))
+                            .unwrap()
+                            .len(),
+                        size
+                    ),
+                    "listed/" => assert_eq!(got.files().len(), 24),
+                    "mixed/" => assert_mixed_checkpoint(&got, web.asked().len() - requests),
+                    "components/?sig=a%2Fb" => {
+                        assert_eq!(got.files().len(), 9);
+                        assert_eq!(web.asked().len() - requests, 26);
+                    }
+                    "ckpt?sig=a%2Fb" => assert_eq!(
+                        got.files(),
+                        BTreeMap::from([
+                            ("config.json".into(), "{}".into()),
+                            ("model.safetensors".into(), "weights".into()),
+                            ("tokenizer/vocab.txt".into(), "vocabulary".into()),
+                        ])
+                    ),
+                    _ => assert_eq!(got.files()["model.safetensors"], "shard"),
+                }
+                samples
+                    .entry(label)
+                    .or_default()
+                    .push((elapsed, web.asked().len() - requests));
+            }
+            versions.reverse();
+        }
+        for (label, mut times) in samples {
+            times.sort();
+            eprintln!(
+                "{source} {label} median {:.3}s, {} GETs (n={})",
+                times[1].0.as_secs_f64(),
+                times[1].1,
+                times.len()
+            );
+        }
+    }
 }

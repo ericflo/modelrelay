@@ -86,6 +86,17 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         RuntimeKind::LlamaCpp => llama_cpp(spec, &source)?,
         RuntimeKind::Dockerfile => dockerfile(spec, &source)?,
     };
+    if let ModelSource::HuggingFace {
+        repo, file: None, ..
+    } = &source
+        && matches!(spec.runtime, RuntimeKind::Vllm | RuntimeKind::Sglang)
+        && !repo.contains("--")
+        && !owner_sets(spec, &["--download-dir"])
+    {
+        let cache = quote(&format!("models--{}", repo.replace('/', "--")));
+        plan.prepare
+            .insert_str(0, &format!("mr_reuse_hub_blobs {cache}\n"));
+    }
     for arg in &spec.args {
         let _ = write!(plan.command, " {}", quote_word(arg));
     }
@@ -434,9 +445,46 @@ fn empty_plan(spec: &VirtualModelSpec, image: &str, port: u16) -> RuntimePlan {
     }
 }
 
-/// Bash that downloads a file or archive and sets `MR_MODEL_PATH`.
-fn download(url: &str) -> String {
-    format!("mr_download_model {}\n", quote(url))
+fn full_commit(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Prepare an explicit model URL or Hub file for this runtime.
+fn download(spec: &VirtualModelSpec, source: &ModelSource) -> String {
+    let url = quote(&source.download_url().unwrap_or_default());
+    if matches!(source, ModelSource::Url(_))
+        && spec.env.is_empty()
+        && match spec.runtime {
+            RuntimeKind::Vllm => spec.image.is_none() && spec.args.is_empty(),
+            RuntimeKind::Sglang => sglang_builtin_loader(spec),
+            RuntimeKind::LlamaCpp | RuntimeKind::Dockerfile => false,
+        }
+    {
+        return format!("mr_download_model {url} '' safetensors-export\n");
+    }
+    // Only native GGUF loaders can read a pinned Hub snapshot in place.
+    if matches!(spec.runtime, RuntimeKind::Vllm | RuntimeKind::LlamaCpp)
+        && let ModelSource::HuggingFace {
+            repo,
+            revision: Some(revision),
+            file: Some(file),
+            ..
+        } = source
+        && full_commit(revision)
+        && !repo.contains("--")
+        && file.to_ascii_lowercase().ends_with(".gguf")
+        && !file.contains(['%', '?', '#', '\\'])
+        && file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    {
+        let snapshot = format!(
+            "models--{}/snapshots/{}/{}",
+            repo.replace('/', "--"),
+            revision.to_ascii_lowercase(),
+            file
+        );
+        return format!("mr_download_model {url} {}\n", quote(&snapshot));
+    }
+    format!("mr_download_model {url}\n")
 }
 
 fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
@@ -462,8 +510,7 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
             quote(repo)
         }
         other => {
-            let url = other.download_url().unwrap_or_default();
-            plan.prepare = download(&url);
+            plan.prepare = download(spec, other);
             plan.prepare.push_str("mr_require_model_dir gguf\n");
             "\"$MR_MODEL_PATH\"".to_string()
         }
@@ -503,8 +550,85 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
     Ok(plan)
 }
 
+/// Whether the relay can use the built-in `SGLang` loader's file selection.
+fn sglang_builtin_loader(spec: &VirtualModelSpec) -> bool {
+    if spec.image.is_some() || spec.env.contains_key("SGLANG_USE_MODELSCOPE") {
+        return false;
+    }
+    if spec.args.is_empty() {
+        return true;
+    }
+    // With tuned arguments, preserve the local snapshot for external model
+    // implementations which may open more files than the built-in loader.
+    if spec.env.keys().any(|name| {
+        name.starts_with("SGLANG_EXTERNAL_")
+            || matches!(name.as_str(), "SGLANG_PLUGINS" | "PYTHONPATH")
+    }) {
+        return false;
+    }
+    // Each option below takes a single value and leaves artifact selection
+    // to the loader. Keep unknown options on the full-snapshot path.
+    let mut words = spec.args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let mut parts = word.splitn(2, '=');
+        let flag = parts.next().unwrap_or_default();
+        if !matches!(
+            flag,
+            "--tool-call-parser"
+                | "--reasoning-parser"
+                | "--mem-fraction-static"
+                | "--chunked-prefill-size"
+                | "--context-length"
+                | "--max-running-requests"
+                | "--tensor-parallel-size"
+                | "--tp-size"
+                | "--tp"
+        ) {
+            return false;
+        }
+        let Some(value) = parts.next().or_else(|| words.next()) else {
+            return false;
+        };
+        if value.is_empty()
+            || (value.starts_with('-') && !(flag == "--chunked-prefill-size" && value == "-1"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bootstrap step that sets `MR_REVISION` to the commit of a moving ref.
+fn resolve_hub_revision(repo: &str, revision: &str) -> String {
+    // The config's cache path contains its commit. Fetching one named file
+    // avoids listing the repo and records the ref for offline starts. Some
+    // snapshot layouts omit a root config.
+    format!(
+        r#"mr_phase downloading 'resolving the model revision'
+MR_REVISION=$(python3 - {} {} <<'MR_RESOLVE_REVISION'
+import sys
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+from huggingface_hub.utils import EntryNotFoundError
+repo, revision = sys.argv[1:]
+try:
+    snapshot = Path(hf_hub_download(repo, "config.json", revision=revision)).parent
+except EntryNotFoundError:
+    from huggingface_hub import snapshot_download
+    snapshot = Path(snapshot_download(repo, revision=revision, allow_patterns=["config.json"]))
+print(snapshot.name)
+MR_RESOLVE_REVISION
+) || mr_fail {}
+"#,
+        quote(repo),
+        quote(revision),
+        quote(&format!("could not resolve {repo} at revision {revision}")),
+    )
+}
+
 fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
     let mut plan = empty_plan(spec, SGLANG_IMAGE, 30000);
+    let mut native_revision = None;
     let model = match source {
         ModelSource::None => {
             return Err("SGLang needs a source: a Hugging Face path or a URL".to_string());
@@ -526,9 +650,25 @@ fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, 
             revision: Some(revision),
             file: None,
             ..
+        } if sglang_builtin_loader(spec) => {
+            // The default server applies --revision to its tokenizer, config
+            // and selected weights. Pre-fetching the entire repository also
+            // transfers training artifacts and alternative checkpoints.
+            native_revision = if full_commit(revision) {
+                Some(quote(revision))
+            } else {
+                plan.prepare = resolve_hub_revision(repo, revision);
+                Some("\"$MR_REVISION\"".to_string())
+            };
+            quote(repo)
+        }
+        ModelSource::HuggingFace {
+            repo,
+            revision: Some(revision),
+            file: None,
+            ..
         } => {
-            // SGLang has no revision flag, so the snapshot is fetched first
-            // with the Hugging Face library its image already carries.
+            // Custom images, other arguments or model hubs may rely on local files.
             plan.prepare = format!(
                 "mr_phase downloading {label}\n\
                  MR_MODEL_PATH=$(python3 -c 'import sys; from huggingface_hub import snapshot_download; \
@@ -542,8 +682,7 @@ fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, 
             "\"$MR_MODEL_PATH\"".to_string()
         }
         other => {
-            let url = other.download_url().unwrap_or_default();
-            plan.prepare = download(&url);
+            plan.prepare = download(spec, other);
             plan.prepare.push_str("mr_require_model_dir\n");
             "\"$MR_MODEL_PATH\"".to_string()
         }
@@ -551,6 +690,9 @@ fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, 
     let port = plan.port.to_string();
     let command = &mut plan.command;
     *command = format!("python3 -m sglang.launch_server --model-path {model}");
+    if let Some(revision) = native_revision {
+        relay_flag(command, spec, &["--revision"], &revision);
+    }
     relay_flag(
         command,
         spec,
@@ -606,8 +748,7 @@ fn llama_cpp(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePla
             format!("-hf {}", quote(&reference))
         }
         other => {
-            let url = other.download_url().unwrap_or_default();
-            plan.prepare = download(&url);
+            plan.prepare = download(spec, other);
             plan.prepare.push_str("mr_pick_gguf\n");
             "-m \"$MR_MODEL_PATH\"".to_string()
         }
@@ -671,7 +812,7 @@ fn dockerfile(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePl
             }
         }
         other => {
-            plan.prepare = download(&other.download_url().unwrap_or_default());
+            plan.prepare = download(spec, other);
             plan.prepare.push_str("export MR_MODEL_PATH\n");
         }
     }
@@ -706,7 +847,10 @@ mod tests {
              --port 8000 --revision 'v2' --max-model-len 32768 --tensor-parallel-size 2 \
              --trust-remote-code"
         );
-        assert_eq!(plan.prepare, "");
+        assert_eq!(
+            plan.prepare,
+            "mr_reuse_hub_blobs 'models--Qwen--Qwen3-8B'\n"
+        );
         assert_eq!(plan.max_concurrency, 16);
     }
 
@@ -747,22 +891,153 @@ mod tests {
         .expect("plan");
         assert_eq!(
             plan.prepare,
-            "mr_download_model 'https://ckpt.example.com/run-7/step-900.tar.gz?sig=a'\\''b'\n\
+            "mr_download_model 'https://ckpt.example.com/run-7/step-900.tar.gz?sig=a'\\''b' '' safetensors-export\n\
              mr_require_model_dir gguf\n"
         );
         assert!(plan.command.starts_with("vllm serve \"$MR_MODEL_PATH\" "));
     }
 
     #[test]
-    fn sglang_pins_revisions_by_snapshot() {
-        let pinned = plan(&spec(RuntimeKind::Sglang, "org/model@abc123")).expect("plan");
-        assert!(pinned.prepare.contains("snapshot_download"));
-        assert!(pinned.prepare.contains("'org/model' 'abc123'"));
-        assert!(pinned.command.contains("--model-path \"$MR_MODEL_PATH\""));
+    fn sglang_pins_the_native_loader_and_preserves_custom_snapshot_loads() {
+        let commit = "a1b2c3d4".repeat(5);
+        let mut model = spec(RuntimeKind::Sglang, &format!("org/model@{commit}"));
+        let pinned = plan(&model).expect("plan");
+        assert_eq!(pinned.prepare, "mr_reuse_hub_blobs 'models--org--model'\n");
+        assert!(
+            pinned
+                .command
+                .contains(&format!("--model-path 'org/model' --revision '{commit}'"))
+        );
         assert_eq!(pinned.port, 30000);
+
+        model.source = "org/model@abc123".into();
+        let tagged = plan(&model).expect("plan");
+        assert!(tagged.prepare.contains("allow_patterns=[\"config.json\"]"));
+        assert!(tagged.command.contains("--revision \"$MR_REVISION\""));
+
+        model.image = Some("custom/sglang:v1".into());
+        let custom = plan(&model).expect("plan");
+        assert!(custom.prepare.contains("snapshot_download"));
+        assert!(custom.prepare.contains("'org/model' 'abc123'"));
+        assert!(custom.command.contains("--model-path \"$MR_MODEL_PATH\""));
+        assert!(!custom.command.contains("--revision"));
+        model.image = None;
+        model.args = vec!["--tokenizer-path=org/other".into()];
+        assert!(plan(&model).unwrap().prepare.contains("snapshot_download"));
 
         let plain = plan(&spec(RuntimeKind::Sglang, "org/model")).expect("plan");
         assert!(plain.command.contains("--model-path 'org/model'"));
+        assert_eq!(plain.prepare, pinned.prepare);
+        model.args = vec!["--download-dir=/my/cache".into()];
+        assert!(!plan(&model).unwrap().prepare.contains("mr_reuse_hub_blobs"));
+    }
+
+    #[test]
+    fn sglang_serving_options_keep_native_revisions_and_the_owners_arguments() {
+        let commit = "abcd".repeat(10);
+        let source = format!("org/model@{commit}");
+        let args = [
+            "--tool-call-parser",
+            "qwen3_coder",
+            "--mem-fraction-static",
+            "0.85",
+        ];
+        let mut model = with_args(RuntimeKind::Sglang, &source, &args);
+        let pinned = plan(&model).unwrap();
+        assert!(!pinned.prepare.contains("snapshot_download"));
+        assert!(
+            pinned
+                .command
+                .contains(&format!("--model-path 'org/model' --revision '{commit}'"))
+        );
+        assert!(pinned.command.ends_with(&args.join(" ")));
+
+        model.source = "org/model@release".into();
+        model
+            .args
+            .extend(["--tp=2", "--chunked-prefill-size", "-1"].map(String::from));
+        let tagged = plan(&model).unwrap();
+        assert!(
+            tagged
+                .prepare
+                .contains("hf_hub_download(repo, \"config.json\", revision=revision)")
+        );
+        assert!(tagged.command.contains("--revision \"$MR_REVISION\""));
+        assert!(tagged.command.ends_with("--tp=2 --chunked-prefill-size -1"));
+
+        for extra in [
+            &["--load-format", "pt"][..],
+            &["--tokenizer-path=org/other"],
+            &["--revision", "other"],
+            &["--future-option"],
+            &["--context-length", "--config"],
+            &["--tp="],
+            &["unexpected"],
+        ] {
+            let mut custom = model.clone();
+            custom.args.extend(extra.iter().map(ToString::to_string));
+            assert!(
+                plan(&custom)
+                    .unwrap()
+                    .command
+                    .contains("--model-path \"$MR_MODEL_PATH\""),
+                "{extra:?}"
+            );
+        }
+        for env in [
+            "SGLANG_USE_MODELSCOPE",
+            "SGLANG_EXTERNAL_MODEL_PACKAGE",
+            "SGLANG_PLUGINS",
+            "PYTHONPATH",
+        ] {
+            model.env.insert(env.into(), "custom".into());
+            assert!(
+                plan(&model)
+                    .unwrap()
+                    .command
+                    .contains("--model-path \"$MR_MODEL_PATH\""),
+                "{env}"
+            );
+            model.env.remove(env);
+        }
+        model.image = Some("custom/sglang:v1".into());
+        assert!(
+            plan(&model)
+                .unwrap()
+                .command
+                .contains("--model-path \"$MR_MODEL_PATH\"")
+        );
+    }
+
+    #[test]
+    fn only_native_gguf_loaders_get_an_immutable_hub_file_key() {
+        let commit = "a1b2c3d4".repeat(5);
+        let source = format!("org/model/weights/Chat.gguf@{commit}");
+        let key = format!("'models--org--model/snapshots/{commit}/weights/Chat.gguf'");
+        for runtime in [RuntimeKind::Vllm, RuntimeKind::LlamaCpp] {
+            let pinned = plan(&spec(runtime, &source)).unwrap();
+            assert!(pinned.prepare.contains(&key));
+            for other in [
+                "org/model/weights/Chat.gguf@main".to_string(),
+                "org/model/weights/Chat.gguf@a1b2c3d4".to_string(),
+                format!("https://huggingface.co/org/model/resolve/{commit}/../Chat.gguf"),
+                format!("org/model/weights/encoded%2Fname.gguf@{commit}"),
+                format!("org/model/weights/archive.tar@{commit}"),
+            ] {
+                assert!(
+                    !plan(&spec(runtime, &other))
+                        .unwrap()
+                        .prepare
+                        .contains("snapshots/")
+                );
+            }
+        }
+        assert!(
+            !plan(&spec(RuntimeKind::Sglang, &source))
+                .unwrap()
+                .prepare
+                .contains(&key)
+        );
     }
 
     #[test]

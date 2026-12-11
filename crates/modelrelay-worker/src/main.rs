@@ -120,9 +120,7 @@ fn load_config_file(path: &PathBuf) -> Result<FileConfig, String> {
     toml::from_str(&contents).map_err(|e| format!("failed to parse {}: {e}", path.display()))
 }
 
-#[tokio::main]
-#[allow(clippy::too_many_lines)]
-async fn main() {
+fn main() {
     let args = Args::parse();
 
     if let Some(shell) = args.completions {
@@ -135,6 +133,12 @@ async fn main() {
         return;
     }
 
+    run(args);
+}
+
+#[tokio::main]
+#[allow(clippy::too_many_lines)]
+async fn run(args: Args) {
     // Load config file if provided.
     let file_cfg = if let Some(ref path) = args.config {
         match load_config_file(path) {
@@ -244,26 +248,22 @@ async fn main() {
         .init();
 
     let wildcard_discovery = models.iter().any(|m| m.trim() == "*");
-    let mut config = WorkerDaemonConfig {
+    let config = WorkerDaemonConfig {
         proxy_base_url: proxy_url.clone(),
         provider: provider.clone(),
         api_key: api_key.clone(),
         worker_name: worker_name.clone(),
-        models: models.clone(),
+        models,
         max_concurrent: max_concurrency,
         backend_base_url: backend_url.clone(),
         endpoint_prefixes: endpoint_prefixes.clone(),
     };
 
-    // Perform initial wildcard discovery so startup logs reflect real models,
-    // while retaining `wildcard_discovery = true` for reconnect & periodic re-polling.
-    config.resolve_wildcard_models().await;
-
     tracing::info!(
         proxy = %proxy_url,
         provider = %provider,
         name = %worker_name,
-        models = %config.models.join(","),
+        configured_models = %config.models.join(","),
         concurrency = max_concurrency,
         backend = %backend_url,
         wildcard_discovery,
@@ -282,7 +282,6 @@ async fn main() {
         (models_poll_interval_secs > 0).then(|| Duration::from_secs(models_poll_interval_secs));
 
     let daemon = WorkerDaemon::new(config)
-        .with_wildcard_discovery(wildcard_discovery)
         .with_models_poll_interval(poll_interval)
         .with_max_ws_message_bytes(max_ws_message_bytes)
         .with_shutdown_rx(shutdown_rx);

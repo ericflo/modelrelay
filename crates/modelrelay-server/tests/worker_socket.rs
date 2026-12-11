@@ -531,6 +531,44 @@ async fn submit_graceful_shutdown_test_requests(
 }
 
 #[tokio::test]
+async fn registration_ack_precedes_each_already_queued_request_in_order() {
+    for first_body in ["hello".to_string(), "x".repeat(32 * 1024)] {
+        let (addr, core, key) = spawn_server().await;
+        let bodies = [first_body, "next".to_string()];
+        let mut ids = Vec::new();
+        for body in &bodies {
+            let queued = core.lock().await.submit_transport_request(
+                "openai",
+                "llama-3.1-70b",
+                "/v1/chat/completions",
+                "POST",
+                true,
+                body.clone(),
+                HeaderMap::new(),
+                None,
+            );
+            let SubmissionOutcome::Queued(queued) = queued else {
+                panic!("expected queued work")
+            };
+            ids.push(queued.request_id);
+        }
+        let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
+            .await
+            .unwrap();
+        register_test_worker_with(&mut socket, vec!["llama-3.1-70b".into()], 2, Some(0)).await;
+        for (id, body) in ids.iter().zip(&bodies) {
+            let ServerToWorkerMessage::Request(request) =
+                next_server_message(&mut socket, "initial work").await
+            else {
+                panic!("expected request after registration acknowledgment")
+            };
+            assert_eq!(&request.request_id, id);
+            assert_eq!(&request.body, body);
+        }
+    }
+}
+
+#[tokio::test]
 async fn authenticated_worker_can_register_and_receive_register_ack() {
     let (addr, core, key) = spawn_server().await;
     let (mut socket, _) = connect_async(worker_connect_request(addr, &key))
