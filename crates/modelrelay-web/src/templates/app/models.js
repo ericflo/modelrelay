@@ -404,6 +404,14 @@
       if (target) target.scrollIntoView({ block: 'center' });
     }
 
+    // Routing is about models: with none, and no group set up, there is
+    // nothing for these panels to say.
+    var cfgNow = (state && state.config) || {};
+    var bare = loaded && !all.length && !(cfgNow.groups || []).length &&
+      !Object.keys(cfgNow.model_overrides || {}).length;
+    routing.node.hidden = bare;
+    groups.node.hidden = bare;
+
     L.draw(routing.body, [state && state.telemetry, state && state.config && state.config.default_policy,
       state && state.config && state.config.expose_debug_headers, !!state, !!MR.failure('routing')], function() {
       if (!state || !state.config) return MR.failure('routing') ? L.empty(null, 'Could not load routing just now.') : L.skeleton();

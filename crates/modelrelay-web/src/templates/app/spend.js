@@ -158,7 +158,7 @@
     [notice, stats, daily.node, split, limits.node].forEach(function(n) { root.appendChild(n); });
   }
 
-  function perDay(total, days) { return fmt.money(total / days) + ' a day'; }
+  function perDay(total, days) { return total > 0 ? fmt.money(total / days) + ' a day' : ''; }
 
   function render() {
     build();
@@ -222,9 +222,14 @@
     // ── Per day ──
     var days = (sp && sp.daily) || [];
     Array.prototype.forEach.call(seg.children, function(b) { b.setAttribute('aria-pressed', b.__table === asTable ? 'true' : 'false'); });
-    L.draw(daily.body, [days, s && s.daily_budget_usd, asTable, !!sp], function() {
+    L.draw(daily.body, [days, s && s.daily_budget_usd, asTable, !!sp, never, L.virtualModels().length], function() {
       if (!sp) return L.skeleton();
       var any = days.some(function(d) { return d.usd > 0; });
+      if (never) {
+        return L.empty('Nothing has been rented yet',
+          'A virtual model rents a GPU when a request for it arrives, and what that costs appears here. Machines of your own cost nothing here.',
+          L.virtualModels().length || !MR.cfg.views.models ? null : [L.link(MR.cfg.views.models.path, 'Go to Models', 'btn btn-sm btn-secondary')]);
+      }
       if (!any) return L.empty(null, 'Nothing has been spent in the last ' + days.length + ' days.');
       var note = el('p', 'chart-note', 'Days are UTC. Cost is each machine’s hourly price for the time it was rented, plus any fixed fee; the cloud’s own bill is the final word.');
       if (asTable) {

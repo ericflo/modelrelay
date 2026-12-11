@@ -182,6 +182,9 @@
     var blank = MR.loaded('workers') && MR.loaded('models') && MR.loaded('routing') && !ws.length && !all.length && !live.length;
     stats.hidden = blank;
     grid.hidden = blank;
+    // The first steps offer the same thing as the button in the heading.
+    var headAction = document.querySelector('.view[data-view="overview"] .page-actions');
+    if (headAction) headAction.hidden = blank;
     L.draw(start, [blank, root.getAttribute('data-keys')], function() { return blank ? drawStart() : null; });
     if (blank) return;
 

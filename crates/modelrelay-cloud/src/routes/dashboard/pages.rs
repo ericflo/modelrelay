@@ -124,8 +124,8 @@ fn overview_page(view: &DashboardView<'_>) -> String {
         let mut out = page_head("Overview", "", "");
         out.push_str(
             "<div class=\"panel\"><div class=\"empty\">\
-               <div class=\"empty-title\">Start routing inference requests</div>\
-               <p>Subscribe for a hosted relay key to connect unlimited GPU workers, or self-host ModelRelay for free.</p>\
+               <div class=\"empty-title\">This account has no subscription yet</div>\
+               <p>With one you can connect machines, make virtual models and call them all through the hosted relay. The relay is also free to run yourself.</p>\
                <div class=\"empty-actions\">\
                  <a href=\"/pricing\" class=\"btn btn-sm\">View pricing</a>\
                  <a href=\"/docs/self-hosting\" class=\"btn btn-sm btn-secondary\">Self-hosting guide</a>\

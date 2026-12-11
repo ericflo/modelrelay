@@ -153,6 +153,11 @@
 
     rented.node.hidden = history.node.hidden = activity.node.hidden = noFleet;
     if (noFleet) return;
+    // Before anything has been rented there is no history to show, and a
+    // panel that says so twice over is only in the way.
+    var all = MR.data('instances') || [];
+    history.node.hidden = MR.loaded('instances') && !all.some(function(i) { return !L.isLive(i); });
+    activity.node.hidden = MR.loaded('events') && !(MR.data('events') || []).length;
 
     rented.count(live.length);
     L.draw(rented.body, [live, (workers || []).map(function(w) { return [w.worker_id, w.in_flight_count, w.max_concurrent]; }), MR.loaded('instances'), beat], function() {
