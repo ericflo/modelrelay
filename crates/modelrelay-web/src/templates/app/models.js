@@ -261,10 +261,10 @@
     var stats = el('div', 'stats mini');
     [
       { label: 'Prompt tokens read from cache', value: prompt ? pct(cached, prompt) : '—',
-        sub: prompt ? compact(cached) + ' of ' + compact(prompt) + ', as the machines report' : 'no usage reported yet' },
+        sub: prompt ? compact(cached) + ' of ' + compact(prompt) + ' tokens' : 'no usage reported yet' },
       { label: 'Requests sent to a warm machine', value: total ? pct(hits, total) : '—',
         sub: total ? hits.toLocaleString('en-US') + ' of ' + total.toLocaleString('en-US') + ' requests' : 'no requests yet' },
-      { label: 'Prompt reused on a warm machine', value: size, sub: bytes ? 'about ' + compact(Math.round(bytes / 4)) + ' tokens a request, on average' : 'when a request finds a warm machine' },
+      { label: 'Prompt reused on a warm machine', value: size, sub: bytes ? 'about ' + compact(Math.round(bytes / 4)) + ' tokens a request' : 'when a request finds one' },
       { label: 'Bursts spread to idle machines', value: spills.toLocaleString('en-US'), sub: 'parallel requests sent elsewhere' }
     ].forEach(function(s) { stats.appendChild(L.stat(s)); });
 
