@@ -91,13 +91,12 @@
       var payload = { enabled: c.configured ? c.enabled : true };
       var typed = key.input.value.trim();
       if (typed) payload.api_key = typed;
-      if (!c.configured && !typed) { dlg.error('Paste the ' + c.title + ' key first.'); key.input.focus(); return; }
+      if (!c.configured && !typed) { dlg.error('Paste the ' + c.title + ' key first.', key.input); return; }
       if (org) {
         payload.organization = org.input.value.trim();
         payload.project = project.input.value.trim();
         if (!payload.organization || !payload.project) {
-          dlg.error('SaladCloud needs an organization and a project along with the key.');
-          (payload.organization ? project : org).input.focus();
+          dlg.error('SaladCloud needs an organization and a project along with the key.', (payload.organization ? project : org).input);
           return;
         }
       }

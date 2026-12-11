@@ -269,7 +269,7 @@
     node.spellcheck = false;
     node.setAttribute('autocapitalize', 'off');
     if (opts.unit || opts.pre) {
-      var box = el('div', 'input-unit' + (opts.pre ? ' has-pre' : ''));
+      var box = el('div', 'input-unit' + (opts.pre ? ' has-pre' : '') + (opts.unit && opts.unit.length > 5 ? ' long' : ''));
       box.appendChild(node);
       if (opts.pre) box.appendChild(el('span', 'pre', opts.pre));
       if (opts.unit) box.appendChild(el('span', null, opts.unit));

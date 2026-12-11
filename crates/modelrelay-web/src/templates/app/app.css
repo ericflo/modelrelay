@@ -413,10 +413,18 @@ a.row:hover, button.row:hover { background: var(--well); color: inherit; }
 .input.mono, .textarea.mono { font-family: var(--font-mono); font-size: 12.5px; }
 .textarea { resize: vertical; min-height: 72px; line-height: 1.5; }
 .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
+/* A value that was refused: the box says so until it is typed in again. */
+.input[aria-invalid="true"], .textarea[aria-invalid="true"] { border-color: var(--danger-fg); }
+.input[aria-invalid="true"]:focus, .textarea[aria-invalid="true"]:focus { border-color: var(--danger-fg); box-shadow: 0 0 0 3px var(--danger-soft); }
 .input::placeholder, .textarea::placeholder { color: var(--muted); opacity: 0.8; }
 .input:disabled { opacity: 0.6; cursor: not-allowed; }
 .input-unit { position: relative; display: flex; }
 .input-unit .input { padding-right: 46px; }
+.input-unit.long .input { padding-right: 78px; }
+/* The unit sits where a number box would draw its arrows. */
+.input-unit input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+.input-unit input[type="number"]::-webkit-inner-spin-button,
+.input-unit input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .input-unit > span {
   position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
   font-size: 12px; color: var(--muted); pointer-events: none;
@@ -682,6 +690,7 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 .input-unit.has-pre .input { padding-left: 22px; }
 .form-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .form-note { font-size: 12.5px; color: var(--muted); }
+.form-note.err { color: var(--danger-fg); font-weight: 550; }
 .cloud-row { align-items: flex-start; padding-top: 13px; padding-bottom: 13px; }
 .cloud-row .row-main { gap: 3px; }
 .cloud-line { font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }

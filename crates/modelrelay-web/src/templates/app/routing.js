@@ -369,10 +369,10 @@
       size: 'md', body: body,
       actions: [{ label: 'Cancel' }, { label: existing ? 'Save group' : 'Create group', primary: true, onClick: function(d, button) {
         var title = (draft.name || '').trim();
-        if (!title) { dlg.error('Give the group a name.'); name.focus(); return; }
+        if (!title) { dlg.error('Give the group a name.', name); return; }
         if (!draft.targets.length) { dlg.error('Tick at least one model.'); return; }
         var poolId = draft.mode === 'unified_pool' ? ((draft.pool_model_id || '').trim() || title) : null;
-        if (draft.mode === 'unified_pool' && (!poolId || poolId === '*')) { dlg.error('Give the pool a model ID.'); pool.focus(); return; }
+        if (draft.mode === 'unified_pool' && (!poolId || poolId === '*')) { dlg.error('Give the pool a model ID.', pool); return; }
         var group = { id: draft.id || '', name: title, mode: draft.mode, pool_model_id: poolId, targets: clone(draft.targets), policy: ed.value() };
         var next = config();
         if (!Array.isArray(next.groups)) next.groups = [];

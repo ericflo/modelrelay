@@ -288,6 +288,23 @@
     function bad(obj) {
       return Object.keys(obj).some(function(k) { return typeof obj[k] === 'number' && isNaN(obj[k]); });
     }
+    // What is wrong, and the field it is wrong in.
+    function fault(field, message) {
+      var e = new Error(message);
+      e.field = field;
+      return e;
+    }
+    // The first number box holding something that is not a number of zero
+    // or more. Letters in a number box read back as empty, so the box is
+    // asked as well as its value.
+    function wrongNumber(among) {
+      var found = Array.prototype.filter.call(among || body.querySelectorAll('input[type="number"]'), function(n) {
+        return n.validity.badInput || isNaN(L.num(n));
+      })[0];
+      if (!found) return null;
+      var lab = found.id ? body.querySelector('label[for="' + found.id + '"]') : null;
+      return fault(found, (lab ? '“' + lab.textContent + '” needs' : 'That needs') + ' a number of zero or more.');
+    }
     function readConstraints() {
       var out = Object.assign({}, c, {
         gpu_count: L.num(gpus), min_vram_gb: L.num(vram), min_cpu_cores: L.num(cpu), min_ram_gb: L.num(ram), disk_gb: L.num(disk),
@@ -305,8 +322,8 @@
         var name = row.querySelector('.file-name').value.trim();
         var content = row.querySelector('.file-body').value;
         if (!name && !content) return;
-        if (!name) throw new Error('Give each file a name.');
-        if (Object.prototype.hasOwnProperty.call(files, name)) throw new Error('Two files are named ' + name + '.');
+        if (!name) throw fault(row.querySelector('.file-name'), 'Give each file a name.');
+        if (Object.prototype.hasOwnProperty.call(files, name)) throw fault(row.querySelector('.file-name'), 'Two files are named ' + name + '.');
         files[name] = content;
       });
       return files;
@@ -336,9 +353,9 @@
       var fields = meta.value.trim();
       if (fields) {
         var parsed;
-        try { parsed = JSON.parse(fields); } catch (e) { throw new Error('The fields for the model list are not JSON: ' + e.message); }
+        try { parsed = JSON.parse(fields); } catch (e) { throw fault(meta, 'The fields for the model list are not JSON: ' + e.message); }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('The fields for the model list must be a JSON object, such as {"reasoning": true}.');
+          throw fault(meta, 'The fields for the model list must be a JSON object, such as {"reasoning": true}.');
         }
         if (Object.keys(parsed).length) spec.metadata = parsed;
       }
@@ -352,11 +369,13 @@
         line = line.trim();
         if (!line) return;
         var at = line.indexOf('=');
-        if (at < 1) throw new Error('"' + line + '" is not NAME=value.');
+        if (at < 1) throw fault(env, '"' + line + '" is not NAME=value.');
         vars[line.slice(0, at).trim()] = line.slice(at + 1);
       });
       if (Object.keys(vars).length) spec.env = vars;
-      if (!spec.model_id) { id.focus(); throw new Error('Give the model an ID.'); }
+      if (!spec.model_id) throw fault(id, 'Give the model an ID.');
+      var wrong = wrongNumber();
+      if (wrong) throw wrong;
       if (bad(spec.constraints) || bad(spec.scaling) || (context !== null && isNaN(context)) || (portNo !== null && isNaN(portNo))) {
         throw new Error('One of the numbers is not a number of zero or more.');
       }
@@ -366,6 +385,9 @@
     function previewOffers() {
       MR.clear(offers);
       var want = readConstraints();
+      var wrong = wrongNumber([gpus, vram, cpu, ram, disk, price]);
+      if (wrong) { dlg.error(wrong.message, wrong.field); return; }
+      dlg.error('');
       if (bad(want)) { offers.appendChild(el('div', 'line err', 'One of the numbers is not a number of zero or more.')); return; }
       offers.appendChild(el('div', 'line', 'Asking the clouds…'));
       MR.fleet('POST', '/fleet/offers', want).then(function(found) {
@@ -400,7 +422,7 @@
 
     function save(button) {
       var spec;
-      try { spec = readSpec(); } catch (e) { dlg.error(e.message); return; }
+      try { spec = readSpec(); } catch (e) { dlg.error(e.message, e.field); return; }
       dlg.error('');
       var label = button.textContent;
       button.disabled = true;

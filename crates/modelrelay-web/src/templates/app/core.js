@@ -522,10 +522,29 @@
 
     var dlg = {
       node: box, body: body, foot: foot, closed: false,
-      error: function(message) {
+      // error('what is wrong', field) — says it at the top of the dialog and,
+      // given the field at fault, marks it and puts the keyboard in it. A
+      // field in a closed section is shown first. error('') clears both.
+      error: function(message, field) {
         error.textContent = message || '';
         error.hidden = !message;
-        if (message) error.scrollIntoView({ block: 'nearest' });
+        Array.prototype.forEach.call(box.querySelectorAll('[aria-invalid]'), function(n) { n.removeAttribute('aria-invalid'); });
+        if (!message) return;
+        if (field && field.focus) {
+          for (var up = field.parentNode; up && up !== box; up = up.parentNode) {
+            if (up.tagName === 'DETAILS') up.open = true;
+          }
+          field.setAttribute('aria-invalid', 'true');
+          field.focus();
+          // Typing in it again takes the complaint away with the mark.
+          var mend = function() {
+            field.removeEventListener('input', mend);
+            field.removeAttribute('aria-invalid');
+            if (error.textContent === message) { error.textContent = ''; error.hidden = true; }
+          };
+          field.addEventListener('input', mend);
+        }
+        error.scrollIntoView({ block: 'nearest' });
       },
       close: function(result) {
         if (dlg.closed) return;

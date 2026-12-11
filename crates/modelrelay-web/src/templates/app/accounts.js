@@ -59,9 +59,9 @@
       size: 'md', body: body, focus: email,
       actions: [{ label: 'Cancel' }, { label: 'Make account', primary: true, onClick: function(dlg, button) {
         var address = email.value.trim();
-        if (!address || address.indexOf('@') < 1) { dlg.error('Enter the email address the account signs in with.'); email.focus(); return; }
+        if (!address || address.indexOf('@') < 1) { dlg.error('Enter the email address the account signs in with.', email); return; }
         var problem = passwordProblem(password.input.value);
-        if (problem) { dlg.error(problem); password.input.focus(); return; }
+        if (problem) { dlg.error(problem, password.input); return; }
         sending(button);
         send('create', null, { email: address, password: password.input.value, admin: admin.__box.checked ? 'true' : undefined });
       } }]
@@ -78,7 +78,7 @@
       size: 'md', body: body, focus: password.input,
       actions: [{ label: 'Cancel' }, { label: 'Set password', primary: true, onClick: function(dlg, button) {
         var problem = passwordProblem(password.input.value);
-        if (problem) { dlg.error(problem); password.input.focus(); return; }
+        if (problem) { dlg.error(problem, password.input); return; }
         sending(button);
         send('password', account, { password: password.input.value });
       } }]

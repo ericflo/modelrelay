@@ -71,7 +71,7 @@
     var lab = el('label', null, label);
     lab.htmlFor = id;
     wrap.appendChild(lab);
-    var box = el('div', 'input-unit' + (opts.pre ? ' has-pre' : ''));
+    var box = el('div', 'input-unit' + (opts.pre ? ' has-pre' : '') + (opts.unit && opts.unit.length > 5 ? ' long' : ''));
     var input = el('input', 'input num');
     input.id = id;
     input.type = 'number';
@@ -88,7 +88,7 @@
     var help = el('div', 'field-help', opts.help);
     help.id = id + '-help';
     wrap.appendChild(help);
-    return { node: wrap, input: input };
+    return { node: wrap, input: input, label: label };
   }
   function buildLimits(s) {
     var node = el('form', 'stack-sm');
@@ -107,15 +107,24 @@
     var reset = MR.button('Discard changes', 'btn btn-sm btn-ghost', function() { dirty = false; limits.body.__mrKey = null; render(); });
     reset.hidden = true;
     var note = el('span', 'form-note');
+    note.setAttribute('role', 'status');
     foot.appendChild(save);
     foot.appendChild(reset);
     foot.appendChild(note);
     node.appendChild(foot);
+    var fields = [max, hourly, each, day];
+    function mark(bad, text) {
+      fields.forEach(function(f) {
+        if (f === bad) f.input.setAttribute('aria-invalid', 'true'); else f.input.removeAttribute('aria-invalid');
+      });
+      note.textContent = text || '';
+      note.classList.toggle('err', !!text);
+    }
     node.addEventListener('input', function() {
       dirty = true;
       save.disabled = false;
       reset.hidden = false;
-      note.textContent = '';
+      mark(null);
     });
     function read(f) {
       var raw = f.input.value.trim();
@@ -135,8 +144,16 @@
         .filter(function(pair) { return pair[1] === null || isNaN(pair[1]); })[0];
       if (!bad && budget !== null && isNaN(budget)) bad = [day];
       if (bad) {
-        note.textContent = 'That one needs a number of zero or more.';
+        // An empty box and a box of letters both read as empty; only the
+        // daily budget may be left so.
+        var empty = bad[0].input.value.trim() === '' && bad[0].input.validity.valid;
+        mark(bad[0], '“' + bad[0].label + '” ' + (empty ? 'needs a number: 0 stops renting.' : 'needs a number of zero or more.'));
         bad[0].input.focus();
+        return;
+      }
+      if (Math.floor(next.max_instances) !== next.max_instances) {
+        mark(max, '“' + max.label + '” needs a whole number.');
+        max.input.focus();
         return;
       }
       save.disabled = true;
