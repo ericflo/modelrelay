@@ -646,7 +646,9 @@ pub fn setup_wizard_page_with_urls(
         statusDot.className = 'status-dot';
         statusText.textContent = r.status === 401 || r.status === 403
           ? 'Sign in to see connected machines, or use List models with an API key.'
-          : 'The check answered HTTP ' + r.status;
+          : r.status === 502 || r.status === 503
+            ? 'The relay is not answering, so it cannot say which machines are connected. Try again in a moment.'
+            : 'The check answered HTTP ' + r.status;
         return;
       }}
       const d = await r.json();
