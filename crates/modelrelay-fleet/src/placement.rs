@@ -21,6 +21,18 @@ pub(crate) struct StartupProfile<'a> {
     pub runtime: RuntimeKind,
     pub image_request: ImageRequest,
     pub gpu_count: u32,
+    pub min_driver_cuda: Option<u32>,
+}
+
+impl StartupProfile<'_> {
+    fn matches_request(&self, instance: &InstanceRecord) -> bool {
+        instance.runtime == self.runtime
+            && instance.matches_launch_request(
+                &self.image_request,
+                self.gpu_count,
+                self.min_driver_cuda,
+            )
+    }
 }
 
 #[derive(Default)]
@@ -310,11 +322,13 @@ impl StartupHistory {
         if same {
             last.model = last.model.max(rented);
         }
-        let image_match = rented >= self.refresh_before
-            && instance.runtime == profile.runtime
-            && instance.gpu_count == profile.gpu_count
-            && instance.image_request.as_ref() == Some(&profile.image_request);
-        if !same && !image_match {
+        // Service duration and provider rotation describe the model's use.
+        // Boot time and startup cost depend on the capacity actually requested.
+        if !profile.matches_request(instance) {
+            return;
+        }
+        let recent = rented >= self.refresh_before;
+        if !same && !recent {
             return;
         }
         let (Some(gpu), Some(vram)) = (&instance.gpu, instance.vram_gb) else {
@@ -339,7 +353,7 @@ impl StartupHistory {
         } else {
             None
         };
-        if image_match && start <= rented {
+        if recent && start <= rented {
             let contact = instance
                 .contact_at
                 .filter(|at| {
@@ -366,7 +380,7 @@ impl StartupHistory {
         if !same {
             return;
         }
-        self.record_recent_boot(&card, instance, start, rented, profile.runtime);
+        self.record_recent_boot(&card, instance, start, rented);
         // The container has demonstrated it is running at first contact. A cloud
         // can accept a rental well before it begins charging for compute.
         let before_running = instance

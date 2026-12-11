@@ -2,7 +2,6 @@
 
 use super::{Card, Peer, PriceFit, StartupHistory};
 use crate::state::InstanceRecord;
-use modelrelay_protocol::fleet_api::RuntimeKind;
 
 impl StartupHistory {
     pub(crate) fn has_deadline_history(&self) -> bool {
@@ -17,13 +16,8 @@ impl StartupHistory {
         instance: &InstanceRecord,
         start: u64,
         rented: u64,
-        runtime: RuntimeKind,
     ) {
-        if rented < self.refresh_before
-            || start > rented
-            || instance.model_fault
-            || instance.runtime != runtime
-        {
+        if rented < self.refresh_before || start > rented || instance.model_fault {
             return;
         }
         let end = instance.ending_at.or(instance.ended_at);

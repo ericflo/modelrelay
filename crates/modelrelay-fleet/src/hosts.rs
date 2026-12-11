@@ -11,9 +11,9 @@
 
 use std::collections::HashMap;
 
-use modelrelay_protocol::fleet_api::{CloudKind, InstanceState};
+use modelrelay_protocol::fleet_api::InstanceState;
 
-use crate::cloud::{per_gpu_host_minima, rents_hosts};
+use crate::cloud::rents_hosts;
 use crate::state::{ImageRequest, InstanceRecord};
 
 /// How long an instance may go from its rental without calling home before
@@ -95,27 +95,10 @@ impl<'a> PoolWorkload<'a> {
     }
 
     fn matches(&self, instance: &InstanceRecord) -> bool {
-        if instance.owner != self.owner
-            || instance.model_id != self.model
-            || instance.fingerprint != self.fingerprint
-            || instance.gpu_count != self.gpu_count
-        {
-            return false;
-        }
-        let Some(previous) = instance.image_request.as_ref() else {
-            return false;
-        };
-        if instance.cloud == Some(CloudKind::Runpod) {
-            let per_gpu = |r: &ImageRequest| {
-                per_gpu_host_minima(self.gpu_count, r.min_cpu_cores, r.min_ram_gb)
-            };
-            previous.image == self.resources.image
-                && previous.disk_gb.max(20) == self.resources.disk_gb.max(20)
-                && per_gpu(previous) == per_gpu(self.resources)
-                && instance.min_driver_cuda == self.min_driver_cuda
-        } else {
-            previous == self.resources
-        }
+        instance.owner == self.owner
+            && instance.model_id == self.model
+            && instance.fingerprint == self.fingerprint
+            && instance.matches_launch_request(self.resources, self.gpu_count, self.min_driver_cuda)
     }
 }
 

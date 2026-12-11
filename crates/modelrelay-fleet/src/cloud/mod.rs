@@ -28,6 +28,11 @@ pub(crate) use runpod::per_gpu_host_minima;
 pub use salad::Salad;
 pub use vast::Vast;
 
+/// Providers that apply a minimum CUDA driver version to a rental search.
+pub(crate) const fn filters_driver(cloud: CloudKind) -> bool {
+    matches!(cloud, CloudKind::Runpod | CloudKind::Vast)
+}
+
 /// The command every cloud runs to start an instance. The stage-1 script
 /// travels base64-encoded in `MR_BOOT`; this unpacks and runs it. The shape
 /// (one pipeline, one redirect, one `&&`) is what the stricter clouds'

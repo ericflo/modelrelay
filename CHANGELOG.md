@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cold placement compares startup times from rentals with the same image and requested resources. Changing host RAM, for example, lets the fleet learn which affordable GPU now serves faster without carrying over a price premium earned on the old configuration.
+
 - A cold start and overlapping offer previews on the same RunPod account can share a live GPU catalog request for the same tier and hardware requirements. Each caller still compares prices and applies its own model constraints.
 
 - After a provider reports an offer taken, a cold start can recheck the responding marketplaces when only costlier fallbacks remain. Fresh offers must fit the lost quote's hourly rate and one-time fee. The fleet keeps a rental attempt for a known fallback and can still refresh when the last eligible offer is taken.

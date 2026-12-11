@@ -7,7 +7,7 @@ use modelrelay_protocol::fleet_api::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::RentalState;
+use crate::cloud::{RentalState, filters_driver, per_gpu_host_minima};
 
 /// Who owns a record: an account, by its ID. Every record belongs to exactly
 /// one account, and nothing is kept for no account.
@@ -366,6 +366,32 @@ impl InstanceRecord {
     #[must_use]
     pub fn model_key(&self) -> ModelKey {
         (self.owner.clone(), self.model_id.clone())
+    }
+
+    /// Whether this provider received comparable image and host requirements.
+    pub(crate) fn matches_launch_request(
+        &self,
+        resources: &ImageRequest,
+        gpu_count: u32,
+        min_driver_cuda: Option<u32>,
+    ) -> bool {
+        let Some(previous) = &self.image_request else {
+            return false;
+        };
+        if self.gpu_count != gpu_count
+            || (self.cloud.is_some_and(filters_driver) && self.min_driver_cuda != min_driver_cuda)
+        {
+            return false;
+        }
+        if self.cloud == Some(CloudKind::Runpod) {
+            let per_gpu =
+                |r: &ImageRequest| per_gpu_host_minima(gpu_count, r.min_cpu_cores, r.min_ram_gb);
+            previous.image == resources.image
+                && previous.disk_gb.max(20) == resources.disk_gb.max(20)
+                && per_gpu(previous) == per_gpu(resources)
+        } else {
+            previous == resources
+        }
     }
 
     /// The seconds it was billed for within `[from, to)`.

@@ -309,6 +309,14 @@ and machines stopped when another served first also contribute the time spent
 waiting as a lower bound. For an infrastructure failure, the relay also
 accounts for the time another boot typically takes before a request can run.
 
+Startup estimates use rentals with a matching image reference, GPU count,
+CPU, host RAM and disk request. RunPod requests that round to the same
+per-GPU CPU and RAM and allocated disk share observations. A changed CUDA
+driver minimum starts a separate comparison on RunPod and Vast. Backup
+selection checks both rentals in each past race against the current request.
+Older records without the resource request still count toward provider usage
+and the model's observed serving duration.
+
 Vast.ai can return a limited set of the cheapest listings. The fleet remembers
 the GPU names it sees and asks Vast to exclude names that cannot serve the
 current model. If the first search reveals more names to exclude, the fleet
@@ -589,6 +597,12 @@ cargo test -p modelrelay-server --test virtual_models benchmark_cold_stream_firs
 Run `benchmark_cold_stream_after_four_gpu_capacity_miss` in the same harness
 to time a one-GPU vLLM request immediately after the mock provider rejects
 a four-GPU SGLang request for the same GPU type and tier.
+
+Run `benchmark_cold_stream_after_host_ram_change` to compare vLLM and SGLang
+placement after host RAM increases from 16 to 64 GB. The simulated market's
+startup times reverse on a $0.20/hour Vast RTX 3090 and a $0.22/hour RunPod
+RTX A6000. The fixture replays each second of startup as one millisecond,
+then measures the real loopback stream through its first generated text.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090

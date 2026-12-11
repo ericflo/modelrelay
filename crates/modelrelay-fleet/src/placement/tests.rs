@@ -21,6 +21,7 @@ fn boot(offer: &Offer, ago: u64, seconds: u64) -> InstanceRecord {
         "created_at": NOW - ago, "rented_at": NOW - ago + 10,
         "rent_requested_at": NOW - ago, "contact_at": NOW - ago + 12, "ready_at": NOW - ago + seconds,
         "offer_key": offer.cooldown_key(), "gpu": offer.gpu, "vram_gb": offer.vram_gb,
+        "image_request": profile("f").image_request, "gpu_count": 1,
         "cloud": offer.cloud, "offer_tier": offer.trust
     }))
     .unwrap()
@@ -37,6 +38,7 @@ fn profile(fingerprint: &str) -> StartupProfile<'_> {
             disk_gb: 80,
         },
         gpu_count: 1,
+        min_driver_cuda: None,
     }
 }
 
@@ -161,10 +163,14 @@ fn relisted_cards_keep_separate_histories_for_vllm_sglang_and_service_tier() {
     secure.trust = Some("secure".into());
     let mut records = vec![];
     for ago in [7000, 6000, 5000, 4000, 3000] {
-        for (config, a, b) in [(&vllm, 80, 220), (&sglang, 300, 95)] {
+        for (runtime, config, a, b) in [
+            (RuntimeKind::Vllm, &vllm, 80, 220),
+            (RuntimeKind::Sglang, &sglang, 300, 95),
+        ] {
             for (offer, secs) in [(&community, a), (&secure, b)] {
                 let mut r = boot(offer, ago, secs);
                 r.fingerprint.clone_from(config);
+                r.runtime = runtime;
                 records.push(r);
             }
         }
@@ -173,8 +179,15 @@ fn relisted_cards_keep_separate_histories_for_vllm_sglang_and_service_tier() {
     secure.host = Some("new-secure".into());
     let quotes = VecDeque::from([community, secure]);
     let key = ("a".into(), "m".into());
-    for (config, expected) in [(&vllm, 0), (&sglang, 1)] {
-        let history = StartupHistory::read(records.iter(), &key, &profile(config), NOW, Some(600));
+    for (runtime, fingerprint, expected) in [
+        (RuntimeKind::Vllm, &vllm, 0),
+        (RuntimeKind::Sglang, &sglang, 1),
+    ] {
+        let config = StartupProfile {
+            runtime,
+            ..profile(fingerprint)
+        };
+        let history = StartupHistory::read(records.iter(), &key, &config, NOW, Some(600));
         assert_eq!(history.peer(&quotes, &[], false), expected);
     }
 }
@@ -207,6 +220,97 @@ fn timing_samples_expire_and_are_private_to_this_model_configuration() {
     ]);
     assert_eq!(history.all.timings.seconds, [40, 50]);
     assert_eq!(history.all.median(), None);
+}
+
+#[test]
+fn changed_launch_requirements_cannot_fund_a_premium_or_predict_a_deadline() {
+    let cheap = offer(CloudKind::Vast, "cheap", 24);
+    let mut premium = offer(CloudKind::Runpod, "premium", 48);
+    premium.hourly_usd += 0.01;
+    let quotes = VecDeque::from([cheap.clone(), premium.clone()]);
+    let rows: Vec<_> = (0..5)
+        .flat_map(|n| {
+            [
+                boot(&cheap, 8000 + 600 * n, 600),
+                boot(&premium, 7000 + 600 * n, 70),
+            ]
+        })
+        .collect();
+    let same = read(&rows);
+    assert!(same.has_deadline_history());
+    assert_eq!(
+        same.choice(&quotes, &[], false, Some(120)),
+        (1, "observed_startup_savings")
+    );
+    for changed in [
+        "runtime", "count", "image", "cpu", "ram", "disk", "driver", "legacy",
+    ] {
+        let mut previous = rows.clone();
+        for row in &mut previous {
+            let resources = row.image_request.as_mut().unwrap();
+            match changed {
+                "runtime" => row.runtime = RuntimeKind::Sglang,
+                "count" => row.gpu_count = 2,
+                "image" => resources.image = "test/vllm:older".into(),
+                "cpu" => resources.min_cpu_cores = 8,
+                "ram" => resources.min_ram_gb = 64,
+                "disk" => resources.disk_gb = 160,
+                "driver" => row.min_driver_cuda = Some(12),
+                "legacy" => row.image_request = None,
+                _ => unreachable!(),
+            }
+            row.ended_at = row.ready_at.map(|ready| ready + 5000);
+        }
+        let history = read(&previous);
+        assert!(!history.has_deadline_history(), "{changed}");
+        assert_eq!(history.all.timings.bounds.len(), 0, "{changed}");
+        assert_eq!(history.clouds.len(), 2, "usage still counts for {changed}");
+        assert_eq!(history.service_secs, Some(5000), "{changed}");
+        for explore in [true, false] {
+            assert_eq!(
+                history.choice(&quotes, &[], explore, Some(120)).0,
+                0,
+                "{changed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn equivalent_runpod_allocations_keep_their_startup_history() {
+    let machine = offer(CloudKind::Runpod, "community", 24);
+    let mut current = profile("f");
+    current.gpu_count = 2;
+    current.min_driver_cuda = Some(13);
+    current.image_request.min_cpu_cores = 8;
+    current.image_request.min_ram_gb = 18;
+    current.image_request.disk_gb = 20;
+    let mut row = boot(&machine, 1000, 60);
+    row.gpu_count = 2;
+    row.min_driver_cuda = Some(13);
+    let earlier = row.image_request.as_mut().unwrap();
+    earlier.min_cpu_cores = 7;
+    earlier.min_ram_gb = 17;
+    earlier.disk_gb = 15;
+    let history = |r: &InstanceRecord| {
+        StartupHistory::read(
+            std::iter::once(r),
+            &("a".into(), "m".into()),
+            &current,
+            NOW,
+            Some(600),
+        )
+    };
+    assert_eq!(history(&row).all.timings.seconds, [60]);
+    row.min_driver_cuda = None;
+    assert_eq!(history(&row).all.timings.seconds.len(), 0);
+    row.cloud = Some(CloudKind::Lium);
+    row.image_request = Some(current.image_request.clone());
+    assert_eq!(
+        history(&row).all.timings.seconds,
+        [60],
+        "Lium uses the same host request after the model learns a driver minimum"
+    );
 }
 
 #[test]
@@ -593,6 +697,14 @@ fn replay_market(vllm: bool, policy: ReplayPolicy) -> Invoice {
     let key = ("a".into(), "m".into());
     let fingerprint = if vllm { "vllm-config" } else { "sglang-config" };
     let mut records = Vec::new();
+    let config = StartupProfile {
+        runtime: if vllm {
+            RuntimeKind::Vllm
+        } else {
+            RuntimeKind::Sglang
+        },
+        ..profile(fingerprint)
+    };
     let mut result = Invoice::default();
     for n in 0..240_u64 {
         let now = NOW + n * 3600;
@@ -621,8 +733,11 @@ fn replay_market(vllm: bool, policy: ReplayPolicy) -> Invoice {
             }
             ReplayPolicy::Cheapest => 0,
             ReplayPolicy::Learned => {
-                StartupHistory::read(records.iter(), &key, &profile(fingerprint), now, Some(600))
-                    .peer(&offers, &[], n % 5 == 4)
+                StartupHistory::read(records.iter(), &key, &config, now, Some(600)).peer(
+                    &offers,
+                    &[],
+                    n % 5 == 4,
+                )
             }
         };
         let selected = offers.remove(index).unwrap();
@@ -640,11 +755,7 @@ fn replay_market(vllm: bool, policy: ReplayPolicy) -> Invoice {
         };
         let mut record = boot(&selected, 1000, seconds);
         record.fingerprint = fingerprint.into();
-        record.runtime = if vllm {
-            modelrelay_protocol::fleet_api::RuntimeKind::Vllm
-        } else {
-            modelrelay_protocol::fleet_api::RuntimeKind::Sglang
-        };
+        record.runtime = config.runtime;
         record.rent_requested_at = Some(now);
         record.rented_at = Some(now);
         record.contact_at = Some(now + 15);
@@ -1077,8 +1188,9 @@ fn record_race(
 #[test]
 fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
     let first = offer(CloudKind::Vast, "primary", 16);
-    let a = offer(CloudKind::Runpod, "slow", 16);
-    let b = offer(CloudKind::Salad, "fast", 24);
+    let a = offer(CloudKind::Salad, "slow", 16);
+    let b = offer(CloudKind::Runpod, "fast", 24);
+    let profile = profile("f");
     let current = racing_primary(&first, NOW - 60, RuntimeKind::Vllm);
     let mut rows = std::collections::BTreeMap::new();
     for i in 0..10 {
@@ -1091,7 +1203,7 @@ fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
                   current: &InstanceRecord,
                   challenger: Offer,
                   aside: &[CloudKind]| {
-        let history = HedgeHistory::read(rows, current, NOW).unwrap();
+        let history = HedgeHistory::read(rows, current, &profile, NOW).unwrap();
         let mut offers = VecDeque::from([a.clone(), challenger]);
         let (picked, reason) = history.take(&mut offers, aside, false).unwrap();
         assert_eq!(offers.len(), 1);
@@ -1117,7 +1229,7 @@ fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
 
     // Neither leg may import another tenant, runtime, primary class or stall age.
     for changed in [
-        "owner", "runtime", "model", "tier", "age", "image", "old", "contact", "missing",
+        "owner", "runtime", "model", "tier", "age", "image", "driver", "old", "contact", "missing",
     ] {
         let mut wrong = rows.clone();
         for r in wrong.values_mut() {
@@ -1130,7 +1242,8 @@ fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
                 "model" => r.fingerprint = "changed".into(),
                 "tier" => r.offer_tier = None,
                 "age" => r.rented_at = r.rented_at.map(|at| at - 300),
-                "image" => r.image_request = Some(profile("").image_request),
+                "image" => r.image_request = None,
+                "driver" => r.min_driver_cuda = Some(13),
                 "old" => (),
                 "contact" => r.contact_at = r.rented_at,
                 "missing" => r.rented_at = None,
@@ -1148,13 +1261,21 @@ fn backup_comparisons_respect_the_quote_primary_and_retry_order() {
             "{changed}"
         );
     }
+    let mut different_driver = rows.clone();
+    for r in different_driver
+        .values_mut()
+        .filter(|r| r.cloud == Some(b.cloud))
+    {
+        r.min_driver_cuda = Some(13);
+    }
+    assert_eq!(choose(&different_driver, &current, b.clone(), &[]).0, a.id);
     // Repeated fast primary recoveries never certify an inert backup.
     let mut recovered = rows.clone();
     for r in recovered.values_mut().filter(|r| r.cloud == Some(b.cloud)) {
         r.ready_at = None;
     }
     assert_eq!(choose(&recovered, &current, b.clone(), &[]).0, a.id);
-    let history = HedgeHistory::read(&rows, &current, NOW).unwrap();
+    let history = HedgeHistory::read(&rows, &current, &profile, NOW).unwrap();
     let mut retry = VecDeque::from([a.clone(), b]);
     assert_eq!(
         history.take(&mut retry, &[], false).unwrap().1,
@@ -1176,6 +1297,10 @@ fn backup_market_learns_correlated_stalls_and_counts_both_rentals() {
     let mut premium = offer(CloudKind::Runpod, "premium", 48);
     premium.hourly_usd += 0.01;
     for runtime in [RuntimeKind::Vllm, RuntimeKind::Sglang] {
+        let profile = StartupProfile {
+            runtime,
+            ..profile("f")
+        };
         for equal in [false, true] {
             let mut results = vec![];
             for learn in [false, true] {
@@ -1204,7 +1329,7 @@ fn backup_market_learns_correlated_stalls_and_counts_both_rentals() {
                     crate::cloud::rank::rank_hedge(&mut quotes, incumbent.cloud, 120);
                     let mut quotes = VecDeque::from(quotes);
                     let picked = if learn {
-                        HedgeHistory::read(&rows, &primary, now)
+                        HedgeHistory::read(&rows, &primary, &profile, now)
                             .unwrap()
                             .take(&mut quotes, &[], step % 5 == 2)
                             .unwrap()
@@ -1266,7 +1391,7 @@ fn a_fast_incumbent_backup_needs_comparable_evidence_to_share_traffic() {
     let mut rows = std::collections::BTreeMap::new();
     let choose = |rows: &std::collections::BTreeMap<String, InstanceRecord>| {
         let mut quotes = VecDeque::from([good.clone(), peer.clone()]);
-        HedgeHistory::read(rows, &current, NOW)
+        HedgeHistory::read(rows, &current, &profile("f"), NOW)
             .unwrap()
             .take(&mut quotes, &[], true)
             .unwrap()

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use modelrelay_protocol::fleet_api::CloudKind;
 
-use super::{Card, CardTimings, DAY, RecentTimings};
+use super::{Card, CardTimings, DAY, RecentTimings, StartupProfile};
 use crate::cloud::Offer;
 use crate::state::InstanceRecord;
 
@@ -30,8 +30,12 @@ impl HedgeHistory {
     pub(crate) fn read(
         instances: &BTreeMap<String, InstanceRecord>,
         primary: &InstanceRecord,
+        profile: &StartupProfile<'_>,
         now: u64,
     ) -> Option<Self> {
+        if primary.fingerprint != profile.fingerprint || !profile.matches_request(primary) {
+            return None;
+        }
         let age = now.checked_sub(primary.rented_at?)?;
         let mut history = Self {
             now,
@@ -44,10 +48,8 @@ impl HedgeHistory {
         let comparable = |r: &InstanceRecord| {
             r.owner == primary.owner
                 && r.model_id == primary.model_id
-                && r.runtime == primary.runtime
                 && r.fingerprint == primary.fingerprint
-                && r.image_request == primary.image_request
-                && r.gpu_count == primary.gpu_count
+                && profile.matches_request(r)
         };
         for backup in instances.values().filter(|r| r.hedge_for.is_some()) {
             let Some(start) = backup.rent_requested_at.or(backup.rented_at) else {

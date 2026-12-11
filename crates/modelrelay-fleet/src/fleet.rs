@@ -1294,6 +1294,7 @@ impl Fleet {
             fingerprint: &fingerprint,
             runtime: spec.runtime,
             gpu_count: need.gpu_count,
+            min_driver_cuda: need.min_driver_cuda,
             image_request: crate::state::ImageRequest {
                 image: plan.image.clone(),
                 min_cpu_cores: need.min_cpu_cores,
@@ -1464,17 +1465,9 @@ impl Fleet {
         let mut read_history = Some(async {
             let inner = self.state.lock().await;
             if let Some(id) = &hedge_for {
-                let backup = inner
-                    .instances
-                    .get(id)
-                    .filter(|r| {
-                        r.fingerprint == fingerprint
-                            && r.runtime == profile.runtime
-                            && r.image_request
-                                .as_ref()
-                                .is_none_or(|image| image == &profile.image_request)
-                    })
-                    .and_then(|primary| HedgeHistory::read(&inner.instances, primary, self.now()));
+                let backup = inner.instances.get(id).and_then(|primary| {
+                    HedgeHistory::read(&inner.instances, primary, &profile, self.now())
+                });
                 (None, backup)
             } else {
                 (
@@ -2140,10 +2133,8 @@ impl Inner {
         if let Some(instance) = self.instances.get_mut(id) {
             instance.rent_requested_at = Some(now);
             instance.cloud = Some(offer.cloud);
-            instance.min_driver_cuda = match offer.cloud {
-                CloudKind::Runpod | CloudKind::Vast => min_driver_cuda,
-                _ => None,
-            };
+            instance.min_driver_cuda =
+                min_driver_cuda.filter(|_| crate::cloud::filters_driver(offer.cloud));
             instance.offer_key = Some(offer.cooldown_key());
             instance.gpu = Some(offer.gpu.clone());
             instance.gpu_count = offer.gpu_count;
