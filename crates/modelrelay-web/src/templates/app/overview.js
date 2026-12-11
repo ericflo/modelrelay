@@ -23,6 +23,8 @@
   var right = el('div', 'stack');
   left.appendChild(models.node);
   left.appendChild(machines.node);
+  var renting = el('div', 'rent-slot');
+  right.appendChild(renting);
   right.appendChild(spend.node);
   right.appendChild(rented.node);
   right.appendChild(activity.node);
@@ -153,6 +155,28 @@
     return panel;
   }
 
+  // Shown in place of the renting panels to an account that has never rented:
+  // what a virtual model is, and the next thing to do about one.
+  function drawRenting(hasCloud) {
+    var panel = el('section', 'panel rent-intro');
+    panel.appendChild(el('h2', 'start-title', 'Rent GPUs only while they are used'));
+    panel.appendChild(el('p', 'start-sub', 'A virtual model has no machine of its own. When a request for it arrives, the relay rents a GPU from your cloud account, starts the model there, and gives the machine back once it is idle. The cloud bills you for the time it ran.'));
+    var row = el('div', 'step-actions');
+    if (hasCloud) {
+      row.appendChild(L.link(paths.models + '#new', 'New virtual model', 'btn btn-sm'));
+    } else {
+      row.appendChild(L.link(paths.clouds, 'Connect a GPU cloud', 'btn btn-sm'));
+      row.appendChild(L.link(paths.models + '#new', 'New virtual model', 'btn btn-sm btn-secondary'));
+    }
+    var docs = el('a', 'btn btn-sm btn-ghost', 'How it works');
+    docs.href = '/docs/virtual-models';
+    docs.target = '_blank';
+    docs.rel = 'noopener';
+    row.appendChild(docs);
+    panel.appendChild(row);
+    return panel;
+  }
+
   function split(text, at) {
     var i = text.indexOf(at);
     return i < 0 ? [text, ''] : [text.slice(0, i), text.slice(i)];
@@ -207,7 +231,11 @@
       { label: 'Queued', value: st ? String(queued) : '—', href: paths.models,
         sub: !st ? '' : queued ? (waiting >= queued ? 'waiting for a machine to start' : 'waiting for a free slot') : 'nothing waiting' }
     ];
-    if (!noFleet) {
+    // Machines of your own and nothing ever rented: the renting figures and
+    // panels would be zeros and three boxes of nothing.
+    var unused = !noFleet && MR.loaded('spend') && MR.loaded('instances') && MR.loaded('events') && MR.loaded('models')
+      && !L.virtualModels().length && !live.length && !(sp && sp.total_usd > 0) && !(events && events.length);
+    if (!noFleet && !unused) {
       var burn = sp ? split(fmt.rate(sp.current_hourly_usd), '/') : ['—', ''];
       var starting = live.filter(function(i) { return i.state !== 'ready'; }).length;
       tiles.push({ label: 'Renting now', value: burn[0], unit: burn[1], href: paths.spend,
@@ -277,8 +305,11 @@
     });
 
     // ── Renting ──
-    spend.node.hidden = rented.node.hidden = activity.node.hidden = noFleet;
-    if (noFleet) return;
+    spend.node.hidden = rented.node.hidden = activity.node.hidden = noFleet || unused;
+    var creds = MR.data('creds') || [];
+    var hasCloud = creds.some(function(c) { return c.provider !== 'huggingface' && c.configured && c.enabled; });
+    L.draw(renting, [unused, hasCloud], function() { return unused ? drawRenting(hasCloud) : null; });
+    if (noFleet || unused) return;
     L.draw(spend.body, [sp, !!MR.failure('spend')], function() {
       if (!sp) return MR.failure('spend') ? el('p', 'muted', 'Could not load spend just now.') : L.skeleton();
       var box = el('div', 'spend-mini');

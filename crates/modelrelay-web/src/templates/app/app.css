@@ -549,6 +549,10 @@ a.attn-row:hover .attn-go { color: var(--accent-bright); }
 
 /* Starting out */
 .start { padding: 22px 22px 6px; }
+.rent-slot:empty { display: none; }
+.rent-intro { padding: 18px 18px 16px; }
+.rent-intro .start-title { font-size: 15px; }
+.rent-intro .start-sub { margin: 6px 0 14px; font-size: 13px; }
 .start-title { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.015em; color: var(--text-strong); }
 .start-sub { margin: 4px 0 0; color: var(--text-secondary); max-width: 68ch; }
 .steps { list-style: none; margin: 16px 0 0; padding: 0; counter-reset: step; }

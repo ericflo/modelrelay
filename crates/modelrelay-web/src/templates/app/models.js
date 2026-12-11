@@ -336,6 +336,13 @@
   // A link from elsewhere to one model opens it.
   function wantFromHash() {
     var hash = (location.hash || '').replace(/^#/, '');
+    // "#new" opens the form for a new virtual model, then leaves the address
+    // as the page's own so that a reload does not open it again.
+    if (hash === 'new' && MR.view() === 'models') {
+      try { history.replaceState(history.state, '', location.pathname); } catch (_) {}
+      L.modelForm(null);
+      return;
+    }
     if (hash.indexOf('m-') !== 0) return;
     try { wanted = decodeURIComponent(hash).slice(2); } catch (_) { wanted = null; }
   }
