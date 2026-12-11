@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-cloud"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "argon2",
  "axum",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-contract-tests"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "axum",
  "modelrelay-protocol",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-fleet"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-protocol"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-server"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-web"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "axum",
  "serde",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "modelrelay-worker"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "axum",
  "clap",

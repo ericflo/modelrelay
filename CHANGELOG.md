@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18] — 2026-12-10
+
 ### Added
 
 - Cold streaming requests log admission-to-first-output time, queue time, and the time from dispatch to generated output. The managed instance ID connects the observation to that rental's history.
@@ -552,7 +554,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform release binaries (Linux x86_64/aarch64, macOS x86_64/aarch64) via GitHub Actions.
 - CI pipeline with formatting, linting, and test checks.
 
-[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.17...HEAD
+[Unreleased]: https://github.com/ericflo/modelrelay/compare/v0.1.18...HEAD
+[0.1.18]: https://github.com/ericflo/modelrelay/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/ericflo/modelrelay/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/ericflo/modelrelay/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/ericflo/modelrelay/compare/v0.1.14...v0.1.15
