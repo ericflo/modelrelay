@@ -1391,6 +1391,7 @@ enum VastListings {
     SameSeller,
     ConcurrentPreviews,
     UntriedHosts,
+    RegionalPage,
 }
 
 #[tokio::test]
@@ -1399,6 +1400,16 @@ async fn benchmark_cold_stream_on_untried_vast_hosts() {
     let runs = tokio::join!(
         time_vast_listings(RuntimeKind::Vllm, VastListings::UntriedHosts),
         time_vast_listings(RuntimeKind::Sglang, VastListings::UntriedHosts)
+    );
+    assert_eq!(runs, ((204, 1), (204, 1)));
+}
+
+#[tokio::test]
+#[ignore = "cold stream with an equally priced fast host hidden beyond a regional inventory page"]
+async fn benchmark_cold_stream_with_regional_vast_inventory() {
+    let runs = tokio::join!(
+        time_vast_listings(RuntimeKind::Vllm, VastListings::RegionalPage),
+        time_vast_listings(RuntimeKind::Sglang, VastListings::RegionalPage)
     );
     assert_eq!(runs, ((204, 1), (204, 1)));
 }
@@ -1413,16 +1424,38 @@ fn host_mbps(id: u64) -> u64 {
 }
 
 fn vast_page(market: VastListings, q: &Value) -> Value {
-    if market == VastListings::UntriedHosts {
-        let rows = [203, 204, 202].map(|id| {
+    if matches!(
+        market,
+        VastListings::UntriedHosts | VastListings::RegionalPage
+    ) {
+        let hosts = [203, 204, 202].map(|id| {
             json!({
                 "id":id, "machine_id":id, "inet_down":host_mbps(id),
+                "geolocation":"US",
                 "gpu_name":if id == 202 { "RTX A6000" } else { "RTX 3090" },
                 "gpu_ram":if id == 202 { 49152 } else { 24576 },
                 "dph_total":if id == 202 { 0.34 } else { 0.21 }
             })
         });
-        return json!({"offers":rows});
+        if market == VastListings::RegionalPage {
+            // The public endpoint returned 64 listings even when asked for 200.
+            let blocked = (1..=63).map(|id| {
+                json!({
+                    "id":id,"machine_id":id,"gpu_name":"RTX 3090","gpu_ram":24576,
+                    "dph_total":0.18,"geolocation":"CN"
+                })
+            });
+            let excluded = q["geolocation"]["notin"].as_array();
+            let rows: Vec<_> = blocked
+                .chain(hosts)
+                .filter(|row| {
+                    !excluded.is_some_and(|regions| regions.contains(&row["geolocation"]))
+                })
+                .take(64)
+                .collect();
+            return json!({"offers":rows,"truncated":false});
+        }
+        return json!({"offers":hosts});
     }
     if market == VastListings::SameSeller {
         // The first machine is cooling down. The second listing names only its seller.
@@ -1532,7 +1565,10 @@ async fn time_vast_listings(runtime: RuntimeKind, market: VastListings) -> (u64,
     );
     let launch = async {
         let (id, launch) = launches.recv().await.unwrap();
-        if market == VastListings::UntriedHosts {
+        if matches!(
+            market,
+            VastListings::UntriedHosts | VastListings::RegionalPage
+        ) {
             // Model a 12 MB cold download at the selected host's advertised rate.
             sleep(Duration::from_millis(12 * 8 * 1000 / host_mbps(id))).await;
         }

@@ -347,9 +347,13 @@ then sellers without a named machine on the page. It keeps individual quotes
 for listings that identify neither. Older records stored one untyped number. They can still
 match an explicit machine ID until that history expires. [Vast.ai offer fields](https://github.com/vast-ai/docs/blob/main/api-reference/openapi/yaml/search_offers.yaml)
 
-Vast.ai can return a limited set of the cheapest listings. The fleet remembers
-the GPU names it sees and asks Vast to exclude names that cannot serve the
-current model. If the first search reveals more names to exclude, the fleet
+Vast.ai can return fewer listings than the fleet requests. The fleet sends its
+existing region exclusions with the search so eligible hosts can fill the
+price-sorted page. It also checks the region of each returned offer. If Vast
+refuses the filters on the first search, the fleet retries with the same
+resource and price constraints and applies the region check locally.
+The fleet remembers the GPU names it sees and asks Vast to exclude names
+that cannot serve the current model. If the first search reveals more names to exclude, the fleet
 can search once more. It does this when it has no eligible offer, or when a
 model asks for particular GPUs and fewer than five distinct hosts matched.
 If a full 200-listing page yields fewer than five eligible hosts, the fleet
@@ -670,6 +674,11 @@ Run `benchmark_cold_stream_on_untried_vast_hosts` for a first launch on two
 $0.21/hour RTX 3090 hosts reporting 160 and 960 Mbps. The fixture models a
 12 MB transfer at the selected rate and measures the stream through its first
 text. A faster-link $0.34/hour RTX A6000 is also available.
+
+Run `benchmark_cold_stream_with_regional_vast_inventory` for the same transfer
+when Vast returns at most 64 listings. There are 63 cheaper listings in
+excluded regions, followed by the two equally priced RTX 3090s. The replay
+checks which host serves the stream and how many market reads it takes.
 
 Run `benchmark_cold_stream_when_the_last_offer_is_taken` to time both runtimes
 when a Vast RTX 3090 is taken and an equally priced RunPod Community 3090

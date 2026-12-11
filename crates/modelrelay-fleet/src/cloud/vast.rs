@@ -10,7 +10,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::http::{Api, PendingReads, SharedRead, encode_query, num, text, to_u32, valid_price};
-use super::rank::{gpu_name_reason, unfit_reason};
+use super::rank::{BLOCKED_REGIONS, gpu_name_reason, unfit_reason};
 use super::{
     Account, Cloud, CloudCaps, CloudError, Launch, Need, Offer, RankCandidates, Rental,
     RentalState, caps_of, short_gpu,
@@ -79,9 +79,13 @@ impl Vast {
         excluded: &[String],
         skip_asks: &[u64],
         limit: usize,
+        filter_regions: bool,
     ) -> SharedRead<Result<Arc<[Value]>, CloudError>> {
         let mut filters = query(need);
         filters["limit"] = json!(limit);
+        if filter_regions {
+            filters["geolocation"] = json!({"notin": BLOCKED_REGIONS});
+        }
         if !excluded.is_empty() {
             filters["gpu_name"] = json!({"notin": excluded});
         }
@@ -120,6 +124,25 @@ impl Vast {
         })
     }
 
+    async fn first_page(
+        &self,
+        need: &Need,
+        excluded: &[String],
+        filter_regions: &mut bool,
+    ) -> Result<Arc<[Value]>, CloudError> {
+        match self
+            .search(need, excluded, &[], SEARCH_LIMIT, *filter_regions)
+            .await
+        {
+            Err(error) if *filter_regions && refused_region_filter(&error, excluded.is_empty()) => {
+                // Keep a supported GPU-name filter if only the region predicate was refused.
+                *filter_regions = false;
+                self.search(need, excluded, &[], SEARCH_LIMIT, false).await
+            }
+            result => result,
+        }
+    }
+
     async fn model_offers(
         &self,
         need: &Need,
@@ -134,10 +157,12 @@ impl Vast {
                 .collect::<Vec<_>>()
         };
         let excluded = self.excluded_names(wanted);
-        let (first, expanded) = match self.search(need, &excluded, &[], SEARCH_LIMIT).await {
-            Err(error) if !excluded.is_empty() && refused_filter(&error) => {
-                (self.search(need, &[], &[], SEARCH_LIMIT).await?, Vec::new())
-            }
+        let mut filter_regions = true;
+        let (first, expanded) = match self.first_page(need, &excluded, &mut filter_regions).await {
+            Err(error) if !excluded.is_empty() && refused_filter(&error) => (
+                self.first_page(need, &[], &mut filter_regions).await?,
+                Vec::new(),
+            ),
             result => (result?, self.excluded_names(wanted)),
         };
         let mut offers = matching(&first);
@@ -186,11 +211,15 @@ impl Vast {
             "refining Vast offer search"
         );
         let refine = async {
-            let result = self.search(need, &expanded, &skip_asks, SEARCH_LIMIT).await;
+            let result = self
+                .search(need, &expanded, &skip_asks, SEARCH_LIMIT, filter_regions)
+                .await;
             if !skip_asks.is_empty() && result.as_ref().is_err_and(refused_filter) {
                 // Recover the next page's worth of rows even if the endpoint
                 // refuses listing-ID exclusions. Keep price order and caps.
-                return self.search(need, &expanded, &[], 2 * SEARCH_LIMIT).await;
+                return self
+                    .search(need, &expanded, &[], 2 * SEARCH_LIMIT, filter_regions)
+                    .await;
             }
             result
         };
@@ -312,10 +341,22 @@ fn refused_filter(error: &CloudError) -> bool {
             detail,
         } => {
             let detail = detail.to_ascii_lowercase();
-            detail.contains("gpu_name") || detail.contains("notin") || detail.contains("id filter")
+            detail.contains("gpu_name")
+                || detail.contains("notin")
+                || detail.contains("id filter")
+                || detail.contains("geolocation")
         }
         _ => false,
     }
+}
+
+fn refused_region_filter(error: &CloudError, regions_only: bool) -> bool {
+    // With multiple optional filters, a generic refusal first falls back to the
+    // existing lookup without GPU-name exclusions.
+    let CloudError::Api { detail, .. } = error else {
+        return false;
+    };
+    refused_filter(error) && (regions_only || detail.to_ascii_lowercase().contains("geolocation"))
 }
 
 /// The CPU the fleet's machines have, in Vast.ai's word for x86-64.
@@ -458,9 +499,9 @@ impl Cloud for Vast {
     }
 
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>, CloudError> {
-        Ok(self
-            .search(need, &[], &[], SEARCH_LIMIT)
-            .await?
+        let mut filter_regions = true;
+        let rows = self.first_page(need, &[], &mut filter_regions).await?;
+        Ok(rows
             .iter()
             .filter_map(|ask| offer_from(ask, need))
             .collect())

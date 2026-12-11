@@ -390,6 +390,48 @@ async fn vast_finds_hidden_gpu_families_and_reuses_only_their_names() {
 }
 
 #[tokio::test]
+async fn vast_keeps_local_region_checks_when_the_search_filter_is_ignored_or_refused() {
+    for refuses in [false, true] {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/api/v0/bundles/", post(async move |Json(q): Json<Value>| {
+            assert_eq!(q["dph_total"]["lte"], 1.0);
+            assert_eq!(q["order"], json!([["dph_total","asc"]]));
+            if completed.load(Ordering::Relaxed) > 0 {
+                assert_eq!(q["gpu_name"]["notin"], json!(["Tesla V100"]));
+            }
+            if let Some(regions) = q["geolocation"]["notin"].as_array() {
+                assert!(regions.contains(&json!("CN")));
+                if refuses {
+                    return Json(json!({"success":false, "msg":"Unsupported filter: geolocation"}));
+                }
+            } else {
+                assert!(refuses);
+            }
+            completed.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"offers":[
+                {"id":1,"gpu_name":"RTX 3090","dph_total":0.15,"gpu_ram":24576,"geolocation":"City, cn"},
+                {"id":2,"gpu_name":"RTX 3090","dph_total":0.19,"gpu_ram":24576,"geolocation":"DE"},
+                {"id":3,"gpu_name":"RTX 3090","dph_total":0.18,"gpu_ram":24576},
+                {"id":4,"gpu_name":"Tesla V100","dph_total":0.11,"gpu_ram":32768}
+            ]}))
+        }));
+        let (base, requests) = serve(app).await;
+        let cloud = Vast::new(reqwest::Client::new(), &base, "test");
+        for _ in 0..2 {
+            let offers = cloud.offers_for_model(&need(), &[]).await.unwrap();
+            assert_eq!(
+                offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                ["2", "3"]
+            );
+        }
+        assert_eq!(
+            requests.count.load(Ordering::Relaxed),
+            2 * (1 + usize::from(refuses))
+        );
+    }
+}
+
+#[tokio::test]
 async fn vast_stops_after_a_usable_offer_or_one_unsuccessful_refinement() {
     let app = Router::new().route(
         "/api/v0/bundles/",

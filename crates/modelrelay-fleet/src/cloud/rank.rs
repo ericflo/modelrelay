@@ -4,7 +4,8 @@ use super::{Need, Offer};
 use modelrelay_protocol::fleet_api::CloudKind;
 
 /// Countries the fleet does not rent in.
-const BLOCKED_REGIONS: [&str; 9] = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"];
+pub(super) const BLOCKED_REGIONS: [&str; 9] =
+    ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY"];
 
 /// Cards that are too old, too small, or not what they claim, unless the
 /// owner asks for them by name.
