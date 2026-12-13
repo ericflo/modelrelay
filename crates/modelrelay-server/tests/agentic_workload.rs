@@ -13,9 +13,9 @@ use modelrelay_protocol::fleet_api::{
     LaunchInstanceRequest, OrchestratorMode,
 };
 use modelrelay_protocol::workload_api::{
-    AgentStateKind, AgentStatusReport, AgentStatusView, AgentTurnSummary, AgentUsageSummary,
-    AgenticAccountsResponse, DemandEventKind, WorkloadModelKind, WorkloadSnapshot,
-    WorkloadStreamEvent,
+    AgentHistoryItem, AgentHistoryResponse, AgentStateKind, AgentStatusReport, AgentStatusView,
+    AgentTurnSummary, AgentUsageSummary, AgenticAccountsResponse, DemandEventKind,
+    WorkloadModelKind, WorkloadSnapshot, WorkloadStreamEvent,
 };
 use modelrelay_server::{
     CoreRelay, FleetHttpOptions, INTERNAL_AGENT_HEADER, ProxyHttpApp, ProxyServerCore,
@@ -380,10 +380,14 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
             model_id: "local/brain".to_string(),
             tool_calls: Vec::new(),
             decision_summary: "Launched 1x RTX 4090 on RunPod".to_string(),
+            thinking_summary: Some(
+                "Queue rising on acme/coder; RunPod 4090 is cheapest.".to_string(),
+            ),
             error: None,
             input_tokens: 3000,
             output_tokens: 200,
             cache_read_tokens: 2500,
+            reasoning_tokens: 140,
         }],
     };
     let report_resp = relay
@@ -504,6 +508,46 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .await
         .expect("parse status2");
     assert!(status2.hosted_agent_online);
+
+    // 3b. History listing and single-item detail work via /v1 and /admin.
+    let history: AgentHistoryResponse = relay
+        .http
+        .get(relay.url("/v1/workload/agent/history?limit=10&trigger=on_demand&q=RunPod"))
+        .bearer_auth(&relay.key)
+        .send()
+        .await
+        .expect("history list")
+        .json()
+        .await
+        .expect("parse history list");
+    assert_eq!(history.items.len(), 1);
+    assert_eq!(history.items[0].reasoning_tokens, 140);
+    assert!(
+        history.items[0]
+            .thinking_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("RunPod 4090")
+    );
+
+    let detail: AgentHistoryItem = relay
+        .http
+        .get(relay.url(&format!(
+            "/admin/workload/agent/history/{}?account_id={acct_id}",
+            history.items[0].id
+        )))
+        .bearer_auth("internal-secret")
+        .send()
+        .await
+        .expect("history detail")
+        .json()
+        .await
+        .expect("parse history detail");
+    assert_eq!(detail.id, history.items[0].id);
+    assert_eq!(
+        detail.steps[0].thinking.as_deref(),
+        Some("Queue rising on acme/coder; RunPod 4090 is cheapest.")
+    );
 
     // 4. Admin-scoped model listing works without raw user API keys.
     let admin_models: serde_json::Value = relay

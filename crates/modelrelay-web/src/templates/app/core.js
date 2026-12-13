@@ -159,6 +159,7 @@
     return fleet('GET', '/fleet/credentials').then(function(d) { return (d && d.data) || []; });
   });
   source('agentStatus', 5000, function() { return fleet('GET', '/workload/agent/status'); });
+  source('agentHistory', 10000, function() { return fleet('GET', '/workload/agent/history?limit=25'); });
   source('workloadSnapshot', 10000, function() { return fleet('GET', '/workload/snapshot'); });
 
   function refresh(name) {

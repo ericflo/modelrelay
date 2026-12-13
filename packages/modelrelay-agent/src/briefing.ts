@@ -3,6 +3,7 @@
  * on every periodic poll (every 2m 30s) and every on-demand unfitted-request wake.
  */
 
+import type { OrchestratorNote } from "./extension.js";
 import type {
   DistributionStats,
   InstanceView,
@@ -11,6 +12,20 @@ import type {
   WindowedQueueStats,
   WorkloadSnapshot,
 } from "./types.js";
+
+/**
+ * Append-only policy & memory anchors injected into the user briefing ONLY when
+ * needed (session start, immediately after compaction, or when operator
+ * instructions / notes changed out-of-band). Keeping these out of `pi.system`
+ * keeps `messages[0]` 100% static so KV prefix cache is never invalidated.
+ */
+export interface BriefingAnchorContext {
+  reason: "initial" | "post_compaction" | "updated";
+  operatorInstructions?: string;
+  includeOperatorInstructions?: boolean;
+  notes?: readonly OrchestratorNote[];
+  includeNotes?: boolean;
+}
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
@@ -81,6 +96,11 @@ function formatWindowLine(w: WindowedQueueStats): string {
   ].join(" ");
 }
 
+function truncateText(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
 function formatInstanceLine(inst: InstanceView, nowUnix: number, historical: boolean): string {
   const gpuDesc = inst.gpu
     ? `${inst.gpu_count}x ${inst.gpu}${inst.vram_gb ? ` (${inst.vram_gb}GB)` : ""}`
@@ -109,7 +129,7 @@ function formatInstanceLine(inst: InstanceView, nowUnix: number, historical: boo
     parts.push(`total_life=${fmtDuration(lifetimeSecs)}`);
     if (bootSecs !== undefined) parts.push(`boot=${fmtDuration(bootSecs)}`);
     if (servingSecs !== undefined) parts.push(`served=${fmtDuration(servingSecs)}`);
-    if (inst.end_reason) parts.push(`reason="${inst.end_reason}"`);
+    if (inst.end_reason) parts.push(`reason="${truncateText(inst.end_reason, 140)}"`);
   }
   return parts.join(" | ");
 }
@@ -123,6 +143,7 @@ export function formatWorkloadBriefing(
   snapshot: WorkloadSnapshot,
   market: readonly MarketOfferSnapshot[],
   trigger: TriggerContext,
+  anchors?: BriefingAnchorContext,
 ): string {
   const nowMs = snapshot.timestamp_ms || snapshot.timestamp_unix * 1000;
   const nowDate = new Date(nowMs);
@@ -147,6 +168,39 @@ export function formatWorkloadBriefing(
   lines.push(
     `Current Time: ${nowDate.toISOString()} (${dow}, UTC hour ${String(nowDate.getUTCHours()).padStart(2, "0")}:${String(nowDate.getUTCMinutes()).padStart(2, "0")}, unix=${nowUnix}) | Relay Uptime: ${fmtDuration(snapshot.uptime_secs)} | Account: ${snapshot.account_id}`,
   );
+
+  // 0. Append-only Operator Policy & Durable Memory anchor (only when needed)
+  if (anchors) {
+    const showPolicy = Boolean(anchors.includeOperatorInstructions);
+    const showNotes = Boolean(anchors.includeNotes && anchors.notes && anchors.notes.length > 0);
+    if (showPolicy || showNotes) {
+      const reasonTag =
+        anchors.reason === "post_compaction"
+          ? "Restored After Compaction"
+          : anchors.reason === "updated"
+            ? "Updated"
+            : "Session Baseline";
+      lines.push("");
+      lines.push(`## 0. Operator Policy & Durable Memory (${reasonTag})`);
+      if (showPolicy) {
+        const policyText = anchors.operatorInstructions?.trim();
+        if (policyText) {
+          lines.push("  Operator Policy (always honor alongside hard server guardrails):");
+          for (const line of policyText.split("\n")) {
+            lines.push(`    ${line}`);
+          }
+        } else {
+          lines.push("  Operator Policy: (cleared — default guardrails and judgment apply)");
+        }
+      }
+      if (showNotes && anchors.notes) {
+        lines.push("  Durable Operational Memory (persisted in PostgreSQL across compactions):");
+        for (const n of anchors.notes) {
+          lines.push(`    - [${n.category}] (${n.id}): ${n.text}`);
+        }
+      }
+    }
+  }
 
   // Trigger specifics for on-demand wakes
   if (trigger.kind === "on_demand") {
@@ -232,7 +286,26 @@ export function formatWorkloadBriefing(
   if (snapshot.model_queues.length === 0) {
     lines.push("  (no model traffic recorded yet)");
   } else {
+    const dormantModels: string[] = [];
     for (const mq of snapshot.model_queues) {
+      const hasWindowActivity = mq.windows.some(
+        (w) =>
+          w.arrived > 0 ||
+          w.completed > 0 ||
+          w.timed_out > 0 ||
+          w.failed > 0 ||
+          (w.queue_depth.max ?? 0) > 0 ||
+          w.wait_time_ms.count > 0,
+      );
+      if (
+        !hasWindowActivity &&
+        mq.queued_now === 0 &&
+        mq.in_flight === 0 &&
+        mq.ready_workers === 0
+      ) {
+        dormantModels.push(mq.model_id);
+        continue;
+      }
       const deadlinePart =
         mq.soonest_deadline_remaining_ms !== undefined
           ? ` | soonest_deadline=${fmtDuration(mq.soonest_deadline_remaining_ms / 1000)}`
@@ -247,7 +320,8 @@ export function formatWorkloadBriefing(
       for (const w of mq.windows) {
         if (
           w.arrived === 0 &&
-          w.queue_depth.max === 0 &&
+          w.completed === 0 &&
+          (w.queue_depth.max ?? 0) === 0 &&
           w.wait_time_ms.count === 0 &&
           mq.queued_now === 0
         ) {
@@ -257,6 +331,9 @@ export function formatWorkloadBriefing(
           `      [${fmtWindowLabel(w.window_secs)}] rpm=${fmtNum(w.requests_per_min, 2)} arr=${w.arrived} q=${w.queued} done=${w.completed} to=${w.timed_out} err=${w.failed} | q_depth(${fmtDist(w.queue_depth, 1)}) | wait(${fmtDist(w.wait_time_ms, 0, "ms")})`,
         );
       }
+    }
+    if (dormantModels.length > 0) {
+      lines.push(`  Dormant models (0 traffic in 1h, 0 workers, 0 queued): ${dormantModels.join(", ")}`);
     }
   }
 
@@ -339,22 +416,39 @@ export function formatWorkloadBriefing(
   if (market.length === 0) {
     lines.push("  (no enabled virtual models / no cloud market quotes)");
   } else {
+    const activeModelIds = new Set<string>();
+    for (const inst of snapshot.live_instances) activeModelIds.add(inst.model_id);
+    for (const mq of snapshot.model_queues) {
+      if (mq.queued_now > 0 || mq.in_flight > 0 || mq.windows.some((w) => w.arrived > 0)) {
+        activeModelIds.add(mq.model_id);
+      }
+    }
+    if (trigger.kind === "on_demand") {
+      for (const ev of trigger.events) activeModelIds.add(ev.model_id);
+    }
+
     for (const m of market) {
       const ageLabel = m.age_secs >= 0 ? `refreshed ${fmtDuration(m.age_secs)} ago` : "uncached";
       const gpuFilter =
         m.constraints.gpu_models && m.constraints.gpu_models.length > 0
           ? ` gpus=[${m.constraints.gpu_models.join(",")}]`
           : "";
+      const cloudsFilter =
+        m.constraints.clouds && m.constraints.clouds.length > 0
+          ? `, clouds=[${m.constraints.clouds.join(",")}]`
+          : "";
       lines.push(
-        `  * For [${m.model_ids.join(", ")}] (${m.constraints.gpu_count}x>=${m.constraints.min_vram_gb}GB${gpuFilter}, disk=${m.constraints.disk_gb}GB) — ${ageLabel}:`,
+        `  * For [${m.model_ids.join(", ")}] (${m.constraints.gpu_count}x>=${m.constraints.min_vram_gb}GB${gpuFilter}, disk=${m.constraints.disk_gb}GB${cloudsFilter}) — ${ageLabel}:`,
       );
       if (m.error) {
         lines.push(`      warning: ${m.error}`);
       }
+      const isHotTier = m.model_ids.some((id) => activeModelIds.has(id));
+      const offerCap = isHotTier ? 5 : 3;
       if (m.offers.length === 0) {
         lines.push("      (no matching offers currently available)");
       } else {
-        for (const o of m.offers.slice(0, 6)) {
+        for (const o of m.offers.slice(0, offerCap)) {
           const offerIdPart = o.offer_id ? ` offer_id=${o.offer_id}` : "";
           const fixedPart = o.fixed_usd > 0 ? ` +${fmtUsd(o.fixed_usd)} fixed` : "";
           const extras = [o.region, o.trust, o.availability ? `avail=${o.availability}` : undefined]
@@ -364,13 +458,18 @@ export function formatWorkloadBriefing(
             `      - ${o.cloud}: ${o.gpu_count}x ${o.gpu} (${o.vram_gb}GB) @ ${fmtUsd(o.hourly_usd)}/hr${fixedPart}${extras ? ` [${extras}]` : ""}${offerIdPart}`,
           );
         }
-        if (m.offers.length > 6) {
-          lines.push(`      ... (+${m.offers.length - 6} more offers; use search_cloud_offers to inspect)`);
+        if (m.offers.length > offerCap) {
+          lines.push(`      ... (+${m.offers.length - offerCap} more offers; use search_cloud_offers to inspect)`);
         }
       }
-      if (m.skipped.length > 0) {
+      // Omit redundant "not among the clouds these constraints allow" boilerplate
+      // because allowed clouds are already declared on the tier header.
+      const notableSkipped = m.skipped.filter(
+        (sk) => !sk.reason.toLowerCase().includes("not among the clouds these constraints allow"),
+      );
+      if (notableSkipped.length > 0) {
         lines.push(
-          `      skipped clouds: ${m.skipped.map((sk) => `${sk.cloud}(${sk.reason})`).join(", ")}`,
+          `      skipped clouds: ${notableSkipped.map((sk) => `${sk.cloud}(${sk.reason})`).join(", ")}`,
         );
       }
     }
@@ -383,8 +482,11 @@ export function formatWorkloadBriefing(
     lines.push("  Recent Terminated/Expired Instances: none");
   } else {
     lines.push("  Recent Terminated/Expired Instances (newest first):");
-    for (const inst of snapshot.recent_instances.slice(0, 12)) {
+    for (const inst of snapshot.recent_instances.slice(0, 8)) {
       lines.push(formatInstanceLine(inst, nowUnix, true));
+    }
+    if (snapshot.recent_instances.length > 8) {
+      lines.push(`  ... (+${snapshot.recent_instances.length - 8} older; use list_instance_history to inspect)`);
     }
   }
   if (snapshot.host_cooldowns.length > 0) {
@@ -407,11 +509,19 @@ export function formatWorkloadBriefing(
     );
   }
   if (snapshot.recent_events.length > 0) {
+    const endedInstanceIds = new Set(
+      snapshot.recent_events
+        .filter((ev) => ev.kind === "ended" && ev.instance_id)
+        .map((ev) => ev.instance_id!),
+    );
+    const dedupedEvents = snapshot.recent_events.filter(
+      (ev) => !(ev.kind === "ending" && ev.instance_id && endedInstanceIds.has(ev.instance_id)),
+    );
     lines.push("  Recent Fleet Events (newest first):");
-    for (const ev of snapshot.recent_events.slice(0, 12)) {
+    for (const ev of dedupedEvents.slice(0, 8)) {
       const target = [ev.model_id, ev.instance_id, ev.cloud].filter(Boolean).join("/");
       lines.push(
-        `  - ${fmtAge(nowUnix, ev.at)} [${ev.kind}]${target ? ` (${target})` : ""}: ${ev.message}`,
+        `  - ${fmtAge(nowUnix, ev.at)} [${ev.kind}]${target ? ` (${target})` : ""}: ${truncateText(ev.message, 180)}`,
       );
     }
   }

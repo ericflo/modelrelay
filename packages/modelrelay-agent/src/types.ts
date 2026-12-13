@@ -530,10 +530,12 @@ export type AgentTurnSummary = {
   model_id: string;
   tool_calls: AgentToolCallSummary[];
   decision_summary: string;
+  thinking_summary?: string;
   error?: string;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  reasoning_tokens?: number;
 };
 
 export interface AgentUsageSummary {

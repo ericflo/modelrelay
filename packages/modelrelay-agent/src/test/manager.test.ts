@@ -27,6 +27,7 @@ interface ChatRequestLog {
 }
 
 interface MockTurnScript {
+  thinking?: string;
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   text?: string;
 }
@@ -516,6 +517,9 @@ class MockRelayServer {
       );
     };
 
+    if (script.thinking) {
+      writeChunk({ role: "assistant", reasoning_content: script.thinking });
+    }
     if (script.toolCalls && script.toolCalls.length > 0) {
       script.toolCalls.forEach((tc, idx) => {
         writeChunk({
@@ -551,6 +555,9 @@ class MockRelayServer {
           completion_tokens: 48,
           total_tokens: 468,
           prompt_tokens_details: { cached_tokens: 300 },
+          ...(script.thinking
+            ? { completion_tokens_details: { reasoning_tokens: 30 } }
+            : {}),
         },
       })}\n\n`,
     );
@@ -724,7 +731,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
         model_id: "unified-smart-pool",
       },
     };
-    relay.chatScript.push({ text: "Resumed session on unified-smart-pool; fleet looks balanced." });
 
     const reopened = new AgenticWorkloadManager({
       baseUrl: relay.baseUrl,
@@ -743,6 +749,13 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     assert.equal(statusAfterReopen.total_turns, 2);
     assert.equal(statusAfterReopen.notes.length, 1);
 
+    // Update operator instructions live and ensure messages[0] STILL stays 100% static!
+    relay.settings.agentic!.instructions = "Updated policy: prefer Vast when RunPod is over $0.80/hr.";
+    relay.chatScript.push({
+      thinking: "Reviewing updated policy and confirming session state is optimal.",
+      text: "Running on unified-smart-pool with updated policy.",
+    });
+
     const turn3 = await reopened.runTurn({
       kind: "poll",
       intervalSecs: 150,
@@ -750,16 +763,36 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     });
     assert.ok(turn3);
     assert.equal(turn3.model_id, "unified-smart-pool");
+    assert.match(turn3.thinking_summary ?? "", /Reviewing updated policy/);
+    assert.equal(turn3.reasoning_tokens, 30);
+
+    // PREFIX CACHE INVARIANT: messages[0] (system prompt) and tools MUST be 100%
+    // byte-identical across every single LLM call — even after save_orchestrator_note
+    // AND live operator_instructions updates!
+    const firstChat = relay.chatRequests[0]!;
+    const baselineSystem = JSON.stringify(firstChat.body.messages[0]);
+    const baselineTools = JSON.stringify(firstChat.body.tools);
+    for (const req of relay.chatRequests) {
+      assert.equal(
+        JSON.stringify(req.body.messages[0]),
+        baselineSystem,
+        "messages[0] system prompt mutated mid-session (would wipe KV prefix cache!)",
+      );
+      assert.equal(
+        JSON.stringify(req.body.tools),
+        baselineTools,
+        "tools changed mid-session (would wipe KV prefix cache!)",
+      );
+    }
 
     const resumedChat = relay.chatRequests.at(-1)!;
     assert.equal(resumedChat.body.model, "unified-smart-pool");
-    const systemText = resumedChat.body.messages
-      .filter((m) => m.role === "system")
-      .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
-      .join("\n");
-    assert.match(systemText, /runpod-preference/);
+    // Updated operator policy was delivered append-only in the latest user briefing (never in system prompt!).
+    const latestUserMsg = [...resumedChat.body.messages].reverse().find((m) => m.role === "user");
+    assert.match(String(latestUserMsg?.content ?? ""), /Updated policy: prefer Vast/);
 
-    // 4. Compact everlasting session in Postgres and verify append-only compaction!
+    // 4. Compact everlasting session in Postgres and verify append-only compaction
+    //    AND automatic post-compaction memory/policy re-anchoring!
     const beforeTranscript = await reopened.readTranscript(100);
     relay.chatScript.push({
       text: "Compacted summary: RunPod RTX 4090 launched and later drained for acme/chat; fleet balanced.",
@@ -771,6 +804,24 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     assert.ok(afterTranscript.entries.length > beforeTranscript.entries.length);
     assert.ok(afterTranscript.entries.some((e) => e.kind === "pi.compaction"));
     assert.ok(afterTranscript.active_context_messages <= beforeTranscript.active_context_messages);
+
+    // Next turn after compaction must automatically re-anchor saved notes & operator policy
+    // in the user briefing while keeping messages[0] completely unchanged!
+    relay.chatScript.push({ text: "Post-compaction turn confirmed." });
+    const turn4 = await reopened.runTurn({
+      kind: "poll",
+      intervalSecs: 150,
+      scheduledAtMs: Date.now(),
+    });
+    assert.ok(turn4);
+    const postCompactChat = relay.chatRequests.at(-1)!;
+    assert.equal(JSON.stringify(postCompactChat.body.messages[0]), baselineSystem);
+    const postCompactUser = [...postCompactChat.body.messages]
+      .reverse()
+      .find((m) => m.role === "user");
+    assert.match(String(postCompactUser?.content ?? ""), /Restored After Compaction/);
+    assert.match(String(postCompactUser?.content ?? ""), /runpod-preference/);
+    assert.match(String(postCompactUser?.content ?? ""), /Updated policy: prefer Vast/);
   });
 
   it("runs multi-account hosted mode over /admin/* + shared Postgres with dynamic live toggles and K8s probes", async () => {

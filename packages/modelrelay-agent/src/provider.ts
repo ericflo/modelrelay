@@ -230,15 +230,15 @@ function inferThinking(entry: RelayApiModelEntry): {
       chatTemplateKwargs: { thinking: { $var: "thinking.enabled" } },
     };
   }
-  const isHybridQwen3 =
-    /qwen[-_.]?3(?:\.5)?(?:$|[-_./\s])/.test(hint) &&
+  const isHybridQwen =
+    /qwen[-_.]?(?:3(?:\.5)?|4)(?:$|[-_./\s])/.test(hint) &&
     !/(?:^|[-_./\s])(instruct|coder|thinking|embed|embedding|rerank|reranker|guard)(?:$|[-_./\s])/.test(
       hint,
     );
   const isHybridGlm = /glm[-_.]?(?:4\.[5-9]|5)(?:$|[-_./\s])/.test(hint);
   const isHybridSmol = /smollm3/.test(hint);
   const isHybridGemma4 = /gemma[-_.]?4(?:$|[-_./\s:])/.test(hint);
-  if (isHybridQwen3 || isHybridGlm || isHybridSmol || isHybridGemma4) {
+  if (isHybridQwen || isHybridGlm || isHybridSmol || isHybridGemma4) {
     return {
       reasoning: true,
       thinkingLevelMap: BINARY_THINKING_MAP,
@@ -278,6 +278,9 @@ export function buildModelRelayModel(
     supportsUsageInStreaming: true,
     supportsReasoningEffort: thinking.supportsReasoningEffort,
     sendSessionAffinityHeaders: true,
+    // Keep standard session affinity headers without sending non-standard
+    // `prompt_cache_retention: "24h"` to self-hosted OpenAI-compatible servers.
+    supportsLongCacheRetention: false,
     ...(thinking.thinkingFormat ? { thinkingFormat: thinking.thinkingFormat } : {}),
     ...(thinking.chatTemplateKwargs ? { chatTemplateKwargs: thinking.chatTemplateKwargs } : {}),
     ...(entry.compat && typeof entry.compat === "object"
@@ -360,6 +363,7 @@ export function createModelRelayModels(
   let currentCatalog: Model<"openai-completions">[] = options.initialModelId
     ? [buildModelRelayModel(v1BaseUrl, { id: options.initialModelId })]
     : [];
+  let lastCatalogFingerprint = JSON.stringify(currentCatalog);
 
   const buildProvider = (catalog: readonly Model<"openai-completions">[]): Provider<"openai-completions"> =>
     createProvider({
@@ -453,8 +457,13 @@ export function createModelRelayModels(
         byId.set(pinnedModelId, buildModelRelayModel(v1BaseUrl, { id: pinnedModelId }));
       }
 
-      currentCatalog = [...byId.values()];
-      models.setProvider(buildProvider(currentCatalog));
+      const nextCatalog = [...byId.values()];
+      const nextFingerprint = JSON.stringify(nextCatalog);
+      if (nextFingerprint !== lastCatalogFingerprint) {
+        currentCatalog = nextCatalog;
+        lastCatalogFingerprint = nextFingerprint;
+        models.setProvider(buildProvider(currentCatalog));
+      }
       return pinnedModelId ? byId.get(pinnedModelId) : undefined;
     },
     getModel(modelId: string) {

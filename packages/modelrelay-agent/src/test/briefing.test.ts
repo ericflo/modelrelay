@@ -435,4 +435,58 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /## 8\. Cloud Costs & Availability/);
     assert.match(text, /## 9\. Recent Rental & Expiry History/);
   });
+
+  it("anchors operator policy and durable memory append-only and collapses dormant models", () => {
+    const snap = sampleSnapshot();
+    snap.model_queues.push({
+      model_id: "acme/dormant-model",
+      queued_now: 0,
+      in_flight: 0,
+      total_slots: 0,
+      ready_workers: 0,
+      windows: [
+        {
+          window_secs: 150,
+          queue_depth: { count: 0 },
+          wait_time_ms: { count: 0 },
+          arrived: 0,
+          dispatched_immediately: 0,
+          queued: 0,
+          completed: 0,
+          timed_out: 0,
+          failed: 0,
+          cancelled: 0,
+          rejected_no_workers: 0,
+          rejected_queue_full: 0,
+          requests_per_min: 0,
+        },
+      ],
+    });
+
+    const text = formatWorkloadBriefing(
+      snap,
+      sampleMarket(),
+      { kind: "poll", intervalSecs: 150, scheduledAtMs: 1_760_000_000_000 },
+      {
+        reason: "post_compaction",
+        operatorInstructions: "Prefer RunPod within 20%.",
+        includeOperatorInstructions: true,
+        notes: [
+          {
+            id: "boot-times",
+            category: "cloud_reliability",
+            text: "A100X on Vast boots in 11m",
+            updatedAt: 1_760_000_000_000,
+          },
+        ],
+        includeNotes: true,
+      },
+    );
+
+    assert.match(text, /## 0\. Operator Policy & Durable Memory \(Restored After Compaction\)/);
+    assert.match(text, /Prefer RunPod within 20%\./);
+    assert.match(text, /\[cloud_reliability\] \(boot-times\): A100X on Vast boots in 11m/);
+    assert.match(text, /Dormant models \(0 traffic in 1h, 0 workers, 0 queued\): acme\/dormant-model/);
+    assert.doesNotMatch(text, /\* acme\/dormant-model:/);
+  });
 });

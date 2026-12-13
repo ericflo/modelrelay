@@ -7,10 +7,20 @@
   var root = L.mount('orchestrator');
   if (!root) return;
   var el = MR.el, fmt = MR.fmt;
-  var SOURCES = ['settings', 'agentStatus', 'workloadSnapshot', 'models', 'instances'];
+  var SOURCES = ['settings', 'agentStatus', 'agentHistory', 'workloadSnapshot', 'models', 'instances'];
 
   var notice = el('div');
   var stats = el('div', 'stats');
+  var historyPanel = L.panel({
+    title: 'Orchestrator history & thinking',
+    sub: 'Everlasting append-only PostgreSQL transcript. Click any turn to inspect its full thinking trace, tool calls, results, prefix cache hits, and input briefing.',
+    flush: true
+  });
+  var notesPanel = L.panel({
+    title: 'Durable operational memory',
+    sub: 'Notes saved by the agent in PostgreSQL that survive compactions and restarts without mutating the static system prompt.',
+    flush: true
+  });
   var configPanel = L.panel({
     title: 'Orchestrator mode & brain',
     sub: 'Deterministic scaling is the default. Switch to Agentic to let an everlasting pi-durable agent direct your GPU fleet using any ModelRelay-hosted model.',
@@ -26,16 +36,6 @@
     sub: 'What the agent receives in every briefing (min / avg / max / stdev / p95).',
     flush: true
   });
-  var notesPanel = L.panel({
-    title: 'Durable operational memory',
-    sub: 'Notes saved by the agent in pi-durable storage that survive compaction and restarts.',
-    flush: true
-  });
-  var turnsPanel = L.panel({
-    title: 'Recent orchestration turns',
-    sub: 'Newest decisions, tool calls, and token/cache usage from the everlasting session.',
-    flush: true
-  });
 
   // ── Header action buttons (Run check now, Compact session) ──
   var headerActions = el('div', 'form-actions');
@@ -43,7 +43,7 @@
     triggerBtn.disabled = true;
     L.act(function() {
       return MR.fleet('POST', '/workload/agent/trigger', { reason: 'Requested from dashboard' });
-    }, 'Triggered an immediate orchestration check.', ['agentStatus']).then(function() {
+    }, 'Triggered an immediate orchestration check.', ['agentStatus', 'agentHistory']).then(function() {
       triggerBtn.disabled = false;
     });
   });
@@ -57,7 +57,7 @@
       compactBtn.disabled = true;
       L.act(function() {
         return MR.fleet('POST', '/workload/agent/compact', {});
-      }, 'Requested session compaction.', ['agentStatus']).then(function() {
+      }, 'Requested session compaction.', ['agentStatus', 'agentHistory']).then(function() {
         compactBtn.disabled = false;
       });
     });
@@ -69,6 +69,226 @@
   if (headSlot) headSlot.appendChild(headerActions);
 
   var dirty = false;
+
+  // ── History browser local state (preserved across 5s/10s polls) ──
+  var hist = {
+    filter: 'all',
+    q: '',
+    customLoaded: false,
+    items: [],
+    hasMore: false,
+    nextBeforeId: null,
+    totalEntries: 0,
+    cacheSummary: null,
+    source: '',
+    loading: false,
+    loadingMore: false,
+    error: null,
+    reqSeq: 0
+  };
+  var expanded = {};
+  var openThinking = {};
+  var details = {};
+  var searchTimer = null;
+
+  var histListWrap = el('div');
+  var histFootWrap = el('div');
+  var histFilterButtons = [];
+  var histSearchInput = null;
+  var histBuilt = false;
+  var lastHistRenderKey = null;
+
+  function encodeQueryVal(raw) {
+    return encodeURIComponent(String(raw || '')).replace(/[!'()*]/g, function(ch) {
+      return '%' + ch.charCodeAt(0).toString(16).toUpperCase();
+    });
+  }
+
+  function buildHistoryPath(beforeId) {
+    var qs = ['limit=25'];
+    if (beforeId) qs.push('before_id=' + encodeQueryVal(beforeId));
+    if (hist.filter === 'actions') {
+      qs.push('only_tools=true');
+    } else if (hist.filter && hist.filter !== 'all') {
+      qs.push('trigger=' + encodeQueryVal(hist.filter));
+    }
+    var trimmed = (hist.q || '').trim();
+    if (trimmed) qs.push('q=' + encodeQueryVal(trimmed));
+    return '/workload/agent/history?' + qs.join('&');
+  }
+
+  function isDefaultHistoryView() {
+    return hist.filter === 'all' && !(hist.q || '').trim() && !hist.customLoaded;
+  }
+
+  function loadHistory(append) {
+    var seq = ++hist.reqSeq;
+    if (append) {
+      hist.loadingMore = true;
+    } else {
+      hist.loading = true;
+      hist.error = null;
+    }
+    renderHistoryBody();
+    var beforeId = append ? hist.nextBeforeId : null;
+    MR.fleet('GET', buildHistoryPath(beforeId)).then(function(data) {
+      if (seq !== hist.reqSeq) return;
+      hist.loading = false;
+      hist.loadingMore = false;
+      hist.error = null;
+      hist.customLoaded = append || hist.filter !== 'all' || !!(hist.q || '').trim();
+      var incoming = (data && data.items) || [];
+      if (append) {
+        var seen = {};
+        hist.items.forEach(function(it) { seen[it.id] = true; });
+        incoming.forEach(function(it) {
+          if (!seen[it.id]) {
+            hist.items.push(it);
+            seen[it.id] = true;
+          }
+        });
+      } else {
+        hist.items = incoming;
+      }
+      hist.hasMore = !!(data && data.has_more);
+      hist.nextBeforeId = (data && data.next_before_id) || null;
+      hist.totalEntries = (data && data.total_entries) || 0;
+      hist.cacheSummary = (data && data.cache_summary) || null;
+      hist.source = (data && data.source) || '';
+      renderHistoryBody();
+    }, function(err) {
+      if (seq !== hist.reqSeq) return;
+      hist.loading = false;
+      hist.loadingMore = false;
+      hist.error = (err && err.message) || 'Could not load orchestrator history.';
+      renderHistoryBody();
+    });
+  }
+
+  function ensureDetail(item) {
+    var key = item.id + ':' + item.end_entry_id + ':' + (item.in_progress ? 'live' : 'done');
+    var cur = details[item.id];
+    if (cur && cur.key === key && (cur.loading || cur.data)) return;
+    details[item.id] = { key: key, loading: true, data: cur && cur.data ? cur.data : null, error: null };
+    renderHistoryBody();
+    MR.fleet('GET', '/workload/agent/history/' + encodeURIComponent(String(item.id))).then(function(full) {
+      details[item.id] = { key: key, loading: false, data: full, error: null };
+      renderHistoryBody();
+    }, function(err) {
+      details[item.id] = {
+        key: key,
+        loading: false,
+        data: cur && cur.data ? cur.data : null,
+        error: (err && err.message) || 'Could not load turn details.'
+      };
+      renderHistoryBody();
+    });
+  }
+
+  function buildHistoryShell() {
+    if (histBuilt) return;
+    histBuilt = true;
+    MR.clear(historyPanel.body);
+
+    var bar = el('div', 'orch-bar');
+    var seg = el('div', 'seg');
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', 'Filter orchestrator history');
+    [
+      ['all', 'All'],
+      ['actions', 'With actions'],
+      ['on_demand', 'On-demand'],
+      ['poll', 'Polls'],
+      ['compaction', 'Compactions']
+    ].forEach(function(pair) {
+      var btn = MR.button(pair[1], 'seg-btn' + (hist.filter === pair[0] ? ' is-active' : ''), function() {
+        if (hist.filter === pair[0]) return;
+        hist.filter = pair[0];
+        hist.customLoaded = hist.filter !== 'all' || !!(hist.q || '').trim();
+        histFilterButtons.forEach(function(b) {
+          var on = b.__filter === hist.filter;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        if (isDefaultHistoryView()) {
+          syncHistoryFromDefaultSource();
+          renderHistoryBody();
+        } else {
+          loadHistory(false);
+        }
+      });
+      btn.__filter = pair[0];
+      btn.setAttribute('aria-pressed', hist.filter === pair[0] ? 'true' : 'false');
+      histFilterButtons.push(btn);
+      seg.appendChild(btn);
+    });
+    bar.appendChild(seg);
+
+    var right = el('div', 'orch-bar-right');
+    histSearchInput = el('input', 'orch-search');
+    histSearchInput.type = 'search';
+    histSearchInput.placeholder = 'Search decisions, thinking, tools, models…';
+    histSearchInput.setAttribute('aria-label', 'Search orchestrator history');
+    histSearchInput.addEventListener('input', function() {
+      hist.q = histSearchInput.value || '';
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(function() {
+        searchTimer = null;
+        if (isDefaultHistoryView()) {
+          hist.customLoaded = false;
+          syncHistoryFromDefaultSource();
+          renderHistoryBody();
+        } else {
+          loadHistory(false);
+        }
+      }, 240);
+    });
+    right.appendChild(histSearchInput);
+
+    var refreshBtn = MR.button('Refresh', 'btn btn-sm btn-ghost', function() {
+      if (isDefaultHistoryView()) {
+        MR.refresh(['agentStatus', 'agentHistory']);
+      } else {
+        loadHistory(false);
+      }
+      // Also refresh any currently expanded in-progress turn detail.
+      Object.keys(expanded).forEach(function(idStr) {
+        if (!expanded[idStr]) return;
+        var found = hist.items.find(function(it) { return String(it.id) === idStr; });
+        if (found) {
+          delete details[found.id];
+          ensureDetail(found);
+        }
+      });
+    });
+    right.appendChild(refreshBtn);
+    bar.appendChild(right);
+
+    historyPanel.body.appendChild(bar);
+    historyPanel.body.appendChild(histListWrap);
+    historyPanel.body.appendChild(histFootWrap);
+  }
+
+  function syncHistoryFromDefaultSource() {
+    var src = MR.data('agentHistory');
+    if (!src) return;
+    hist.items = src.items || [];
+    hist.hasMore = !!src.has_more;
+    hist.nextBeforeId = src.next_before_id || null;
+    hist.totalEntries = src.total_entries || 0;
+    hist.cacheSummary = src.cache_summary || null;
+    hist.source = src.source || '';
+    hist.error = null;
+    // Refresh detail cache if an open turn received new steps.
+    hist.items.forEach(function(it) {
+      if (!expanded[it.id]) return;
+      var cur = details[it.id];
+      var expectedKey = it.id + ':' + it.end_entry_id + ':' + (it.in_progress ? 'live' : 'done');
+      if (!cur || cur.key !== expectedKey) {
+        ensureDetail(it);
+      }
+    });
+  }
 
   function fmtDistVal(v, digits, unit) {
     if (v === undefined || v === null || !isFinite(Number(v))) return '—';
@@ -82,6 +302,384 @@
     if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
     if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
     return String(Math.round(n));
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  function fmtUtcClock(ms) {
+    if (!ms) return '';
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '';
+    var p = function(v) { return String(v).padStart(2, '0'); };
+    return p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds()) + ' UTC';
+  }
+
+  function fmtElapsedMs(startMs, endMs) {
+    if (!startMs || !endMs || endMs <= startMs) return '';
+    var secs = Math.round((endMs - startMs) / 1000);
+    return secs > 0 ? fmt.duration(secs) : '<1s';
+  }
+
+  function cacheTone(pct) {
+    if (pct === null || pct === undefined) return '';
+    if (pct >= 80) return 'ok';
+    if (pct < 40) return 'warn';
+    return '';
+  }
+
+  function triggerLabel(kind) {
+    if (kind === 'on_demand') return ['on-demand', 'warn'];
+    if (kind === 'manual') return ['manual', 'ok'];
+    if (kind === 'compaction') return ['compaction', 'accent'];
+    return ['poll', ''];
+  }
+
+  function copyButton(label, text) {
+    var cp = MR.button(label, 'copy-btn');
+    cp.setAttribute('data-copy-text', text || '');
+    cp.addEventListener('click', function(e) { e.stopPropagation(); });
+    return cp;
+  }
+
+  function renderTurnDetail(summaryItem) {
+    var box = el('div', 'orch-detail');
+    var slot = details[summaryItem.id];
+    var item = (slot && slot.data) || summaryItem;
+
+    if (summaryItem.kind === 'compaction') {
+      box.appendChild(el('p', 'orch-prose', item.response_text || 'Session compacted.'));
+      return box;
+    }
+
+    // Metric strip
+    var metrics = el('div', 'orch-metrics');
+    function addMetric(label, val) {
+      var m = el('span');
+      m.appendChild(document.createTextNode(label + ': '));
+      m.appendChild(el('strong', null, val));
+      metrics.appendChild(m);
+    }
+    if (item.cache_hit_pct !== null && item.cache_hit_pct !== undefined) {
+      addMetric('Prefix cache', Number(item.cache_hit_pct).toFixed(1) + '%');
+    }
+    addMetric('Cached', fmtTokens(item.cache_read_tokens));
+    addMetric('New input', fmtTokens(item.input_tokens));
+    if (item.reasoning_tokens > 0) addMetric('Reasoning', fmtTokens(item.reasoning_tokens));
+    addMetric('Output', fmtTokens(item.output_tokens));
+    if (item.llm_call_count) addMetric('LLM calls', String(item.llm_call_count));
+    if (item.briefing_bytes > 0) addMetric('Briefing', fmtBytes(item.briefing_bytes));
+    var dur = fmtElapsedMs(item.timestamp_ms, item.finished_at_ms);
+    if (dur) addMetric('Duration', dur);
+    box.appendChild(metrics);
+
+    if (slot && slot.loading && !slot.data) {
+      box.appendChild(el('div', 'muted', 'Loading full thinking trace, tool payloads, and briefing…'));
+      return box;
+    }
+    if (slot && slot.error && !slot.data) {
+      box.appendChild(L.callout('err', 'Could not load full turn detail:', slot.error));
+    }
+
+    // Chronological steps
+    var steps = (item.steps && item.steps.length) ? item.steps : [];
+    if (steps.length) {
+      var stepsWrap = el('div', 'orch-steps');
+      var roundNum = 0;
+      steps.forEach(function(step, idx) {
+        var cls = 'orch-step';
+        if (step.role === 'assistant') cls += ' is-assistant';
+        else if (step.role === 'tool_result') cls += step.is_error ? ' is-tool-err' : ' is-tool';
+        else if (step.role === 'system') cls += ' is-system';
+
+        var card = el('div', cls);
+        var head = el('div', 'orch-step-head');
+        var label = el('span', 'orch-step-label');
+        if (step.role === 'assistant') {
+          roundNum += 1;
+          label.appendChild(document.createTextNode('Assistant · Round ' + roundNum));
+          if (step.model_id) label.appendChild(L.tag(step.model_id, ''));
+          if (step.is_error) label.appendChild(L.tag('Error', 'err'));
+        } else if (step.role === 'tool_result') {
+          label.appendChild(document.createTextNode('Tool result'));
+          if (step.tool_name) label.appendChild(L.tag(step.tool_name, step.is_error ? 'err' : 'ok'));
+          label.appendChild(L.tag(step.is_error ? 'Error' : 'OK', step.is_error ? 'err' : 'ok'));
+        } else {
+          label.appendChild(document.createTextNode('System prompt update'));
+          label.appendChild(L.tag('Cache reset', 'warn'));
+        }
+        head.appendChild(label);
+
+        var rightMeta = el('span', 'mono');
+        if (step.role === 'assistant') {
+          var bits = [];
+          if (step.cache_hit_pct !== null && step.cache_hit_pct !== undefined) {
+            bits.push(Number(step.cache_hit_pct).toFixed(1) + '% cached');
+          }
+          bits.push(fmtTokens(step.cache_read_tokens) + ' hit / ' + fmtTokens(step.input_tokens) + ' new');
+          if (step.reasoning_tokens > 0) bits.push(fmtTokens(step.reasoning_tokens) + ' think');
+          bits.push(fmtTokens(step.output_tokens) + ' out');
+          rightMeta.textContent = bits.join(' · ');
+        } else if (step.timestamp_ms) {
+          rightMeta.textContent = fmtUtcClock(step.timestamp_ms);
+        }
+        head.appendChild(rightMeta);
+        card.appendChild(head);
+
+        // Thinking collapsible block
+        if (step.thinking) {
+          var foldKey = item.id + ':' + step.entry_id + ':' + idx;
+          var thinkFold = el('details', 'orch-fold is-thinking');
+          if (openThinking[foldKey]) thinkFold.open = true;
+          thinkFold.addEventListener('toggle', function() {
+            openThinking[foldKey] = thinkFold.open;
+          });
+          var sum = el('summary');
+          var sumLeft = el('span');
+          var tokNote = step.reasoning_tokens > 0
+            ? fmtTokens(step.reasoning_tokens) + ' tokens · '
+            : '';
+          sumLeft.textContent = 'Thinking / reasoning (' + tokNote + fmtTokens(step.thinking_chars || step.thinking.length) + ' chars)';
+          sum.appendChild(sumLeft);
+          sum.appendChild(copyButton('Copy', step.thinking));
+          thinkFold.appendChild(sum);
+          var fbody = el('div', 'orch-fold-body');
+          fbody.appendChild(el('pre', 'orch-think-text', step.thinking));
+          thinkFold.appendChild(fbody);
+          card.appendChild(thinkFold);
+        }
+
+        // Tool calls made in this assistant step
+        if (step.tool_calls && step.tool_calls.length) {
+          var tcList = el('div', 'orch-tool-calls');
+          step.tool_calls.forEach(function(tc) {
+            var tcCard = el('div', 'orch-tool-card');
+            tcCard.appendChild(el('div', 'orch-tool-name', 'call: ' + tc.name));
+            if (tc.arguments_json) {
+              tcCard.appendChild(el('pre', 'orch-pre', tc.arguments_json));
+            }
+            tcList.appendChild(tcCard);
+          });
+          card.appendChild(tcList);
+        }
+
+        // Assistant response text or tool result body
+        if (step.text) {
+          if (step.role === 'tool_result') {
+            if (step.text.length > 500 && !step.is_error) {
+              var trFold = el('details', 'orch-fold');
+              var trSum = el('summary');
+              trSum.appendChild(el('span', null, 'Tool output (' + fmtBytes(step.text.length) + ')'));
+              trSum.appendChild(copyButton('Copy', step.text));
+              trFold.appendChild(trSum);
+              var trBody = el('div', 'orch-fold-body');
+              trBody.appendChild(el('pre', 'orch-pre', step.text));
+              trFold.appendChild(trBody);
+              card.appendChild(trFold);
+            } else {
+              card.appendChild(el('pre', 'orch-pre', step.text));
+            }
+          } else {
+            card.appendChild(el('p', 'orch-prose', step.text));
+          }
+        }
+
+        stepsWrap.appendChild(card);
+      });
+      box.appendChild(stepsWrap);
+    } else if (item.response_text) {
+      box.appendChild(el('p', 'orch-prose', item.response_text));
+    }
+
+    // Input briefing collapsible drawer
+    if (item.briefing_text) {
+      var bFold = el('details', 'orch-fold');
+      var bSum = el('summary');
+      bSum.appendChild(el('span', null, 'Input system briefing (' + fmtBytes(item.briefing_bytes || item.briefing_text.length) + ')'));
+      bSum.appendChild(copyButton('Copy briefing', item.briefing_text));
+      bFold.appendChild(bSum);
+      var bBody = el('div', 'orch-fold-body');
+      bBody.appendChild(el('pre', 'orch-pre', item.briefing_text));
+      bFold.appendChild(bBody);
+      box.appendChild(bFold);
+    }
+
+    return box;
+  }
+
+  function computeHistRenderKey(connected, hostedOnline, isAgentic, beat) {
+    var anyOpen = Object.keys(expanded).some(function(k) { return !!expanded[k]; });
+    return JSON.stringify({
+      loading: hist.loading,
+      loadingMore: hist.loadingMore,
+      error: hist.error,
+      filter: hist.filter,
+      q: hist.q,
+      hasMore: hist.hasMore,
+      nextBeforeId: hist.nextBeforeId,
+      totalEntries: hist.totalEntries,
+      source: hist.source,
+      connected: connected,
+      hostedOnline: hostedOnline,
+      isAgentic: isAgentic,
+      // Avoid redrawing open thinking drawers on 30s relative-time ticks.
+      beat: anyOpen ? 0 : beat,
+      items: hist.items.map(function(it) {
+        var slot = details[it.id];
+        return [
+          it.id,
+          it.end_entry_id,
+          it.in_progress,
+          it.tool_call_count,
+          it.llm_call_count,
+          it.cache_hit_pct,
+          !!expanded[it.id],
+          slot ? [slot.key, slot.loading, !!slot.data, slot.error] : null
+        ];
+      })
+    });
+  }
+
+  function renderHistoryBody() {
+    buildHistoryShell();
+    var agentStatus = MR.data('agentStatus');
+    var connected = !!(agentStatus && agentStatus.connected);
+    var hostedOnline = !!(agentStatus && agentStatus.hosted_agent_online);
+    var isAgentic = agentStatus && agentStatus.orchestrator_mode === 'agentic';
+
+    historyPanel.count(hist.totalEntries ? hist.items.length + ' / ' + hist.totalEntries + ' entries' : hist.items.length);
+
+    var rKey = computeHistRenderKey(connected, hostedOnline, isAgentic, L.beat());
+    if (rKey === lastHistRenderKey) return;
+    lastHistRenderKey = rKey;
+
+    MR.clear(histListWrap);
+    MR.clear(histFootWrap);
+
+    if (hist.loading && !hist.items.length) {
+      histListWrap.appendChild(L.skeleton());
+      return;
+    }
+    if (hist.error && !hist.items.length) {
+      histListWrap.appendChild(L.empty(null, hist.error));
+      return;
+    }
+    if (!hist.items.length) {
+      var emptyMsg = (hist.filter !== 'all' || (hist.q || '').trim())
+        ? 'No orchestration turns match the current filter.'
+        : connected
+          ? 'No completed turns yet. Click "Run check now" or wait for the next periodic poll or unfitted request.'
+          : hostedOnline
+            ? (isAgentic
+                ? 'Hosted orchestrator is waking up your session — turns will appear here shortly.'
+                : 'Switch to Agentic mode below and pick a model to activate the hosted orchestrator.')
+            : 'Start the modelrelay-agent daemon to begin orchestration turns.';
+      histListWrap.appendChild(L.empty(null, emptyMsg));
+      return;
+    }
+
+    var list = el('div', 'orch-list');
+    hist.items.forEach(function(item) {
+      var isOpen = !!expanded[item.id];
+      var wrap = el('div', 'orch-item' + (isOpen ? ' is-open' : '') + (item.kind === 'compaction' ? ' is-compaction' : ''));
+
+      var headBtn = el('button', 'orch-head');
+      headBtn.type = 'button';
+      headBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      headBtn.addEventListener('click', function() {
+        expanded[item.id] = !expanded[item.id];
+        if (expanded[item.id]) {
+          ensureDetail(item);
+        }
+        renderHistoryBody();
+      });
+
+      headBtn.appendChild(el('span', 'orch-chev', '▸'));
+
+      var main = el('div', 'orch-head-main');
+      var top = el('div', 'orch-head-top');
+      var trig = triggerLabel(item.trigger_kind);
+      top.appendChild(L.tag(trig[0], trig[1]));
+      top.appendChild(el('span', 'orch-id', '#' + item.id));
+      top.appendChild(el('span', 'orch-title', item.trigger_summary || ('Turn #' + item.id)));
+      if (item.in_progress) top.appendChild(L.tag('Thinking now…', 'warn'));
+      if (item.has_error) top.appendChild(L.tag('Error', 'err'));
+      if (item.system_mutated) top.appendChild(L.tag('Legacy sys prompt change', 'warn', 'A mid-session system prompt update occurred in this older turn.'));
+      main.appendChild(top);
+
+      if (item.tool_names && item.tool_names.length) {
+        var tcChips = el('div', 'chips');
+        item.tool_names.forEach(function(name) {
+          tcChips.appendChild(L.tag(name, 'ok'));
+        });
+        main.appendChild(tcChips);
+      }
+
+      var previewText = item.response_text
+        ? item.response_text
+        : item.in_progress
+          ? 'Reasoning in progress — click to inspect completed steps and thinking so far…'
+          : item.tool_call_count > 0
+            ? 'Executed ' + fmt.plural(item.tool_call_count, 'tool call') + '.'
+            : '';
+      if (previewText) {
+        main.appendChild(el('div', 'orch-preview', previewText));
+      }
+      headBtn.appendChild(main);
+
+      var side = el('div', 'orch-head-side');
+      var tsUnix = item.finished_at_ms ? Math.floor(item.finished_at_ms / 1000) : (item.timestamp_ms ? Math.floor(item.timestamp_ms / 1000) : 0);
+      var clock = fmtUtcClock(item.timestamp_ms || item.finished_at_ms);
+      side.appendChild(el('div', 'orch-meta', (tsUnix ? fmt.ago(tsUnix) : '') + (clock ? ' · ' + clock : '')));
+
+      var badges = el('div', 'orch-badges');
+      if (item.kind === 'turn') {
+        if (item.cache_hit_pct !== null && item.cache_hit_pct !== undefined) {
+          badges.appendChild(L.tag(Number(item.cache_hit_pct).toFixed(1) + '% cached', cacheTone(item.cache_hit_pct)));
+        }
+        if (item.reasoning_tokens > 0 || item.thinking_chars > 0) {
+          var thLabel = item.reasoning_tokens > 0
+            ? 'Thought ' + fmtTokens(item.reasoning_tokens)
+            : 'Thought';
+          badges.appendChild(L.tag(thLabel, 'accent', 'Click to expand thinking trace'));
+        }
+      }
+      if (badges.childNodes.length) side.appendChild(badges);
+
+      if (item.kind === 'turn' && (item.input_tokens || item.output_tokens || item.cache_read_tokens)) {
+        side.appendChild(el('div', 'orch-meta',
+          (item.model_id ? item.model_id + ' · ' : '') +
+          fmtTokens(item.input_tokens) + ' new / ' + fmtTokens(item.output_tokens) + ' out'));
+      }
+      headBtn.appendChild(side);
+      wrap.appendChild(headBtn);
+
+      if (isOpen) {
+        wrap.appendChild(renderTurnDetail(item));
+      }
+      list.appendChild(wrap);
+    });
+    histListWrap.appendChild(list);
+
+    // Pagination footer
+    var foot = el('div', 'orch-foot');
+    var footInfo = 'Showing ' + fmt.plural(hist.items.length, 'item');
+    if (hist.totalEntries) {
+      footInfo += ' · ' + hist.totalEntries + ' durable entries (' + (hist.source === 'postgres' ? 'PostgreSQL' : 'memory') + ')';
+    }
+    foot.appendChild(el('span', null, footInfo));
+    if (hist.hasMore && hist.nextBeforeId) {
+      var moreBtn = MR.button(hist.loadingMore ? 'Loading…' : 'Load older turns', 'btn btn-sm btn-secondary', function() {
+        loadHistory(true);
+      });
+      moreBtn.disabled = !!hist.loadingMore;
+      foot.appendChild(moreBtn);
+    }
+    histFootWrap.appendChild(foot);
   }
 
   function stateBadge(agentStatus) {
@@ -293,7 +891,7 @@
     instrArea.placeholder = 'Example: Prefer RunPod over Vast when prices are within 20%. Pre-warm acme/qwen3-coder 5 minutes before 14:00 UTC weekday standups.';
     instrArea.value = ag.instructions || '';
     instrField.appendChild(instrArea);
-    instrField.appendChild(el('div', 'field-help', 'Injected into the agent’s system prompt on every turn.'));
+    instrField.appendChild(el('div', 'field-help', 'Delivered append-only in briefings (on startup, after compaction, or when changed) so editing instructions never invalidates your KV prefix cache.'));
     agenticFields.appendChild(instrField);
 
     form.appendChild(agenticFields);
@@ -412,7 +1010,7 @@
     if (built) return;
     built = true;
     MR.clear(root);
-    [notice, stats, configPanel.node, setupPanel.node, telemetryPanel.node, notesPanel.node, turnsPanel.node]
+    [notice, stats, historyPanel.node, notesPanel.node, configPanel.node, setupPanel.node, telemetryPanel.node]
       .forEach(function(n) { root.appendChild(n); });
   }
 
@@ -424,16 +1022,20 @@
     var fleet = L.fleetProblem();
     var beat = L.beat();
 
+    if (isDefaultHistoryView()) {
+      syncHistoryFromDefaultSource();
+    }
+
     if (fleet && fleet.missing) {
       L.draw(notice, [fleet], function() { return L.callout('', null, fleet.text); });
       stats.hidden = configPanel.node.hidden = setupPanel.node.hidden = telemetryPanel.node.hidden =
-        notesPanel.node.hidden = turnsPanel.node.hidden = true;
+        notesPanel.node.hidden = historyPanel.node.hidden = true;
       headerActions.hidden = true;
       return;
     }
 
     stats.hidden = configPanel.node.hidden = telemetryPanel.node.hidden =
-      notesPanel.node.hidden = turnsPanel.node.hidden = false;
+      notesPanel.node.hidden = historyPanel.node.hidden = false;
 
     var isAgentic = (settings && settings.orchestrator_mode === 'agentic') ||
       (agentStatus && agentStatus.orchestrator_mode === 'agentic');
@@ -474,6 +1076,18 @@
     var daemonSub = report && report.last_heartbeat_at
       ? 'heartbeat ' + fmt.ago(report.last_heartbeat_at)
       : hostedOnline && !isAgentic ? 'toggle Agentic mode below to activate' : nextPollSub;
+
+    // Compute prefix cache hit rate from Postgres cache_summary (most accurate) or heartbeat usage
+    var cs = hist.cacheSummary;
+    var cachedTok = cs && cs.total_calls > 0 ? cs.total_cache_read_tokens : (report && report.usage ? report.usage.cache_read_tokens || 0 : 0);
+    var inputTok = cs && cs.total_calls > 0 ? cs.total_input_tokens : (report && report.usage ? report.usage.input_tokens || 0 : 0);
+    var outTok = cs && cs.total_calls > 0 ? cs.total_output_tokens : (report && report.usage ? report.usage.output_tokens || 0 : 0);
+    var totalPromptTok = cachedTok + inputTok;
+    var hitPct = totalPromptTok > 0 ? (cachedTok / totalPromptTok) * 100 : null;
+    var cacheSub = totalPromptTok > 0
+      ? fmtTokens(cachedTok) + ' cached · ' + fmtTokens(inputTok) + ' new · ' + fmtTokens(outTok) + ' out'
+      : 'no usage yet';
+
     var tiles = [
       {
         label: 'Mode',
@@ -492,14 +1106,35 @@
         sub: report ? fmt.plural(report.compactions || 0, 'compaction') + (report.session_id ? ' · ' + report.session_id.slice(0, 10) : '') : 'append-only PostgreSQL'
       },
       {
-        label: 'Session tokens',
-        value: report && report.usage ? fmtTokens((report.usage.input_tokens || 0) + (report.usage.output_tokens || 0)) : '—',
-        sub: report && report.usage
-          ? fmtTokens(report.usage.cache_read_tokens || 0) + ' cached · ' + fmtTokens(report.usage.output_tokens || 0) + ' out'
-          : 'no usage yet'
+        label: 'Prefix cache hit',
+        value: hitPct !== null ? hitPct.toFixed(1) + '%' : '—',
+        meter: hitPct,
+        tone: hitPct !== null ? (hitPct >= 80 ? 'ok' : hitPct < 50 ? 'warn' : null) : null,
+        sub: cacheSub
       }
     ];
     L.draw(stats, [tiles, beat], function() { return tiles.map(L.stat); });
+
+    // ── Everlasting history & thinking explorer ──
+    renderHistoryBody();
+
+    // ── Durable operational memory notes ──
+    var notes = (report && report.notes) || [];
+    notesPanel.count(notes.length);
+    L.draw(notesPanel.body, [notes, connected], function() {
+      if (!notes.length) {
+        return L.empty(null, 'No operational notes saved yet. As the agent learns traffic waves and host reliability patterns, it persists them here across compactions.');
+      }
+      var rows = el('div', 'rows');
+      notes.forEach(function(text) {
+        var row = el('div', 'row');
+        var main = el('div', 'row-main');
+        main.appendChild(el('div', 'row-title', text));
+        row.appendChild(main);
+        rows.appendChild(row);
+      });
+      return rows;
+    });
 
     // ── Configuration form ──
     var catalog = (snap && snap.model_catalog) || [];
@@ -543,72 +1178,6 @@
       }));
     });
 
-    // ── Durable operational memory notes ──
-    var notes = (report && report.notes) || [];
-    notesPanel.count(notes.length);
-    L.draw(notesPanel.body, [notes, connected], function() {
-      if (!notes.length) {
-        return L.empty(null, 'No operational notes saved yet. As the agent learns traffic waves and host reliability patterns, it persists them here across compactions.');
-      }
-      var rows = el('div', 'rows');
-      notes.forEach(function(text) {
-        var row = el('div', 'row');
-        var main = el('div', 'row-main');
-        main.appendChild(el('div', 'row-title', text));
-        row.appendChild(main);
-        rows.appendChild(row);
-      });
-      return rows;
-    });
-
-    // ── Recent turns ──
-    var turns = (report && report.recent_turns) || [];
-    turnsPanel.count(turns.length);
-    L.draw(turnsPanel.body, [turns, connected, hostedOnline, isAgentic, beat], function() {
-      if (!turns.length) {
-        return L.empty(null, connected
-          ? 'No completed turns yet. Click "Run check now" or wait for the next periodic poll or unfitted request.'
-          : hostedOnline
-            ? (isAgentic
-                ? 'Hosted orchestrator is waking up your session — turns will appear here shortly.'
-                : 'Switch to Agentic mode above and pick a model to activate the hosted orchestrator.')
-            : 'Start the modelrelay-agent daemon to begin orchestration turns.');
-      }
-      var rows = el('div', 'rows');
-      turns.forEach(function(t) {
-        var row = el('div', 'row');
-        var main = el('div', 'row-main');
-        var title = el('div', 'row-title');
-        var trigTone = t.trigger_kind === 'on_demand' ? 'warn' : t.trigger_kind === 'manual' ? 'ok' : '';
-        title.appendChild(L.tag(t.trigger_kind || 'poll', trigTone));
-        title.appendChild(document.createTextNode(' '));
-        title.appendChild(el('span', null, t.trigger_summary || t.turn_id));
-        if (t.error) title.appendChild(L.tag('Error', 'err'));
-        main.appendChild(title);
-        main.appendChild(el('div', 'row-sub', t.decision_summary || ''));
-        if (t.tool_calls && t.tool_calls.length) {
-          var toolsWrap = el('div', 'chips');
-          t.tool_calls.forEach(function(tc) {
-            toolsWrap.appendChild(L.tag(
-              tc.name + (tc.result_summary ? ': ' + tc.result_summary : ''),
-              tc.ok ? 'ok' : 'err',
-              tc.args_summary || ''
-            ));
-          });
-          main.appendChild(toolsWrap);
-        }
-        row.appendChild(main);
-        var side = el('div', 'row-side');
-        var meta = el('div', 'row-sub');
-        meta.textContent = fmt.ago(t.finished_at) + ' · ' + (t.model_id || '') +
-          ' · ' + fmtTokens(t.input_tokens) + ' in / ' + fmtTokens(t.output_tokens) + ' out';
-        side.appendChild(meta);
-        row.appendChild(side);
-        rows.appendChild(row);
-      });
-      return rows;
-    });
-
     // Update panel header status pill
     L.draw(configPanel.tools, [agentStatus && agentStatus.connected, agentStatus && agentStatus.hosted_agent_online, agentStatus && agentStatus.orchestrator_mode, report && report.state], function() {
       return stateBadge(agentStatus);
@@ -616,7 +1185,7 @@
   }
 
   MR.page('orchestrator', {
-    needs: ['settings', 'agentStatus', 'workloadSnapshot', 'models', 'instances'],
+    needs: ['settings', 'agentStatus', 'agentHistory', 'workloadSnapshot', 'models', 'instances'],
     render: render
   });
 })();

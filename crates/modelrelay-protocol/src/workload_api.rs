@@ -411,6 +411,9 @@ pub struct AgentTurnSummary {
     pub tool_calls: Vec<AgentToolCallSummary>,
     /// Final decision / reasoning summary from the agent's response.
     pub decision_summary: String,
+    /// Excerpt of the agent's thinking/reasoning trace for this turn, if emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_summary: Option<String>,
     /// Error message if the turn failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -423,6 +426,9 @@ pub struct AgentTurnSummary {
     /// Cached prompt tokens hit in this turn.
     #[serde(default)]
     pub cache_read_tokens: u64,
+    /// Reasoning/thinking tokens generated in this turn, if reported.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 /// Cumulative token and cost usage of the everlasting `pi-durable` session.
@@ -536,6 +542,187 @@ pub struct AgentCompactRequest {
     /// Optional guidance for what to preserve during compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+}
+
+/// Aggregate prefix-cache & token metrics across the agent's recorded history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentCacheSummary {
+    /// Total assistant LLM calls observed in the scanned history.
+    pub total_calls: u64,
+    /// Total non-cached input tokens prefilled across observed calls.
+    pub total_input_tokens: u64,
+    /// Total cached prompt tokens hit across observed calls.
+    pub total_cache_read_tokens: u64,
+    /// Total output tokens generated across observed calls.
+    pub total_output_tokens: u64,
+    /// Total reasoning/thinking tokens generated across observed calls.
+    pub total_reasoning_tokens: u64,
+    /// Overall prefix-cache hit percentage (`cache_read / (input + cache_read) * 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_cache_hit_pct: Option<f64>,
+    /// Number of mid-session `pi.system` mutations (excluding initial baseline and
+    /// post-compaction baselines). Should stay `0` for optimal KV prefix caching.
+    pub system_prompt_mutations: u64,
+}
+
+/// One tool invocation inside an assistant step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHistoryToolCall {
+    /// Provider tool call ID.
+    #[serde(default)]
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// Formatted JSON arguments passed to the tool.
+    pub arguments_json: String,
+}
+
+/// One chronological step inside an orchestration turn (`assistant`, `tool_result`, or `system`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentHistoryStep {
+    /// Durable entry ID in `mr_agent_durable_entries`.
+    pub entry_id: i64,
+    /// Step role: `"assistant"`, `"tool_result"`, or `"system"`.
+    pub role: String,
+    /// Unix timestamp in milliseconds, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+    /// Model ID used for this step (`assistant` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Full thinking/reasoning trace for this step (when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Total character length of this step's thinking text.
+    #[serde(default)]
+    pub thinking_chars: usize,
+    /// Assistant response text or tool result payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Tool calls invoked during this assistant step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<AgentHistoryToolCall>,
+    /// Tool call ID referenced by a `tool_result` step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Tool name for a `tool_result` step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Whether a `tool_result` step reported an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// Non-cached prompt tokens prefilled in this step.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Cached prompt tokens hit in this step.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Output tokens generated in this step.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Reasoning/thinking tokens generated in this step.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// Prefix cache hit percentage for this step (`cache_read / (input + cache_read) * 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+}
+
+/// One grouped item in the everlasting orchestrator timeline (`"turn"` or `"compaction"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentHistoryItem {
+    /// Entry ID anchoring this item (`pi.user` or `pi.compaction` entry ID).
+    pub id: i64,
+    /// Last durable entry ID belonging to this item.
+    pub end_entry_id: i64,
+    /// Item kind: `"turn"` or `"compaction"`.
+    pub kind: String,
+    /// Unix timestamp in milliseconds when the item began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+    /// Unix timestamp in milliseconds when the last step finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// Trigger category (`"poll"`, `"on_demand"`, `"manual"`, or `"compaction"`).
+    pub trigger_kind: String,
+    /// Human-readable trigger summary.
+    pub trigger_summary: String,
+    /// Model ID used for this turn, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Full or omitted input briefing text (always populated on single-item detail requests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefing_text: Option<String>,
+    /// Size of the input briefing in bytes.
+    #[serde(default)]
+    pub briefing_bytes: usize,
+    /// Thinking preview (in list view) or full concatenated thinking (in detail view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_preview: Option<String>,
+    /// Total character length of all thinking text across steps in this turn.
+    #[serde(default)]
+    pub thinking_chars: usize,
+    /// Final assistant decision text (or compaction summary text).
+    pub response_text: String,
+    /// Tool names executed in this turn (in call order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
+    /// Number of tool calls executed in this turn.
+    #[serde(default)]
+    pub tool_call_count: usize,
+    /// Number of LLM calls (`pi.assistant` entries) in this turn.
+    #[serde(default)]
+    pub llm_call_count: usize,
+    /// Whether any tool call or assistant step errored.
+    #[serde(default)]
+    pub has_error: bool,
+    /// Whether this turn is still actively running (no final assistant text yet).
+    #[serde(default)]
+    pub in_progress: bool,
+    /// Whether a mid-turn `pi.system` mutation occurred inside this turn.
+    #[serde(default)]
+    pub system_mutated: bool,
+    /// Non-cached input tokens prefilled across all steps in this turn.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Cached prompt tokens hit across all steps in this turn.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Output tokens generated across all steps in this turn.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Reasoning tokens generated across all steps in this turn.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// Weighted prefix-cache hit percentage across all LLM calls in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    /// Detailed chronological steps (populated on single-item detail fetch, or summary in list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<AgentHistoryStep>,
+    /// For `"compaction"` items: durable entry ID that became the new context head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_entry_id: Option<i64>,
+}
+
+/// Paginated response for `GET …/workload/agent/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentHistoryResponse {
+    /// Owning account ID.
+    pub account_id: String,
+    /// Storage backing this response (`"postgres"` or `"memory"`).
+    pub source: String,
+    /// Total durable entries stored for this account's everlasting session.
+    pub total_entries: u64,
+    /// Whether older items exist beyond `next_before_id`.
+    pub has_more: bool,
+    /// Pass as `?before_id=...` to fetch the next page of older items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_id: Option<i64>,
+    /// Aggregate prefix-cache & token metrics across scanned history.
+    pub cache_summary: AgentCacheSummary,
+    /// Timeline items, newest first.
+    pub items: Vec<AgentHistoryItem>,
 }
 
 #[cfg(test)]

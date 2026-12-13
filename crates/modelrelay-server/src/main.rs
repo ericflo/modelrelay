@@ -191,7 +191,7 @@ async fn main() {
         guard.configure_provider_queue(&args.provider, default_policy);
     }
 
-    let (api_key_store, routing_config_store, database_fleet_store) =
+    let (api_key_store, routing_config_store, database_fleet_store, agent_history) =
         build_stores(args.database_url.as_deref(), args.routing_config.as_deref()).await;
 
     let fleet = open_fleet(
@@ -208,6 +208,7 @@ async fn main() {
     .await;
     let fleet_options = FleetHttpOptions {
         worker_binary: args.fleet_worker_binary.as_deref().map(Into::into),
+        agent_history,
     };
 
     match routing_config_store.load_all().await {
@@ -564,6 +565,7 @@ async fn build_stores(
     Arc<dyn ApiKeyStore>,
     Arc<dyn RoutingConfigStore>,
     Option<Arc<dyn FleetStore>>,
+    modelrelay_server::AgentHistoryStore,
 ) {
     match database_url {
         #[cfg(feature = "postgres")]
@@ -575,12 +577,14 @@ async fn build_stores(
                 .expect("failed to run server migrations");
             let key_store = modelrelay_server::PostgresApiKeyStore::new(pool.clone());
             let routing_store = modelrelay_server::PostgresRoutingConfigStore::new(pool.clone());
-            let fleet_store = modelrelay_server::PostgresFleetStore::new(pool);
+            let fleet_store = modelrelay_server::PostgresFleetStore::new(pool.clone());
+            let agent_history = modelrelay_server::AgentHistoryStore::with_postgres(pool);
             tracing::info!("stores: api keys + routing configs postgres-backed");
             (
                 Arc::new(key_store),
                 Arc::new(routing_store),
                 Some(Arc::new(fleet_store)),
+                agent_history,
             )
         }
         #[cfg(not(feature = "postgres"))]
@@ -599,7 +603,12 @@ async fn build_stores(
                 }
                 _ => Arc::new(InMemoryRoutingConfigStore::new()),
             };
-            (Arc::new(InMemoryApiKeyStore::new()), routing_store, None)
+            (
+                Arc::new(InMemoryApiKeyStore::new()),
+                routing_store,
+                None,
+                modelrelay_server::AgentHistoryStore::empty(),
+            )
         }
     }
 }

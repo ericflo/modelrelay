@@ -1,3 +1,4 @@
+pub mod agent_history;
 pub mod api_keys;
 mod cold_start;
 pub mod fleet_http;
@@ -34,6 +35,7 @@ use modelrelay_protocol::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
+pub use agent_history::AgentHistoryStore;
 #[cfg(feature = "postgres")]
 pub use api_keys::PostgresApiKeyStore;
 pub use api_keys::{ApiKeyMetadata, ApiKeyStore, InMemoryApiKeyStore, StoreError};

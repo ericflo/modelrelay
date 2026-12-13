@@ -226,6 +226,16 @@ async function mockFleet(page, which, calls, extra = {}) {
         hosted_agent_online: true,
       });
     }
+    if (p === '/workload/agent/history') {
+      return json(route, {
+        account_id: 'acct',
+        source: 'postgres',
+        total_entries: 0,
+        has_more: false,
+        cache_summary: { total_calls: 0, total_input_tokens: 0, total_cache_read_tokens: 0, total_output_tokens: 0, total_reasoning_tokens: 0, system_prompt_mutations: 0 },
+        items: [],
+      });
+    }
     if (p === '/workload/snapshot') {
       return json(route, {
         account_id: 'acct',

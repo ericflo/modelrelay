@@ -893,12 +893,21 @@ const FLEET_PROXY_BASE: &str = "/dashboard/fleet";
 /// Query parameters of the relay's fleet API that the dashboard may pass on.
 /// Which account a call acts on is never one of them: the proxy names the
 /// signed-in user's own.
-const FLEET_QUERY_KEYS: [&str; 3] = ["include_ended", "limit", "reason"];
+const FLEET_QUERY_KEYS: [&str; 8] = [
+    "include_ended",
+    "limit",
+    "reason",
+    "before_id",
+    "trigger",
+    "only_tools",
+    "q",
+    "include_briefing",
+];
 
 /// The parts of the relay's fleet API an account reaches through the
 /// dashboard, by the path's first segments. What moves things between
 /// accounts (`fleet/transfer`) is the relay operator's alone.
-const FLEET_PATHS: [&str; 12] = [
+const FLEET_PATHS: [&str; 13] = [
     "virtual-models",
     "fleet/credentials",
     "fleet/settings",
@@ -909,6 +918,7 @@ const FLEET_PATHS: [&str; 12] = [
     "fleet/models/clear-hold",
     "workload/snapshot",
     "workload/agent/status",
+    "workload/agent/history",
     "workload/agent/trigger",
     "workload/agent/compact",
 ];
@@ -1218,6 +1228,8 @@ mod tests {
             "fleet/models/clear-hold",
             "workload/snapshot",
             "workload/agent/status",
+            "workload/agent/history",
+            "workload/agent/history/42",
             "workload/agent/trigger",
             "workload/agent/compact",
         ] {

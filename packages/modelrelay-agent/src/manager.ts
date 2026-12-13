@@ -9,7 +9,7 @@
  *   3. Manual trigger / compaction / settings-change events over SSE or HTTP control API.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -26,11 +26,12 @@ import {
   type Storage,
   type UsageState,
 } from "@earendil-works/pi-durable";
-import { formatWorkloadBriefing } from "./briefing.js";
+import { formatWorkloadBriefing, type BriefingAnchorContext } from "./briefing.js";
 import {
   createOrchestratorExtension,
   OrchestratorMetaDoc,
   OrchestratorNotesDoc,
+  type OrchestratorNote,
 } from "./extension.js";
 import { MarketCache } from "./market-cache.js";
 import {
@@ -213,19 +214,58 @@ function sumUsageState(usage: UsageState | undefined): AgentUsageSummary {
   return out;
 }
 
-function extractAssistantText(entry: EntryRecord | undefined): string {
-  if (!entry || !AssistantEntry.is(entry) || !entry.model) return "";
-  const chunks: string[] = [];
-  for (const msg of entry.model) {
-    if (msg.role !== "assistant") continue;
-    const assistant = msg as AssistantMessage;
-    for (const part of assistant.content) {
-      if (part.type === "text" && part.text.trim()) {
-        chunks.push(part.text.trim());
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function hashOperatorInstructions(instructions: string | undefined): string {
+  return sha256Hex((instructions ?? "").trim());
+}
+
+function hashNotes(notes: readonly OrchestratorNote[]): string {
+  const canonical = notes.map((n) => `${n.id}\0${n.category}\0${n.text}`).join("\n");
+  return sha256Hex(canonical);
+}
+
+function extractTurnAssistantDetails(entries: readonly EntryRecord[]): {
+  decisionText: string;
+  thinkingText: string;
+  reasoningTokens: number;
+} {
+  let decisionText = "";
+  const thinkingChunks: string[] = [];
+  let reasoningTokens = 0;
+
+  for (const entry of entries) {
+    if (!AssistantEntry.is(entry) || !entry.model) continue;
+    const textParts: string[] = [];
+    for (const msg of entry.model) {
+      if (msg.role !== "assistant") continue;
+      const assistant = msg as AssistantMessage & {
+        usage?: { reasoning?: number };
+      };
+      const rTok = Number(assistant.usage?.reasoning ?? 0);
+      if (Number.isFinite(rTok) && rTok > 0) {
+        reasoningTokens += rTok;
+      }
+      for (const part of assistant.content) {
+        if (part.type === "thinking" && part.thinking.trim()) {
+          thinkingChunks.push(part.thinking.trim());
+        } else if (part.type === "text" && part.text.trim()) {
+          textParts.push(part.text.trim());
+        }
       }
     }
+    if (textParts.length > 0) {
+      decisionText = textParts.join("\n").trim();
+    }
   }
-  return chunks.join("\n").trim();
+
+  return {
+    decisionText,
+    thinkingText: thinkingChunks.join("\n\n---\n\n").trim(),
+    reasoningTokens,
+  };
 }
 
 export interface TranscriptSummaryItem {
@@ -370,7 +410,6 @@ export class AgenticWorkloadManager {
     const extension = createOrchestratorExtension({
       relay: this.relay,
       market: this.market,
-      getOperatorInstructions: () => this.activeInstructions,
       onToolExecuted: (summary) => {
         this.currentTurnTools.push({
           name: summary.name,
@@ -691,7 +730,48 @@ export class AgenticWorkloadManager {
         signal: this.ctx.abortSignal,
       });
 
-      const briefing = formatWorkloadBriefing(snapshot, marketQuotes, trigger);
+      const [metaBefore, notesBeforeDoc, ledgerBefore] = await Promise.all([
+        this.harness.snapshot(OrchestratorMetaDoc, this.root.id, BACKGROUND_CONTEXT),
+        this.harness.snapshot(OrchestratorNotesDoc, this.root.id, BACKGROUND_CONTEXT),
+        this.inspectEntryLedger(),
+      ]);
+      const notesBefore = notesBeforeDoc?.notes ?? [];
+      const instructionsHash = hashOperatorInstructions(this.activeInstructions);
+      const notesBeforeHash = hashNotes(notesBefore);
+
+      let anchors: BriefingAnchorContext | undefined;
+      const prevCompactionId = metaBefore?.lastAnchoredCompactionId;
+      const isInitialOrMigration = prevCompactionId === undefined;
+      const isPostCompaction =
+        !isInitialOrMigration && ledgerBefore.latestCompactionId !== prevCompactionId;
+      if (isInitialOrMigration || isPostCompaction) {
+        const hasInstructions = Boolean(this.activeInstructions?.trim());
+        const hasNotes = notesBefore.length > 0;
+        if (hasInstructions || hasNotes) {
+          anchors = {
+            reason: isPostCompaction ? "post_compaction" : "initial",
+            operatorInstructions: this.activeInstructions,
+            includeOperatorInstructions: hasInstructions,
+            notes: notesBefore,
+            includeNotes: hasNotes,
+          };
+        }
+      } else {
+        const instructionsChanged =
+          instructionsHash !== (metaBefore?.lastAnchoredInstructionsHash ?? "");
+        const notesChanged = notesBeforeHash !== (metaBefore?.lastAnchoredNotesHash ?? "");
+        if (instructionsChanged || notesChanged) {
+          anchors = {
+            reason: "updated",
+            operatorInstructions: this.activeInstructions,
+            includeOperatorInstructions: instructionsChanged,
+            notes: notesBefore,
+            includeNotes: notesChanged && notesBefore.length > 0,
+          };
+        }
+      }
+
+      const briefing = formatWorkloadBriefing(snapshot, marketQuotes, trigger, anchors);
       const usageBefore = sumUsageState(await this.harness.usage(BACKGROUND_CONTEXT));
 
       this.logger.info("Starting orchestration turn", {
@@ -701,6 +781,7 @@ export class AgenticWorkloadManager {
         model: this.activeModelId,
         thinking: this.activeThinkingLevel,
         briefingBytes: briefing.length,
+        ...(anchors ? { anchorReason: anchors.reason } : {}),
       });
 
       const submission = await this.root.submit(
@@ -718,16 +799,27 @@ export class AgenticWorkloadManager {
       const finishedAt = Math.floor(this.now() / 1000);
 
       let decisionSummary = "";
+      let thinkingSummary: string | undefined;
+      let reasoningTokens = 0;
       let errorText: string | undefined;
 
       if (settled.status === "done") {
         const page = await this.root.entries(
-          { minEntryId: settled.answer, maxEntryId: settled.answer },
-          1,
+          {
+            minEntryId: (ledgerBefore.latestEntryId + 1) as typeof settled.answer,
+            maxEntryId: settled.answer,
+            order: "ascending",
+          },
+          100,
           undefined,
           BACKGROUND_CONTEXT,
         );
-        decisionSummary = extractAssistantText(page.items[0]);
+        const extracted = extractTurnAssistantDetails(page.items);
+        decisionSummary = extracted.decisionText;
+        if (extracted.thinkingText) {
+          thinkingSummary = extracted.thinkingText.slice(0, 1200);
+        }
+        reasoningTokens = extracted.reasoningTokens;
         if (!decisionSummary) {
           decisionSummary =
             this.currentTurnTools.length > 0
@@ -767,17 +859,26 @@ export class AgenticWorkloadManager {
         model_id: this.activeModelId,
         tool_calls: [...this.currentTurnTools],
         decision_summary: decisionSummary.slice(0, 1200),
+        ...(thinkingSummary ? { thinking_summary: thinkingSummary } : {}),
         ...(errorText ? { error: errorText } : {}),
         input_tokens: Math.max(0, usageAfter.input_tokens - usageBefore.input_tokens),
         output_tokens: Math.max(0, usageAfter.output_tokens - usageBefore.output_tokens),
         cache_read_tokens: Math.max(0, usageAfter.cache_read_tokens - usageBefore.cache_read_tokens),
+        ...(reasoningTokens > 0 ? { reasoning_tokens: reasoningTokens } : {}),
       };
 
-      const compactionCount = await this.countCompactionEntries();
+      const [notesAfterDoc, ledgerAfter] = await Promise.all([
+        this.harness.snapshot(OrchestratorNotesDoc, this.root.id, BACKGROUND_CONTEXT),
+        this.inspectEntryLedger(),
+      ]);
+      const notesAfterHash = hashNotes(notesAfterDoc?.notes ?? []);
       await this.root.commit(async (tx) => {
         const meta = await tx.doc(OrchestratorMetaDoc, this.root!.id);
         meta.totalTurns += 1;
-        meta.compactions = Math.max(meta.compactions, compactionCount);
+        meta.compactions = Math.max(meta.compactions, ledgerAfter.compactionCount);
+        meta.lastAnchoredCompactionId = ledgerBefore.latestCompactionId;
+        meta.lastAnchoredInstructionsHash = instructionsHash;
+        meta.lastAnchoredNotesHash = notesAfterHash;
         meta.recentTurns.unshift(summary!);
         if (meta.recentTurns.length > MAX_RECENT_TURNS) {
           meta.recentTurns.length = MAX_RECENT_TURNS;
@@ -827,16 +928,32 @@ export class AgenticWorkloadManager {
     if (!this.harness || !this.root) {
       throw new Error("AgenticWorkloadManager is not started");
     }
-    const mergedInstructions = instructions?.trim()
-      ? `${DEFAULT_COMPACTION_GUIDANCE}\n\nAdditional operator compaction focus:\n${instructions.trim()}`
-      : DEFAULT_COMPACTION_GUIDANCE;
+    const notesDoc = await this.harness.snapshot(
+      OrchestratorNotesDoc,
+      this.root.id,
+      BACKGROUND_CONTEXT,
+    );
+    const parts = [DEFAULT_COMPACTION_GUIDANCE];
+    if (this.activeInstructions?.trim()) {
+      parts.push(`\nActive operator policy to preserve:\n${this.activeInstructions.trim()}`);
+    }
+    if (notesDoc && notesDoc.notes.length > 0) {
+      const renderedNotes = notesDoc.notes
+        .map((n) => `- [${n.category}] (${n.id}): ${n.text}`)
+        .join("\n");
+      parts.push(`\nDurable operational notes already saved in PostgreSQL:\n${renderedNotes}`);
+    }
+    if (instructions?.trim()) {
+      parts.push(`\nAdditional operator compaction focus:\n${instructions.trim()}`);
+    }
+    const mergedInstructions = parts.join("\n");
 
     const taskId = await this.root.compact(mergedInstructions, this.ctx);
     const settled = await this.harness.waitForTask(taskId, this.ctx);
-    const count = await this.countCompactionEntries();
+    const ledger = await this.inspectEntryLedger();
     await this.root.commit(async (tx) => {
       const meta = await tx.doc(OrchestratorMetaDoc, this.root!.id);
-      meta.compactions = Math.max(meta.compactions, count);
+      meta.compactions = Math.max(meta.compactions, ledger.compactionCount);
     }, BACKGROUND_CONTEXT);
 
     await this.postHeartbeat().catch(() => {});
@@ -854,21 +971,39 @@ export class AgenticWorkloadManager {
     return { compacted: false };
   }
 
-  private async countCompactionEntries(): Promise<number> {
-    if (!this.root) return 0;
-    let count = 0;
+  private async inspectEntryLedger(): Promise<{
+    latestEntryId: number;
+    latestCompactionId: number;
+    compactionCount: number;
+  }> {
+    if (!this.root) {
+      return { latestEntryId: 0, latestCompactionId: 0, compactionCount: 0 };
+    }
+    let latestEntryId = 0;
+    let latestCompactionId = 0;
+    let compactionCount = 0;
     let cursor: Record<string, any> | undefined;
     for (let pages = 0; pages < 20; pages++) {
       const page = await this.root.entries({ order: "descending" }, 100, cursor, BACKGROUND_CONTEXT);
       for (const entry of page.items) {
+        if (latestEntryId === 0) {
+          latestEntryId = entry.id;
+        }
         if (CompactionEntry.is(entry)) {
-          count += 1;
+          compactionCount += 1;
+          if (latestCompactionId === 0) {
+            latestCompactionId = entry.id;
+          }
         }
       }
       if (!page.next) break;
       cursor = page.next as Record<string, any>;
     }
-    return count;
+    return { latestEntryId, latestCompactionId, compactionCount };
+  }
+
+  private async countCompactionEntries(): Promise<number> {
+    return (await this.inspectEntryLedger()).compactionCount;
   }
 
   private isOrchestrationEnabled(settings: FleetSettings): boolean {

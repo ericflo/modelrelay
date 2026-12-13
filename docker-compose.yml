@@ -202,7 +202,7 @@ services:
       MODELRELAY_AGENT_CONTROL_HOST: "0.0.0.0"
       MODELRELAY_AGENT_CONTROL_PORT: "4190"
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4190/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "require('node:http').get('http://127.0.0.1:4190/readyz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 3

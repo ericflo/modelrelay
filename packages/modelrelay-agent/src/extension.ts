@@ -2,8 +2,10 @@
  * `pi-durable` extension implementing the ModelRelay Agentic Workload Manager:
  *   - Durable conversation documents for operational notes (`modelrelay.notes`)
  *     and turn metadata (`modelrelay.meta`) that persist across restarts & compactions.
- *   - Dynamic system prompt sections (`orchestrator_role`, `operator_instructions`,
- *     `workload_memory`).
+ *   - Strictly STATIC system prompt (`orchestrator_role` only!) so `messages[0]`
+ *     never mutates mid-session and achieves maximum KV prefix cache hit rate.
+ *     Dynamic operator instructions and durable operational memory are anchored
+ *     append-only inside user briefings instead.
  *   - Full suite of inspection, fleet orchestration, configuration, and memory tools.
  */
 
@@ -42,6 +44,12 @@ export type OrchestratorMetaState = {
   totalTurns: number;
   compactions: number;
   recentTurns: AgentTurnSummary[];
+  /** Latest CompactionEntry ID already anchored with policy + memory in a user briefing (0 = initial session). */
+  lastAnchoredCompactionId?: number;
+  /** SHA-256 hash of operator instructions last anchored in a user briefing. */
+  lastAnchoredInstructionsHash?: string;
+  /** SHA-256 hash of durable notes last anchored in a user briefing or saved by the agent. */
+  lastAnchoredNotesHash?: string;
 };
 
 /** Durable operational memory notes kept across compactions and process restarts. */
@@ -94,7 +102,7 @@ You run in an everlasting append-only durable session (periodically compacted). 
 - **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
 - **Prefer graceful drains when traffic is active:** Use \`drain_instance\` for \`ready\` instances serving traffic so in-flight requests finish cleanly before termination. Use \`terminate_instance\` directly for stuck \`provisioning\`/\`booting\` instances or completely idle instances with \`in_flight == 0\`.
 - **Self-hosted brain awareness:** Your own inference runs on a ModelRelay-hosted model! Do not terminate the last healthy instance serving your own brain model if it is a virtual model with active responsibilities, unless the fleet is completely idle and auto-bootstrap is enabled.
-- **Build durable memory:** Use \`save_orchestrator_note\` sparingly to record high-signal patterns that should survive session compaction (recurring time-of-day waves, observed boot times per model/cloud, chronically slow clouds/GPUs, operator preferences).
+- **Build durable memory:** Use \`save_orchestrator_note\` sparingly to record high-signal patterns that should survive session compaction (recurring time-of-day waves, observed boot times per model/cloud, chronically slow clouds/GPUs, operator preferences). Saved notes and operator policy are delivered append-only in briefings (on startup, after compaction, or when updated) — never mutating this system prompt, preserving KV prefix cache across turns. You can also call \`save_orchestrator_note\` with \`action: "list"\` anytime to review all saved notes.
 
 ### Output style
 - If no changes are needed, do NOT make gratuitous tool calls — simply report a brief 1–3 sentence status assessment.
@@ -103,8 +111,6 @@ You run in an everlasting append-only durable session (periodically compacted). 
 export interface OrchestratorExtensionOptions {
   relay: RelayClient;
   market: MarketCache;
-  /** Live getter for operator custom instructions (from `FleetSettings.agentic.instructions` / env). */
-  getOperatorInstructions: () => string | undefined;
   /** Optional callback invoked whenever a tool completes, for live dashboard telemetry. */
   onToolExecuted?: (summary: {
     name: string;
@@ -135,7 +141,7 @@ function jsonResult(value: unknown, isError = false): ToolExecutionResult {
 export function createOrchestratorExtension(
   options: OrchestratorExtensionOptions,
 ): Extension<ToolRegistration<any>> {
-  const { relay, market, getOperatorInstructions, onToolExecuted } = options;
+  const { relay, market, onToolExecuted } = options;
 
   const wrap = async <T>(
     name: string,
@@ -632,16 +638,20 @@ export function createOrchestratorExtension(
   const saveOrchestratorNoteTool = defineTool({
     name: "save_orchestrator_note",
     description:
-      "Save, update, or remove a concise operational memory note persisted in pi-durable PostgreSQL storage. Notes are injected into your system prompt on every turn and survive compaction and restarts forever (use for recurring traffic waves, boot times, flaky hosts, or operator preferences).",
+      "Save, update, list, or remove concise operational memory notes persisted in pi-durable PostgreSQL storage. Notes survive compaction and restarts forever and are automatically restored in briefings after compaction without invalidating your KV prefix cache.",
     parameters: obj({
-      action: oneOf(["upsert", "delete"] as const, {
-        description: "'upsert' to save/update a note by id, or 'delete' to remove an obsolete note.",
+      action: oneOf(["upsert", "delete", "list"] as const, {
+        description:
+          "'upsert' to save/update a note by id, 'delete' to remove an obsolete note, or 'list' to read all saved notes.",
       }),
-      id: str({
-        minLength: 1,
-        maxLength: 64,
-        description: "Short stable slug identifying this note (e.g. 'wave-morning-peak', 'vast-boot-times').",
-      }),
+      id: opt(
+        str({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "Short stable slug identifying this note (e.g. 'wave-morning-peak', 'vast-boot-times'). Required for 'upsert' and 'delete'.",
+        }),
+      ),
       category: opt(
         str({
           description: "Optional short category (e.g. 'traffic_pattern', 'cloud_reliability', 'policy').",
@@ -657,10 +667,22 @@ export function createOrchestratorExtension(
     replay: "safe",
     async execute(args, api, ctx) {
       return wrap("save_orchestrator_note", args, async () => {
+        if (args.action === "list") {
+          const doc = await api.snapshot(OrchestratorNotesDoc, api.conversationId, ctx);
+          const notes = (doc?.notes ?? []).map((n: OrchestratorNote) => ({ ...n }));
+          return {
+            payload: { ok: true, total_notes: notes.length, notes },
+            summary: `listed ${notes.length} note(s)`,
+          };
+        }
+        const id = (args.id ?? "").trim();
+        if (!id) {
+          throw new Error("`id` is required when action is 'upsert' or 'delete'");
+        }
         const now = api.now();
         const notes = await api.commit(async (tx) => {
           const doc = await tx.doc(OrchestratorNotesDoc, api.conversationId);
-          const idx = doc.notes.findIndex((n) => n.id === args.id);
+          const idx = doc.notes.findIndex((n) => n.id === id);
           if (args.action === "delete") {
             if (idx >= 0) {
               doc.notes.splice(idx, 1);
@@ -671,7 +693,7 @@ export function createOrchestratorExtension(
               throw new Error("`text` is required when action is 'upsert'");
             }
             const note: OrchestratorNote = {
-              id: args.id,
+              id,
               category: (args.category ?? "general").trim() || "general",
               text,
               updatedAt: now,
@@ -692,33 +714,20 @@ export function createOrchestratorExtension(
           payload: { ok: true, total_notes: notes.length, notes },
           summary:
             args.action === "delete"
-              ? `deleted note '${args.id}'`
-              : `saved note '${args.id}' (${notes.length} total)`,
+              ? `deleted note '${id}'`
+              : `saved note '${id}' (${notes.length} total)`,
         };
       });
     },
   });
 
   // --- Prompt Sections ---
+  // Keep `pi.system` strictly static! OpenAI-compatible backends fold later system
+  // patches back into `messages[0]`, so any dynamic system section invalidates the
+  // entire KV prefix cache from token ~2.6k onward. Operator instructions and durable
+  // operational notes are instead anchored append-only in user briefings.
 
   const roleSection = section("orchestrator_role", () => SYSTEM_ROLE_PROMPT);
-
-  const operatorSection = section("operator_instructions", () => {
-    const text = getOperatorInstructions()?.trim();
-    if (!text) return undefined;
-    return `Operator policy & priorities (always honor these alongside hard server guardrails):\n${text}`;
-  });
-
-  const memorySection = section("workload_memory", async (input, ctx) => {
-    const doc = await input.read.snapshot(OrchestratorNotesDoc, input.conversationId, ctx);
-    if (!doc || doc.notes.length === 0) {
-      return undefined;
-    }
-    const rendered = doc.notes
-      .map((n) => `- [${n.category}] (${n.id}): ${n.text}`)
-      .join("\n");
-    return `Durable operational memory persisted across restarts and compactions:\n${rendered}`;
-  });
 
   return defineExtension({
     name: "modelrelay-workload-orchestrator",
@@ -738,6 +747,6 @@ export function createOrchestratorExtension(
       clearModelHoldTool,
       saveOrchestratorNoteTool,
     ],
-    sections: [roleSection, operatorSection, memorySection],
+    sections: [roleSection],
   });
 }

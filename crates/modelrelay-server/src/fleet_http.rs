@@ -49,6 +49,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::agent_history::{AgentHistoryQuery, AgentHistoryStore};
 use crate::api_keys::{BAD_ACCOUNT_ID, named_account};
 use crate::http::{HttpState, check_admin_auth, extract_client_api_key};
 use crate::workload_telemetry::{now_unix_ms, now_unix_secs};
@@ -145,13 +146,16 @@ impl Relay for CoreRelay {
     }
 }
 
-/// How the relay hands instances a worker binary, when it does.
+/// How the relay hands instances a worker binary, when it does, plus optional
+/// read-only access to the shared PostgreSQL `mr_agent_durable_entries` store.
 #[derive(Debug, Clone, Default)]
 pub struct FleetHttpOptions {
     /// A `modelrelay-worker` binary for Linux x86-64 to serve at
     /// `/v1/fleet/worker`. Instances are sent there only when the fleet's
     /// worker URLs name that path.
     pub worker_binary: Option<PathBuf>,
+    /// Optional PostgreSQL handle for browsing everlasting `pi-durable` history.
+    pub agent_history: AgentHistoryStore,
 }
 
 #[derive(Clone)]
@@ -241,6 +245,11 @@ fn management(prefix: &str) -> Router<FleetState> {
         .route(&at("/workload/snapshot"), get(workload_snapshot_handler))
         .route(&at("/workload/events"), get(workload_events_sse_handler))
         .route(&at("/workload/agent/status"), get(agent_status_handler))
+        .route(&at("/workload/agent/history"), get(agent_history_handler))
+        .route(
+            &at("/workload/agent/history/{entry_id}"),
+            get(agent_history_item_handler),
+        )
         .route(&at("/workload/agent/report"), post(agent_report_handler))
         .route(&at("/workload/agent/trigger"), post(agent_trigger_handler))
         .route(&at("/workload/agent/compact"), post(agent_compact_handler))
@@ -937,6 +946,35 @@ async fn workload_events_sse_handler(
         .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AgentHistoryParams {
+    #[serde(default, alias = "owner_key_id")]
+    account_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    before_id: Option<i64>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    only_tools: bool,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    include_briefing: bool,
+}
+
+impl AgentHistoryParams {
+    fn scope(&self) -> ScopeQuery {
+        ScopeQuery {
+            account_id: self.account_id.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+}
+
 async fn agent_status_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -949,6 +987,62 @@ async fn agent_status_handler(
     let settings = state.fleet.settings(&access.owner).await;
     let hub = state.http.core.lock().await.workload_hub();
     Json(hub.agent_status(&access.owner, &settings)).into_response()
+}
+
+async fn agent_history_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(params): Query<AgentHistoryParams>,
+) -> Response {
+    let access = match state.access(&headers, &params.scope()).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let settings = state.fleet.settings(&access.owner).await;
+    let fallback_report = {
+        let hub = state.http.core.lock().await.workload_hub();
+        hub.agent_status(&access.owner, &settings).report
+    };
+    let history_query = AgentHistoryQuery {
+        limit: params.limit.unwrap_or(20),
+        before_id: params.before_id,
+        trigger: params.trigger,
+        only_tools: params.only_tools,
+        query: params.q,
+        include_briefing: params.include_briefing,
+    };
+    let resp = state
+        .options
+        .agent_history
+        .list_history(&access.owner, &history_query, fallback_report.as_ref())
+        .await;
+    Json(resp).into_response()
+}
+
+async fn agent_history_item_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Path(entry_id): Path<i64>,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let settings = state.fleet.settings(&access.owner).await;
+    let fallback_report = {
+        let hub = state.http.core.lock().await.workload_hub();
+        hub.agent_status(&access.owner, &settings).report
+    };
+    match state
+        .options
+        .agent_history
+        .get_item(&access.owner, entry_id, fallback_report.as_ref())
+        .await
+    {
+        Some(item) => Json(item).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn agent_report_handler(
