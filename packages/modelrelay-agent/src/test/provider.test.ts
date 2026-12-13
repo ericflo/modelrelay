@@ -75,6 +75,48 @@ describe("ModelRelay pi-ai provider", () => {
     assert.equal(auth?.auth.headers?.[INTERNAL_AGENT_HEADER], "1");
   });
 
+  it("preserves discovered context window and reasoning metadata when /v1/models temporarily fails", () => {
+    const controller = createModelRelayModels({
+      baseUrl: "http://127.0.0.1:8080",
+      apiKey: "mr_live_test",
+    });
+
+    const first = controller.syncModels({
+      pinnedModelId: "Qwen4-35B-A3B",
+      relayModels: [
+        {
+          id: "Qwen4-35B-A3B",
+          context_window: 262_144,
+          reasoning: true,
+          supported_reasoning_efforts: ["off", "low", "high", "xhigh"],
+        },
+      ],
+    });
+    assert.equal(first?.contextWindow, 262_144);
+    assert.equal(first?.reasoning, true);
+    assert.equal(first?.thinkingLevelMap?.xhigh, "xhigh");
+
+    // Simulate transient `/v1/models` outage while snapshot catalog still lists the model
+    // without context_window metadata — must NOT downgrade back to 65_536!
+    const afterTransient = controller.syncModels({
+      pinnedModelId: "Qwen4-35B-A3B",
+      relayModels: undefined,
+      catalogEntries: [
+        {
+          model_id: "Qwen4-35B-A3B",
+          kind: "real",
+          state: "ready",
+          ready_workers: 1,
+          total_slots: 1,
+          in_flight: 0,
+        },
+      ],
+    });
+    assert.equal(afterTransient?.contextWindow, 262_144);
+    assert.equal(afterTransient?.reasoning, true);
+    assert.equal(afterTransient?.thinkingLevelMap?.xhigh, "xhigh");
+  });
+
   it("scales compaction thresholds safely across small and large context windows", () => {
     for (const ctx of [8_192, 32_768, 131_072, 262_144]) {
       const policy = computeCompactionPolicy(ctx);

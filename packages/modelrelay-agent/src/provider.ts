@@ -437,12 +437,35 @@ export function createModelRelayModels(
       }
       if (catalogEntries) {
         for (const item of catalogEntries) {
+          const existing = byId.get(item.model_id);
+          // Never downgrade a previously discovered `/v1/models` descriptor
+          // (e.g. `contextWindow: 262144` + reasoning map) to the bare fallback
+          // default when `/v1/models` temporarily misses a reconnecting worker.
+          if (existing && !item.context_window && item.reasoning === undefined) {
+            continue;
+          }
           const entry: RelayApiModelEntry = {
             id: item.model_id,
-            ...(item.context_window ? { context_window: item.context_window } : {}),
-            ...(item.reasoning !== undefined ? { reasoning: item.reasoning } : {}),
+            ...(item.context_window
+              ? { context_window: item.context_window }
+              : existing?.contextWindow
+                ? { context_window: existing.contextWindow }
+                : {}),
+            ...(item.reasoning !== undefined
+              ? { reasoning: item.reasoning }
+              : existing
+                ? { reasoning: existing.reasoning }
+                : {}),
           };
-          byId.set(item.model_id, buildModelRelayModel(v1BaseUrl, entry));
+          const built = buildModelRelayModel(v1BaseUrl, entry);
+          if (existing && !item.context_window) {
+            byId.set(item.model_id, {
+              ...existing,
+              ...(item.reasoning !== undefined ? { reasoning: built.reasoning } : {}),
+            });
+          } else {
+            byId.set(item.model_id, built);
+          }
         }
       }
       if (relayModels) {

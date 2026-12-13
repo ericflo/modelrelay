@@ -277,14 +277,28 @@ async fn get_item_postgres(
     }
 
     // Include up to the next turn/compaction boundary (exclusive).
+    // When `pi-durable` auto-compacts immediately after `pi.user` (before any
+    // `pi.assistant` response for that turn), keep reading past that pre-turn
+    // compaction so all assistant/tool steps belonging to `entry_id` are included.
+    let anchor_kind = rows
+        .first()
+        .and_then(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.get("kind").and_then(Value::as_str).map(ToOwned::to_owned));
+    let mut saw_assistant = false;
     let mut slice = Vec::with_capacity(rows.len());
     for (idx, (id, record)) in rows.into_iter().enumerate() {
         if idx > 0 {
+            if anchor_kind.as_deref() == Some("pi.compaction") {
+                break;
+            }
             let kind = serde_json::from_str::<Value>(&record)
                 .ok()
                 .and_then(|v| v.get("kind").and_then(Value::as_str).map(ToOwned::to_owned));
-            if matches!(kind.as_deref(), Some("pi.user" | "pi.compaction")) {
-                break;
+            match kind.as_deref() {
+                Some("pi.user") => break,
+                Some("pi.compaction") if saw_assistant => break,
+                Some("pi.assistant") => saw_assistant = true,
+                _ => {}
             }
         }
         slice.push((id, record));
@@ -309,8 +323,8 @@ pub fn parse_durable_entries(
 ) -> (Vec<AgentHistoryItem>, AgentCacheSummary) {
     let mut items: Vec<AgentHistoryItem> = Vec::new();
     let mut summary = AgentCacheSummary::default();
-    let mut seen_any_system = false;
-    let mut last_was_compaction = false;
+    let mut active_turn_idx: Option<usize> = None;
+    let mut expect_baseline_system = true;
 
     for (id, raw) in rows {
         let Ok(doc) = serde_json::from_str::<Value>(raw) else {
@@ -319,20 +333,44 @@ pub fn parse_durable_entries(
         let kind = doc.get("kind").and_then(Value::as_str).unwrap_or("");
         match kind {
             "pi.user" => {
-                last_was_compaction = false;
+                if let Some(prev_idx) = active_turn_idx
+                    && let Some(prev) = items.get_mut(prev_idx)
+                {
+                    prev.in_progress = false;
+                }
                 items.push(build_user_turn_item(*id, &doc, include_briefing));
+                active_turn_idx = Some(items.len() - 1);
             }
             "pi.compaction" => {
-                last_was_compaction = true;
-                items.push(build_compaction_item(*id, &doc));
+                expect_baseline_system = true;
+                let compaction = build_compaction_item(*id, &doc);
+                if let Some(turn_idx) = active_turn_idx
+                    && items
+                        .get(turn_idx)
+                        .is_some_and(|turn| turn.kind == "turn" && turn.llm_call_count == 0)
+                {
+                    // Pre-response auto-compaction fired after `pi.user` was appended
+                    // and before the model responded. Place the compaction right before
+                    // this turn and keep `active_turn_idx` pointing to the turn so its
+                    // upcoming assistant/tool steps attach cleanly.
+                    items.insert(turn_idx, compaction);
+                    active_turn_idx = Some(turn_idx + 1);
+                } else {
+                    if let Some(turn_idx) = active_turn_idx
+                        && let Some(turn) = items.get_mut(turn_idx)
+                    {
+                        turn.in_progress = false;
+                    }
+                    items.push(compaction);
+                    active_turn_idx = None;
+                }
             }
             "pi.system" => {
-                let is_baseline = !seen_any_system || last_was_compaction;
-                seen_any_system = true;
-                last_was_compaction = false;
+                let is_baseline = expect_baseline_system;
+                expect_baseline_system = false;
                 if !is_baseline {
                     summary.system_prompt_mutations += 1;
-                    if let Some(current) = items.last_mut().filter(|i| i.kind == "turn") {
+                    if let Some(current) = active_turn_idx.and_then(|idx| items.get_mut(idx)) {
                         current.system_mutated = true;
                         current.end_entry_id = *id;
                         if include_full_steps {
@@ -342,32 +380,21 @@ pub fn parse_durable_entries(
                 }
             }
             "pi.assistant" => {
-                last_was_compaction = false;
+                expect_baseline_system = false;
                 let step = build_assistant_step(*id, &doc, include_full_steps);
                 summary.total_calls += 1;
                 summary.total_input_tokens += step.input_tokens;
                 summary.total_cache_read_tokens += step.cache_read_tokens;
                 summary.total_output_tokens += step.output_tokens;
                 summary.total_reasoning_tokens += step.reasoning_tokens;
-                if let Some(current) = items.last_mut().filter(|i| i.kind == "turn") {
+                if let Some(current) = active_turn_idx.and_then(|idx| items.get_mut(idx)) {
                     apply_assistant_step(current, step, include_full_steps);
                 }
             }
             "pi.tool-result" => {
-                last_was_compaction = false;
                 let step = build_tool_result_step(*id, &doc, include_full_steps);
-                if let Some(current) = items.last_mut().filter(|i| i.kind == "turn") {
-                    current.end_entry_id = *id;
-                    if step.timestamp_ms.is_some() {
-                        current.finished_at_ms = step.timestamp_ms;
-                    }
-                    if step.is_error == Some(true) {
-                        current.has_error = true;
-                    }
-                    current.in_progress = true;
-                    if include_full_steps {
-                        current.steps.push(step);
-                    }
+                if let Some(current) = active_turn_idx.and_then(|idx| items.get_mut(idx)) {
+                    apply_tool_result_step(current, *id, step, include_full_steps);
                 }
             }
             _ => {}
@@ -395,6 +422,25 @@ pub fn parse_durable_entries(
     }
 
     (items, summary)
+}
+
+fn apply_tool_result_step(
+    current: &mut AgentHistoryItem,
+    id: i64,
+    step: AgentHistoryStep,
+    include_full_steps: bool,
+) {
+    current.end_entry_id = id;
+    if step.timestamp_ms.is_some() {
+        current.finished_at_ms = step.timestamp_ms;
+    }
+    if step.is_error == Some(true) {
+        current.has_error = true;
+    }
+    current.in_progress = true;
+    if include_full_steps {
+        current.steps.push(step);
+    }
 }
 
 fn build_user_turn_item(id: i64, doc: &Value, include_briefing: bool) -> AgentHistoryItem {
@@ -1140,5 +1186,92 @@ mod tests {
         assert_eq!(compaction.kind, "compaction");
         assert_eq!(compaction.head_entry_id, Some(15));
         assert!(compaction.response_text.contains("launched inst-1"));
+    }
+
+    fn row(id: i64, value: &Value) -> (i64, String) {
+        (id, value.to_string())
+    }
+
+    fn pre_response_compaction_rows() -> Vec<(i64, String)> {
+        vec![
+            row(
+                204,
+                &json!({"kind": "pi.user", "model": [{"role": "user", "content": "=== MODELRELAY WORKLOAD BRIEFING [PERIODIC POLL (2m30s)] ===", "timestamp": 1_797_147_781_000_u64}]}),
+            ),
+            row(
+                207,
+                &json!({"kind": "pi.compaction", "head": 198, "model": [{"role": "user", "timestamp": 1_797_147_800_000_u64, "content": [{"type": "text", "text": "Pre-turn compaction"}]}]}),
+            ),
+            row(
+                208,
+                &json!({"kind": "pi.system", "model": [{"role": "system", "content": "", "sections": {"orchestrator_role": "static"}, "timestamp": 1_797_147_801_000_u64}]}),
+            ),
+            row(
+                209,
+                &json!({
+                    "kind": "pi.assistant",
+                    "model": [{
+                        "role": "assistant", "model": "Qwen4-35B-A3B", "timestamp": 1_797_147_810_000_u64,
+                        "usage": {"input": 30000, "cacheRead": 0, "output": 800, "reasoning": 600},
+                        "content": [
+                            {"type": "thinking", "thinking": "Inspecting booted instance before launching."},
+                            {"type": "toolCall", "id": "call_a", "name": "inspect_instance", "arguments": {"instance_id": "abc"}}
+                        ]
+                    }]
+                }),
+            ),
+            row(
+                211,
+                &json!({"kind": "pi.tool-result", "model": [{"role": "toolResult", "toolCallId": "call_a", "toolName": "inspect_instance", "isError": false, "timestamp": 1_797_147_811_000_u64, "content": [{"type": "text", "text": "{\"state\":\"ready\"}"}]}]}),
+            ),
+            row(
+                215,
+                &json!({
+                    "kind": "pi.assistant",
+                    "model": [{
+                        "role": "assistant", "model": "Qwen4-35B-A3B", "timestamp": 1_797_147_820_000_u64,
+                        "usage": {"input": 500, "cacheRead": 31000, "output": 300, "reasoning": 200},
+                        "content": [
+                            {"type": "thinking", "thinking": "All healthy now."},
+                            {"type": "text", "text": "Fleet healthy; no further changes."}
+                        ]
+                    }]
+                }),
+            ),
+            row(
+                221,
+                &json!({"kind": "pi.compaction", "head": 209, "model": [{"role": "user", "timestamp": 1_797_147_830_000_u64, "content": [{"type": "text", "text": "Post-turn compaction"}]}]}),
+            ),
+            row(
+                223,
+                &json!({"kind": "pi.user", "model": [{"role": "user", "content": "=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND UNFIT REQUEST: gemma-4-31b-it] ===", "timestamp": 1_797_147_990_000_u64}]}),
+            ),
+            row(
+                226,
+                &json!({"kind": "pi.system", "model": [{"role": "system", "content": "", "sections": {"orchestrator_role": "static"}, "timestamp": 1_797_147_991_000_u64}]}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn attaches_steps_across_pre_response_compaction_and_ignores_post_compaction_baseline() {
+        let rows = pre_response_compaction_rows();
+
+        let (items, summary) = parse_durable_entries(&rows, true, true);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].kind, "compaction");
+        assert_eq!(items[0].id, 207);
+        assert_eq!(items[1].kind, "turn");
+        assert_eq!(items[1].id, 204);
+        assert_eq!(items[1].llm_call_count, 2);
+        assert_eq!(items[1].tool_names, vec!["inspect_instance"]);
+        assert_eq!(items[1].steps.len(), 3);
+        assert_eq!(items[1].response_text, "Fleet healthy; no further changes.");
+        assert!(!items[1].in_progress);
+        assert_eq!(items[2].kind, "compaction");
+        assert_eq!(items[2].id, 221);
+        assert_eq!(items[3].kind, "turn");
+        assert_eq!(items[3].id, 223);
+        assert_eq!(summary.system_prompt_mutations, 0);
     }
 }
