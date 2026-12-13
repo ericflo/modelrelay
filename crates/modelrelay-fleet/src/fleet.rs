@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
-    CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState,
+    CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState, InstanceView,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
@@ -677,6 +677,18 @@ fn system_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Options for launching one GPU instance for a virtual model.
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchOptions {
+    pub(crate) price_cap: f64,
+    pub(crate) hedge_for: Option<String>,
+    pub(crate) replaces: Option<String>,
+    pub(crate) cloud: Option<CloudKind>,
+    pub(crate) gpu_models: Option<Vec<String>>,
+    pub(crate) offer_id: Option<String>,
+    pub(crate) reason: Option<String>,
+}
+
 impl Fleet {
     /// Rank fresh quotes after excluding failed hosts and the specific stock this
     /// account recently tried to rent. The price sort runs outside the fleet lock.
@@ -1202,7 +1214,6 @@ impl Fleet {
     /// start: on another host, and on another cloud if one has a machine.
     /// With `replaces` it takes over from an instance that serves a
     /// configuration the model no longer has.
-    #[allow(clippy::too_many_lines)]
     async fn launch(
         &self,
         key: ModelKey,
@@ -1210,9 +1221,43 @@ impl Fleet {
         hedge_for: Option<String>,
         replaces: Option<String>,
     ) {
+        let _ = self
+            .launch_with_options(
+                key,
+                LaunchOptions {
+                    price_cap,
+                    hedge_for,
+                    replaces,
+                    cloud: None,
+                    gpu_models: None,
+                    offer_id: None,
+                    reason: None,
+                },
+            )
+            .await;
+    }
+
+    /// Rents one instance for a model with optional cloud, GPU, offer, and
+    /// audit-reason overrides. Returns the live [`InstanceView`] once the
+    /// cloud accepts (or the rental is awaiting reconciliation).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn launch_with_options(
+        &self,
+        key: ModelKey,
+        options: LaunchOptions,
+    ) -> Result<InstanceView, String> {
+        let LaunchOptions {
+            price_cap,
+            hedge_for,
+            replaces,
+            cloud: preferred_cloud,
+            gpu_models: override_gpu_models,
+            offer_id: preferred_offer_id,
+            reason: launch_reason,
+        } = options;
         let now = self.now();
         let Some(public_url) = self.config.public_url.clone() else {
-            return;
+            return Err("the relay has no public URL configured".to_string());
         };
         let prepared = self
             .with(|inner| {
@@ -1231,6 +1276,7 @@ impl Fleet {
                     .usable_clouds(&key.0)
                     .into_iter()
                     .filter(|cloud| wanted.is_empty() || wanted.contains(cloud))
+                    .filter(|cloud| preferred_cloud.is_none_or(|picked| *cloud == picked))
                     .filter(|cloud| {
                         inner
                             .cloud_cooldowns
@@ -1270,21 +1316,24 @@ impl Fleet {
             })
             .await;
         let Some((model, cap, clouds, beside_host, aside, slow_cloud, fleet_id)) = prepared else {
-            return;
+            return Err(format!("there is no virtual model named {}", key.1));
         };
         let spec = &model.spec;
         if cap < 0.01 {
-            return self
-                .fail_launch(
-                    &key,
-                    "the scope's hourly spending limit is reached".to_string(),
-                )
-                .await;
+            let msg = "the scope's hourly spending limit is reached".to_string();
+            self.fail_launch(&key, msg.clone()).await;
+            return Err(msg);
         }
         let plan = match runtime::plan(spec) {
             Ok(plan) => plan,
-            Err(reason) => return self.fail_launch(&key, reason).await,
+            Err(reason) => {
+                self.fail_launch(&key, reason.clone()).await;
+                return Err(reason);
+            }
         };
+        let gpu_models = override_gpu_models
+            .filter(|models| !models.is_empty())
+            .unwrap_or_else(|| spec.constraints.gpu_models.clone());
         let fingerprint = fingerprint(spec);
         let driver = {
             let inner = self.state.lock().await;
@@ -1313,13 +1362,16 @@ impl Fleet {
             .collect::<Vec<_>>();
         if clouds.is_empty() {
             let reason = "every usable cloud is being skipped after errors, \
-                          or cannot rent this many GPUs in one instance";
-            return self.fail_launch(&key, reason.to_string()).await;
+                          or cannot rent this many GPUs in one instance"
+                .to_string();
+            self.fail_launch(&key, reason.clone()).await;
+            return Err(reason);
         }
 
         // Ask every cloud at once.
         let owner = &key.0;
         let need_ref = &need;
+        let gpu_models_ref = &gpu_models;
         let profile = StartupProfile {
             fingerprint: &fingerprint,
             runtime: spec.runtime,
@@ -1345,7 +1397,7 @@ impl Fleet {
                 owner,
                 offers,
                 need_ref,
-                &spec.constraints.gpu_models,
+                gpu_models_ref,
                 beside_host.as_deref(),
                 Some(&workload),
             )
@@ -1359,7 +1411,7 @@ impl Fleet {
                     let answer = client
                         .launch_offers(
                             need_ref,
-                            &spec.constraints.gpu_models,
+                            gpu_models_ref,
                             tokio::time::Instant::now() + CLOUD_TIMEOUT,
                             &rank,
                         )
@@ -1401,12 +1453,21 @@ impl Fleet {
         // A machine rented beside a slow one goes to another cloud when one
         // has a machine at a like price: what slows one host of a cloud
         // often slows its neighbours.
+        let preferred_offer_ref = preferred_offer_id.as_deref();
         let prioritize = |mut ranked: Vec<Offer>| {
             if let Some(slow_cloud) = slow_cloud {
                 rank_hedge(&mut ranked, slow_cloud, spec.scaling.hedge_after_secs);
             }
             // A cloud set aside for this model is tried only after the others.
             ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
+            // If an explicit offer_id was requested (e.g. by the agentic orchestrator),
+            // place it first while keeping remaining ranked offers as fallbacks.
+            if let Some(target_id) = preferred_offer_ref
+                && let Some(pos) = ranked.iter().position(|offer| offer.id == target_id)
+            {
+                let picked = ranked.remove(pos);
+                ranked.insert(0, picked);
+            }
             VecDeque::from(ranked)
         };
         let mut ranked = prioritize(rank(offers).await);
@@ -1428,7 +1489,8 @@ impl Fleet {
             if !problems.is_empty() {
                 reason = format!("{reason}; {}", problems.join("; "));
             }
-            return self.fail_launch(&key, reason).await;
+            self.fail_launch(&key, reason.clone()).await;
+            return Err(reason);
         }
 
         // Write the instance down before any money is spent, so a crash
@@ -1489,6 +1551,19 @@ impl Fleet {
                 end_tried_at: None,
                 end_failures: 0,
             };
+            if let Some(reason) = launch_reason.as_deref() {
+                inner.event(
+                    now,
+                    &key.0,
+                    "launch_requested",
+                    Some(&key.1),
+                    Some(&record),
+                    format!(
+                        "launch requested for {} (instance {}): {reason}",
+                        key.1, record.id
+                    ),
+                );
+            }
             inner
                 .tokens
                 .insert(record.token_hash.clone(), record.id.clone());
@@ -1520,7 +1595,8 @@ impl Fleet {
             }
         });
         let (mut history, mut hedge_history) = (None, None);
-        let explore = rand::random_ratio(1, 5);
+        let explicit_offer_pin = preferred_offer_id.is_some();
+        let explore = !explicit_offer_pin && rand::random_ratio(1, 5);
         let mut last_error = "no offer could be rented".to_string();
         let mut missed = HashSet::new();
         let mut refreshed_empty_market = false;
@@ -1545,6 +1621,7 @@ impl Fleet {
             let first_ranked_hourly = front.hourly_usd;
             let first_ranked_fee = front.fixed_usd;
             let remaining_wait_secs = if !explore
+                && !explicit_offer_pin
                 && ranked.len() > 1
                 && history
                     .as_ref()
@@ -1554,7 +1631,11 @@ impl Fleet {
             } else {
                 None
             };
-            let next = if let Some(backup) = &hedge_history {
+            let next = if preferred_offer_ref.is_some_and(|target_id| front.id == target_id) {
+                ranked
+                    .pop_front()
+                    .map(|offer| (offer, "explicit_offer_selection"))
+            } else if let Some(backup) = &hedge_history {
                 backup.take(&mut ranked, &aside, explore)
             } else if let Some(history) = &history {
                 history.take(&mut ranked, &aside, explore, remaining_wait_secs)
@@ -1600,33 +1681,46 @@ impl Fleet {
             let rented_at = self.now();
             match outcome {
                 Ok(rental) => {
-                    self.with(|inner| inner.rented(&instance_id, &offer, &rental, rented_at))
+                    let view = self
+                        .with(|inner| {
+                            inner.rented(&instance_id, &offer, &rental, rented_at);
+                            inner
+                                .instances
+                                .get(&instance_id)
+                                .map(|instance| instance.view(rented_at))
+                        })
                         .await;
-                    return;
+                    return view
+                        .ok_or_else(|| "instance record disappeared after rental".to_string());
                 }
                 // The request may have gone through. Renting elsewhere now
                 // could pay for two machines, so wait for a listing, or for
                 // the instance itself to call home, to say which it was.
                 Err(CloudError::Ambiguous(detail) | CloudError::Decode(detail)) => {
-                    self.with(|inner| {
-                        let Some(instance) = inner.instances.get(&instance_id).cloned() else {
-                            return;
-                        };
-                        inner.event(
-                            rented_at,
-                            &instance.owner,
-                            "rent_unknown",
-                            None,
-                            Some(&instance),
-                            format!(
-                                "{} did not say whether instance {} was rented ({detail}); waiting to find out",
-                                offer.cloud.title(),
-                                instance.id
-                            ),
-                        );
-                    })
-                    .await;
-                    return;
+                    let view = self
+                        .with(|inner| {
+                            let instance = inner.instances.get(&instance_id)?.clone();
+                            inner.event(
+                                rented_at,
+                                &instance.owner,
+                                "rent_unknown",
+                                None,
+                                Some(&instance),
+                                format!(
+                                    "{} did not say whether instance {} was rented ({detail}); waiting to find out",
+                                    offer.cloud.title(),
+                                    instance.id
+                                ),
+                            );
+                            Some(instance.view(rented_at))
+                        })
+                        .await;
+                    return view.ok_or_else(|| {
+                        format!(
+                            "{} did not say whether instance {instance_id} was rented ({detail})",
+                            offer.cloud.title()
+                        )
+                    });
                 }
                 Err(
                     error @ (CloudError::NoRoom(_)
@@ -1764,7 +1858,7 @@ impl Fleet {
                     let mut fresh = replacement_quotes(
                         &clients,
                         &refresh_need,
-                        &spec.constraints.gpu_models,
+                        gpu_models_ref,
                         &affordable,
                         refused_at,
                         lookup_start + wait,
@@ -1808,6 +1902,7 @@ impl Fleet {
         }
 
         // Nothing was rented: close the record as a failed launch.
+        let reason = format!("no machine could be rented ({last_error})");
         self.with(|inner| {
             if let Some(instance) = inner.instances.get_mut(&instance_id) {
                 instance.state = InstanceState::Terminated;
@@ -1817,8 +1912,8 @@ impl Fleet {
             }
         })
         .await;
-        self.fail_launch(&key, format!("no machine could be rented ({last_error})"))
-            .await;
+        self.fail_launch(&key, reason.clone()).await;
+        Err(reason)
     }
 
     /// Records that no instance could be started for a model this round.
@@ -2342,7 +2437,7 @@ impl Inner {
         self.save_instance(id);
     }
 
-    fn mark_draining(&mut self, id: &str, reason: &str, now: u64) -> bool {
+    pub(crate) fn mark_draining(&mut self, id: &str, reason: &str, now: u64) -> bool {
         let Some(instance) = self.instances.get_mut(id) else {
             return false;
         };

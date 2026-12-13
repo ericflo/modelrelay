@@ -6,7 +6,8 @@
 /spec/*.out
 .env
 node_modules/
-package.json
-package-lock.json
+/package.json
+/package-lock.json
+packages/modelrelay-agent/dist/
 /scripts/ux/run/
 /scripts/ux/shots/

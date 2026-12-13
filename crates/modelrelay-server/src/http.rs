@@ -18,7 +18,7 @@ use axum::{
         },
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, put},
+    routing::{any, delete, get, put},
 };
 use futures_util::{future, stream};
 use modelrelay_fleet::Fleet;
@@ -224,28 +224,7 @@ impl ProxyHttpApp {
             fleet: self.fleet.as_ref().map(|(fleet, _)| Arc::clone(fleet)),
         };
 
-        let mut admin_router = Router::new()
-            .route("/admin/workers", get(admin_workers_handler))
-            .route("/admin/stats", get(admin_stats_handler))
-            .route(
-                "/admin/routing",
-                get(admin_routing_get_handler)
-                    .put(admin_routing_update_handler)
-                    .post(admin_routing_update_handler),
-            )
-            .route("/admin/routing/stats", get(admin_routing_stats_handler))
-            .route(
-                "/admin/keys",
-                get(admin_keys_handler).post(admin_keys_create_handler),
-            )
-            .route("/admin/keys/{id}", delete(admin_keys_revoke_handler))
-            .route("/admin/keys/{id}/account", put(admin_keys_account_handler))
-            .route("/admin/accounts", get(admin_accounts_handler))
-            .route(
-                "/admin/accounts/transfer",
-                axum::routing::post(admin_accounts_transfer_handler),
-            )
-            .with_state(state.clone());
+        let mut admin_router = build_admin_router(state.clone(), self.max_body_bytes);
 
         let fleet_routers = self
             .fleet
@@ -297,12 +276,46 @@ impl ProxyHttpApp {
     }
 }
 
+fn build_admin_router(state: HttpState, max_body_bytes: usize) -> Router {
+    Router::new()
+        .route("/admin/workers", get(admin_workers_handler))
+        .route("/admin/stats", get(admin_stats_handler))
+        .route(
+            "/admin/routing",
+            get(admin_routing_get_handler)
+                .put(admin_routing_update_handler)
+                .post(admin_routing_update_handler),
+        )
+        .route("/admin/routing/stats", get(admin_routing_stats_handler))
+        .route(
+            "/admin/keys",
+            get(admin_keys_handler).post(admin_keys_create_handler),
+        )
+        .route("/admin/keys/{id}", delete(admin_keys_revoke_handler))
+        .route("/admin/keys/{id}/account", put(admin_keys_account_handler))
+        .route("/admin/accounts", get(admin_accounts_handler))
+        .route(
+            "/admin/accounts/transfer",
+            axum::routing::post(admin_accounts_transfer_handler),
+        )
+        .route(
+            "/admin/inference/{account_id}/v1/models",
+            get(admin_inference_models_handler),
+        )
+        .route(
+            "/admin/inference/{account_id}/{*rest}",
+            any(admin_inference_proxy_handler),
+        )
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .with_state(state)
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub(crate) core: Arc<Mutex<ProxyServerCore>>,
-    models_provider: String,
+    pub(crate) models_provider: String,
     provider_enabled: bool,
-    started_at: Instant,
+    pub(crate) started_at: Instant,
     internal_secret: Option<String>,
     pub(crate) api_key_store: Arc<dyn ApiKeyStore>,
     routing_config_store: Arc<dyn RoutingConfigStore>,
@@ -374,14 +387,39 @@ async fn models_handler(State(state): State<HttpState>, headers: AxumHeaderMap) 
         Ok(owner_key_id) => owner_key_id,
         Err(response) => return *response,
     };
+    list_models_for_owner(&state, &owner_key_id).await
+}
 
+/// Internal admin-authenticated `/v1/models` scoped to a named account, used by
+/// the hosted multi-account `modelrelay-agent` service without holding user API keys.
+async fn admin_inference_models_handler(
+    State(state): State<HttpState>,
+    headers: AxumHeaderMap,
+    Path(account_id): Path<String>,
+) -> Response {
+    if check_admin_auth(&state, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(owner) = named_account(&account_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": { "type": "invalid_request", "message": BAD_ACCOUNT_ID }
+            })),
+        )
+            .into_response();
+    };
+    list_models_for_owner(&state, &owner).await
+}
+
+async fn list_models_for_owner(state: &HttpState, owner_key_id: &str) -> Response {
     if state.legacy_models_probe {
-        probe_legacy_workers_metadata(&state, &owner_key_id).await;
+        probe_legacy_workers_metadata(state, owner_key_id).await;
     }
 
     let data = {
         let core = state.core.lock().await;
-        core.provider_model_entries_for_owner(&state.models_provider, &owner_key_id)
+        core.provider_model_entries_for_owner(&state.models_provider, owner_key_id)
     };
 
     Json(ModelsResponse {
@@ -1302,28 +1340,79 @@ fn hex_val(byte: u8) -> Option<u8> {
 /// Extracts the model from the JSON body's `model` field, or from the
 /// `X-Model` header. Provider routing can come from the body's `provider`
 /// field or the `X-Provider` header (as a provider name filter).
-#[allow(clippy::too_many_lines)]
 async fn wildcard_handler(
     State(state): State<HttpState>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    mut req: Request,
+    req: Request,
 ) -> Response {
-    let method = req.method().clone();
-    let headers = req.headers().clone();
-
-    let owner_key_id = match check_client_api_key(&state, &headers).await {
+    let owner_key_id = match check_client_api_key(&state, req.headers()).await {
         Ok(owner_key_id) => owner_key_id,
         Err(response) => return *response,
     };
+    // Preserve query parameters (e.g. Azure OpenAI `?api-version=...`).
+    let endpoint_path = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_string(), ToString::to_string);
+    let query = uri.query().map(str::to_string);
+    proxy_request_for_owner(
+        state,
+        owner_key_id,
+        endpoint_path,
+        query.as_deref(),
+        req,
+        false,
+    )
+    .await
+}
+
+/// Internal admin-authenticated inference proxy (`/admin/inference/{account_id}/{*rest}`),
+/// enabling the hosted multi-account `modelrelay-agent` to run turns on any account's
+/// `ModelRelay`-hosted model (virtual, real, or grouped) using `MODELRELAY_INTERNAL_SECRET`
+/// without accessing raw user API keys. Always marks requests as internal agent traffic so
+/// they never trigger recursive on-demand `DemandEvent`s.
+async fn admin_inference_proxy_handler(
+    State(state): State<HttpState>,
+    Path((account_id, rest)): Path<(String, String)>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    req: Request,
+) -> Response {
+    if check_admin_auth(&state, req.headers()).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(owner) = named_account(&account_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": { "type": "invalid_request", "message": BAD_ACCOUNT_ID }
+            })),
+        )
+            .into_response();
+    };
+    let clean_rest = rest.trim_start_matches('/');
+    let endpoint_path = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
+        _ => format!("/{clean_rest}"),
+    };
+    let query = uri.query().map(str::to_string);
+    proxy_request_for_owner(state, owner, endpoint_path, query.as_deref(), req, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn proxy_request_for_owner(
+    state: HttpState,
+    owner_key_id: String,
+    endpoint_path: String,
+    raw_query: Option<&str>,
+    mut req: Request,
+    force_internal_agent: bool,
+) -> Response {
+    let method = req.method().clone();
+    let headers = req.headers().clone();
 
     if !state.provider_enabled {
         return availability_failure_response(RequestFailureReason::ProviderDisabled);
     }
 
-    // Preserve query parameters (e.g. Azure OpenAI `?api-version=...`).
-    let endpoint_path = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_string(), ToString::to_string);
     let method_str = method.as_str().to_string();
 
     let declared_content_length = headers
@@ -1403,7 +1492,7 @@ async fn wildcard_handler(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         })
-        .or_else(|| extract_query_param(uri.query(), "model"));
+        .or_else(|| extract_query_param(raw_query, "model"));
 
     let Some(model) = model else {
         return (
@@ -1431,7 +1520,13 @@ async fn wildcard_handler(
             })
     });
 
-    let forwarded_headers = forwarded_request_headers(&headers);
+    let mut forwarded_headers = forwarded_request_headers(&headers);
+    if force_internal_agent {
+        forwarded_headers.insert(
+            crate::workload_telemetry::INTERNAL_AGENT_HEADER.to_string(),
+            "1".to_string(),
+        );
+    }
     let base_encoded_ws_bytes = encoded_request_ws_bytes(
         "",
         &model,

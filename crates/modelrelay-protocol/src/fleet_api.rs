@@ -616,7 +616,87 @@ const fn default_max_instance_hourly_usd() -> f64 {
     4.0
 }
 
-/// Spending limits for one account. The fleet refuses to rent past them.
+const fn default_agent_poll_interval_secs() -> u64 {
+    150
+}
+
+const fn default_agent_on_demand_cooldown_secs() -> u64 {
+    15
+}
+
+/// Which workload manager orchestrates GPU rentals for an account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorMode {
+    /// Built-in deterministic scaling and placement loop.
+    #[default]
+    Deterministic,
+    /// Optional agentic workload manager powered by `pi-durable` and a
+    /// `ModelRelay`-hosted LLM. Safety reconciliation and kill switches still run
+    /// in the relay, while scaling and placement decisions are made by the agent.
+    Agentic,
+}
+
+impl OrchestratorMode {
+    /// The wire name (`"deterministic"` or `"agentic"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::Agentic => "agentic",
+        }
+    }
+}
+
+impl fmt::Display for OrchestratorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration for the optional `pi-durable` agentic workload manager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgenticOrchestratorConfig {
+    /// `ModelRelay`-hosted model ID used by the workload manager agent
+    /// (virtual model, real worker model, or unified pool / grouped model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Optional thinking/reasoning level passed to the selected model
+    /// (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    /// Periodic polling cadence in seconds (default 150 = 2m 30s).
+    #[serde(default = "default_agent_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Minimum seconds between repeated on-demand triggers for the same model
+    /// so request bursts coalesce cleanly (default 15s).
+    #[serde(default = "default_agent_on_demand_cooldown_secs")]
+    pub on_demand_cooldown_secs: u64,
+    /// Optional operator instructions appended to the agent's system prompt
+    /// (e.g. cloud preferences, cost goals, SLA priorities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// When `true` (default), if the agent's own selected model is a cold
+    /// virtual model with zero instances, the relay automatically launches one
+    /// instance so the agent can wake up without deadlocking.
+    #[serde(default = "default_true")]
+    pub auto_bootstrap_agent_model: bool,
+}
+
+impl Default for AgenticOrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            model_id: None,
+            thinking_level: None,
+            poll_interval_secs: default_agent_poll_interval_secs(),
+            on_demand_cooldown_secs: default_agent_on_demand_cooldown_secs(),
+            instructions: None,
+            auto_bootstrap_agent_model: true,
+        }
+    }
+}
+
+/// Spending limits and orchestration mode for one account. The fleet refuses to rent past them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FleetSettings {
     /// Master switch. When off, nothing new is rented for the account.
@@ -635,6 +715,12 @@ pub struct FleetSettings {
     /// Dollars the account may spend in one UTC day. Unset means no daily cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_budget_usd: Option<f64>,
+    /// Which workload manager orchestrates GPU rentals for this account.
+    #[serde(default)]
+    pub orchestrator_mode: OrchestratorMode,
+    /// Settings for the optional `pi-durable` agentic workload manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentic: Option<AgenticOrchestratorConfig>,
 }
 
 impl Default for FleetSettings {
@@ -645,8 +731,57 @@ impl Default for FleetSettings {
             max_hourly_usd: default_fleet_max_hourly_usd(),
             max_instance_hourly_usd: default_max_instance_hourly_usd(),
             daily_budget_usd: None,
+            orchestrator_mode: OrchestratorMode::Deterministic,
+            agentic: None,
         }
     }
+}
+
+/// Request body for `POST …/fleet/instances` to imperatively spin up an
+/// instance for a virtual model (on demand or pre-emptively).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaunchInstanceRequest {
+    /// Registered virtual model ID to launch an instance for.
+    pub model_id: String,
+    /// Optional specific GPU cloud to rent from (must be allowed by the model
+    /// and have an enabled credential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudKind>,
+    /// Optional GPU model allow-list override for this launch (e.g. `["RTX 4090"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_models: Option<Vec<String>>,
+    /// Optional hourly price ceiling for this launch; always clamped by the
+    /// account's per-instance and total hourly spending limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hourly_usd: Option<f64>,
+    /// Optional exact offer identifier from a recent offers preview to prefer first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<String>,
+    /// Human-readable reason logged in the fleet event history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional live instance ID to race against on a different host/cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedge_for: Option<String>,
+    /// Optional outdated live instance ID this launch is replacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+}
+
+/// Request body for draining or ending an instance with an audit reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceActionRequest {
+    /// Human-readable reason logged in the fleet event history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request body for `POST …/fleet/models/clear-hold` to clear failure backoffs
+/// and configuration holds on a virtual model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearModelHoldRequest {
+    /// Virtual model ID whose backoff/hold should be cleared.
+    pub model_id: String,
 }
 
 /// Where a rented instance is in its life.
@@ -914,6 +1049,10 @@ pub struct SpendSummary {
 /// One rentable machine, as shown in an offer preview.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OfferView {
+    /// Provider-specific offer/listing identifier, which may be passed back to
+    /// [`LaunchInstanceRequest::offer_id`] to target this quote directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<String>,
     /// The cloud offering it.
     pub cloud: CloudKind,
     /// The GPU, such as `"RTX 4090"`.

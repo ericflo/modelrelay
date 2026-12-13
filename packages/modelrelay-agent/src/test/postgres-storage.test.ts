@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { PGlite } from "@electric-sql/pglite";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import {
+  createStorageConformance,
+  type StorageConformanceAssertions,
+} from "@earendil-works/pi-durable/testing";
+import { PostgresStorage } from "../postgres-storage.js";
+import { pgliteAdapter } from "./pglite-helper.js";
+
+function partialMatch(actual: unknown, expected: unknown): boolean {
+  if (expected === actual) return true;
+  if (expected === null || actual === null || typeof expected !== "object" || typeof actual !== "object") {
+    return false;
+  }
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    return expected.every((item, i) => partialMatch(actual[i], item));
+  }
+  for (const [k, v] of Object.entries(expected as Record<string, unknown>)) {
+    if (!partialMatch((actual as Record<string, unknown>)[k], v)) return false;
+  }
+  return true;
+}
+
+const assertions: StorageConformanceAssertions = {
+  ok(value, message) {
+    assert.ok(value, message);
+  },
+  strictEqual(actual, expected) {
+    assert.strictEqual(actual, expected);
+  },
+  deepEqual(actual, expected) {
+    assert.deepStrictEqual(actual, expected);
+  },
+  partialDeepEqual(actual, expected) {
+    assert.ok(
+      partialMatch(actual, expected),
+      `Expected ${JSON.stringify(actual)} to partially match ${JSON.stringify(expected)}`,
+    );
+  },
+  greaterThan(actual, expected) {
+    assert.ok(actual > expected, `Expected ${actual} > ${expected}`);
+  },
+  async rejects(operation, messageIncludes) {
+    await assert.rejects(operation, (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.ok(
+        msg.toLowerCase().includes(messageIncludes.toLowerCase()),
+        `Expected error "${msg}" to include "${messageIncludes}"`,
+      );
+      return true;
+    });
+  },
+};
+
+// Share one PGlite Postgres engine across conformance cases using unique namespaces
+// so the entire official pi-durable conformance suite runs quickly against real Postgres!
+const sharedPg = new PGlite();
+let nsSeq = 0;
+
+const conformanceCases = createStorageConformance({
+  assertions,
+  async withStorage(use) {
+    const namespace = `conformance_${++nsSeq}`;
+    const pool = pgliteAdapter(sharedPg, { ownsDb: false });
+    const storage = await PostgresStorage.open(pool, { namespace, ownsPool: false });
+    try {
+      await use(storage);
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+  },
+});
+
+describe("PostgresStorage — official @earendil-works/pi-durable Storage conformance suite", () => {
+  for (const testCase of conformanceCases) {
+    it(testCase.name, async () => {
+      await testCase.run();
+    });
+  }
+
+  it("isolates multiple accounts in shared Postgres tables and persists across reopen", async () => {
+    const pool = pgliteAdapter(sharedPg, { ownsDb: false });
+    const storageA = await PostgresStorage.open(pool, { namespace: "acct-alpha" });
+    const storageB = await PostgresStorage.open(pool, { namespace: "acct-beta" });
+
+    const harnessA = await Harness.open(
+      storageA,
+      { models: createModels(), registry: createRegistry() },
+      BACKGROUND_CONTEXT,
+    );
+    const harnessB = await Harness.open(
+      storageB,
+      { models: createModels(), registry: createRegistry() },
+      BACKGROUND_CONTEXT,
+    );
+
+    const rootA = await harnessA.root(BACKGROUND_CONTEXT);
+    const rootB = await harnessB.root(BACKGROUND_CONTEXT);
+
+    await rootA.configure(
+      { model: { provider: "modelrelay", modelId: "model-a" } },
+      BACKGROUND_CONTEXT,
+    );
+    await rootB.configure(
+      { model: { provider: "modelrelay", modelId: "model-b" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    await harnessA.close(BACKGROUND_CONTEXT);
+    await harnessB.close(BACKGROUND_CONTEXT);
+
+    // Reopen both accounts from the exact same Postgres tables.
+    const storageA2 = await PostgresStorage.open(pool, { namespace: "acct-alpha" });
+    const storageB2 = await PostgresStorage.open(pool, { namespace: "acct-beta" });
+    const harnessA2 = await Harness.open(
+      storageA2,
+      { models: createModels(), registry: createRegistry() },
+      BACKGROUND_CONTEXT,
+    );
+    const harnessB2 = await Harness.open(
+      storageB2,
+      { models: createModels(), registry: createRegistry() },
+      BACKGROUND_CONTEXT,
+    );
+
+    const agentA = await (await harnessA2.root(BACKGROUND_CONTEXT)).agent(BACKGROUND_CONTEXT);
+    const agentB = await (await harnessB2.root(BACKGROUND_CONTEXT)).agent(BACKGROUND_CONTEXT);
+    assert.equal(agentA.model?.modelId, "model-a");
+    assert.equal(agentB.model?.modelId, "model-b");
+
+    await harnessA2.close(BACKGROUND_CONTEXT);
+    await harnessB2.close(BACKGROUND_CONTEXT);
+    await sharedPg.close();
+  });
+});

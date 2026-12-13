@@ -20,8 +20,9 @@ steps:
           dockerfile="$${1}"
           target="$${2}"
           image="$${3}"
+          cache_repo="$${4:-modelrelay-build-cache}"
           registry=registry.clouderic.svc.cluster.local:5000
-          cache_ref="$${registry}/modelrelay-build-cache:main"
+          cache_ref="$${registry}/$${cache_repo}:main"
           buildctl --addr "$${buildkit_addr}" build \
             --frontend dockerfile.v0 --local context=. --local dockerfile=. \
             --opt "filename=$${dockerfile}" --opt "target=$${target}" --opt platform=linux/amd64 \
@@ -35,7 +36,8 @@ steps:
         }
         build_image Dockerfile server modelrelay-server
         build_image Dockerfile cloud modelrelay-cloud
-        printf 'Published modelrelay-server and modelrelay-cloud at immutable tag %s\n' "$${image_tag}"
+        build_image Dockerfile.agent runtime modelrelay-agent modelrelay-agent-build-cache
+        printf 'Published modelrelay-server, modelrelay-cloud, and modelrelay-agent at immutable tag %s\n' "$${image_tag}"
     backend_options:
       kubernetes:
         resources:

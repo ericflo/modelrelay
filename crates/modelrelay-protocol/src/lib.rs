@@ -11,6 +11,8 @@ pub mod admin_api;
 #[cfg(feature = "admin-api")]
 pub mod fleet_api;
 pub mod words;
+#[cfg(feature = "admin-api")]
+pub mod workload_api;
 
 use std::collections::BTreeMap;
 

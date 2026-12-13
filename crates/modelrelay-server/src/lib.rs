@@ -11,8 +11,9 @@ pub mod shutdown;
 #[doc(hidden)]
 pub mod testing;
 pub mod worker_socket;
+pub mod workload_telemetry;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,10 @@ use modelrelay_protocol::admin_api::{
     LiveModelGroupView, LiveModelWorkerInfo, ModelGroupMode, ModelGroupTarget,
     ModelRoutingGroupConfig, RoutingPolicyConfig, RoutingStateResponse, RoutingTelemetryDto,
     RoutingWorkerSummary, TenantRoutingConfig,
+};
+use modelrelay_protocol::workload_api::{
+    DemandEvent, DemandEventKind, ModelQueueSnapshot, WindowedQueueStats,
+    WorkloadModelCatalogEntry, WorkloadModelKind, WorkloadWorkerView,
 };
 use modelrelay_protocol::{
     DEFAULT_MAX_WS_MESSAGE_BYTES, HeaderMap, LEGACY_MAX_WS_MESSAGE_BYTES, MAX_MODEL_METADATA_BYTES,
@@ -48,6 +53,7 @@ pub use routing_store::{
     validate_and_normalize_config,
 };
 pub use worker_socket::WorkerSocketApp;
+pub use workload_telemetry::{INTERNAL_AGENT_HEADER, WorkloadHub};
 
 const MAX_REQUEUE_COUNT: usize = 3;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -81,6 +87,10 @@ pub struct ProxyServerCore {
     demand_notifier: Option<Arc<Notify>>,
     /// Set only for the duration of [`Self::register_managed_worker`].
     pending_managed_instance: Option<String>,
+    /// Rolling queue-depth, wait-time, and throughput telemetry per account.
+    workload_telemetry: workload_telemetry::WorkloadTelemetry,
+    /// Shared real-time demand stream and external agent status store.
+    workload_hub: Arc<workload_telemetry::WorkloadHub>,
     /// The relay has been told to stop: see [`Self::stop_queueing`].
     stopping: bool,
 }
@@ -93,6 +103,396 @@ impl ProxyServerCore {
             next_worker_id: 1,
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn workload_hub(&self) -> Arc<workload_telemetry::WorkloadHub> {
+        Arc::clone(&self.workload_hub)
+    }
+
+    /// Record a periodic 1-second sample of live queue depths across active accounts.
+    pub fn sample_workload_telemetry(&mut self) {
+        let now_ms = workload_telemetry::now_unix_ms();
+        let mut account_depths: HashMap<String, u32> = HashMap::new();
+        let mut model_depths: HashMap<(String, String), u32> = HashMap::new();
+        let mut active_accounts: HashSet<String> = HashSet::new();
+        for request in self.provider_queues.values().flatten() {
+            *account_depths
+                .entry(request.owner_key_id.clone())
+                .or_insert(0) += 1;
+            *model_depths
+                .entry((request.owner_key_id.clone(), request.model.clone()))
+                .or_insert(0) += 1;
+            active_accounts.insert(request.owner_key_id.clone());
+        }
+        for worker in self.workers.values() {
+            if !worker.owner_key_id.is_empty() {
+                active_accounts.insert(worker.owner_key_id.clone());
+            }
+        }
+        for (owner, _) in self.on_demand_models.keys() {
+            active_accounts.insert(owner.clone());
+        }
+        self.workload_telemetry.sample_depths(
+            &account_depths,
+            &model_depths,
+            &active_accounts,
+            now_ms,
+        );
+    }
+
+    /// Snapshot of queue windows, live queues, workers, and selectable model catalog
+    /// for one account, combined with fleet state in the HTTP layer.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn workload_core_snapshot(&self, provider: &str, account: &str) -> WorkloadCoreSnapshot {
+        let now = Instant::now();
+        let now_ms = workload_telemetry::now_unix_ms();
+
+        // Live queue depths & waits per model for this account.
+        let mut live_by_model: HashMap<String, (u32, Option<u64>, Option<u64>)> = HashMap::new();
+        let mut total_queued: u32 = 0;
+        let default_policy = self.default_queue_policy;
+        for (prov, queue) in &self.provider_queues {
+            let provider_timeout = self
+                .provider_queue_policies
+                .get(prov)
+                .copied()
+                .unwrap_or(default_policy)
+                .queue_timeout_ticks
+                .map(Duration::from_secs);
+            for req in queue.iter().filter(|r| r.owner_key_id == account) {
+                total_queued = total_queued.saturating_add(1);
+                let wait_ms =
+                    u64::try_from(now.saturating_duration_since(req.queued_at).as_millis())
+                        .unwrap_or(u64::MAX);
+                let remaining_ms = req.queue_timeout.or(provider_timeout).map(|limit| {
+                    let elapsed = now.saturating_duration_since(req.queued_at);
+                    u64::try_from(limit.saturating_sub(elapsed).as_millis()).unwrap_or(u64::MAX)
+                });
+                let entry = live_by_model
+                    .entry(req.model.clone())
+                    .or_insert((0, None, None));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = Some(entry.1.map_or(wait_ms, |prev| prev.max(wait_ms)));
+                if let Some(rem) = remaining_ms {
+                    entry.2 = Some(entry.2.map_or(rem, |prev| prev.min(rem)));
+                }
+            }
+        }
+
+        // Connected workers visible to this account.
+        let mut workers = Vec::new();
+        let mut worker_slots_by_model: HashMap<String, (u32, u32, u32)> = HashMap::new();
+        let mut real_model_meta: BTreeMap<String, (Option<u64>, Option<bool>)> = BTreeMap::new();
+        for worker_id in &self.worker_order {
+            let Some(worker) = self.workers.get(worker_id) else {
+                continue;
+            };
+            if !worker.visible_to_owner(account) {
+                continue;
+            }
+            let mut consecutive_errors = 0_u32;
+            for model in &worker.models {
+                if let Some(metrics) = self.routing_state.worker_metrics_snapshot(worker_id, model)
+                {
+                    consecutive_errors = consecutive_errors.max(metrics.consecutive_errors);
+                }
+                if !worker.is_draining && model != "*" {
+                    let slots = worker_slots_by_model
+                        .entry(model.clone())
+                        .or_insert((0, 0, 0));
+                    slots.0 = slots.0.saturating_add(1);
+                    slots.1 = slots
+                        .1
+                        .saturating_add(u32::try_from(worker.max_concurrent).unwrap_or(u32::MAX));
+                    slots.2 = slots.2.saturating_add(
+                        u32::try_from(worker.in_flight_requests.len()).unwrap_or(u32::MAX),
+                    );
+                }
+                if model != "*" {
+                    let ctx = worker
+                        .model_context_window(model)
+                        .map(|n| u64::try_from(n).unwrap_or(u64::MAX));
+                    let reasoning = worker.model_metadata.get(model).and_then(|meta| {
+                        meta.get("reasoning")
+                            .and_then(serde_json::Value::as_bool)
+                            .or_else(|| {
+                                meta.get("reasoning")
+                                    .and_then(serde_json::Value::as_object)
+                                    .and_then(|obj| obj.get("supported"))
+                                    .and_then(serde_json::Value::as_bool)
+                            })
+                    });
+                    real_model_meta
+                        .entry(model.clone())
+                        .and_modify(|(prev_ctx, prev_reason)| {
+                            if prev_ctx.is_none() {
+                                *prev_ctx = ctx;
+                            }
+                            if prev_reason.is_none() {
+                                *prev_reason = reasoning;
+                            }
+                        })
+                        .or_insert((ctx, reasoning));
+                }
+            }
+            let avg_ttft_ms = self.routing_state.worker_avg_ttft_ms(worker_id);
+            workers.push(WorkloadWorkerView {
+                worker_id: worker_id.clone(),
+                worker_name: worker.worker_name.clone(),
+                provider: worker.provider.clone(),
+                models: worker.models.clone(),
+                in_flight: worker.in_flight_requests.len(),
+                max_concurrent: worker.max_concurrent,
+                is_draining: worker.is_draining,
+                managed_instance_id: worker.managed_instance.clone(),
+                avg_ttft_ms,
+                warm_prefix_count: self
+                    .routing_state
+                    .worker_warm_prefix_count(worker_id, account),
+                consecutive_errors,
+            });
+        }
+
+        // Gather every model to include in `model_queues`.
+        let mut queue_models: BTreeSet<String> = BTreeSet::new();
+        queue_models.extend(live_by_model.keys().cloned());
+        queue_models.extend(self.workload_telemetry.known_models(account));
+        queue_models.extend(worker_slots_by_model.keys().cloned());
+        for (owner, model_id) in self.on_demand_models.keys() {
+            if owner == account {
+                queue_models.insert(model_id.clone());
+            }
+        }
+        let groups = self.active_groups_for_owner(account);
+        for group in &groups {
+            if group.mode == ModelGroupMode::UnifiedPool
+                && let Some(pool_id) = &group.pool_model_id
+            {
+                queue_models.insert(pool_id.clone());
+            }
+        }
+
+        // Compute slot capacity for unified pools too.
+        let pool_info = |pool_id: &str| -> Option<(Vec<String>, u32, u32, u32)> {
+            let group = groups.iter().find(|g| {
+                g.mode == ModelGroupMode::UnifiedPool && g.pool_model_id.as_deref() == Some(pool_id)
+            })?;
+            let targets = group
+                .targets
+                .iter()
+                .map(|t| t.model_id.clone())
+                .collect::<Vec<_>>();
+            let (mut ready, mut slots, mut busy) = (0_u32, 0_u32, 0_u32);
+            for worker in self.workers.values() {
+                if worker.is_draining || !worker.visible_to_owner(account) {
+                    continue;
+                }
+                if resolve_worker_native_model(worker, pool_id, Some(&group.targets), false)
+                    .is_some()
+                {
+                    ready = ready.saturating_add(1);
+                    slots = slots
+                        .saturating_add(u32::try_from(worker.max_concurrent).unwrap_or(u32::MAX));
+                    busy = busy.saturating_add(
+                        u32::try_from(worker.in_flight_requests.len()).unwrap_or(u32::MAX),
+                    );
+                }
+            }
+            Some((targets, ready, slots, busy))
+        };
+
+        let model_queues = queue_models
+            .iter()
+            .map(|model_id| {
+                let (queued_now, oldest_wait_ms, soonest_deadline_remaining_ms) = live_by_model
+                    .get(model_id)
+                    .copied()
+                    .unwrap_or((0, None, None));
+                let (ready_workers, total_slots, in_flight) = pool_info(model_id)
+                    .map(|(_, r, s, b)| (r, s, b))
+                    .or_else(|| worker_slots_by_model.get(model_id).copied())
+                    .unwrap_or((0, 0, 0));
+                ModelQueueSnapshot {
+                    model_id: model_id.clone(),
+                    queued_now,
+                    oldest_wait_ms,
+                    soonest_deadline_remaining_ms,
+                    in_flight,
+                    total_slots,
+                    ready_workers,
+                    last_request_at: self.workload_telemetry.last_request_at(account, model_id),
+                    windows: self
+                        .workload_telemetry
+                        .model_windows(account, model_id, queued_now, now_ms),
+                }
+            })
+            .collect();
+
+        // Build unified selectable model catalog (virtual, grouped, real).
+        let mut catalog_ids: HashSet<String> = HashSet::new();
+        let mut model_catalog: Vec<WorkloadModelCatalogEntry> = Vec::new();
+        for ((owner, model_id), on_demand) in &self.on_demand_models {
+            if owner != account {
+                continue;
+            }
+            catalog_ids.insert(model_id.clone());
+            let (ready_workers, total_slots, in_flight) = worker_slots_by_model
+                .get(model_id)
+                .copied()
+                .unwrap_or((0, 0, 0));
+            let state = if !on_demand.listed {
+                "disabled"
+            } else if ready_workers > 0 {
+                "ready"
+            } else if on_demand.blocked.is_some() {
+                "blocked"
+            } else if on_demand.starting {
+                "starting"
+            } else {
+                "cold"
+            };
+            let ctx = on_demand
+                .listing
+                .context_length
+                .map(u64::from)
+                .or_else(|| real_model_meta.get(model_id).and_then(|(c, _)| *c));
+            let reasoning = on_demand
+                .listing
+                .set
+                .get("reasoning")
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| real_model_meta.get(model_id).and_then(|(_, r)| *r));
+            model_catalog.push(WorkloadModelCatalogEntry {
+                model_id: model_id.clone(),
+                kind: WorkloadModelKind::Virtual,
+                state: state.to_string(),
+                ready_workers,
+                total_slots,
+                in_flight,
+                pool_targets: Vec::new(),
+                context_window: ctx,
+                reasoning,
+            });
+        }
+        for group in &groups {
+            if group.mode != ModelGroupMode::UnifiedPool {
+                continue;
+            }
+            let Some(pool_id) = group.pool_model_id.as_deref() else {
+                continue;
+            };
+            if !catalog_ids.insert(pool_id.to_string()) {
+                continue;
+            }
+            let (pool_targets, ready_workers, total_slots, in_flight) =
+                pool_info(pool_id).unwrap_or_default();
+            model_catalog.push(WorkloadModelCatalogEntry {
+                model_id: pool_id.to_string(),
+                kind: WorkloadModelKind::Grouped,
+                state: if ready_workers > 0 { "ready" } else { "cold" }.to_string(),
+                ready_workers,
+                total_slots,
+                in_flight,
+                pool_targets,
+                context_window: None,
+                reasoning: None,
+            });
+        }
+        for (model_id, (context_window, reasoning)) in real_model_meta {
+            if !catalog_ids.insert(model_id.clone()) {
+                continue;
+            }
+            let (ready_workers, total_slots, in_flight) = worker_slots_by_model
+                .get(&model_id)
+                .copied()
+                .unwrap_or((0, 0, 0));
+            model_catalog.push(WorkloadModelCatalogEntry {
+                model_id,
+                kind: WorkloadModelKind::Real,
+                state: if ready_workers > 0 {
+                    "ready"
+                } else {
+                    "draining"
+                }
+                .to_string(),
+                ready_workers,
+                total_slots,
+                in_flight,
+                pool_targets: Vec::new(),
+                context_window,
+                reasoning,
+            });
+        }
+        model_catalog.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+
+        WorkloadCoreSnapshot {
+            system_windows: self
+                .workload_telemetry
+                .system_windows(account, total_queued, now_ms),
+            model_queues,
+            model_catalog,
+            workers,
+            routing: self.routing_state_snapshot(provider, account),
+        }
+    }
+
+    fn count_account_queue_depths(&self, account: &str, model: &str) -> (u32, u32) {
+        let mut model_depth = 0_u32;
+        let mut account_depth = 0_u32;
+        for req in self.provider_queues.values().flatten() {
+            if req.owner_key_id == account {
+                account_depth = account_depth.saturating_add(1);
+                if req.model == model {
+                    model_depth = model_depth.saturating_add(1);
+                }
+            }
+        }
+        (model_depth, account_depth)
+    }
+
+    fn model_capacity_summary(
+        &self,
+        account: &str,
+        model: &str,
+    ) -> (bool, Vec<String>, usize, usize, usize) {
+        let groups = self.active_groups_for_owner(account);
+        let pool_group = groups.iter().find(|g| {
+            g.mode == ModelGroupMode::UnifiedPool && g.pool_model_id.as_deref() == Some(model)
+        });
+        let is_unified_pool = pool_group.is_some();
+        let pool_member_models = pool_group.map_or_else(Vec::new, |g| {
+            g.targets.iter().map(|t| t.model_id.clone()).collect()
+        });
+        let is_virtual = self.on_demand_key(account, model).is_some();
+        let mut ready = 0_usize;
+        let mut total_slots = 0_usize;
+        let mut busy_slots = 0_usize;
+        for worker in self.workers.values() {
+            if worker.is_draining || !worker.visible_to_owner(account) {
+                continue;
+            }
+            let matches = if let Some(group) = pool_group {
+                resolve_worker_native_model(worker, model, Some(&group.targets), false).is_some()
+            } else if is_virtual {
+                worker.lists(model)
+            } else {
+                resolve_worker_native_model(worker, model, None, false).is_some()
+            };
+            if matches {
+                ready += 1;
+                total_slots += worker.max_concurrent;
+                busy_slots += worker.in_flight_requests.len();
+            }
+        }
+        (
+            is_unified_pool,
+            pool_member_models,
+            ready,
+            total_slots,
+            busy_slots,
+        )
     }
 
     /// Override the default routing policy used for models without an explicit
@@ -1007,12 +1407,24 @@ impl ProxyServerCore {
         base_encoded_ws_bytes: Option<usize>,
     ) -> SubmissionOutcome {
         let now = Instant::now();
+        let now_ms = workload_telemetry::now_unix_ms();
         let request_id = format!("request-{}", self.next_request_id);
         let provider = provider.into();
         let model = model.into();
         let endpoint_path = endpoint_path.into();
         let method = method.into();
         let body = body.into();
+        let mut headers = headers;
+        let is_internal_agent = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(workload_telemetry::INTERNAL_AGENT_HEADER)
+                && !v.trim().is_empty()
+                && v.trim() != "0"
+                && !v.trim().eq_ignore_ascii_case("false")
+        });
+        if is_internal_agent {
+            headers
+                .retain(|k, _| !k.eq_ignore_ascii_case(workload_telemetry::INTERNAL_AGENT_HEADER));
+        }
         let encoded_ws_bytes = base_encoded_ws_bytes.map_or_else(
             || {
                 encoded_request_ws_bytes(
@@ -1096,6 +1508,11 @@ impl ProxyServerCore {
 
         if let Some(decision) = self.find_eligible_worker_decision(&request, now) {
             let worker_id = decision.worker_id.clone();
+            self.workload_telemetry.record_immediate_dispatch(
+                request.owner_key_id.as_str(),
+                &request.model,
+                now_ms,
+            );
             tracing::debug!(
                 request_id = %request.request_id,
                 worker_id = %worker_id,
@@ -1163,6 +1580,53 @@ impl ProxyServerCore {
             } else {
                 RequestFailureReason::NoWorkersAvailable
             };
+            let (outcome_kind, demand_kind) = match reason {
+                RequestFailureReason::QueueFull => (
+                    workload_telemetry::OutcomeKind::RejectedQueueFull,
+                    DemandEventKind::QueueFull,
+                ),
+                _ => (
+                    workload_telemetry::OutcomeKind::RejectedNoWorkers,
+                    DemandEventKind::NoCompatibleWorkers,
+                ),
+            };
+            self.workload_telemetry.record_outcome(
+                request.owner_key_id.as_str(),
+                &request.model,
+                outcome_kind,
+                None,
+                now_ms,
+            );
+            if !is_internal_agent {
+                let is_virtual = self
+                    .on_demand_key(request.owner_key_id.as_str(), &request.model)
+                    .is_some();
+                let (is_unified_pool, pool_member_models, ready, total_slots, busy_slots) =
+                    self.model_capacity_summary(request.owner_key_id.as_str(), &request.model);
+                let (model_q, acct_q) =
+                    self.count_account_queue_depths(request.owner_key_id.as_str(), &request.model);
+                self.workload_hub.emit_demand(DemandEvent {
+                    seq: 0,
+                    at: now_ms / 1000,
+                    at_ms: now_ms,
+                    account_id: request.owner_key_id.clone(),
+                    model_id: request.model.clone(),
+                    request_id: request.request_id.clone(),
+                    kind: demand_kind,
+                    is_virtual_model: is_virtual,
+                    is_unified_pool,
+                    pool_member_models,
+                    queue_depth_for_model: model_q as usize,
+                    total_account_queue_depth: acct_q as usize,
+                    ready_workers_for_model: ready,
+                    total_slots_for_model: total_slots,
+                    busy_slots_for_model: busy_slots,
+                    queue_timeout_secs: request
+                        .queue_timeout
+                        .map(|d| d.as_secs())
+                        .or(policy.queue_timeout_ticks),
+                });
+            }
             tracing::warn!(
                 request_id = %request.request_id,
                 provider = %request.provider,
@@ -1182,6 +1646,52 @@ impl ProxyServerCore {
             .or_default();
         queue.push_back(request.clone());
         let queue_len = queue.len();
+        let (model_q, acct_q) =
+            self.count_account_queue_depths(request.owner_key_id.as_str(), &request.model);
+        self.workload_telemetry.record_queued(
+            request.owner_key_id.as_str(),
+            &request.model,
+            model_q,
+            acct_q,
+            now_ms,
+        );
+        if !is_internal_agent {
+            let is_virtual = self
+                .on_demand_key(request.owner_key_id.as_str(), &request.model)
+                .is_some();
+            let (is_unified_pool, pool_member_models, ready, total_slots, busy_slots) =
+                self.model_capacity_summary(request.owner_key_id.as_str(), &request.model);
+            let demand_kind = if is_virtual && ready == 0 {
+                DemandEventKind::ColdVirtualModel
+            } else if ready > 0 && busy_slots >= total_slots {
+                DemandEventKind::SlotsFull
+            } else if ready > 0 {
+                DemandEventKind::ContextTooLarge
+            } else {
+                DemandEventKind::NoCompatibleWorkers
+            };
+            self.workload_hub.emit_demand(DemandEvent {
+                seq: 0,
+                at: now_ms / 1000,
+                at_ms: now_ms,
+                account_id: request.owner_key_id.clone(),
+                model_id: request.model.clone(),
+                request_id: request.request_id.clone(),
+                kind: demand_kind,
+                is_virtual_model: is_virtual,
+                is_unified_pool,
+                pool_member_models,
+                queue_depth_for_model: model_q as usize,
+                total_account_queue_depth: acct_q as usize,
+                ready_workers_for_model: ready,
+                total_slots_for_model: total_slots,
+                busy_slots_for_model: busy_slots,
+                queue_timeout_secs: request
+                    .queue_timeout
+                    .map(|d| d.as_secs())
+                    .or(policy.queue_timeout_ticks),
+            });
+        }
         tracing::debug!(
             request_id = %request.request_id,
             provider = %request.provider,
@@ -1206,6 +1716,15 @@ impl ProxyServerCore {
         worker_id: &str,
         request_id: &str,
     ) -> Option<DispatchAssignment> {
+        self.finish_request_inner(worker_id, request_id, true)
+    }
+
+    fn finish_request_inner(
+        &mut self,
+        worker_id: &str,
+        request_id: &str,
+        record_completed: bool,
+    ) -> Option<DispatchAssignment> {
         let should_disconnect_after_finish = {
             let worker = self.workers.get_mut(worker_id)?;
             let position = worker
@@ -1216,7 +1735,18 @@ impl ProxyServerCore {
             worker.reported_load = worker.reported_load.saturating_sub(1);
             worker.is_draining && worker.in_flight_requests.is_empty()
         };
-        self.active_requests.remove(request_id);
+        if let Some(ActiveRequestState::InFlight { request, .. }) =
+            self.active_requests.remove(request_id)
+            && record_completed
+        {
+            self.workload_telemetry.record_outcome(
+                request.owner_key_id.as_str(),
+                &request.model,
+                workload_telemetry::OutcomeKind::Completed,
+                None,
+                workload_telemetry::now_unix_ms(),
+            );
+        }
         self.pending_http_response_senders.remove(request_id);
 
         if should_disconnect_after_finish {
@@ -1748,6 +2278,7 @@ impl ProxyServerCore {
 
     /// Handle a worker-reported [`modelrelay_protocol::ErrorMessage`] without
     /// tearing down the worker's WebSocket connection.
+    #[allow(clippy::too_many_lines)]
     pub fn handle_worker_error(
         &mut self,
         worker_id: &str,
@@ -1833,8 +2364,16 @@ impl ProxyServerCore {
             "worker reported request error"
         );
 
+        self.workload_telemetry.record_outcome(
+            request.owner_key_id.as_str(),
+            &request.model,
+            workload_telemetry::OutcomeKind::Failed,
+            None,
+            workload_telemetry::now_unix_ms(),
+        );
+
         let sender = self.pending_http_response_senders.remove(request_id);
-        let _ = self.finish_request(worker_id, request_id);
+        let _ = self.finish_request_inner(worker_id, request_id, false);
 
         if let Some(sender) = sender {
             let error_body = serde_json::json!({
@@ -2195,6 +2734,7 @@ impl ProxyServerCore {
         let mut expired_request_ids = Vec::new();
         let default_policy = self.default_queue_policy;
 
+        let mut expired_telemetry: Vec<(String, String, u64)> = Vec::new();
         for (provider, queue) in &mut self.provider_queues {
             let provider_timeout = self
                 .provider_queue_policies
@@ -2216,6 +2756,14 @@ impl ProxyServerCore {
                 if timeout
                     .is_some_and(|limit| now.saturating_duration_since(request.queued_at) >= limit)
                 {
+                    let wait_ms =
+                        u64::try_from(now.saturating_duration_since(request.queued_at).as_millis())
+                            .unwrap_or(u64::MAX);
+                    expired_telemetry.push((
+                        request.owner_key_id.clone(),
+                        request.model.clone(),
+                        wait_ms,
+                    ));
                     self.active_requests.remove(&request.request_id);
                     expired_request_ids.push(request.request_id.clone());
                     failures.push(RequestFailure {
@@ -2232,6 +2780,19 @@ impl ProxyServerCore {
 
         // Prune empty queues to avoid unbounded HashMap growth over time.
         self.provider_queues.retain(|_, queue| !queue.is_empty());
+
+        if !expired_telemetry.is_empty() {
+            let now_ms = workload_telemetry::now_unix_ms();
+            for (owner, model, wait_ms) in expired_telemetry {
+                self.workload_telemetry.record_outcome(
+                    &owner,
+                    &model,
+                    workload_telemetry::OutcomeKind::TimedOut,
+                    Some(wait_ms),
+                    now_ms,
+                );
+            }
+        }
 
         for request_id in expired_request_ids {
             self.fail_pending_http_response(&request_id, RequestFailureReason::QueueTimedOut);
@@ -2555,6 +3116,19 @@ impl ProxyServerCore {
                 }
                 self.active_requests.remove(request_id);
                 self.pending_http_response_senders.remove(request_id);
+                let wait_ms = u64::try_from(
+                    Instant::now()
+                        .saturating_duration_since(request.queued_at)
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                self.workload_telemetry.record_outcome(
+                    request.owner_key_id.as_str(),
+                    &request.model,
+                    workload_telemetry::OutcomeKind::Cancelled,
+                    Some(wait_ms),
+                    workload_telemetry::now_unix_ms(),
+                );
                 tracing::debug!(request_id = %request_id, ?reason, "removed queued request on cancel");
 
                 Some(CancellationOutcome::RemovedFromQueue {
@@ -3118,6 +3692,7 @@ impl ProxyServerCore {
         self.worker_cancel_signals.clone()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_next_compatible(&mut self, worker_id: &str) -> Option<DispatchAssignment> {
         if !self.worker_has_capacity(worker_id) {
             return None;
@@ -3215,6 +3790,18 @@ impl ProxyServerCore {
 
         let queue = self.provider_queues.get_mut(&chosen_provider)?;
         let request = queue.remove(chosen_index)?;
+        let wait_ms = u64::try_from(now.saturating_duration_since(request.queued_at).as_millis())
+            .unwrap_or(u64::MAX);
+        let (model_q, acct_q) =
+            self.count_account_queue_depths(request.owner_key_id.as_str(), &request.model);
+        self.workload_telemetry.record_dequeued(
+            request.owner_key_id.as_str(),
+            &request.model,
+            wait_ms,
+            model_q,
+            acct_q,
+            workload_telemetry::now_unix_ms(),
+        );
 
         let decision = RouteDecision {
             worker_id: worker_id.to_string(),
@@ -3925,6 +4512,16 @@ impl OnDemandAdmission {
 }
 
 /// A connected worker that the fleet started.
+/// Core relay portion of a [`modelrelay_protocol::workload_api::WorkloadSnapshot`].
+#[derive(Debug, Clone)]
+pub struct WorkloadCoreSnapshot {
+    pub system_windows: Vec<WindowedQueueStats>,
+    pub model_queues: Vec<ModelQueueSnapshot>,
+    pub model_catalog: Vec<WorkloadModelCatalogEntry>,
+    pub workers: Vec<WorkloadWorkerView>,
+    pub routing: RoutingStateResponse,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedWorkerInfo {
     /// The fleet instance it runs on.

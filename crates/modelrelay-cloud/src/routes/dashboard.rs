@@ -893,12 +893,12 @@ const FLEET_PROXY_BASE: &str = "/dashboard/fleet";
 /// Query parameters of the relay's fleet API that the dashboard may pass on.
 /// Which account a call acts on is never one of them: the proxy names the
 /// signed-in user's own.
-const FLEET_QUERY_KEYS: [&str; 2] = ["include_ended", "limit"];
+const FLEET_QUERY_KEYS: [&str; 3] = ["include_ended", "limit", "reason"];
 
 /// The parts of the relay's fleet API an account reaches through the
 /// dashboard, by the path's first segments. What moves things between
 /// accounts (`fleet/transfer`) is the relay operator's alone.
-const FLEET_PATHS: [&str; 7] = [
+const FLEET_PATHS: [&str; 12] = [
     "virtual-models",
     "fleet/credentials",
     "fleet/settings",
@@ -906,6 +906,11 @@ const FLEET_PATHS: [&str; 7] = [
     "fleet/events",
     "fleet/spend",
     "fleet/offers",
+    "fleet/models/clear-hold",
+    "workload/snapshot",
+    "workload/agent/status",
+    "workload/agent/trigger",
+    "workload/agent/compact",
 ];
 
 /// How long the relay may take. Checking a key or listing offers asks the
@@ -1206,9 +1211,15 @@ mod tests {
             "fleet/credentials/runpod/verify",
             "fleet/settings",
             "fleet/instances/abc",
+            "fleet/instances/abc/drain",
             "fleet/events",
             "fleet/spend",
             "fleet/offers",
+            "fleet/models/clear-hold",
+            "workload/snapshot",
+            "workload/agent/status",
+            "workload/agent/trigger",
+            "workload/agent/compact",
         ] {
             assert!(url(path, None).is_some(), "{path}");
         }
@@ -1218,6 +1229,8 @@ mod tests {
             "fleet/transfer",
             "fleet",
             "fleet/settingsx",
+            "workload/agent/report",
+            "workload/events",
             "accounts",
             "keys",
             "keys/abc/account",

@@ -7,15 +7,21 @@ use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialInput, CredentialProvider, CredentialView,
     CredentialsResponse, FleetEventsResponse, FleetHealth, FleetSettings, FleetTransferReport,
-    InstanceState, InstancesResponse, OfferView, OffersResponse, ResourceConstraints, SkippedCloud,
-    SpendSummary, VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
+    InstanceState, InstanceView, InstancesResponse, LaunchInstanceRequest, OfferView,
+    OffersResponse, OrchestratorMode, ResourceConstraints, SkippedCloud, SpendSummary,
+    VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
     VirtualModelsResponse,
+};
+use modelrelay_protocol::workload_api::{
+    AgenticAccountEntry, CloudStrikeView, HostCooldownView, ModelNoteView,
 };
 
 use crate::cloud::{Need, caps_of};
-use crate::fleet::{Fleet, Inner, RETIRED_PREFIX, Write, event_key};
+use crate::driver;
+use crate::fleet::{Fleet, Inner, LaunchOptions, RETIRED_PREFIX, Write, event_key};
+use crate::hosts;
 use crate::runtime;
-use crate::spend::summarize;
+use crate::spend::{spent_today, summarize};
 use crate::state::{CredentialRecord, EventRecord, InstanceRecord, ModelRecord, Scope, scoped_key};
 use crate::store::RecordKind;
 
@@ -883,15 +889,34 @@ impl Fleet {
         self.state.lock().await.settings_for(owner)
     }
 
-    /// Changes an account's spending limits.
+    /// Lists every account currently configured in [`OrchestratorMode::Agentic`],
+    /// used by the multi-account hosted `modelrelay-agent` service to hydrate
+    /// active Postgres-backed `pi-durable` sessions on startup.
+    pub async fn agentic_accounts(&self) -> Vec<AgenticAccountEntry> {
+        let inner = self.state.lock().await;
+        let mut out: Vec<AgenticAccountEntry> = inner
+            .settings
+            .iter()
+            .filter(|(_, s)| s.orchestrator_mode == OrchestratorMode::Agentic)
+            .map(|(account_id, s)| AgenticAccountEntry {
+                account_id: account_id.clone(),
+                orchestrator_mode: s.orchestrator_mode,
+                model_id: s.agentic.as_ref().and_then(|cfg| cfg.model_id.clone()),
+            })
+            .collect();
+        out.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        out
+    }
+
+    /// Changes an account's spending limits and orchestration settings.
     ///
     /// # Errors
     ///
-    /// Returns [`ApiError::BadRequest`] when a limit is out of range.
+    /// Returns [`ApiError::BadRequest`] when a limit or agentic setting is out of range.
     pub async fn put_settings(
         &self,
         owner: &Scope,
-        settings: FleetSettings,
+        mut settings: FleetSettings,
     ) -> Result<FleetSettings, ApiError> {
         let money = |value: f64| value.is_finite() && (0.0..=1_000_000.0).contains(&value);
         if settings.max_instances > 1000 {
@@ -909,11 +934,57 @@ impl Fleet {
                 "spending limits must be dollar amounts of zero or more".to_string(),
             ));
         }
+        if let Some(agentic) = settings.agentic.as_mut() {
+            agentic.model_id = clean(agentic.model_id.take());
+            agentic.thinking_level =
+                clean(agentic.thinking_level.take()).map(|lvl| lvl.to_ascii_lowercase());
+            agentic.instructions = clean(agentic.instructions.take());
+            if !(10..=3600).contains(&agentic.poll_interval_secs) {
+                return Err(ApiError::BadRequest(
+                    "agentic poll_interval_secs must be between 10 and 3600 seconds".to_string(),
+                ));
+            }
+            if agentic.on_demand_cooldown_secs > 3600 {
+                return Err(ApiError::BadRequest(
+                    "agentic on_demand_cooldown_secs must be at most 3600 seconds".to_string(),
+                ));
+            }
+            if let Some(level) = agentic.thinking_level.as_deref()
+                && !matches!(
+                    level,
+                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown thinking_level `{level}`; expected one of off, minimal, low, medium, high, xhigh, max"
+                )));
+            }
+            if agentic
+                .instructions
+                .as_ref()
+                .is_some_and(|text| text.len() > 16 * 1024)
+            {
+                return Err(ApiError::BadRequest(
+                    "agentic instructions must be at most 16 KiB".to_string(),
+                ));
+            }
+        }
         let now = self.now();
         let saved = self
             .with(|inner| {
                 inner.settings.insert(owner.clone(), settings.clone());
                 inner.save_settings(owner);
+                let mode_note = match settings.orchestrator_mode {
+                    OrchestratorMode::Deterministic => String::new(),
+                    OrchestratorMode::Agentic => {
+                        let model = settings
+                            .agentic
+                            .as_ref()
+                            .and_then(|cfg| cfg.model_id.as_deref())
+                            .unwrap_or("unset");
+                        format!("; orchestrator=agentic (model: {model})")
+                    }
+                };
                 inner.event(
                     now,
                     owner,
@@ -921,7 +992,7 @@ impl Fleet {
                     None,
                     None,
                     format!(
-                        "fleet limits set: {} instances, ${:.2}/h in all, ${:.2}/h each{}{}",
+                        "fleet limits set: {} instances, ${:.2}/h in all, ${:.2}/h each{}{}{mode_note}",
                         settings.max_instances,
                         settings.max_hourly_usd,
                         settings.max_instance_hourly_usd,
@@ -938,8 +1009,239 @@ impl Fleet {
                 settings
             })
             .await;
+        self.publish().await;
         self.wake();
         Ok(saved)
+    }
+
+    /// Imperatively spins up one GPU instance for a registered virtual model,
+    /// enforcing every account spending limit and kill switch. Used by both
+    /// operators and the optional `pi-durable` agentic workload manager.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] for invalid launch parameters,
+    /// [`ApiError::NotFound`] when the virtual model does not exist, and
+    /// [`ApiError::Conflict`] when fleet limits, kill switches, or cloud stock
+    /// prevent launching.
+    #[allow(clippy::too_many_lines)]
+    pub async fn launch_manual(
+        &self,
+        owner: &Scope,
+        req: LaunchInstanceRequest,
+    ) -> Result<InstanceView, ApiError> {
+        let model_id = req.model_id.trim().to_string();
+        if model_id.is_empty() {
+            return Err(ApiError::BadRequest("model_id is required".to_string()));
+        }
+        if let Some(cap) = req.max_hourly_usd
+            && (!cap.is_finite() || cap < 0.01)
+        {
+            return Err(ApiError::BadRequest(
+                "max_hourly_usd must be a finite dollar amount of at least 0.01".to_string(),
+            ));
+        }
+        if let Some(reason) = self.halt() {
+            return Err(ApiError::Conflict(reason.to_string()));
+        }
+        let now = self.now();
+        let key = (owner.clone(), model_id.clone());
+        let (price_cap, hedge_for, replaces) = {
+            let inner = self.state.lock().await;
+            let model = inner.models.get(&key).ok_or_else(|| {
+                ApiError::NotFound(format!("there is no virtual model named {model_id}"))
+            })?;
+            let settings = inner.settings_for(owner);
+            if !settings.enabled {
+                return Err(ApiError::Conflict(
+                    "renting is turned off for this account".to_string(),
+                ));
+            }
+            if !model.spec.enabled {
+                return Err(ApiError::Conflict(format!(
+                    "virtual model {model_id} is disabled"
+                )));
+            }
+            if let Some(budget) = settings.daily_budget_usd {
+                let mine = inner
+                    .instances
+                    .values()
+                    .filter(|instance| instance.owner == *owner);
+                if spent_today(mine, now) >= budget {
+                    return Err(ApiError::Conflict(
+                        "today's spending budget is used up".to_string(),
+                    ));
+                }
+            }
+            let live_active = inner
+                .live()
+                .filter(|instance| {
+                    instance.owner == *owner && instance.state != InstanceState::Terminating
+                })
+                .collect::<Vec<_>>();
+            let active_count = u32::try_from(live_active.len()).unwrap_or(u32::MAX);
+            if active_count >= settings.max_instances {
+                return Err(ApiError::Conflict(format!(
+                    "the account's instance limit ({}) is reached",
+                    settings.max_instances
+                )));
+            }
+            let committed_hourly = live_active
+                .iter()
+                .map(|instance| instance.hourly_usd)
+                .sum::<f64>();
+            let remaining_hourly = settings.max_hourly_usd - committed_hourly;
+            if remaining_hourly < 0.01 {
+                return Err(ApiError::Conflict(
+                    "the account's hourly spending limit is reached".to_string(),
+                ));
+            }
+            let per_instance = model
+                .spec
+                .constraints
+                .max_hourly_usd
+                .unwrap_or(settings.max_instance_hourly_usd)
+                .min(settings.max_instance_hourly_usd);
+            let requested_cap = req.max_hourly_usd.unwrap_or(per_instance);
+            let cap = requested_cap
+                .min(settings.max_instance_hourly_usd)
+                .min(remaining_hourly);
+            if cap < 0.01 {
+                return Err(ApiError::Conflict(
+                    "no hourly spending headroom remains for another instance".to_string(),
+                ));
+            }
+            if let Some(cloud) = req.cloud {
+                if !model.spec.constraints.clouds.is_empty()
+                    && !model.spec.constraints.clouds.contains(&cloud)
+                {
+                    return Err(ApiError::BadRequest(format!(
+                        "{} is not among the clouds allowed for {model_id}",
+                        cloud.title()
+                    )));
+                }
+                if !inner.usable_clouds(owner).contains(&cloud) {
+                    return Err(ApiError::BadRequest(format!(
+                        "no enabled {} credential is configured for this account",
+                        cloud.title()
+                    )));
+                }
+            }
+            if let Some(ref target) = req.hedge_for
+                && !inner.instances.get(target).is_some_and(|i| {
+                    i.owner == *owner && i.model_id == model_id && i.state.is_live()
+                })
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "hedge_for instance {target} is not a live instance of {model_id}"
+                )));
+            }
+            if let Some(ref target) = req.replaces
+                && !inner.instances.get(target).is_some_and(|i| {
+                    i.owner == *owner && i.model_id == model_id && i.state.is_live()
+                })
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "replaces instance {target} is not a live instance of {model_id}"
+                )));
+            }
+            (cap, req.hedge_for, req.replaces)
+        };
+
+        let result = self
+            .launch_with_options(
+                key,
+                LaunchOptions {
+                    price_cap,
+                    hedge_for,
+                    replaces,
+                    cloud: req.cloud,
+                    gpu_models: req.gpu_models,
+                    offer_id: clean(req.offer_id),
+                    reason: clean(req.reason),
+                },
+            )
+            .await
+            .map_err(ApiError::Conflict)?;
+        self.publish().await;
+        self.wake();
+        Ok(result)
+    }
+
+    /// One instance in `scopes`, live or historical.
+    pub async fn get_instance(&self, scopes: &Scopes, instance_id: &str) -> Option<InstanceView> {
+        let now = self.now();
+        let inner = self.state.lock().await;
+        let instance = inner
+            .instances
+            .get(instance_id)
+            .filter(|instance| scopes.covers(&instance.owner))?;
+        let mut view = instance.view(now);
+        view.outdated = instance.state == InstanceState::Ready
+            && inner
+                .models
+                .get(&instance.model_key())
+                .is_some_and(|model| runtime::fingerprint(&model.spec) != instance.fingerprint);
+        Some(view)
+    }
+
+    /// Gracefully spins down an instance: if it is serving, drains its worker
+    /// so in-flight requests finish before termination; if it is still
+    /// starting, ends it cleanly right away.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when no such instance exists in `scopes`,
+    /// or [`ApiError::Conflict`] when the instance is already terminating/ended.
+    pub async fn drain_instance(
+        &self,
+        scopes: &Scopes,
+        instance_id: &str,
+        reason: Option<&str>,
+    ) -> Result<InstanceView, ApiError> {
+        let now = self.now();
+        let state = {
+            let inner = self.state.lock().await;
+            let Some(instance) = inner
+                .instances
+                .get(instance_id)
+                .filter(|instance| scopes.covers(&instance.owner))
+            else {
+                return Err(ApiError::NotFound(format!(
+                    "there is no instance {instance_id}"
+                )));
+            };
+            instance.state
+        };
+        let why = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("drained by operator");
+        match state {
+            InstanceState::Terminating | InstanceState::Terminated => {
+                return Err(ApiError::Conflict(format!(
+                    "instance {instance_id} is already {}",
+                    state.as_str()
+                )));
+            }
+            InstanceState::Ready => {
+                let draining = self
+                    .with(|inner| inner.mark_draining(instance_id, why, now))
+                    .await;
+                if draining {
+                    let timeout = Duration::from_secs(self.config.planner.drain_secs);
+                    self.relay.drain(instance_id, timeout).await;
+                }
+            }
+            InstanceState::Draining => {}
+            InstanceState::Requested | InstanceState::Provisioning | InstanceState::Booting => {
+                self.end(instance_id, why, false, false).await;
+            }
+        }
+        self.wake();
+        self.get_instance(scopes, instance_id)
+            .await
+            .ok_or_else(|| ApiError::NotFound(format!("there is no instance {instance_id}")))
     }
 
     /// Instances in `scopes`: every live one, then up to `limit` ended ones,
@@ -990,6 +1292,21 @@ impl Fleet {
     ///
     /// Returns [`ApiError::NotFound`] when there is no such instance in `scopes`.
     pub async fn end_instance(&self, scopes: &Scopes, instance_id: &str) -> Result<(), ApiError> {
+        self.end_instance_with_reason(scopes, instance_id, None)
+            .await
+    }
+
+    /// Ends an instance immediately, recording an optional audit `reason`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when there is no such instance in `scopes`.
+    pub async fn end_instance_with_reason(
+        &self,
+        scopes: &Scopes,
+        instance_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), ApiError> {
         let known = self
             .state
             .lock()
@@ -1002,9 +1319,145 @@ impl Fleet {
                 "there is no instance {instance_id}"
             )));
         }
-        self.end(instance_id, "ended by hand", false, false).await;
+        let why = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ended by hand");
+        self.end(instance_id, why, false, false).await;
         self.wake();
         Ok(())
+    }
+
+    /// Clears failure backoffs, holds, and cloud strikes for a virtual model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when no such virtual model exists for `owner`.
+    pub async fn clear_model_hold(
+        &self,
+        owner: &Scope,
+        model_id: &str,
+    ) -> Result<VirtualModelView, ApiError> {
+        let now = self.now();
+        let halt = self.halt();
+        let key = (owner.clone(), model_id.trim().to_string());
+        let view = self
+            .with(|inner| {
+                if !inner.models.contains_key(&key) {
+                    return Err(ApiError::NotFound(format!(
+                        "there is no virtual model named {}",
+                        key.1
+                    )));
+                }
+                inner.notes.remove(&key);
+                inner.outlooks.remove(&key);
+                inner.cloud_strikes.retain(|(model, _), _| *model != key);
+                inner.event(
+                    now,
+                    owner,
+                    "model_hold_cleared",
+                    Some(&key.1),
+                    None,
+                    format!("cleared backoffs and holds for virtual model {}", key.1),
+                );
+                Ok(model_view(inner, &inner.models[&key], halt))
+            })
+            .await?;
+        self.publish().await;
+        self.wake();
+        Ok(view)
+    }
+
+    /// Active host and GPU-class cooldowns for an account, computed from rental history.
+    pub async fn host_cooldowns(&self, owner: &Scope) -> Vec<HostCooldownView> {
+        let now = self.now();
+        let inner = self.state.lock().await;
+        let mut cooldowns = hosts::track_for(
+            inner
+                .instances
+                .values()
+                .filter(|instance| instance.owner == *owner),
+            None,
+            now,
+        )
+        .into_iter()
+        .filter_map(|(offer_key, record)| {
+            let until = record.set_aside_until.filter(|&until| until > now)?;
+            Some(HostCooldownView {
+                offer_key,
+                strikes: record.strikes,
+                set_aside_until: until,
+                remaining_secs: until.saturating_sub(now),
+            })
+        })
+        .collect::<Vec<_>>();
+        cooldowns.sort_by(|a, b| a.offer_key.cmp(&b.offer_key));
+        cooldowns
+    }
+
+    /// Active per-model cloud strikes and cooldowns for an account.
+    pub async fn cloud_strikes(&self, owner: &Scope) -> Vec<CloudStrikeView> {
+        let now = self.now();
+        let inner = self.state.lock().await;
+        let mut out = inner
+            .cloud_strikes
+            .iter()
+            .filter(|(((scope, _), _), (strikes, until))| {
+                scope == owner && (*strikes > 0 || *until > now)
+            })
+            .map(
+                |(((_, model_id), cloud), (strikes, until))| CloudStrikeView {
+                    model_id: model_id.clone(),
+                    cloud: *cloud,
+                    strikes: *strikes,
+                    set_aside_until: *until,
+                    remaining_secs: until.saturating_sub(now),
+                },
+            )
+            .collect::<Vec<_>>();
+        out.sort_by(|a, b| {
+            a.model_id
+                .cmp(&b.model_id)
+                .then_with(|| a.cloud.cmp(&b.cloud))
+        });
+        out
+    }
+
+    /// Per-model transient notes (backoffs, errors, holds, and learned CUDA floor).
+    pub async fn model_notes(&self, owner: &Scope) -> Vec<ModelNoteView> {
+        let inner = self.state.lock().await;
+        inner
+            .models
+            .values()
+            .filter(|model| model.owner == *owner)
+            .map(|model| {
+                let key = model.key();
+                let note = inner.notes.get(&key);
+                let fp = runtime::fingerprint(&model.spec);
+                let plan_image = runtime::plan(&model.spec).ok().map(|p| p.image);
+                let min_driver_cuda = driver::floor(inner.instances.values().filter(|instance| {
+                    instance.owner == key.0
+                        && instance.model_id == key.1
+                        && instance.fingerprint == fp
+                        && plan_image.as_ref().is_none_or(|image| {
+                            instance
+                                .image_request
+                                .as_ref()
+                                .is_none_or(|req| &req.image == image)
+                        })
+                }));
+                ModelNoteView {
+                    model_id: key.1,
+                    last_request_at: note.and_then(|n| n.last_request_at),
+                    failures: note.map_or(0, |n| n.failures),
+                    retry_at: note.map_or(0, |n| n.retry_at),
+                    last_error: note.and_then(|n| n.last_error.clone()),
+                    blocked_until: note.and_then(|n| n.blocked_until),
+                    hold: note.and_then(|n| n.hold.clone()),
+                    min_driver_cuda,
+                }
+            })
+            .collect()
     }
 
     /// The fleet's history in `scopes`, newest first.
@@ -1122,6 +1575,7 @@ impl Fleet {
                 .into_iter()
                 .take(MAX_PREVIEW_OFFERS)
                 .map(|offer| OfferView {
+                    offer_id: Some(offer.id),
                     cloud: offer.cloud,
                     gpu: offer.gpu,
                     gpu_count: offer.gpu_count,

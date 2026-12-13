@@ -332,6 +332,7 @@ fn build_cors_layer(configured_origins: Option<&str>) -> Option<CorsLayer> {
         HeaderName::from_static("x-model"),
         HeaderName::from_static("x-provider"),
         HeaderName::from_static("x-modelrelay-debug"),
+        HeaderName::from_static("x-modelrelay-internal-agent"),
         HeaderName::from_static("anthropic-version"),
         HeaderName::from_static("anthropic-beta"),
         HeaderName::from_static("anthropic-dangerous-direct-browser-access"),
@@ -644,6 +645,7 @@ fn spawn_maintenance_loop(core: Arc<Mutex<ProxyServerCore>>) {
                 let reaped = guard.expire_cancelled_requests(now, CANCELLED_REQUEST_REAP_GRACE);
                 let _ = guard.expire_graceful_shutdown(now);
                 guard.sweep_routing_state(now);
+                guard.sample_workload_telemetry();
                 (failures, reaped)
             };
             for failure in &failures {

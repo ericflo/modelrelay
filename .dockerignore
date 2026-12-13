@@ -7,3 +7,5 @@ spec/states
 spec/*_TTrace_*
 spec/*.out
 target
+**/node_modules
+packages/modelrelay-agent/dist

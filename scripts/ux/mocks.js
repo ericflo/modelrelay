@@ -217,6 +217,41 @@ async function mockFleet(page, which, calls, extra = {}) {
     if (p === '/fleet/instances') return json(route, { data: d.instances });
     if (p === '/fleet/spend') return json(route, d.spend);
     if (p === '/fleet/events') return json(route, { data: d.events });
+    if (p === '/workload/agent/status') {
+      return json(route, {
+        account_id: 'acct',
+        orchestrator_mode: d.settings.orchestrator_mode || 'deterministic',
+        config: d.settings.agentic || { poll_interval_secs: 150, on_demand_cooldown_secs: 15, auto_bootstrap_agent_model: true },
+        connected: false,
+        hosted_agent_online: true,
+      });
+    }
+    if (p === '/workload/snapshot') {
+      return json(route, {
+        account_id: 'acct',
+        timestamp_unix: now,
+        timestamp_ms: now * 1000,
+        uptime_secs: 3600,
+        fleet_health: { enabled: true },
+        fleet_settings: d.settings,
+        system_windows: [
+          { window_secs: 150, queue_depth: { count: 150, current: 0, min: 0, avg: 0.4, max: 3, stdev: 0.7, p50: 0, p95: 2 }, wait_time_ms: { count: 4, min: 80, avg: 420, max: 1200, stdev: 380, p50: 250, p95: 1100 }, arrived: 14, dispatched_immediately: 10, queued: 4, completed: 14, timed_out: 0, failed: 0, cancelled: 0, rejected_no_workers: 0, rejected_queue_full: 0, requests_per_min: 5.6 },
+        ],
+        model_queues: [],
+        model_catalog: (d.models || []).map((m) => ({ model_id: m.model_id, kind: 'virtual', state: m.status.state, ready_workers: m.status.instances_ready, total_slots: m.status.instances_ready * 8, in_flight: m.status.in_flight_requests })),
+        workers: [],
+        virtual_models: d.models || [],
+        live_instances: (d.instances || []).filter((i) => i.state !== 'terminated'),
+        recent_instances: (d.instances || []).filter((i) => i.state === 'terminated'),
+        spend: d.spend,
+        credentials: d.credentials,
+        recent_events: d.events,
+        host_cooldowns: [],
+        cloud_strikes: [],
+        model_notes: [],
+        routing: { config: { default_policy: policy, model_overrides: {}, groups: [], expose_debug_headers: false }, live_models: [], workers: [], telemetry: {} },
+      });
+    }
     return json(route, { error: { message: 'not mocked: ' + p } }, 404);
   });
 }

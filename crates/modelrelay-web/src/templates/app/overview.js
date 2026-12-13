@@ -48,6 +48,9 @@
     if (ctx.settings && ctx.settings.enabled === false && virtual.length) {
       out.push({ tone: 'warn', strong: 'Renting is turned off.', text: 'Requests for virtual models are refused until it is turned on again.', href: paths.spend, go: 'Spend' });
     }
+    if (ctx.settings && ctx.settings.orchestrator_mode === 'agentic' && ctx.agentStatus && !ctx.agentStatus.connected && !ctx.agentStatus.hosted_agent_online && paths.orchestrator) {
+      out.push({ tone: 'warn', strong: 'Agentic orchestrator daemon is offline.', text: 'Deterministic scaling is paused until modelrelay-agent connects or mode is switched back.', href: paths.orchestrator, go: 'Orchestrator' });
+    }
     virtual.forEach(function(v) {
       var st = v.status || {};
       if (st.state === 'blocked') {
@@ -199,8 +202,8 @@
     var all = L.allModels();
     var beat = L.beat();
 
-    L.draw(attn, [problems({ fleet: fleet, settings: settings, spend: sp, creds: MR.data('creds'), routing: routing })], function() {
-      return drawProblems(problems({ fleet: fleet, settings: settings, spend: sp, creds: MR.data('creds'), routing: routing }));
+    L.draw(attn, [problems({ fleet: fleet, settings: settings, spend: sp, creds: MR.data('creds'), routing: routing, agentStatus: MR.data('agentStatus') })], function() {
+      return drawProblems(problems({ fleet: fleet, settings: settings, spend: sp, creds: MR.data('creds'), routing: routing, agentStatus: MR.data('agentStatus') }));
     });
 
     // Nothing connected and nothing registered: say how to begin instead of
@@ -359,7 +362,7 @@
   }
 
   MR.page('overview', {
-    needs: ['workers', 'stats', 'routing', 'models', 'instances', 'spend', 'settings', 'creds', 'events'],
+    needs: ['workers', 'stats', 'routing', 'models', 'instances', 'spend', 'settings', 'creds', 'events', 'agentStatus'],
     render: render
   });
 })();

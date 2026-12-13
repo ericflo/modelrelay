@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use modelrelay_protocol::fleet_api::{
-    CloudKind, FleetSettings, InstanceState, VirtualModelState, VirtualModelStatus,
+    CloudKind, FleetSettings, InstanceState, OrchestratorMode, VirtualModelState,
+    VirtualModelStatus,
 };
 
 use crate::cloud::RentalState;
@@ -507,7 +508,9 @@ fn scale<'a>(
             .map(|instance| instance.id.clone())
             .collect::<Vec<_>>();
         for id in beaten {
-            if capacity.len() <= desired as usize {
+            if settings.orchestrator_mode == OrchestratorMode::Deterministic
+                && capacity.len() <= desired as usize
+            {
                 break;
             }
             capacity.retain(|instance| instance.id != id);
@@ -564,16 +567,45 @@ fn scale<'a>(
     );
     // As each of the new serves, one of the old is let go.
     if off.is_none() && current_ready > 0 {
-        let keep = desired.saturating_sub(current_ready) as usize;
-        let spare = outgoing.len().saturating_sub(keep);
-        for instance in outgoing.drain(..spare) {
-            capacity.retain(|other| other.id != instance.id);
-            usage.0 = usage.0.saturating_sub(1);
-            usage.1 -= instance.hourly_usd;
-            out.actions.push(Action::Drain {
-                instance_id: instance.id.clone(),
-                reason: CONFIGURATION_CHANGED.to_string(),
-            });
+        if settings.orchestrator_mode == OrchestratorMode::Deterministic {
+            let keep = desired.saturating_sub(current_ready) as usize;
+            let spare = outgoing.len().saturating_sub(keep);
+            for instance in outgoing.drain(..spare) {
+                capacity.retain(|other| other.id != instance.id);
+                usage.0 = usage.0.saturating_sub(1);
+                usage.1 -= instance.hourly_usd;
+                out.actions.push(Action::Drain {
+                    instance_id: instance.id.clone(),
+                    reason: CONFIGURATION_CHANGED.to_string(),
+                });
+            }
+        } else {
+            // In agentic mode, only auto-drain an outdated instance whose explicit
+            // replacement is now ready and serving.
+            let replaced_ids = capacity
+                .iter()
+                .filter(|instance| {
+                    !old(instance)
+                        && instance.state == InstanceState::Ready
+                        && instance.worker.is_some()
+                })
+                .filter_map(|instance| instance.replaces.as_deref())
+                .collect::<Vec<_>>();
+            let to_drain = outgoing
+                .iter()
+                .filter(|instance| replaced_ids.contains(&instance.id.as_str()))
+                .copied()
+                .collect::<Vec<_>>();
+            outgoing.retain(|instance| !replaced_ids.contains(&instance.id.as_str()));
+            for instance in to_drain {
+                capacity.retain(|other| other.id != instance.id);
+                usage.0 = usage.0.saturating_sub(1);
+                usage.1 -= instance.hourly_usd;
+                out.actions.push(Action::Drain {
+                    instance_id: instance.id.clone(),
+                    reason: CONFIGURATION_CHANGED.to_string(),
+                });
+            }
         }
     }
 
@@ -618,7 +650,55 @@ fn scale<'a>(
     let mut block = off.map(str::to_string);
     let mut waiting_for_slot = false;
     let mut surplus_since = None;
-    if current < desired {
+    let agentic = settings.orchestrator_mode == OrchestratorMode::Agentic;
+    if agentic {
+        // In agentic mode, the external `pi-durable` orchestrator decides when
+        // to spin up, hedge, or spin down instances. The relay still enforces
+        // hard kill switches (`off`) and optionally bootstraps the agent's own
+        // virtual model if it is cold so the agent can wake up without deadlock.
+        if off.is_some() {
+            for instance in &capacity {
+                out.actions.push(if instance.state == InstanceState::Ready {
+                    Action::Drain {
+                        instance_id: instance.id.clone(),
+                        reason: "switched off".to_string(),
+                    }
+                } else {
+                    Action::End {
+                        instance_id: instance.id.clone(),
+                        reason: "no longer needed".to_string(),
+                        failed: false,
+                        hold: false,
+                    }
+                });
+            }
+        } else if let Some(reason) = &hard {
+            if have == 0 {
+                block = Some(reason.clone());
+            }
+        } else {
+            let bootstrap_self = settings.agentic.as_ref().is_some_and(|cfg| {
+                cfg.auto_bootstrap_agent_model
+                    && cfg.model_id.as_deref() == Some(spec.model_id.as_str())
+            });
+            if bootstrap_self
+                && have == 0
+                && queued > 0
+                && !pause
+                && now >= note.retry_at
+                && no_room(settings, per_instance, *usage, 0.0).is_none()
+            {
+                let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+                usage.0 += 1;
+                out.actions.push(Action::Launch {
+                    key: key.clone(),
+                    price_cap,
+                    hedge_for: None,
+                    replaces: None,
+                });
+            }
+        }
+    } else if current < desired {
         // The account's limits leave no room for a machine beside the one
         // it would take over from, and would with that one gone: it goes
         // first, and the model is without until the new one serves.
@@ -831,7 +911,7 @@ fn scale<'a>(
         VirtualModelState::Ready
     } else if have > 0 {
         VirtualModelState::Starting
-    } else if block.is_some() || (demand > 0 && now < note.retry_at) {
+    } else if block.is_some() || (!agentic && demand > 0 && now < note.retry_at) {
         VirtualModelState::Blocked
     } else {
         VirtualModelState::Cold
@@ -2163,6 +2243,78 @@ mod tests {
         assert!(matches!(
             &fixture.plan().actions[0],
             Action::End { failed: true, .. }
+        ));
+    }
+
+    #[test]
+    fn agentic_mode_defers_scaling_and_idle_drain_but_enforces_kill_switch_and_bootstrap() {
+        use modelrelay_protocol::fleet_api::AgenticOrchestratorConfig;
+
+        let chat = model("acme/chat");
+        let brain = model("acme/brain");
+        let mut fixture = Fixture::new(vec![chat.clone(), brain.clone()]);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                orchestrator_mode: OrchestratorMode::Agentic,
+                agentic: Some(AgenticOrchestratorConfig {
+                    model_id: Some("acme/brain".to_string()),
+                    auto_bootstrap_agent_model: true,
+                    ..AgenticOrchestratorConfig::default()
+                }),
+                ..FleetSettings::default()
+            },
+        );
+
+        // Queued demand on an ordinary virtual model in agentic mode does NOT
+        // auto-launch, and leaves the model unblocked so requests wait for the agent.
+        fixture.queued.insert((acct(), "acme/chat".to_string()), 3);
+        let plan = fixture.plan();
+        assert!(
+            plan.actions.is_empty(),
+            "expected no deterministic launch: {:?}",
+            plan.actions
+        );
+        let chat_outlook = plan
+            .outlooks
+            .iter()
+            .find(|o| o.key.1 == "acme/chat")
+            .expect("chat outlook");
+        assert_eq!(chat_outlook.block, None);
+        assert_eq!(chat_outlook.status.state, VirtualModelState::Cold);
+
+        // An idle ready instance is NOT auto-drained in agentic mode.
+        let mut idle = instance("idle-1", &chat, InstanceState::Ready);
+        idle.ready_at = Some(NOW - 3600);
+        idle.worker = Some(worker(0));
+        fixture.queued.clear();
+        fixture.instances = vec![idle];
+        fixture.notes.insert(
+            chat.key(),
+            ModelNote {
+                surplus_since: Some(NOW - 3600),
+                ..ModelNote::default()
+            },
+        );
+        assert_eq!(fixture.plan().actions, Vec::<Action>::new());
+
+        // Self-bootstrap safeguard: queued demand on the agent's own cold
+        // virtual model DOES launch one instance so the agent can wake up.
+        fixture.queued.insert((acct(), "acme/brain".to_string()), 1);
+        let boot_plan = fixture.plan();
+        assert_eq!(boot_plan.actions.len(), 1);
+        assert!(matches!(
+            &boot_plan.actions[0],
+            Action::Launch { key, .. } if key.1 == "acme/brain"
+        ));
+
+        // Master kill switch still drains running instances immediately.
+        fixture.settings.get_mut(&acct()).expect("settings").enabled = false;
+        let stop_plan = fixture.plan();
+        assert!(matches!(
+            stop_plan.actions.as_slice(),
+            [Action::Drain { instance_id, reason }]
+                if instance_id == "idle-1" && reason == "switched off"
         ));
     }
 }

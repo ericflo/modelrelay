@@ -158,6 +158,8 @@
   source('creds', 60000, function() {
     return fleet('GET', '/fleet/credentials').then(function(d) { return (d && d.data) || []; });
   });
+  source('agentStatus', 5000, function() { return fleet('GET', '/workload/agent/status'); });
+  source('workloadSnapshot', 10000, function() { return fleet('GET', '/workload/snapshot'); });
 
   function refresh(name) {
     var s = store[name];

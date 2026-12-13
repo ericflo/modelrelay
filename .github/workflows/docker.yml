@@ -25,6 +25,8 @@ jobs:
             dockerfile: Dockerfile.worker
           - image: modelrelay-dashboard
             dockerfile: Dockerfile.cloud
+          - image: modelrelay-agent
+            dockerfile: Dockerfile.agent
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 

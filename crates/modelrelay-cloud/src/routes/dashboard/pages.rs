@@ -49,6 +49,7 @@ pub(super) fn dashboard_views(view: &DashboardView<'_>) -> Vec<(AppView, String)
         views.push((AppView::Models, models_page()));
         views.push((AppView::Machines, machines_page()));
         views.push((AppView::Spend, spend_page()));
+        views.push((AppView::Orchestrator, orchestrator_page()));
     }
     views.push((AppView::Keys, keys_page(view)));
     if view.entitled {
@@ -173,6 +174,16 @@ fn spend_page() -> String {
         r#"<span id="spend-actions"></span>"#,
     );
     out.push_str(&mount(AppView::Spend, ""));
+    out
+}
+
+fn orchestrator_page() -> String {
+    let mut out = page_head(
+        "Orchestrator",
+        "Choose between the built-in deterministic scaler and an optional everlasting pi-durable agent powered by your own ModelRelay-hosted model.",
+        r#"<span id="orchestrator-actions"></span>"#,
+    );
+    out.push_str(&mount(AppView::Orchestrator, ""));
     out
 }
 
@@ -798,13 +809,14 @@ mod tests {
             AppView::Models,
             AppView::Machines,
             AppView::Spend,
+            AppView::Orchestrator,
             AppView::Keys,
             AppView::Clouds,
             AppView::Settings,
         ];
         assert_eq!(sections(&account), shared);
-        assert_eq!(sections(&administrator)[..7], shared);
-        assert_eq!(sections(&administrator)[7..], [AppView::Accounts]);
+        assert_eq!(sections(&administrator)[..8], shared);
+        assert_eq!(sections(&administrator)[8..], [AppView::Accounts]);
 
         for views in [&account, &administrator] {
             // The pages that show what the relay is doing are drawn by
@@ -814,6 +826,7 @@ mod tests {
                 AppView::Models,
                 AppView::Machines,
                 AppView::Spend,
+                AppView::Orchestrator,
                 AppView::Clouds,
             ] {
                 let mount = format!(r#"id="pg-{}""#, view.id());

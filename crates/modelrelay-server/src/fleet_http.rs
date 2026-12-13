@@ -16,6 +16,7 @@
 //! names the account it acts for with `?account_id=`: the secret acts for
 //! no account of its own.
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,15 +27,23 @@ use axum::{
     body::Body,
     extract::{Path, Query, RawForm, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post, put},
 };
 use modelrelay_fleet::{
     ApiError, Fleet, Relay, RelayView, Report, Route, Scope, Scopes, WorkerLoad,
 };
 use modelrelay_protocol::fleet_api::{
-    CredentialInput, CredentialProvider, FleetSettings, FleetTransferRequest, ResourceConstraints,
-    VirtualModelSpec,
+    ClearModelHoldRequest, CredentialInput, CredentialProvider, FleetSettings,
+    FleetTransferRequest, InstanceActionRequest, InstanceState, LaunchInstanceRequest,
+    ResourceConstraints, VirtualModelSpec,
+};
+use modelrelay_protocol::workload_api::{
+    AgentCompactRequest, AgentStatusReport, AgentTriggerRequest, AgenticAccountsResponse,
+    WorkloadSnapshot, WorkloadStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +51,7 @@ use tokio::sync::Mutex;
 
 use crate::api_keys::{BAD_ACCOUNT_ID, named_account};
 use crate::http::{HttpState, check_admin_auth, extract_client_api_key};
+use crate::workload_telemetry::{now_unix_ms, now_unix_secs};
 use crate::{OnDemandListing, OnDemandModel, ProxyServerCore};
 
 /// The longest list of instances or events one call returns.
@@ -174,6 +184,11 @@ pub(crate) fn routers(
         .with_state(state(false));
     let admin = management("/admin")
         .route("/admin/fleet/transfer", post(transfer_handler))
+        .route("/admin/workload/accounts", get(agentic_accounts_handler))
+        .route(
+            "/admin/workload/agent/daemon-heartbeat",
+            post(daemon_heartbeat_handler),
+        )
         .with_state(state(true));
     (public, admin)
 }
@@ -204,11 +219,31 @@ fn management(prefix: &str) -> Router<FleetState> {
             &at("/fleet/settings"),
             get(get_settings_handler).put(put_settings_handler),
         )
-        .route(&at("/fleet/instances"), get(list_instances_handler))
-        .route(&at("/fleet/instances/{id}"), delete(end_instance_handler))
+        .route(
+            &at("/fleet/instances"),
+            get(list_instances_handler).post(launch_instance_handler),
+        )
+        .route(
+            &at("/fleet/instances/{id}"),
+            get(get_instance_handler).delete(end_instance_handler),
+        )
+        .route(
+            &at("/fleet/instances/{id}/drain"),
+            post(drain_instance_handler),
+        )
+        .route(
+            &at("/fleet/models/clear-hold"),
+            post(clear_model_hold_handler),
+        )
         .route(&at("/fleet/events"), get(events_handler))
         .route(&at("/fleet/spend"), get(spend_handler))
         .route(&at("/fleet/offers"), post(offers_handler))
+        .route(&at("/workload/snapshot"), get(workload_snapshot_handler))
+        .route(&at("/workload/events"), get(workload_events_sse_handler))
+        .route(&at("/workload/agent/status"), get(agent_status_handler))
+        .route(&at("/workload/agent/report"), post(agent_report_handler))
+        .route(&at("/workload/agent/trigger"), post(agent_trigger_handler))
+        .route(&at("/workload/agent/compact"), post(agent_compact_handler))
 }
 
 /// Which account a call acts on. Under `/v1` it is the account of the API
@@ -548,7 +583,11 @@ async fn put_settings_handler(
         Err(response) => return *response,
     };
     match state.fleet.put_settings(&access.owner, settings).await {
-        Ok(saved) => Json(saved).into_response(),
+        Ok(saved) => {
+            let hub = state.http.core.lock().await.workload_hub();
+            hub.emit_settings_changed(access.owner, saved.orchestrator_mode);
+            Json(saved).into_response()
+        }
         Err(error) => api_error(error),
     }
 }
@@ -645,7 +684,23 @@ async fn list_instances_handler(
     }
 }
 
-async fn end_instance_handler(
+async fn launch_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<LaunchInstanceRequest>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.launch_manual(&access.owner, body).await {
+        Ok(instance) => (StatusCode::CREATED, Json(instance)).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn get_instance_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
@@ -655,10 +710,299 @@ async fn end_instance_handler(
         Ok(scopes) => scopes,
         Err(response) => return *response,
     };
-    match state.fleet.end_instance(&scopes, &instance_id).await {
+    match state.fleet.get_instance(&scopes, &instance_id).await {
+        Some(instance) => Json(instance).into_response(),
+        None => api_error(ApiError::NotFound(format!(
+            "there is no instance {instance_id}"
+        ))),
+    }
+}
+
+async fn drain_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(instance_id): Path<String>,
+    body: Option<Json<InstanceActionRequest>>,
+) -> Response {
+    let scopes = match state.listing(&headers, &query).await {
+        Ok(scopes) => scopes,
+        Err(response) => return *response,
+    };
+    let reason = body.and_then(|Json(req)| req.reason);
+    match state
+        .fleet
+        .drain_instance(&scopes, &instance_id, reason.as_deref())
+        .await
+    {
+        Ok(instance) => (StatusCode::ACCEPTED, Json(instance)).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EndInstanceQuery {
+    #[serde(default, alias = "owner_key_id")]
+    account_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn end_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<EndInstanceQuery>,
+    Path(instance_id): Path<String>,
+) -> Response {
+    let scope_query = ScopeQuery {
+        account_id: query.account_id,
+        scope: query.scope,
+    };
+    let scopes = match state.listing(&headers, &scope_query).await {
+        Ok(scopes) => scopes,
+        Err(response) => return *response,
+    };
+    match state
+        .fleet
+        .end_instance_with_reason(&scopes, &instance_id, query.reason.as_deref())
+        .await
+    {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(error) => api_error(error),
     }
+}
+
+async fn clear_model_hold_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<ClearModelHoldRequest>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state
+        .fleet
+        .clear_model_hold(&access.owner, &body.model_id)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn workload_snapshot_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let core_snapshot = {
+        let core = state.http.core.lock().await;
+        core.workload_core_snapshot(&state.http.models_provider, &access.owner)
+    };
+    let fleet_health = state.fleet.health();
+    let fleet_settings = state.fleet.settings(&access.owner).await;
+    let virtual_models = state.fleet.list_models(&access.scopes).await.data;
+    let all_instances = state
+        .fleet
+        .list_instances(&access.scopes, true, 50)
+        .await
+        .data;
+    let (live_instances, recent_instances) = all_instances
+        .into_iter()
+        .partition(|instance| instance.state != InstanceState::Terminated);
+    let spend = state.fleet.spend(&access.scopes).await;
+    let credentials = state.fleet.list_credentials(&access.owner).await.data;
+    let recent_events = state.fleet.events(&access.scopes, 50).await.data;
+    let host_cooldowns = state.fleet.host_cooldowns(&access.owner).await;
+    let cloud_strikes = state.fleet.cloud_strikes(&access.owner).await;
+    let model_notes = state.fleet.model_notes(&access.owner).await;
+
+    let snapshot = WorkloadSnapshot {
+        account_id: access.owner,
+        timestamp_unix: now_unix_secs(),
+        timestamp_ms: now_unix_ms(),
+        uptime_secs: state.http.started_at.elapsed().as_secs(),
+        fleet_health,
+        fleet_settings,
+        system_windows: core_snapshot.system_windows,
+        model_queues: core_snapshot.model_queues,
+        model_catalog: core_snapshot.model_catalog,
+        workers: core_snapshot.workers,
+        virtual_models,
+        live_instances,
+        recent_instances,
+        spend,
+        credentials,
+        recent_events,
+        host_cooldowns,
+        cloud_strikes,
+        model_notes,
+        routing: core_snapshot.routing,
+    };
+    Json(snapshot).into_response()
+}
+
+fn stream_event_account(event: &WorkloadStreamEvent) -> &str {
+    match event {
+        WorkloadStreamEvent::Demand(demand) => &demand.account_id,
+        WorkloadStreamEvent::ManualTrigger { account_id, .. }
+        | WorkloadStreamEvent::CompactRequested { account_id, .. }
+        | WorkloadStreamEvent::SettingsChanged { account_id, .. } => account_id,
+    }
+}
+
+fn stream_event_name(event: &WorkloadStreamEvent) -> &'static str {
+    match event {
+        WorkloadStreamEvent::Demand(_) => "demand",
+        WorkloadStreamEvent::ManualTrigger { .. } => "manual_trigger",
+        WorkloadStreamEvent::CompactRequested { .. } => "compact_requested",
+        WorkloadStreamEvent::SettingsChanged { .. } => "settings_changed",
+    }
+}
+
+async fn agentic_accounts_handler(State(state): State<FleetState>, headers: HeaderMap) -> Response {
+    if !state.admin_only || check_admin_auth(&state.http, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let data = state.fleet.agentic_accounts().await;
+    Json(AgenticAccountsResponse { data }).into_response()
+}
+
+async fn daemon_heartbeat_handler(State(state): State<FleetState>, headers: HeaderMap) -> Response {
+    if !state.admin_only || check_admin_auth(&state.http, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let hub = state.http.core.lock().await.workload_hub();
+    hub.record_hosted_daemon_heartbeat();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn workload_events_sse_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    let owner_filter: Option<String> = if state.admin_only && query.scope.as_deref() == Some("all")
+    {
+        if check_admin_auth(&state.http, &headers).is_err() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        None
+    } else {
+        match state.access(&headers, &query).await {
+            Ok(access) => Some(access.owner),
+            Err(response) => return *response,
+        }
+    };
+    let rx = state.http.core.lock().await.workload_hub().subscribe();
+    let stream =
+        futures_util::stream::unfold((rx, owner_filter), |(mut rx, owner_filter)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event)
+                        if owner_filter
+                            .as_deref()
+                            .is_none_or(|owner| stream_event_account(&event) == owner) =>
+                    {
+                        let kind = stream_event_name(&event);
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let sse_event = Event::default().event(kind).data(json);
+                            return Some((Ok::<Event, Infallible>(sse_event), (rx, owner_filter)));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let payload = serde_json::json!({ "type": "lagged", "skipped": skipped });
+                        let sse_event = Event::default().event("lagged").data(payload.to_string());
+                        return Some((Ok::<Event, Infallible>(sse_event), (rx, owner_filter)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response()
+}
+
+async fn agent_status_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let settings = state.fleet.settings(&access.owner).await;
+    let hub = state.http.core.lock().await.workload_hub();
+    Json(hub.agent_status(&access.owner, &settings)).into_response()
+}
+
+async fn agent_report_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(report): Json<AgentStatusReport>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let hub = state.http.core.lock().await.workload_hub();
+    hub.update_agent_report(&access.owner, report);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn agent_trigger_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    body: Option<Json<AgentTriggerRequest>>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let reason = body
+        .and_then(|Json(req)| req.reason)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "manual check requested from dashboard".to_string());
+    let hub = state.http.core.lock().await.workload_hub();
+    hub.emit_manual_trigger(access.owner, reason);
+    StatusCode::ACCEPTED.into_response()
+}
+
+async fn agent_compact_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    body: Option<Json<AgentCompactRequest>>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    let instructions = body
+        .and_then(|Json(req)| req.instructions)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let hub = state.http.core.lock().await.workload_hub();
+    hub.emit_compact_requested(access.owner, instructions);
+    StatusCode::ACCEPTED.into_response()
 }
 
 async fn events_handler(

@@ -1,0 +1,438 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { formatWorkloadBriefing } from "../briefing.js";
+import type { MarketOfferSnapshot, WorkloadSnapshot } from "../types.js";
+
+function sampleSnapshot(): WorkloadSnapshot {
+  return {
+    account_id: "acct-demo",
+    timestamp_unix: 1_760_000_000,
+    timestamp_ms: 1_760_000_000_000,
+    uptime_secs: 7_200,
+    fleet_health: { enabled: true },
+    fleet_settings: {
+      enabled: true,
+      max_instances: 6,
+      max_hourly_usd: 15.0,
+      max_instance_hourly_usd: 3.5,
+      daily_budget_usd: 100.0,
+      orchestrator_mode: "agentic",
+      agentic: {
+        model_id: "brain-group",
+        thinking_level: "low",
+        poll_interval_secs: 150,
+        on_demand_cooldown_secs: 15,
+        auto_bootstrap_agent_model: true,
+      },
+    },
+    system_windows: [
+      {
+        window_secs: 150,
+        queue_depth: {
+          count: 150,
+          current: 3,
+          min: 0,
+          avg: 1.4,
+          max: 5,
+          stdev: 1.25,
+          p50: 1,
+          p95: 4,
+        },
+        wait_time_ms: {
+          count: 18,
+          current: 4200,
+          min: 120,
+          avg: 1850,
+          max: 6400,
+          stdev: 1410,
+          p50: 1500,
+          p95: 5900,
+        },
+        arrived: 25,
+        dispatched_immediately: 7,
+        queued: 18,
+        completed: 22,
+        timed_out: 0,
+        failed: 1,
+        cancelled: 0,
+        rejected_no_workers: 0,
+        rejected_queue_full: 0,
+        requests_per_min: 10.0,
+      },
+    ],
+    model_queues: [
+      {
+        model_id: "acme/qwen-72b",
+        queued_now: 3,
+        oldest_wait_ms: 8500,
+        soonest_deadline_remaining_ms: 891_500,
+        in_flight: 4,
+        total_slots: 4,
+        ready_workers: 1,
+        last_request_at: 1_759_999_995,
+        windows: [
+          {
+            window_secs: 150,
+            queue_depth: {
+              count: 150,
+              current: 3,
+              min: 0,
+              avg: 1.4,
+              max: 5,
+              stdev: 1.25,
+              p50: 1,
+              p95: 4,
+            },
+            wait_time_ms: {
+              count: 18,
+              current: 4200,
+              min: 120,
+              avg: 1850,
+              max: 6400,
+              stdev: 1410,
+              p50: 1500,
+              p95: 5900,
+            },
+            arrived: 25,
+            dispatched_immediately: 7,
+            queued: 18,
+            completed: 22,
+            timed_out: 0,
+            failed: 1,
+            cancelled: 0,
+            rejected_no_workers: 0,
+            rejected_queue_full: 0,
+            requests_per_min: 10.0,
+          },
+        ],
+      },
+    ],
+    model_catalog: [
+      {
+        model_id: "acme/qwen-72b",
+        kind: "virtual",
+        state: "ready",
+        ready_workers: 1,
+        total_slots: 4,
+        in_flight: 4,
+        context_window: 32768,
+        reasoning: true,
+      },
+      {
+        model_id: "local-llama-8b",
+        kind: "real",
+        state: "ready",
+        ready_workers: 1,
+        total_slots: 2,
+        in_flight: 0,
+        context_window: 65536,
+      },
+      {
+        model_id: "brain-group",
+        kind: "grouped",
+        state: "ready",
+        ready_workers: 2,
+        total_slots: 6,
+        in_flight: 4,
+        pool_targets: ["local-llama-8b", "acme/qwen-72b"],
+      },
+    ],
+    workers: [
+      {
+        worker_id: "w-1",
+        worker_name: "runpod-a100-1",
+        provider: "vllm",
+        models: ["acme/qwen-72b"],
+        in_flight: 4,
+        max_concurrent: 4,
+        is_draining: false,
+        managed_instance_id: "inst-live-1",
+        avg_ttft_ms: 412,
+        warm_prefix_count: 12,
+        consecutive_errors: 0,
+      },
+    ],
+    virtual_models: [
+      {
+        model_id: "acme/qwen-72b",
+        runtime: "vllm",
+        source: "Qwen/Qwen2.5-72B-Instruct",
+        constraints: {
+          gpu_count: 1,
+          min_vram_gb: 80,
+          gpu_models: ["A100", "H100"],
+          min_cpu_cores: 8,
+          min_ram_gb: 64,
+          disk_gb: 150,
+          max_hourly_usd: 2.5,
+          clouds: ["runpod", "vast"],
+        },
+        scaling: {
+          min_instances: 0,
+          max_instances: 4,
+          idle_timeout_secs: 600,
+          max_concurrency: 4,
+          cold_start_timeout_secs: 900,
+          boot_timeout_secs: 2400,
+          hedge_after_secs: 420,
+        },
+        enabled: true,
+        account_id: "acct-demo",
+        created_at: 1_759_900_000,
+        updated_at: 1_759_900_000,
+        status: {
+          state: "ready",
+          instances_ready: 1,
+          instances_starting: 0,
+          queued_requests: 3,
+          in_flight_requests: 4,
+          last_request_at: 1_759_999_995,
+        },
+      },
+    ],
+    live_instances: [
+      {
+        id: "inst-live-1",
+        account_id: "acct-demo",
+        model_id: "acme/qwen-72b",
+        runtime: "vllm",
+        cloud: "runpod",
+        name: "mr-qwen-1",
+        state: "ready",
+        gpu: "A100 80GB",
+        gpu_count: 1,
+        vram_gb: 80,
+        region: "US-TX",
+        hourly_usd: 1.69,
+        fixed_usd: 0,
+        cost_usd: 0.85,
+        created_at: 1_759_998_000,
+        rented_at: 1_759_998_005,
+        ready_at: 1_759_998_140,
+        failed: false,
+        worker_id: "w-1",
+        in_flight: 4,
+      },
+    ],
+    recent_instances: [
+      {
+        id: "inst-old-9",
+        account_id: "acct-demo",
+        model_id: "acme/qwen-72b",
+        runtime: "vllm",
+        cloud: "vast",
+        name: "mr-qwen-old",
+        state: "terminated",
+        gpu: "A100 80GB",
+        gpu_count: 1,
+        vram_gb: 80,
+        region: "EU-DE",
+        hourly_usd: 1.45,
+        fixed_usd: 0,
+        cost_usd: 0.42,
+        created_at: 1_759_990_000,
+        rented_at: 1_759_990_010,
+        ready_at: 1_759_990_200,
+        ended_at: 1_759_991_040,
+        end_reason: "wave finished — drained by agent",
+        failed: false,
+        in_flight: 0,
+      },
+    ],
+    spend: {
+      today_usd: 4.12,
+      last_7d_usd: 18.5,
+      last_30d_usd: 64.0,
+      total_usd: 120.0,
+      current_hourly_usd: 1.69,
+      active_instances: 1,
+      total_launches: 12,
+      failed_launches: 1,
+      by_cloud: [],
+      by_model: [],
+      daily: [],
+    },
+    credentials: [
+      {
+        provider: "runpod",
+        title: "RunPod",
+        configured: true,
+        enabled: true,
+        last_check: { ok: true, message: "ok", balance_usd: 42.5, checked_at: 1_759_999_000 },
+      },
+    ],
+    recent_events: [
+      {
+        id: 55,
+        at: 1_759_998_140,
+        account_id: "acct-demo",
+        kind: "instance_ready",
+        model_id: "acme/qwen-72b",
+        instance_id: "inst-live-1",
+        cloud: "runpod",
+        message: "worker connected after 140s",
+      },
+    ],
+    host_cooldowns: [
+      {
+        offer_key: "vast:host-999",
+        strikes: 2,
+        set_aside_until: 1_760_000_600,
+        remaining_secs: 600,
+      },
+    ],
+    cloud_strikes: [
+      {
+        model_id: "acme/qwen-72b",
+        cloud: "vast",
+        strikes: 1,
+        set_aside_until: 0,
+        remaining_secs: 0,
+      },
+    ],
+    model_notes: [],
+    routing: {
+      config: {
+        default_policy: {
+          strategy: "prefix_aware",
+          spillover_mode: "spill_on_busy",
+          min_prefix_bytes: 512,
+          prefix_ttl_secs: 1800,
+          prefix_aware_queue: true,
+          respect_context_window: true,
+          prefer_loaded_models: true,
+          allow_client_overrides: true,
+          worker_priority: [],
+          sticky_after_overflow: true,
+        },
+        model_overrides: {},
+        groups: [],
+        expose_debug_headers: false,
+      },
+      live_models: [],
+      workers: [],
+      telemetry: {
+        total_routed: 200,
+        prefix_hits: 140,
+        session_hits: 25,
+        concurrent_spillovers: 12,
+        warm_busy_stickies: 8,
+        cold_spreads: 15,
+        priority_primaries: 0,
+        priority_overflows: 0,
+        least_loaded_routes: 0,
+        round_robin_routes: 0,
+        queued_prefix_matches: 10,
+        queued_fifo_dispatches: 5,
+        context_guard_skips: 0,
+        total_matched_prefix_bytes: 500_000,
+        tracked_prefix_nodes: 32,
+        verified_cached_prompt_tokens: 80_000,
+        verified_prompt_tokens: 100_000,
+      },
+    },
+  };
+}
+
+function sampleMarket(): MarketOfferSnapshot[] {
+  return [
+    {
+      model_ids: ["acme/qwen-72b"],
+      constraints: {
+        gpu_count: 1,
+        min_vram_gb: 80,
+        gpu_models: ["A100", "H100"],
+        min_cpu_cores: 8,
+        min_ram_gb: 64,
+        disk_gb: 150,
+        max_hourly_usd: 2.5,
+        clouds: ["runpod", "vast"],
+      },
+      fetched_at_ms: 1_759_999_970_000,
+      age_secs: 30,
+      offers: [
+        {
+          offer_id: "vast-offer-42",
+          cloud: "vast",
+          gpu: "A100 SXM4",
+          gpu_count: 1,
+          vram_gb: 80,
+          hourly_usd: 1.39,
+          fixed_usd: 0,
+          region: "US-CA",
+          trust: "verified",
+          availability: "high",
+        },
+        {
+          offer_id: "rp-offer-7",
+          cloud: "runpod",
+          gpu: "A100 80GB",
+          gpu_count: 1,
+          vram_gb: 80,
+          hourly_usd: 1.69,
+          fixed_usd: 0,
+          region: "US-TX",
+          trust: "secure",
+          availability: "medium",
+        },
+      ],
+      skipped: [{ cloud: "lium", reason: "no credential" }],
+    },
+  ];
+}
+
+describe("formatWorkloadBriefing", () => {
+  it("formats periodic 2.5m poll with full distribution stats, market freshness, and rental history", () => {
+    const text = formatWorkloadBriefing(sampleSnapshot(), sampleMarket(), {
+      kind: "poll",
+      intervalSecs: 150,
+      scheduledAtMs: 1_760_000_000_000,
+    });
+
+    assert.match(text, /PERIODIC POLL \(2m30s\)/);
+    assert.match(text, /Current Time: 2025-10-09T/);
+    assert.match(text, /min=0\.00 avg=1\.40 max=5\.00 stdev=1\.25 p50=1\.00 p95=4\.00/);
+    assert.match(text, /wait_time:\s+cur=4200ms min=120ms avg=1850ms max=6400ms stdev=1410ms/);
+    assert.match(text, /refreshed 30s ago/);
+    assert.match(text, /offer_id=vast-offer-42/);
+    assert.match(text, /inst-old-9 \[terminated\]/);
+    assert.match(text, /wave finished — drained by agent/);
+    assert.match(text, /vast:host-999\(strikes=2, 10m left\)/);
+    assert.match(text, /brain-group \[grouped, ready\]/);
+    assert.match(text, /verified_prompt_cache_hit=80\.0%/);
+  });
+
+  it("formats on-demand unfitted request wake with exact request and queue details", () => {
+    const text = formatWorkloadBriefing(sampleSnapshot(), sampleMarket(), {
+      kind: "on_demand",
+      events: [
+        {
+          seq: 12,
+          at: 1_760_000_000,
+          at_ms: 1_760_000_000_120,
+          account_id: "acct-demo",
+          model_id: "acme/qwen-72b",
+          request_id: "req-999",
+          kind: "slots_full",
+          is_virtual_model: true,
+          is_unified_pool: false,
+          queue_depth_for_model: 4,
+          total_account_queue_depth: 4,
+          ready_workers_for_model: 1,
+          total_slots_for_model: 4,
+          busy_slots_for_model: 4,
+          queue_timeout_secs: 900,
+        },
+      ],
+    });
+
+    assert.match(text, /ON-DEMAND UNFIT REQUEST: acme\/qwen-72b/);
+    assert.match(text, /reason=slots_full req=req-999/);
+    assert.match(text, /model_queue=4, account_queue=4/);
+    assert.match(text, /slots=4\/4, queue_timeout=900s/);
+    // Still includes all comprehensive sections on demand!
+    assert.match(text, /## 3\. System-Wide Queue Depth/);
+    assert.match(text, /## 8\. Cloud Costs & Availability/);
+    assert.match(text, /## 9\. Recent Rental & Expiry History/);
+  });
+});

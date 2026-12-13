@@ -17,7 +17,7 @@ const APP_CSS: &str = include_str!("app/app.css");
 const CORE_JS: &str = include_str!("app/core.js");
 /// What the pages share, then each page. A page whose section the account
 /// does not have finds nothing to draw into and does nothing.
-const PAGE_JS: [&str; 9] = [
+const PAGE_JS: [&str; 10] = [
     include_str!("app/lib.js"),
     include_str!("app/routing.js"),
     include_str!("app/modelform.js"),
@@ -25,6 +25,7 @@ const PAGE_JS: [&str; 9] = [
     include_str!("app/models.js"),
     include_str!("app/machines.js"),
     include_str!("app/spend.js"),
+    include_str!("app/orchestrator.js"),
     include_str!("app/clouds.js"),
     include_str!("app/accounts.js"),
 ];
@@ -36,6 +37,7 @@ pub enum AppView {
     Models,
     Machines,
     Spend,
+    Orchestrator,
     Keys,
     Clouds,
     Settings,
@@ -44,11 +46,12 @@ pub enum AppView {
 
 impl AppView {
     /// Every section, in the order the navigation lists them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Models,
         Self::Machines,
         Self::Spend,
+        Self::Orchestrator,
         Self::Keys,
         Self::Clouds,
         Self::Settings,
@@ -63,6 +66,7 @@ impl AppView {
             Self::Models => "models",
             Self::Machines => "machines",
             Self::Spend => "spend",
+            Self::Orchestrator => "orchestrator",
             Self::Keys => "keys",
             Self::Clouds => "clouds",
             Self::Settings => "settings",
@@ -78,6 +82,7 @@ impl AppView {
             Self::Models => "/dashboard/models",
             Self::Machines => "/dashboard/machines",
             Self::Spend => "/dashboard/spend",
+            Self::Orchestrator => "/dashboard/orchestrator",
             Self::Keys => "/dashboard/keys",
             Self::Clouds => "/dashboard/clouds",
             Self::Settings => "/dashboard/settings",
@@ -93,6 +98,7 @@ impl AppView {
             Self::Models => "Models",
             Self::Machines => "Machines",
             Self::Spend => "Spend",
+            Self::Orchestrator => "Orchestrator",
             Self::Keys => "API Keys",
             Self::Clouds => "GPU Clouds",
             Self::Settings => "Settings",
@@ -113,6 +119,7 @@ impl AppView {
     /// A shorter name, for the tab bar on a phone.
     const fn short_label(self) -> &'static str {
         match self {
+            Self::Orchestrator => "Agent",
             Self::Keys => "Keys",
             Self::Clouds => "Clouds",
             other => other.label(),
@@ -122,7 +129,7 @@ impl AppView {
     /// Sections are listed in groups, with a rule between them.
     const fn group(self) -> u8 {
         match self {
-            Self::Overview | Self::Models | Self::Machines | Self::Spend => 0,
+            Self::Overview | Self::Models | Self::Machines | Self::Spend | Self::Orchestrator => 0,
             Self::Keys | Self::Clouds => 1,
             Self::Settings | Self::Accounts => 2,
         }
@@ -141,6 +148,9 @@ impl AppView {
             }
             Self::Spend => {
                 r#"<path d="M2.5 13.5h11"/><path d="M4.5 11V8.5"/><path d="M8 11V4.5"/><path d="M11.5 11V6.5"/>"#
+            }
+            Self::Orchestrator => {
+                r#"<circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v2.1M8 11.7v2.1M2.2 8h2.1M11.7 8h2.1M3.9 3.9l1.5 1.5M10.6 10.6l1.5 1.5M12.1 3.9l-1.5 1.5M5.4 10.6l-1.5 1.5"/>"#
             }
             Self::Keys => {
                 r#"<circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/>"#
@@ -482,8 +492,8 @@ mod tests {
         assert!(html.contains(
             r#"<section class="view" data-view="spend" aria-label="Spend"><p>page-of-spend</p>"#
         ));
-        assert_eq!(html.matches(r#"<section class="view""#).count(), 8);
-        assert_eq!(html.matches(r#"" hidden><p>page-of-"#).count(), 7);
+        assert_eq!(html.matches(r#"<section class="view""#).count(), 9);
+        assert_eq!(html.matches(r#"" hidden><p>page-of-"#).count(), 8);
         assert!(html.contains(
             r#"<a href="/dashboard/spend" class="app-nav-item is-active" data-view-link="spend" aria-current="page">"#
         ));

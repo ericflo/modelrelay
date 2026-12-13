@@ -1,0 +1,440 @@
+/**
+ * Formats the comprehensive system state briefing sent as the user message
+ * on every periodic poll (every 2m 30s) and every on-demand unfitted-request wake.
+ */
+
+import type {
+  DistributionStats,
+  InstanceView,
+  MarketOfferSnapshot,
+  TriggerContext,
+  WindowedQueueStats,
+  WorkloadSnapshot,
+} from "./types.js";
+
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function fmtNum(v: number | undefined, digits = 1): string {
+  if (v === undefined || !Number.isFinite(v)) return "-";
+  return Number.isInteger(v) && digits === 0 ? String(v) : v.toFixed(digits);
+}
+
+function fmtUsd(v: number | undefined): string {
+  if (v === undefined || !Number.isFinite(v)) return "-";
+  return `$${v.toFixed(2)}`;
+}
+
+function fmtDuration(secs: number | undefined): string {
+  if (secs === undefined || !Number.isFinite(secs) || secs < 0) return "-";
+  const s = Math.round(secs);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS > 0 ? `${m}m${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return remM > 0 ? `${h}h${remM}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return remH > 0 ? `${d}d${remH}h` : `${d}d`;
+}
+
+function fmtAge(nowUnix: number, thenUnix: number | undefined): string {
+  if (!thenUnix || thenUnix <= 0) return "never";
+  return `${fmtDuration(Math.max(0, nowUnix - thenUnix))} ago`;
+}
+
+function fmtDist(dist: DistributionStats, digits = 1, unit = ""): string {
+  if (!dist || dist.count === 0) {
+    return `n=0 (no samples)`;
+  }
+  const u = unit;
+  const parts = [
+    ...(dist.current !== undefined ? [`cur=${fmtNum(dist.current, digits)}${u}`] : []),
+    `min=${fmtNum(dist.min, digits)}${u}`,
+    `avg=${fmtNum(dist.avg, digits)}${u}`,
+    `max=${fmtNum(dist.max, digits)}${u}`,
+    `stdev=${fmtNum(dist.stdev, digits)}${u}`,
+    `p50=${fmtNum(dist.p50, digits)}${u}`,
+    `p95=${fmtNum(dist.p95, digits)}${u}`,
+    `n=${dist.count}`,
+  ];
+  return parts.join(" ");
+}
+
+function fmtWindowLabel(secs: number): string {
+  if (secs === 150) return "2.5m (150s)";
+  if (secs % 3600 === 0) return `${secs / 3600}h (${secs}s)`;
+  if (secs % 60 === 0) return `${secs / 60}m (${secs}s)`;
+  return `${secs}s`;
+}
+
+function formatWindowLine(w: WindowedQueueStats): string {
+  return [
+    `  - ${fmtWindowLabel(w.window_secs)}:`,
+    `arrived=${w.arrived} (${fmtNum(w.requests_per_min, 2)} req/min),`,
+    `imm=${w.dispatched_immediately}, queued=${w.queued}, done=${w.completed},`,
+    `timeout=${w.timed_out}, err=${w.failed}, cancel=${w.cancelled},`,
+    `rej_noworker=${w.rejected_no_workers}, rej_qfull=${w.rejected_queue_full}`,
+    `\n      queue_depth: ${fmtDist(w.queue_depth, 2)}`,
+    `\n      wait_time:   ${fmtDist(w.wait_time_ms, 0, "ms")}`,
+  ].join(" ");
+}
+
+function formatInstanceLine(inst: InstanceView, nowUnix: number, historical: boolean): string {
+  const gpuDesc = inst.gpu
+    ? `${inst.gpu_count}x ${inst.gpu}${inst.vram_gb ? ` (${inst.vram_gb}GB)` : ""}`
+    : `${inst.gpu_count}x GPU`;
+  const bootSecs =
+    inst.ready_at && inst.created_at ? Math.max(0, inst.ready_at - inst.created_at) : undefined;
+  const endRef = historical ? inst.ended_at ?? nowUnix : nowUnix;
+  const lifetimeSecs = Math.max(0, endRef - inst.created_at);
+  const servingSecs =
+    inst.ready_at && endRef >= inst.ready_at ? endRef - inst.ready_at : undefined;
+
+  const parts = [
+    `  - ${inst.id} [${inst.state}${inst.failed ? ", FAILED" : ""}${inst.outdated ? ", outdated" : ""}]`,
+    `model=${inst.model_id}`,
+    `cloud=${inst.cloud ?? "unassigned"}${inst.region ? `/${inst.region}` : ""}`,
+    `gpu="${gpuDesc}"`,
+    `rate=${fmtUsd(inst.hourly_usd)}/hr (cost=${fmtUsd(inst.cost_usd)})`,
+  ];
+  if (!historical) {
+    parts.push(`in_flight=${inst.in_flight}`);
+    parts.push(`age=${fmtDuration(lifetimeSecs)}`);
+    if (bootSecs !== undefined) parts.push(`boot=${fmtDuration(bootSecs)}`);
+    if (inst.phase) parts.push(`phase=${inst.phase}${inst.detail ? ` (${inst.detail})` : ""}`);
+  } else {
+    parts.push(`ended=${fmtAge(nowUnix, inst.ended_at)}`);
+    parts.push(`total_life=${fmtDuration(lifetimeSecs)}`);
+    if (bootSecs !== undefined) parts.push(`boot=${fmtDuration(bootSecs)}`);
+    if (servingSecs !== undefined) parts.push(`served=${fmtDuration(servingSecs)}`);
+    if (inst.end_reason) parts.push(`reason="${inst.end_reason}"`);
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * Render the complete briefing message for a single orchestration turn.
+ * Both periodic polls (every 2m 30s) and immediate on-demand unfitted-request
+ * wakes use this exact comprehensive structure.
+ */
+export function formatWorkloadBriefing(
+  snapshot: WorkloadSnapshot,
+  market: readonly MarketOfferSnapshot[],
+  trigger: TriggerContext,
+): string {
+  const nowMs = snapshot.timestamp_ms || snapshot.timestamp_unix * 1000;
+  const nowDate = new Date(nowMs);
+  const dow = DAY_NAMES[nowDate.getUTCDay()];
+  const nowUnix = snapshot.timestamp_unix;
+  const lines: string[] = [];
+
+  // 1. Trigger + Time Header
+  if (trigger.kind === "on_demand") {
+    const models = [...new Set(trigger.events.map((e) => e.model_id))];
+    lines.push(
+      `=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND UNFIT REQUEST: ${models.join(", ")}] ===`,
+    );
+  } else if (trigger.kind === "manual") {
+    lines.push(`=== MODELRELAY WORKLOAD BRIEFING [MANUAL TRIGGER: ${trigger.reason}] ===`);
+  } else {
+    lines.push(
+      `=== MODELRELAY WORKLOAD BRIEFING [PERIODIC POLL (${fmtDuration(trigger.intervalSecs)})] ===`,
+    );
+  }
+
+  lines.push(
+    `Current Time: ${nowDate.toISOString()} (${dow}, UTC hour ${String(nowDate.getUTCHours()).padStart(2, "0")}:${String(nowDate.getUTCMinutes()).padStart(2, "0")}, unix=${nowUnix}) | Relay Uptime: ${fmtDuration(snapshot.uptime_secs)} | Account: ${snapshot.account_id}`,
+  );
+
+  // Trigger specifics for on-demand wakes
+  if (trigger.kind === "on_demand") {
+    lines.push("");
+    lines.push("## 1. Triggering Unfitted Request(s) — Immediate Action Opportunity");
+    lines.push(
+      `Received ${trigger.events.length} request(s) that could not fit immediately on any rented/routed machine:`,
+    );
+    for (const ev of trigger.events.slice(0, 15)) {
+      const kindTag = ev.is_virtual_model
+        ? "virtual"
+        : ev.is_unified_pool
+          ? `grouped(${(ev.pool_member_models ?? []).join(",")})`
+          : "real";
+      lines.push(
+        `  - model=${ev.model_id} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}`,
+      );
+    }
+    if (trigger.events.length > 15) {
+      lines.push(`  ... (${trigger.events.length - 15} more unfitted request events coalesced)`);
+    }
+  } else if (trigger.kind === "manual") {
+    lines.push("");
+    lines.push("## 1. Trigger Details");
+    lines.push(`  Operator/API requested an immediate orchestration check: ${trigger.reason}`);
+  } else {
+    lines.push("");
+    lines.push("## 1. Trigger Details");
+    lines.push(
+      `  Scheduled periodic check (cadence ${fmtDuration(trigger.intervalSecs)}). Review queue waves, linger/idle instances, stalled boots, cloud price shifts, and pre-emptive scaling opportunities.`,
+    );
+  }
+
+  // 2. Fleet Guardrails, Health & Budget
+  const s = snapshot.fleet_settings;
+  const sp = snapshot.spend;
+  const activeCount = snapshot.live_instances.length;
+  const hourlyRemaining = Math.max(0, s.max_hourly_usd - sp.current_hourly_usd);
+  lines.push("");
+  lines.push("## 2. Fleet Guardrails, Health & Spend");
+  lines.push(
+    `  Fleet Health: ${snapshot.fleet_health.enabled ? "ENABLED" : `DISABLED (${snapshot.fleet_health.reason ?? "unknown"})`} | Account Rentals: ${s.enabled ? "ON" : "OFF (kill switch active)"} | Mode: ${s.orchestrator_mode}`,
+  );
+  lines.push(
+    `  Capacity Caps: instances=${activeCount}/${s.max_instances} | hourly=${fmtUsd(sp.current_hourly_usd)}/${fmtUsd(s.max_hourly_usd)}/hr (headroom=${fmtUsd(hourlyRemaining)}/hr) | per_instance_cap=${fmtUsd(s.max_instance_hourly_usd)}/hr`,
+  );
+  lines.push(
+    `  Spend: today=${fmtUsd(sp.today_usd)}${s.daily_budget_usd !== undefined ? `/${fmtUsd(s.daily_budget_usd)} daily cap` : " (no daily cap)"} | 7d=${fmtUsd(sp.last_7d_usd)} | 30d=${fmtUsd(sp.last_30d_usd)} | launches=${sp.total_launches} (failed=${sp.failed_launches})`,
+  );
+  const configuredClouds = snapshot.credentials.filter((c) => c.configured);
+  if (configuredClouds.length > 0) {
+    const credBits = configuredClouds.map((c) => {
+      const bal =
+        c.last_check?.balance_usd !== undefined ? ` bal=${fmtUsd(c.last_check.balance_usd)}` : "";
+      const status = !c.enabled
+        ? "disabled"
+        : c.last_check
+          ? c.last_check.ok
+            ? "ok"
+            : `err:${c.last_check.message}`
+          : "unchecked";
+      return `${c.provider}(${status}${bal})`;
+    });
+    lines.push(`  Credentials: ${credBits.join(", ")}`);
+  } else {
+    lines.push("  Credentials: none configured");
+  }
+
+  // 3. System-Wide Queue Depth & Wait Time Distributions
+  lines.push("");
+  lines.push("## 3. System-Wide Queue Depth, Wait Time & Throughput Distributions");
+  if (snapshot.system_windows.length === 0) {
+    lines.push("  (no telemetry windows yet)");
+  } else {
+    for (const w of snapshot.system_windows) {
+      lines.push(formatWindowLine(w));
+    }
+  }
+
+  // 4. Per-Model Queues & Distributions
+  lines.push("");
+  lines.push("## 4. Per-Model Live Queue & Rolling Stats");
+  if (snapshot.model_queues.length === 0) {
+    lines.push("  (no model traffic recorded yet)");
+  } else {
+    for (const mq of snapshot.model_queues) {
+      const deadlinePart =
+        mq.soonest_deadline_remaining_ms !== undefined
+          ? ` | soonest_deadline=${fmtDuration(mq.soonest_deadline_remaining_ms / 1000)}`
+          : "";
+      const oldestPart =
+        mq.oldest_wait_ms !== undefined
+          ? ` | oldest_wait=${fmtDuration(mq.oldest_wait_ms / 1000)}`
+          : "";
+      lines.push(
+        `  * ${mq.model_id}: queued_now=${mq.queued_now}${oldestPart}${deadlinePart} | in_flight=${mq.in_flight}/${mq.total_slots} slots | ready_workers=${mq.ready_workers} | last_req=${fmtAge(nowUnix, mq.last_request_at)}`,
+      );
+      for (const w of mq.windows) {
+        if (
+          w.arrived === 0 &&
+          w.queue_depth.max === 0 &&
+          w.wait_time_ms.count === 0 &&
+          mq.queued_now === 0
+        ) {
+          continue;
+        }
+        lines.push(
+          `      [${fmtWindowLabel(w.window_secs)}] rpm=${fmtNum(w.requests_per_min, 2)} arr=${w.arrived} q=${w.queued} done=${w.completed} to=${w.timed_out} err=${w.failed} | q_depth(${fmtDist(w.queue_depth, 1)}) | wait(${fmtDist(w.wait_time_ms, 0, "ms")})`,
+        );
+      }
+    }
+  }
+
+  // 5. Virtual Models & Unified Pools / Model Catalog
+  lines.push("");
+  lines.push("## 5. Virtual Models & Selectable Model Catalog");
+  if (snapshot.virtual_models.length === 0) {
+    lines.push("  Virtual Models: none registered");
+  } else {
+    lines.push("  Virtual Models:");
+    const notesByModel = new Map(snapshot.model_notes.map((n) => [n.model_id, n]));
+    for (const vm of snapshot.virtual_models) {
+      const note = notesByModel.get(vm.model_id);
+      const gpuSpec = `${vm.constraints.gpu_count}x>=${vm.constraints.min_vram_gb}GB${
+        vm.constraints.gpu_models && vm.constraints.gpu_models.length > 0
+          ? ` [${vm.constraints.gpu_models.join(",")}]`
+          : ""
+      }`;
+      const cloudsSpec =
+        vm.constraints.clouds && vm.constraints.clouds.length > 0
+          ? vm.constraints.clouds.join(",")
+          : "any";
+      const capSpec =
+        vm.constraints.max_hourly_usd !== undefined
+          ? fmtUsd(vm.constraints.max_hourly_usd)
+          : fmtUsd(s.max_instance_hourly_usd);
+      const noteBits: string[] = [];
+      if (note?.hold) noteBits.push(`HOLD="${note.hold}"`);
+      if (note?.failures) noteBits.push(`failures=${note.failures}`);
+      if (note?.min_driver_cuda) noteBits.push(`min_cuda=${note.min_driver_cuda}`);
+      if (vm.status.last_error) noteBits.push(`last_err="${vm.status.last_error}"`);
+
+      lines.push(
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}`,
+      );
+    }
+  }
+
+  const nonVirtual = snapshot.model_catalog.filter((m) => m.kind !== "virtual");
+  if (nonVirtual.length > 0) {
+    lines.push("  Real & Grouped Models:");
+    for (const m of nonVirtual) {
+      const targets =
+        m.pool_targets && m.pool_targets.length > 0 ? ` targets=[${m.pool_targets.join(", ")}]` : "";
+      lines.push(
+        `  - ${m.model_id} [${m.kind}, ${m.state}] workers=${m.ready_workers} slots=${m.in_flight}/${m.total_slots}${targets}${m.context_window ? ` ctx=${m.context_window}` : ""}`,
+      );
+    }
+  }
+
+  // 6. Connected Workers (Self-Hosted & Managed)
+  lines.push("");
+  lines.push("## 6. Connected Workers");
+  if (snapshot.workers.length === 0) {
+    lines.push("  (no workers currently connected)");
+  } else {
+    for (const w of snapshot.workers) {
+      const role = w.managed_instance_id ? `managed:${w.managed_instance_id}` : "self-hosted";
+      const ttft = w.avg_ttft_ms !== undefined ? ` ttft=${Math.round(w.avg_ttft_ms)}ms` : "";
+      lines.push(
+        `  - ${w.worker_name} (${w.worker_id}, ${role}${w.is_draining ? ", DRAINING" : ""}) | slots=${w.in_flight}/${w.max_concurrent}${ttft} | prefixes=${w.warm_prefix_count} | errs=${w.consecutive_errors} | models=[${w.models.join(", ")}]`,
+      );
+    }
+  }
+
+  // 7. Live Rented Cloud Instances
+  lines.push("");
+  lines.push("## 7. Live Rented Cloud Instances");
+  if (snapshot.live_instances.length === 0) {
+    lines.push("  (no live rented instances)");
+  } else {
+    for (const inst of snapshot.live_instances) {
+      lines.push(formatInstanceLine(inst, nowUnix, false));
+    }
+  }
+
+  // 8. Cloud Costs & Availability (Recently Refreshed)
+  lines.push("");
+  lines.push("## 8. Cloud Costs & Availability (Recent Market Quotes)");
+  if (market.length === 0) {
+    lines.push("  (no enabled virtual models / no cloud market quotes)");
+  } else {
+    for (const m of market) {
+      const ageLabel = m.age_secs >= 0 ? `refreshed ${fmtDuration(m.age_secs)} ago` : "uncached";
+      const gpuFilter =
+        m.constraints.gpu_models && m.constraints.gpu_models.length > 0
+          ? ` gpus=[${m.constraints.gpu_models.join(",")}]`
+          : "";
+      lines.push(
+        `  * For [${m.model_ids.join(", ")}] (${m.constraints.gpu_count}x>=${m.constraints.min_vram_gb}GB${gpuFilter}, disk=${m.constraints.disk_gb}GB) — ${ageLabel}:`,
+      );
+      if (m.error) {
+        lines.push(`      warning: ${m.error}`);
+      }
+      if (m.offers.length === 0) {
+        lines.push("      (no matching offers currently available)");
+      } else {
+        for (const o of m.offers.slice(0, 6)) {
+          const offerIdPart = o.offer_id ? ` offer_id=${o.offer_id}` : "";
+          const fixedPart = o.fixed_usd > 0 ? ` +${fmtUsd(o.fixed_usd)} fixed` : "";
+          const extras = [o.region, o.trust, o.availability ? `avail=${o.availability}` : undefined]
+            .filter(Boolean)
+            .join(", ");
+          lines.push(
+            `      - ${o.cloud}: ${o.gpu_count}x ${o.gpu} (${o.vram_gb}GB) @ ${fmtUsd(o.hourly_usd)}/hr${fixedPart}${extras ? ` [${extras}]` : ""}${offerIdPart}`,
+          );
+        }
+        if (m.offers.length > 6) {
+          lines.push(`      ... (+${m.offers.length - 6} more offers; use search_cloud_offers to inspect)`);
+        }
+      }
+      if (m.skipped.length > 0) {
+        lines.push(
+          `      skipped clouds: ${m.skipped.map((sk) => `${sk.cloud}(${sk.reason})`).join(", ")}`,
+        );
+      }
+    }
+  }
+
+  // 9. Recent History of Machine Rental, Expiry, Cooldowns & Events
+  lines.push("");
+  lines.push("## 9. Recent Rental & Expiry History, Cooldowns & Fleet Events");
+  if (snapshot.recent_instances.length === 0) {
+    lines.push("  Recent Terminated/Expired Instances: none");
+  } else {
+    lines.push("  Recent Terminated/Expired Instances (newest first):");
+    for (const inst of snapshot.recent_instances.slice(0, 12)) {
+      lines.push(formatInstanceLine(inst, nowUnix, true));
+    }
+  }
+  if (snapshot.host_cooldowns.length > 0) {
+    lines.push(
+      `  Active Host/Class Cooldowns: ${snapshot.host_cooldowns
+        .map((c) => `${c.offer_key}(strikes=${c.strikes}, ${fmtDuration(c.remaining_secs)} left)`)
+        .join("; ")}`,
+    );
+  }
+  if (snapshot.cloud_strikes.length > 0) {
+    lines.push(
+      `  Cloud Strikes: ${snapshot.cloud_strikes
+        .map(
+          (c) =>
+            `${c.model_id}@${c.cloud}(strikes=${c.strikes}${
+              c.remaining_secs > 0 ? `, set_aside=${fmtDuration(c.remaining_secs)}` : ""
+            })`,
+        )
+        .join("; ")}`,
+    );
+  }
+  if (snapshot.recent_events.length > 0) {
+    lines.push("  Recent Fleet Events (newest first):");
+    for (const ev of snapshot.recent_events.slice(0, 12)) {
+      const target = [ev.model_id, ev.instance_id, ev.cloud].filter(Boolean).join("/");
+      lines.push(
+        `  - ${fmtAge(nowUnix, ev.at)} [${ev.kind}]${target ? ` (${target})` : ""}: ${ev.message}`,
+      );
+    }
+  }
+
+  // 10. Smart Routing Telemetry
+  const rt = snapshot.routing.telemetry;
+  const cacheHitRate =
+    rt.verified_prompt_tokens && rt.verified_prompt_tokens > 0
+      ? `${(((rt.verified_cached_prompt_tokens ?? 0) / rt.verified_prompt_tokens) * 100).toFixed(1)}%`
+      : "n/a";
+  lines.push("");
+  lines.push("## 10. Routing & Cache Telemetry");
+  lines.push(
+    `  Default Strategy: ${snapshot.routing.config.default_policy.strategy} (spillover=${snapshot.routing.config.default_policy.spillover_mode}) | Groups: ${snapshot.routing.config.groups.length} | Model Overrides: ${Object.keys(snapshot.routing.config.model_overrides).length}`,
+  );
+  lines.push(
+    `  Totals: routed=${rt.total_routed}, prefix_hits=${rt.prefix_hits}, session_hits=${rt.session_hits}, spillovers=${rt.concurrent_spillovers}, cold_spreads=${rt.cold_spreads}, verified_prompt_cache_hit=${cacheHitRate}`,
+  );
+
+  lines.push("");
+  lines.push(
+    "Analyze the situation and take any warranted tool actions (or no actions if capacity and spend are already optimal). End with a concise 1–3 sentence summary of your assessment and actions taken.",
+  );
+
+  return lines.join("\n");
+}

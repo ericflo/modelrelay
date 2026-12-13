@@ -1,0 +1,743 @@
+/**
+ * `pi-durable` extension implementing the ModelRelay Agentic Workload Manager:
+ *   - Durable conversation documents for operational notes (`modelrelay.notes`)
+ *     and turn metadata (`modelrelay.meta`) that persist across restarts & compactions.
+ *   - Dynamic system prompt sections (`orchestrator_role`, `operator_instructions`,
+ *     `workload_memory`).
+ *   - Full suite of inspection, fleet orchestration, configuration, and memory tools.
+ */
+
+import {
+  defineDoc,
+  defineExtension,
+  defineTool,
+  section,
+  type Extension,
+  type ToolExecutionResult,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { arr, bool, int, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import type { MarketCache } from "./market-cache.js";
+import type { RelayClient } from "./relay-client.js";
+import type {
+  AgentTurnSummary,
+  CloudKind,
+  ResourceConstraints,
+  RoutingStrategy,
+  SpilloverMode,
+} from "./types.js";
+
+export type OrchestratorNote = {
+  id: string;
+  category: string;
+  text: string;
+  updatedAt: number;
+};
+
+export type OrchestratorNotesState = {
+  notes: OrchestratorNote[];
+};
+
+export type OrchestratorMetaState = {
+  totalTurns: number;
+  compactions: number;
+  recentTurns: AgentTurnSummary[];
+};
+
+/** Durable operational memory notes kept across compactions and process restarts. */
+export const OrchestratorNotesDoc = defineDoc<OrchestratorNotesState>({
+  kind: "modelrelay.orchestrator_notes",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "current",
+  initial: () => ({ notes: [] }),
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+});
+
+/** Durable turn counter and recent turn summaries for dashboard reporting. */
+export const OrchestratorMetaDoc = defineDoc<OrchestratorMetaState>({
+  kind: "modelrelay.orchestrator_meta",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "current",
+  initial: () => ({
+    totalTurns: 0,
+    compactions: 0,
+    recentTurns: [],
+  }),
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+});
+
+const CLOUDS = ["runpod", "vast", "lium", "salad", "clore"] as const;
+const ROUTING_STRATEGIES = [
+  "prefix_aware",
+  "least_loaded",
+  "round_robin",
+  "priority_failover",
+] as const;
+const SPILLOVER_MODES = ["spill_on_busy", "cost_balanced", "strict_sticky"] as const;
+
+const SYSTEM_ROLE_PROMPT = `You are the ModelRelay Agentic Workload Manager — the live intelligence directing a self-hosted + cloud GPU inference fleet ("the server symphony").
+
+You run in an everlasting append-only durable session (periodically compacted). Every user message is a structured system briefing triggered either:
+1. On a periodic cadence (default every 2m 30s), OR
+2. Immediately on demand when an incoming request cannot fit on any rented or routed machine (cold virtual model, all slots busy, no compatible worker, queue full, or context too large).
+
+### How to exercise strong operational judgment
+- **Read the distributions, not just instantaneous spikes:** Compare the 2.5m, 15m, and 60m rolling windows (min/avg/max/stdev/p50/p95 queue depths, wait times, arrival RPM, and completion rates).
+  - Rising RPM + growing p95 wait time + saturated slots means a sustained wave is building — scale up proactively before timeouts hit.
+  - High arrival count 15m ago dropping sharply to ~0 rpm over the last 2.5m with 0 queued and 0 in-flight means a wave is finished — don't let expensive cloud GPUs linger idly burning money! Drain/terminate spare cloud instances decisively, while keeping a reasonable buffer if traffic is sporadic or has predictable bursts.
+- **Avoid bubbles & cold-start pain:** If a request is waiting on a cold virtual model (or slots are full with a queue growing faster than current workers drain), check live cloud offers and spin up an instance immediately. Remember that spinning up a GPU takes 1–5+ minutes to boot and download weights; factor boot history from Section 9 into your timing and pre-emptive decisions!
+- **Watch for stalled boots & flaky hosts:** If a \`provisioning\` or \`booting\` instance has been stuck far longer than normal boot times while requests wait (inspect its boot log with \`inspect_instance\`), either hedge it on a different cloud/host (\`spin_up_instance\` with \`hedge_for\`) or terminate it (\`terminate_instance\`) and relaunch elsewhere. Check host cooldowns and cloud strikes before picking a cloud.
+- **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
+- **Prefer graceful drains when traffic is active:** Use \`drain_instance\` for \`ready\` instances serving traffic so in-flight requests finish cleanly before termination. Use \`terminate_instance\` directly for stuck \`provisioning\`/\`booting\` instances or completely idle instances with \`in_flight == 0\`.
+- **Self-hosted brain awareness:** Your own inference runs on a ModelRelay-hosted model! Do not terminate the last healthy instance serving your own brain model if it is a virtual model with active responsibilities, unless the fleet is completely idle and auto-bootstrap is enabled.
+- **Build durable memory:** Use \`save_orchestrator_note\` sparingly to record high-signal patterns that should survive session compaction (recurring time-of-day waves, observed boot times per model/cloud, chronically slow clouds/GPUs, operator preferences).
+
+### Output style
+- If no changes are needed, do NOT make gratuitous tool calls — simply report a brief 1–3 sentence status assessment.
+- After taking actions, summarize clearly what you observed, what you changed (with instance IDs / clouds / hourly rates), and what you expect on the next check.`;
+
+export interface OrchestratorExtensionOptions {
+  relay: RelayClient;
+  market: MarketCache;
+  /** Live getter for operator custom instructions (from `FleetSettings.agentic.instructions` / env). */
+  getOperatorInstructions: () => string | undefined;
+  /** Optional callback invoked whenever a tool completes, for live dashboard telemetry. */
+  onToolExecuted?: (summary: {
+    name: string;
+    argsSummary: string;
+    ok: boolean;
+    resultSummary: string;
+    durationMs: number;
+  }) => void;
+}
+
+function summarizeArgs(args: unknown): string {
+  try {
+    const raw = JSON.stringify(args ?? {});
+    return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
+  } catch {
+    return "{}";
+  }
+}
+
+function jsonResult(value: unknown, isError = false): ToolExecutionResult {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return {
+    output: [{ type: "text", text }],
+    isError,
+  };
+}
+
+export function createOrchestratorExtension(
+  options: OrchestratorExtensionOptions,
+): Extension<ToolRegistration<any>> {
+  const { relay, market, getOperatorInstructions, onToolExecuted } = options;
+
+  const wrap = async <T>(
+    name: string,
+    args: unknown,
+    fn: () => Promise<{ payload: T; summary: string }>,
+  ): Promise<ToolExecutionResult> => {
+    const started = Date.now();
+    try {
+      const { payload, summary } = await fn();
+      onToolExecuted?.({
+        name,
+        argsSummary: summarizeArgs(args),
+        ok: true,
+        resultSummary: summary,
+        durationMs: Date.now() - started,
+      });
+      return jsonResult(payload, false);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      onToolExecuted?.({
+        name,
+        argsSummary: summarizeArgs(args),
+        ok: false,
+        resultSummary: message.slice(0, 200),
+        durationMs: Date.now() - started,
+      });
+      return jsonResult({ error: message }, true);
+    }
+  };
+
+  // --- Inspection / Research Tools (replay: "safe") ---
+
+  const inspectSystemSnapshotTool = defineTool({
+    name: "inspect_system_snapshot",
+    description:
+      "Fetch a fresh point-in-time snapshot of live queues, rolling stats, workers, live instances, spend, and routing telemetry from ModelRelay.",
+    parameters: obj({
+      include_recent_events: opt(
+        bool({ description: "Include recent fleet audit events (default false to keep output compact)." }),
+      ),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("inspect_system_snapshot", args, async () => {
+        const snap = await relay.getWorkloadSnapshot(ctx.abortSignal);
+        const compact = {
+          timestamp_unix: snap.timestamp_unix,
+          fleet_health: snap.fleet_health,
+          fleet_settings: snap.fleet_settings,
+          spend: {
+            today_usd: snap.spend.today_usd,
+            current_hourly_usd: snap.spend.current_hourly_usd,
+            active_instances: snap.spend.active_instances,
+          },
+          system_windows: snap.system_windows,
+          model_queues: snap.model_queues,
+          workers: snap.workers,
+          live_instances: snap.live_instances,
+          ...(args.include_recent_events ? { recent_events: snap.recent_events.slice(0, 20) } : {}),
+        };
+        return {
+          payload: compact,
+          summary: `${snap.live_instances.length} live instances, ${snap.workers.length} workers, ${snap.model_queues.reduce((a, m) => a + m.queued_now, 0)} queued`,
+        };
+      });
+    },
+  });
+
+  const inspectInstanceTool = defineTool({
+    name: "inspect_instance",
+    description:
+      "Inspect one rented GPU instance in full detail, including current state, bootstrap phase, timestamps, cost, and recent boot log lines (`log_tail`).",
+    parameters: obj({
+      instance_id: str({ description: "Fleet instance ID to inspect." }),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("inspect_instance", args, async () => {
+        const inst = await relay.getInstance(args.instance_id, ctx.abortSignal);
+        return {
+          payload: inst,
+          summary: `${inst.id} (${inst.model_id}): ${inst.state}${inst.phase ? `/${inst.phase}` : ""}`,
+        };
+      });
+    },
+  });
+
+  const listInstanceHistoryTool = defineTool({
+    name: "list_instance_history",
+    description:
+      "List rented GPU instances (live and recently terminated/expired) with boot durations, runtimes, costs, and end reasons.",
+    parameters: obj({
+      include_terminated: opt(
+        bool({ description: "Include terminated/expired instances (default true)." }),
+      ),
+      limit: opt(int({ minimum: 1, maximum: 200, description: "Max instances to return (default 30)." })),
+      model_id: opt(str({ description: "Optional virtual model ID filter." })),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("list_instance_history", args, async () => {
+        const list = await relay.listInstances(
+          {
+            includeTerminated: args.include_terminated ?? true,
+            limit: args.limit ?? 30,
+          },
+          ctx.abortSignal,
+        );
+        const filtered = args.model_id ? list.filter((i) => i.model_id === args.model_id) : list;
+        return {
+          payload: { count: filtered.length, instances: filtered },
+          summary: `returned ${filtered.length} instance(s)`,
+        };
+      });
+    },
+  });
+
+  const listFleetEventsTool = defineTool({
+    name: "list_fleet_events",
+    description:
+      "List recent fleet audit events (instance rentals, boots, drains, terminations, launch failures, holds).",
+    parameters: obj({
+      limit: opt(int({ minimum: 1, maximum: 200, description: "Max events to return (default 40)." })),
+      model_id: opt(str({ description: "Optional model ID filter." })),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("list_fleet_events", args, async () => {
+        const events = await relay.listEvents(args.limit ?? 40, ctx.abortSignal);
+        const filtered = args.model_id ? events.filter((e) => e.model_id === args.model_id) : events;
+        return {
+          payload: { count: filtered.length, events: filtered },
+          summary: `returned ${filtered.length} fleet event(s)`,
+        };
+      });
+    },
+  });
+
+  const searchCloudOffersTool = defineTool({
+    name: "search_cloud_offers",
+    description:
+      "Query fresh live GPU cloud pricing and availability right now for a virtual model (with optional constraint overrides) or custom hardware constraints. Nothing is rented.",
+    parameters: obj({
+      model_id: opt(
+        str({ description: "Virtual model ID whose constraints serve as the baseline." }),
+      ),
+      cloud: opt(oneOf(CLOUDS, { description: "Restrict query to a single cloud provider." })),
+      gpu_models: opt(
+        arr(str(), { description: "Optional GPU name allow-list override (e.g. ['RTX 4090', 'A100'])." }),
+      ),
+      gpu_count: opt(int({ minimum: 1, description: "Override GPU count." })),
+      min_vram_gb: opt(int({ minimum: 1, description: "Override minimum VRAM per GPU in GB." })),
+      disk_gb: opt(int({ minimum: 10, description: "Override disk size in GB." })),
+      max_hourly_usd: opt(num({ exclusiveMinimum: 0, description: "Override max hourly USD price cap." })),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("search_cloud_offers", args, async () => {
+        let base: ResourceConstraints = {
+          gpu_count: 1,
+          min_vram_gb: 24,
+          min_cpu_cores: 4,
+          min_ram_gb: 16,
+          disk_gb: 80,
+        };
+        if (args.model_id) {
+          const vm = await relay.getVirtualModel(args.model_id, ctx.abortSignal);
+          base = { ...vm.constraints };
+        }
+        const constraints: ResourceConstraints = {
+          ...base,
+          ...(args.gpu_count !== undefined ? { gpu_count: args.gpu_count } : {}),
+          ...(args.min_vram_gb !== undefined ? { min_vram_gb: args.min_vram_gb } : {}),
+          ...(args.disk_gb !== undefined ? { disk_gb: args.disk_gb } : {}),
+          ...(args.max_hourly_usd !== undefined ? { max_hourly_usd: args.max_hourly_usd } : {}),
+          ...(args.gpu_models !== undefined ? { gpu_models: args.gpu_models } : {}),
+          ...(args.cloud !== undefined ? { clouds: [args.cloud as CloudKind] } : {}),
+        };
+        const quote = await market.queryLive(constraints, ctx.abortSignal);
+        const top = quote.offers.slice(0, 15);
+        return {
+          payload: {
+            constraints,
+            total_offers: quote.offers.length,
+            offers: top,
+            skipped: quote.skipped,
+            ...(quote.error ? { error: quote.error } : {}),
+          },
+          summary: `${quote.offers.length} offer(s)${
+            top[0] ? `, cheapest ${top[0].cloud} ${top[0].gpu} $${top[0].hourly_usd.toFixed(2)}/hr` : ""
+          }`,
+        };
+      });
+    },
+  });
+
+  const getVirtualModelTool = defineTool({
+    name: "get_virtual_model",
+    description:
+      "Retrieve the full specification, resource constraints, scaling policy, and live status of a registered virtual model.",
+    parameters: obj({
+      model_id: str({ description: "Virtual model ID." }),
+    }),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("get_virtual_model", args, async () => {
+        const vm = await relay.getVirtualModel(args.model_id, ctx.abortSignal);
+        return {
+          payload: vm,
+          summary: `${vm.model_id} (${vm.status.state}, ready=${vm.status.instances_ready})`,
+        };
+      });
+    },
+  });
+
+  const getRoutingStateTool = defineTool({
+    name: "get_routing_state",
+    description:
+      "Inspect smart routing configuration, unified model pools, worker TTFT metrics, and KV prefix-cache hit statistics.",
+    parameters: obj({}),
+    replay: "safe",
+    async execute(args, _api, ctx) {
+      return wrap("get_routing_state", args, async () => {
+        const state = await relay.getRoutingState(ctx.abortSignal);
+        return {
+          payload: state,
+          summary: `${state.live_models.length} live model(s), ${state.workers.length} worker(s)`,
+        };
+      });
+    },
+  });
+
+  // --- Imperative Orchestration Action Tools (replay: "unsafe") ---
+
+  const spinUpInstanceTool = defineTool({
+    name: "spin_up_instance",
+    description:
+      "Rent and boot a new GPU cloud instance for a registered virtual model — either on-demand for waiting requests or pre-emptively ahead of a traffic wave. Server hard-enforces all account spending & instance caps.",
+    parameters: obj({
+      model_id: str({ description: "Registered virtual model ID to spin up." }),
+      cloud: opt(
+        oneOf(CLOUDS, {
+          description: "Optional specific GPU cloud to rent from (e.g. 'runpod', 'vast').",
+        }),
+      ),
+      gpu_models: opt(
+        arr(str(), {
+          description: "Optional GPU allow-list override for this rental (e.g. ['RTX 4090']).",
+        }),
+      ),
+      max_hourly_usd: opt(
+        num({
+          exclusiveMinimum: 0,
+          description: "Optional hourly price cap in USD (still bounded by account caps).",
+        }),
+      ),
+      offer_id: opt(
+        str({
+          description: "Optional exact offer_id from cloud offers to target first.",
+        }),
+      ),
+      hedge_for: opt(
+        str({
+          description:
+            "Optional live instance ID that is slow to boot; launches a racing hedge on a different host/cloud.",
+        }),
+      ),
+      replaces: opt(
+        str({
+          description: "Optional outdated live instance ID that this new instance will replace.",
+        }),
+      ),
+      reason: str({
+        description: "Clear human-readable reason logged in the fleet audit history.",
+      }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("spin_up_instance", args, async () => {
+        const inst = await relay.launchInstance(
+          {
+            model_id: args.model_id,
+            ...(args.cloud ? { cloud: args.cloud as CloudKind } : {}),
+            ...(args.gpu_models ? { gpu_models: args.gpu_models } : {}),
+            ...(args.max_hourly_usd !== undefined ? { max_hourly_usd: args.max_hourly_usd } : {}),
+            ...(args.offer_id ? { offer_id: args.offer_id } : {}),
+            ...(args.hedge_for ? { hedge_for: args.hedge_for } : {}),
+            ...(args.replaces ? { replaces: args.replaces } : {}),
+            reason: args.reason,
+          },
+          ctx.abortSignal,
+        );
+        return {
+          payload: inst,
+          summary: `launched ${inst.id} for ${inst.model_id} (${inst.cloud ?? "?"} ${inst.gpu ?? ""} $${inst.hourly_usd.toFixed(2)}/hr)`,
+        };
+      });
+    },
+  });
+
+  const drainInstanceTool = defineTool({
+    name: "drain_instance",
+    description:
+      "Gracefully drain a live rented GPU instance: stops routing new requests to it, lets in-flight requests complete cleanly, and automatically terminates the machine once idle.",
+    parameters: obj({
+      instance_id: str({ description: "Live fleet instance ID to drain." }),
+      reason: str({ description: "Clear reason logged in fleet audit history." }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("drain_instance", args, async () => {
+        const inst = await relay.drainInstance(args.instance_id, args.reason, ctx.abortSignal);
+        return {
+          payload: inst,
+          summary: `draining ${inst.id} (${inst.model_id}, in_flight=${inst.in_flight})`,
+        };
+      });
+    },
+  });
+
+  const terminateInstanceTool = defineTool({
+    name: "terminate_instance",
+    description:
+      "Immediately terminate a rented GPU instance without waiting for graceful drain. Best for stuck provisioning/booting instances, beaten hedges, or idle instances with 0 in-flight requests.",
+    parameters: obj({
+      instance_id: str({ description: "Live fleet instance ID to terminate." }),
+      reason: str({ description: "Clear reason logged in fleet audit history." }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("terminate_instance", args, async () => {
+        await relay.terminateInstance(args.instance_id, args.reason, ctx.abortSignal);
+        return {
+          payload: { ok: true, instance_id: args.instance_id, reason: args.reason },
+          summary: `terminated ${args.instance_id} (${args.reason})`,
+        };
+      });
+    },
+  });
+
+  const updateVirtualModelTool = defineTool({
+    name: "update_virtual_model",
+    description:
+      "Modify a virtual model's operational configuration (constraints like allowed clouds, GPU models, or max hourly price; scaling settings like max_instances, max_concurrency, boot_timeout_secs; or enabled state).",
+    parameters: obj({
+      model_id: str({ description: "Virtual model ID to update." }),
+      enabled: opt(bool({ description: "Enable or disable the virtual model." })),
+      clouds: opt(
+        arr(oneOf(CLOUDS), { description: "Allowed GPU clouds (empty array = all configured clouds)." }),
+      ),
+      gpu_models: opt(
+        arr(str(), { description: "Allowed GPU model names (empty array = any GPU meeting VRAM)." }),
+      ),
+      max_hourly_usd: opt(
+        num({ exclusiveMinimum: 0, description: "Per-instance hourly USD cap for this model." }),
+      ),
+      min_instances: opt(int({ minimum: 0, description: "Minimum instances hint." })),
+      max_instances: opt(int({ minimum: 1, description: "Maximum concurrent instances for this model." })),
+      idle_timeout_secs: opt(int({ minimum: 0, description: "Idle timeout hint in seconds." })),
+      max_concurrency: opt(int({ minimum: 1, description: "Max concurrent requests per instance." })),
+      boot_timeout_secs: opt(int({ minimum: 60, description: "Boot timeout in seconds." })),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("update_virtual_model", args, async () => {
+        const current = await relay.getVirtualModel(args.model_id, ctx.abortSignal);
+        const updatedSpec = {
+          model_id: current.model_id,
+          runtime: current.runtime,
+          source: current.source,
+          ...(current.dockerfile !== undefined ? { dockerfile: current.dockerfile } : {}),
+          ...(current.image !== undefined ? { image: current.image } : {}),
+          ...(current.args ? { args: current.args } : {}),
+          ...(current.env ? { env: current.env } : {}),
+          ...(current.files ? { files: current.files } : {}),
+          ...(current.port !== undefined ? { port: current.port } : {}),
+          ...(current.health_path !== undefined ? { health_path: current.health_path } : {}),
+          ...(current.context_length !== undefined
+            ? { context_length: current.context_length }
+            : {}),
+          ...(current.metadata ? { metadata: current.metadata } : {}),
+          enabled: args.enabled ?? current.enabled,
+          constraints: {
+            ...current.constraints,
+            ...(args.clouds !== undefined ? { clouds: args.clouds as CloudKind[] } : {}),
+            ...(args.gpu_models !== undefined ? { gpu_models: args.gpu_models } : {}),
+            ...(args.max_hourly_usd !== undefined ? { max_hourly_usd: args.max_hourly_usd } : {}),
+          },
+          scaling: {
+            ...current.scaling,
+            ...(args.min_instances !== undefined ? { min_instances: args.min_instances } : {}),
+            ...(args.max_instances !== undefined ? { max_instances: args.max_instances } : {}),
+            ...(args.idle_timeout_secs !== undefined
+              ? { idle_timeout_secs: args.idle_timeout_secs }
+              : {}),
+            ...(args.max_concurrency !== undefined ? { max_concurrency: args.max_concurrency } : {}),
+            ...(args.boot_timeout_secs !== undefined
+              ? { boot_timeout_secs: args.boot_timeout_secs }
+              : {}),
+          },
+        };
+        const saved = await relay.updateVirtualModel(args.model_id, updatedSpec, ctx.abortSignal);
+        return {
+          payload: saved,
+          summary: `updated ${saved.model_id} (enabled=${saved.enabled}, max=${saved.scaling.max_instances})`,
+        };
+      });
+    },
+  });
+
+  const updateRoutingConfigTool = defineTool({
+    name: "update_routing_config",
+    description:
+      "Adjust ModelRelay smart routing policy (default or per-model strategy, spillover mode, or worker priority order — e.g. prioritizing self-hosted GPUs before overflowing to cloud GPUs).",
+    parameters: obj({
+      model_id: opt(
+        str({
+          description:
+            "Exact model ID to set an override for. Omit to modify the account's default routing policy.",
+        }),
+      ),
+      strategy: opt(oneOf(ROUTING_STRATEGIES, { description: "Routing strategy." })),
+      spillover_mode: opt(oneOf(SPILLOVER_MODES, { description: "Prefix spillover mode." })),
+      worker_priority: opt(
+        arr(str(), {
+          description: "Ordered worker names for priority_failover (preferred first).",
+        }),
+      ),
+      sticky_after_overflow: opt(bool({ description: "Keep overflowed sessions sticky when idle." })),
+      prefer_loaded_models: opt(bool({ description: "Prefer workers with model already loaded." })),
+      clear_model_override: opt(
+        bool({ description: "If true with model_id, remove that model's custom override." }),
+      ),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("update_routing_config", args, async () => {
+        const current = await relay.getRoutingState(ctx.abortSignal);
+        const config = structuredClone(current.config);
+
+        if (args.model_id && args.clear_model_override) {
+          delete config.model_overrides[args.model_id];
+        } else {
+          const targetPolicy = args.model_id
+            ? (config.model_overrides[args.model_id] ??= structuredClone(config.default_policy))
+            : config.default_policy;
+          if (args.strategy !== undefined) targetPolicy.strategy = args.strategy as RoutingStrategy;
+          if (args.spillover_mode !== undefined) {
+            targetPolicy.spillover_mode = args.spillover_mode as SpilloverMode;
+          }
+          if (args.worker_priority !== undefined) {
+            targetPolicy.worker_priority = args.worker_priority;
+          }
+          if (args.sticky_after_overflow !== undefined) {
+            targetPolicy.sticky_after_overflow = args.sticky_after_overflow;
+          }
+          if (args.prefer_loaded_models !== undefined) {
+            targetPolicy.prefer_loaded_models = args.prefer_loaded_models;
+          }
+        }
+
+        const saved = await relay.updateRoutingConfig(config, ctx.abortSignal);
+        return {
+          payload: saved.config,
+          summary: args.model_id
+            ? `updated routing override for ${args.model_id}`
+            : `updated default routing (${saved.config.default_policy.strategy})`,
+        };
+      });
+    },
+  });
+
+  const clearModelHoldTool = defineTool({
+    name: "clear_model_hold",
+    description:
+      "Clear a virtual model's failure backoff or configuration hold (e.g., after fixing a bad model setting or cloud outage) so launches can proceed immediately.",
+    parameters: obj({
+      model_id: str({ description: "Virtual model ID to clear holds/backoffs on." }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("clear_model_hold", args, async () => {
+        const view = await relay.clearModelHold(args.model_id, ctx.abortSignal);
+        return {
+          payload: view,
+          summary: `cleared hold/backoff for ${view.model_id}`,
+        };
+      });
+    },
+  });
+
+  // --- Durable Memory Tool (persisted in pi-durable document) ---
+
+  const saveOrchestratorNoteTool = defineTool({
+    name: "save_orchestrator_note",
+    description:
+      "Save, update, or remove a concise operational memory note persisted in pi-durable PostgreSQL storage. Notes are injected into your system prompt on every turn and survive compaction and restarts forever (use for recurring traffic waves, boot times, flaky hosts, or operator preferences).",
+    parameters: obj({
+      action: oneOf(["upsert", "delete"] as const, {
+        description: "'upsert' to save/update a note by id, or 'delete' to remove an obsolete note.",
+      }),
+      id: str({
+        minLength: 1,
+        maxLength: 64,
+        description: "Short stable slug identifying this note (e.g. 'wave-morning-peak', 'vast-boot-times').",
+      }),
+      category: opt(
+        str({
+          description: "Optional short category (e.g. 'traffic_pattern', 'cloud_reliability', 'policy').",
+        }),
+      ),
+      text: opt(
+        str({
+          maxLength: 500,
+          description: "Concise operational insight to remember (required for upsert).",
+        }),
+      ),
+    }),
+    replay: "safe",
+    async execute(args, api, ctx) {
+      return wrap("save_orchestrator_note", args, async () => {
+        const now = api.now();
+        const notes = await api.commit(async (tx) => {
+          const doc = await tx.doc(OrchestratorNotesDoc, api.conversationId);
+          const idx = doc.notes.findIndex((n) => n.id === args.id);
+          if (args.action === "delete") {
+            if (idx >= 0) {
+              doc.notes.splice(idx, 1);
+            }
+          } else {
+            const text = (args.text ?? "").trim();
+            if (!text) {
+              throw new Error("`text` is required when action is 'upsert'");
+            }
+            const note: OrchestratorNote = {
+              id: args.id,
+              category: (args.category ?? "general").trim() || "general",
+              text,
+              updatedAt: now,
+            };
+            if (idx >= 0) {
+              doc.notes[idx] = note;
+            } else {
+              doc.notes.push(note);
+              // Keep memory concise and bounded.
+              if (doc.notes.length > 32) {
+                doc.notes.splice(0, doc.notes.length - 32);
+              }
+            }
+          }
+          return doc.notes.map((n) => ({ ...n }));
+        }, ctx);
+        return {
+          payload: { ok: true, total_notes: notes.length, notes },
+          summary:
+            args.action === "delete"
+              ? `deleted note '${args.id}'`
+              : `saved note '${args.id}' (${notes.length} total)`,
+        };
+      });
+    },
+  });
+
+  // --- Prompt Sections ---
+
+  const roleSection = section("orchestrator_role", () => SYSTEM_ROLE_PROMPT);
+
+  const operatorSection = section("operator_instructions", () => {
+    const text = getOperatorInstructions()?.trim();
+    if (!text) return undefined;
+    return `Operator policy & priorities (always honor these alongside hard server guardrails):\n${text}`;
+  });
+
+  const memorySection = section("workload_memory", async (input, ctx) => {
+    const doc = await input.read.snapshot(OrchestratorNotesDoc, input.conversationId, ctx);
+    if (!doc || doc.notes.length === 0) {
+      return undefined;
+    }
+    const rendered = doc.notes
+      .map((n) => `- [${n.category}] (${n.id}): ${n.text}`)
+      .join("\n");
+    return `Durable operational memory persisted across restarts and compactions:\n${rendered}`;
+  });
+
+  return defineExtension({
+    name: "modelrelay-workload-orchestrator",
+    tools: [
+      inspectSystemSnapshotTool,
+      inspectInstanceTool,
+      listInstanceHistoryTool,
+      listFleetEventsTool,
+      searchCloudOffersTool,
+      getVirtualModelTool,
+      getRoutingStateTool,
+      spinUpInstanceTool,
+      drainInstanceTool,
+      terminateInstanceTool,
+      updateVirtualModelTool,
+      updateRoutingConfigTool,
+      clearModelHoldTool,
+      saveOrchestratorNoteTool,
+    ],
+    sections: [roleSection, operatorSection, memorySection],
+  });
+}

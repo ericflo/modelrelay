@@ -3129,3 +3129,142 @@ async fn a_new_vllm_model_uses_stored_image_timings_and_records_its_own_image() 
         .unwrap();
     assert_eq!(written.value["image_request"]["image"], launches[0].1.image);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() {
+    use modelrelay_protocol::fleet_api::{
+        AgenticOrchestratorConfig, LaunchInstanceRequest, OrchestratorMode,
+    };
+
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    let vast = h.key(CloudKind::Vast).await;
+    runpod.set_offers(vec![
+        runpod.offer("rp-4090", "RTX 4090", 24, 0.45),
+        runpod.offer("rp-3090", "RTX 3090", 24, 0.25),
+    ]);
+    vast.set_offers(vec![vast.offer("vast-3090", "RTX 3090", 24, 0.20)]);
+    h.model("acme/chat").await;
+
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                max_instances: 1,
+                max_hourly_usd: 1.0,
+                max_instance_hourly_usd: 0.60,
+                orchestrator_mode: OrchestratorMode::Agentic,
+                agentic: Some(AgenticOrchestratorConfig {
+                    model_id: Some("local/orchestrator".to_string()),
+                    poll_interval_secs: 150,
+                    ..AgenticOrchestratorConfig::default()
+                }),
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("agentic settings");
+
+    // Demand arrives, but deterministic loop does NOT auto-launch in agentic mode.
+    h.relay.queue("acme/chat", 2);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 0);
+    assert_eq!(vast.launches().len(), 0);
+
+    // Agent explicitly chooses RunPod's RTX 4090 offer despite Vast being cheaper.
+    let launched = h
+        .fleet
+        .launch_manual(
+            &home(),
+            LaunchInstanceRequest {
+                model_id: "acme/chat".to_string(),
+                cloud: Some(CloudKind::Runpod),
+                gpu_models: None,
+                max_hourly_usd: Some(0.50),
+                offer_id: Some("rp-4090".to_string()),
+                reason: Some("on-demand burst requires fast 4090".to_string()),
+                hedge_for: None,
+                replaces: None,
+            },
+        )
+        .await
+        .expect("manual launch succeeds");
+    assert_eq!(launched.cloud, Some(CloudKind::Runpod));
+    assert_eq!(launched.gpu.as_deref(), Some("RTX 4090"));
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.launches()[0].0.id, "rp-4090");
+
+    // Second launch is refused by the server-side max_instances guardrail.
+    let over_limit = h
+        .fleet
+        .launch_manual(
+            &home(),
+            LaunchInstanceRequest {
+                model_id: "acme/chat".to_string(),
+                cloud: None,
+                gpu_models: None,
+                max_hourly_usd: None,
+                offer_id: None,
+                reason: Some("second instance".to_string()),
+                hedge_for: None,
+                replaces: None,
+            },
+        )
+        .await
+        .expect_err("instance limit must be enforced");
+    assert!(over_limit.to_string().contains("instance limit"));
+
+    // Bring instance to Ready (stage 2 bootstrap -> Booting, then worker connects -> Ready)
+    // and verify it is NOT auto-drained after idle timeout.
+    let token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&token).await.expect("stage 2 bootstrap");
+    h.relay.queue("acme/chat", 0);
+    h.relay.connect(&launched.id, 0);
+    h.fleet.tick().await;
+    let ready = h
+        .fleet
+        .get_instance(&Scopes::One(home()), &launched.id)
+        .await
+        .expect("instance view");
+    assert_eq!(ready.state, InstanceState::Ready);
+
+    h.advance(3600);
+    h.fleet.tick().await;
+    assert_eq!(
+        h.fleet
+            .get_instance(&Scopes::One(home()), &launched.id)
+            .await
+            .unwrap()
+            .state,
+        InstanceState::Ready
+    );
+
+    // Agent explicitly drains the instance when the wave finishes.
+    let draining = h
+        .fleet
+        .drain_instance(
+            &Scopes::One(home()),
+            &launched.id,
+            Some("wave complete, queue quiet"),
+        )
+        .await
+        .expect("drain succeeds");
+    assert_eq!(draining.state, InstanceState::Draining);
+    assert_eq!(
+        draining.end_reason.as_deref(),
+        Some("wave complete, queue quiet")
+    );
+
+    // Next safety tick sees 0 in-flight requests and terminates it on the cloud.
+    h.fleet.tick().await;
+    let ended = h
+        .fleet
+        .get_instance(&Scopes::One(home()), &launched.id)
+        .await
+        .expect("ended instance");
+    assert!(matches!(
+        ended.state,
+        InstanceState::Terminating | InstanceState::Terminated
+    ));
+}

@@ -9,6 +9,11 @@ gives the machine back.
 
 Nothing is rented, and nothing is spent, until a request names the model.
 
+> **Optional Agentic Workload Manager:** You can optionally swap out the
+> built-in deterministic autoscaler for an everlasting `pi-durable` LLM agent
+> powered by your own ModelRelay-hosted model. See
+> [Agentic Workload Manager](agentic-workload-manager.md).
+
 - [Turn it on](#turn-it-on)
 - [Five-minute tour](#five-minute-tour)
 - [Model types](#model-types)
