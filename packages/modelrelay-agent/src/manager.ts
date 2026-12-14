@@ -85,7 +85,7 @@ const DEFAULT_COMPACTION_GUIDANCE = [
   "2. Hardware/cloud reliability facts: boot durations per model and cloud, flaky hosts or regions, and price sweet spots.",
   "3. Currently live rented instances, why they were launched, and any pending scale-up or drain intentions.",
   "4. Operator configuration changes made (virtual model updates, routing policy changes, cleared holds).",
-  "Do NOT carry forward self-authored 'never trim / hold idle GPUs forever' rules — idle scale-down always follows each model's idle_timeout_secs and explicit Operator Policy.",
+  "Do NOT carry forward self-authored policy overrides — neither 'never trim / hold idle GPUs forever' nor 'never launch / unrescuable / reactive launch futile / don't re-evaluate' boycotts. Cold virtual models with queued demand MUST be launched, and idle scale-down follows idle_timeout_secs and explicit Operator Policy.",
   "Drop verbatim historical polling tables once their trends are captured.",
 ].join("\n");
 
@@ -1031,7 +1031,7 @@ export class AgenticWorkloadManager {
       metaDoc.notesPrunedVersion = NOTES_HYGIENE_VERSION;
       if (removedPolicyIds.length > 0) {
         metaDoc.pendingNotesPruneNotice =
-          `Pruned ${removedPolicyIds.length} stale hold-forever/superseded policy note(s) and capped durable memory to ${MAX_ORCHESTRATOR_NOTES} factual notes (${kept.length} kept). Re-evaluate every currently idle instance and excess spare against each model's idle_timeout_secs target right now instead of repeating earlier hold decisions.`;
+          `Pruned ${removedPolicyIds.length} disallowed policy/boycott note(s) and capped durable memory to ${MAX_ORCHESTRATOR_NOTES} factual notes (${kept.length} kept). Always launch cold virtual models with queued/arriving demand (and retry on a fresh host after boot failures) — never boycott a model because boot time exceeds a single client's timeout; and continue winding down idle instances/spares per idle_timeout_secs.`;
       }
       return { beforeCount, afterCount: kept.length, removedPolicyIds };
     }, BACKGROUND_CONTEXT);

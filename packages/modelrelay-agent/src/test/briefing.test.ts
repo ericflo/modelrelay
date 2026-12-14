@@ -611,6 +611,20 @@ describe("formatWorkloadBriefing", () => {
     );
     assert.equal(
       isStaleHoldPolicyNote({
+        category: "capacity_policy",
+        text: "inkling-v5 NEVER SERVES: boot 12m vs 300s cliff => unrescuable. Don't re-evaluate.",
+      }),
+      true,
+    );
+    assert.equal(
+      isStaleHoldPolicyNote({
+        category: "general",
+        text: "Reactive launch futile for nemotron because clients cancel at 180s",
+      }),
+      true,
+    );
+    assert.equal(
+      isStaleHoldPolicyNote({
         category: "boot_times",
         text: "RunPod A40 boots flux in 1m14s; Vast A100 boots gemma in 10m30s",
       }),
@@ -619,5 +633,39 @@ describe("formatWorkloadBriefing", () => {
     const longText = "x".repeat(MAX_NOTE_TEXT_CHARS + 50);
     assert.equal(clampNoteText(longText).length, MAX_NOTE_TEXT_CHARS);
     assert.ok(clampNoteText(longText).endsWith("…"));
+  });
+
+  it("flags cold virtual models with queued demand as LAUNCH NOW in Section 1 and Section 4", () => {
+    const snap = sampleSnapshot();
+    snap.live_instances = [];
+    snap.model_queues[0]!.ready_workers = 0;
+    snap.model_queues[0]!.queued_now = 5;
+
+    const text = formatWorkloadBriefing(snap, sampleMarket(), {
+      kind: "on_demand",
+      events: [
+        {
+          seq: 1,
+          at: snap.timestamp_unix,
+          at_ms: snap.timestamp_ms,
+          account_id: snap.account_id,
+          model_id: "acme/qwen-72b",
+          request_id: "req-cold-1",
+          kind: "cold_virtual_model",
+          is_virtual_model: true,
+          is_unified_pool: false,
+          pool_member_models: [],
+          queue_depth_for_model: 5,
+          total_account_queue_depth: 5,
+          ready_workers_for_model: 0,
+          total_slots_for_model: 0,
+          busy_slots_for_model: 0,
+          queue_timeout_secs: 900,
+        },
+      ],
+    });
+
+    assert.match(text, /reason=cold_virtual_model.*\[COLD WITH QUEUED DEMAND — LAUNCH NOW\]/);
+    assert.match(text, /\* acme\/qwen-72b: queued_now=5.*\[COLD WITH QUEUED DEMAND — LAUNCH NOW\]/);
   });
 });

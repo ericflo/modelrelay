@@ -42,14 +42,26 @@ export type OrchestratorNotesState = {
 
 export const MAX_ORCHESTRATOR_NOTES = 16;
 export const MAX_NOTE_TEXT_CHARS = 320;
-export const NOTES_HYGIENE_VERSION = 1;
+export const NOTES_HYGIENE_VERSION = 2;
+
+export const NOTE_CATEGORIES = [
+  "boot_times",
+  "cloud_reliability",
+  "traffic_pattern",
+  "capacity_fact",
+  "telemetry",
+  "launch_failures",
+  "general",
+] as const;
+
+const DISALLOWED_POLICY_CATEGORIES = new Set(["policy", "capacity_policy"]);
 
 const STALE_HOLD_NOTE_PATTERN =
-  /\b(deep[- ]idle\s+hold|hold\s+(?:all|both|anchor|warm\s+box)|still\s+hold|no\s+\w+\s+box\s+is\s+safely\s+trimmable|untrimmable|only\s+viable\s+(?:posture|service\s+path)|no\s+cold\s+path|cold\s+(?:recovery|re-warm)\s+(?:is\s+)?not\s+(?:a\s+)?viable|budget\s+is\s+no\s+longer\s+the\s+binding|do\s+not\s+trim\s+at|aggregate\s+echo(?:es)?)\b/i;
+  /\b(deep[- ]idle\s+hold|hold\s+(?:all|both|anchor|warm\s+box)|still\s+hold|no\s+\w+\s+box\s+is\s+safely\s+trimmable|untrimmable|only\s+viable\s+(?:posture|service\s+path)|no\s+cold\s+path|cold\s+(?:recovery|re-warm)\s+(?:is\s+)?not\s+(?:a\s+)?viable|budget\s+is\s+no\s+longer\s+the\s+binding|do\s+not\s+trim\s+at|aggregate\s+echo(?:es)?|unrescuable|reactive\s+(?:cold[- ])?launch(?:es)?\s+(?:is\s+|are\s+)?futile|never\s+serves|don['’]?t\s+re-?evaluate|do\s+not\s+re-?evaluate|never\s+launch|boot\s+still\s+can['’]?t\s+beat\s+the\s+cliff)\b/i;
 
-/** Identify self-authored "hold idle GPUs forever" or superseded telemetry notes to prune. */
+/** Identify disallowed self-authored policy/boycott ("hold forever" or "never launch") notes. */
 export function isStaleHoldPolicyNote(note: Pick<OrchestratorNote, "category" | "text">): boolean {
-  if (note.category.trim().toLowerCase() === "policy") {
+  if (DISALLOWED_POLICY_CATEGORIES.has(note.category.trim().toLowerCase())) {
     return true;
   }
   return STALE_HOLD_NOTE_PATTERN.test(note.text);
@@ -133,12 +145,16 @@ You run in an everlasting append-only durable session (periodically compacted). 
     - If it has been idle past \`2x–3x idle_timeout_secs\` (or >=30 minutes idle with 0 recent traffic), terminate it unless explicit **Operator Policy** (\`operator_instructions\`) says to keep that model warm.
     - Any rented instance idle >=60 minutes with \`0\` arrivals in the 1h window **MUST** be terminated unless explicit **Operator Policy** pins it warm.
   - **Budget caps are safety ceilings, not spend targets:** Never rationalize holding idle GPUs because \`daily_budget_usd\` or \`max_hourly_usd\` still has headroom remaining.
-- **Avoid bubbles & cold-start pain during active waves:** If a request is waiting on a cold virtual model (or slots are full with a queue growing faster than current workers drain), check live cloud offers and spin up an instance immediately. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
+- **Cold-start & active-demand discipline (CRITICAL — reject the single-request futility fallacy):**
+  - **Always serve cold virtual models with active demand:** Whenever an enabled virtual model has \`ready_workers == 0\`, zero \`provisioning\`/\`booting\` instances, and \`queued_now > 0\` (flagged \`[COLD WITH QUEUED DEMAND — LAUNCH NOW]\` in Section 4) or active/retrying arrivals, **you MUST launch an instance immediately** (within account guardrails when matching cloud offers exist).
+  - **Never boycott a model because boot time exceeds a single client's timeout:** Even if individual clients cancel at 180s–300s while a model takes 5–20+ minutes to cold-boot, real traffic arrives as streams and retries — booting warms the model so all subsequent requests and retries succeed immediately. Refusing to boot because *"the first request will cancel before boot completes"* creates a permanent zero-availability deadlock (\`0 done / 100% cancelled\`) and is strictly forbidden.
+  - **Always retry on a fresh host after a boot failure:** If an instance fails to boot (e.g., old NVIDIA/CUDA driver, bad host, download stall), the server automatically blacklists the bad host and records driver/host requirements (such as \`min_driver_cuda\`). While demand is still queued or arriving, immediately retry launching on a clean host rather than giving up on the model.
+- **Avoid bubbles & cold-start pain during active waves:** If slots are full with a queue growing faster than current workers drain, check live cloud offers and spin up additional capacity before timeouts hit. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
 - **Watch for stalled boots & flaky hosts:** If a \`provisioning\` or \`booting\` instance has been stuck far longer than normal boot times while requests wait (inspect its boot log with \`inspect_instance\`), either hedge it on a different cloud/host (\`spin_up_instance\` with \`hedge_for\`) or terminate it (\`terminate_instance\`) and relaunch elsewhere. Check host cooldowns and cloud strikes before picking a cloud.
 - **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
 - **Prefer graceful drains when traffic is active:** Use \`drain_instance\` for \`ready\` instances serving traffic so in-flight requests finish cleanly before termination. Use \`terminate_instance\` directly for stuck \`provisioning\`/\`booting\` instances or completely idle instances with \`in_flight == 0\`.
 - **Self-hosted brain awareness:** Your own inference runs on a ModelRelay-hosted model! Do not terminate the last healthy instance serving your own brain model if it is a virtual model with active responsibilities, unless the fleet is completely idle and auto-bootstrap is enabled.
-- **Build lean, factual durable memory:** Use \`save_orchestrator_note\` sparingly (hard cap: 16 notes, <=320 chars each) ONLY for objective empirical facts that should survive compaction (measured boot times per model/cloud, GPU/cloud reliability quirks, observed throughput ceilings, recurring time-of-day schedules). **Never author permanent "never trim / hold forever / ignore idle_timeout" policy rules in notes** — only explicit Operator Policy (\`operator_instructions\`) can override idle scale-down rules. Delete obsolete notes when conditions change. Saved notes and operator policy are delivered append-only in briefings (never mutating this system prompt, preserving KV prefix cache across turns).
+- **Build lean, factual durable memory:** Use \`save_orchestrator_note\` sparingly (hard cap: 16 notes, <=320 chars each) ONLY for objective empirical facts that should survive compaction (measured boot times per model/cloud, GPU/cloud reliability quirks, observed throughput ceilings, recurring time-of-day schedules). **Never author policy overrides in notes — neither "hold forever / never trim" nor "never launch / unrescuable / reactive launch futile / don't re-evaluate" boycotts** (such notes are rejected by the tool; only explicit Operator Policy in \`operator_instructions\` sets policy overrides). Delete obsolete notes when conditions change. Saved notes and operator policy are delivered append-only in briefings (never mutating this system prompt, preserving KV prefix cache across turns).
 
 ### Output style
 - If no changes are needed, do NOT make gratuitous tool calls — simply report a brief 1–3 sentence status assessment.
@@ -674,7 +690,7 @@ export function createOrchestratorExtension(
   const saveOrchestratorNoteTool = defineTool({
     name: "save_orchestrator_note",
     description:
-      "Save, update, list, or remove concise empirical memory notes persisted in pi-durable PostgreSQL storage (capped at 16 notes, <=320 chars each). Record only objective facts (boot times, hardware reliability, throughput limits, traffic schedules) — never write permanent 'hold forever / never trim' policy overrides. Notes survive compaction without invalidating your KV prefix cache.",
+      "Save, update, list, or remove concise empirical memory notes persisted in pi-durable PostgreSQL storage (capped at 16 notes, <=320 chars each). Record ONLY objective facts (boot times, hardware reliability, throughput ceilings, traffic schedules) — self-authored policy overrides ('policy'/'capacity_policy', 'hold forever', 'never launch', 'unrescuable', 'don't re-evaluate') are rejected. Notes survive compaction without invalidating your KV prefix cache.",
     parameters: obj({
       action: oneOf(["upsert", "delete", "list"] as const, {
         description:
@@ -689,9 +705,9 @@ export function createOrchestratorExtension(
         }),
       ),
       category: opt(
-        str({
+        oneOf(NOTE_CATEGORIES, {
           description:
-            "Optional short factual category (e.g. 'boot_times', 'cloud_reliability', 'traffic_pattern', 'capacity_fact').",
+            "Factual category ('boot_times', 'cloud_reliability', 'traffic_pattern', 'capacity_fact', 'telemetry', 'launch_failures', or 'general'). Policy override categories are disallowed.",
         }),
       ),
       text: opt(
@@ -717,6 +733,18 @@ export function createOrchestratorExtension(
         if (!id) {
           throw new Error("`id` is required when action is 'upsert' or 'delete'");
         }
+        if (args.action === "upsert") {
+          const text = clampNoteText(args.text ?? "");
+          if (!text) {
+            throw new Error("`text` is required when action is 'upsert'");
+          }
+          const category = (args.category ?? "general").trim() || "general";
+          if (isStaleHoldPolicyNote({ category, text })) {
+            throw new Error(
+              "Rejected policy/boycott note: durable memory is for objective empirical facts only (boot times, hardware reliability, throughput limits, traffic schedules). Never store 'policy'/'capacity_policy', 'hold forever', 'never launch', 'unrescuable', or 'don't re-evaluate' rules — only explicit Operator Policy (operator_instructions) sets policy overrides.",
+            );
+          }
+        }
         const now = api.now();
         const notes = await api.commit(async (tx) => {
           const doc = await tx.doc(OrchestratorNotesDoc, api.conversationId);
@@ -727,9 +755,6 @@ export function createOrchestratorExtension(
             }
           } else {
             const text = clampNoteText(args.text ?? "");
-            if (!text) {
-              throw new Error("`text` is required when action is 'upsert'");
-            }
             const note: OrchestratorNote = {
               id,
               category: (args.category ?? "general").trim() || "general",

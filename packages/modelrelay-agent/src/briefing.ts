@@ -214,6 +214,17 @@ export function formatWorkloadBriefing(
     }
   }
 
+  // Track enabled virtual models and active/starting instance counts for cold-demand cues.
+  const enabledVirtualModels = new Set(
+    snapshot.virtual_models.filter((v) => v.enabled).map((v) => v.model_id),
+  );
+  const liveOrStartingByModel = new Map<string, number>();
+  for (const inst of snapshot.live_instances) {
+    if (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting") {
+      liveOrStartingByModel.set(inst.model_id, (liveOrStartingByModel.get(inst.model_id) ?? 0) + 1);
+    }
+  }
+
   // Trigger specifics for on-demand wakes
   if (trigger.kind === "on_demand") {
     lines.push("");
@@ -227,8 +238,14 @@ export function formatWorkloadBriefing(
         : ev.is_unified_pool
           ? `grouped(${(ev.pool_member_models ?? []).join(",")})`
           : "real";
+      const coldCue =
+        ev.is_virtual_model &&
+        enabledVirtualModels.has(ev.model_id) &&
+        (liveOrStartingByModel.get(ev.model_id) ?? 0) === 0
+          ? " [COLD WITH QUEUED DEMAND — LAUNCH NOW]"
+          : "";
       lines.push(
-        `  - model=${ev.model_id} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}`,
+        `  - model=${ev.model_id} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}${coldCue}`,
       );
     }
     if (trigger.events.length > 15) {
@@ -326,8 +343,15 @@ export function formatWorkloadBriefing(
         mq.oldest_wait_ms !== undefined
           ? ` | oldest_wait=${fmtDuration(mq.oldest_wait_ms / 1000)}`
           : "";
+      const coldQueuedCue =
+        mq.queued_now > 0 &&
+        mq.ready_workers === 0 &&
+        enabledVirtualModels.has(mq.model_id) &&
+        (liveOrStartingByModel.get(mq.model_id) ?? 0) === 0
+          ? " [COLD WITH QUEUED DEMAND — LAUNCH NOW]"
+          : "";
       lines.push(
-        `  * ${mq.model_id}: queued_now=${mq.queued_now}${oldestPart}${deadlinePart} | in_flight=${mq.in_flight}/${mq.total_slots} slots | ready_workers=${mq.ready_workers} | last_req=${fmtAge(nowUnix, mq.last_request_at)}`,
+        `  * ${mq.model_id}: queued_now=${mq.queued_now}${oldestPart}${deadlinePart} | in_flight=${mq.in_flight}/${mq.total_slots} slots | ready_workers=${mq.ready_workers} | last_req=${fmtAge(nowUnix, mq.last_request_at)}${coldQueuedCue}`,
       );
       for (const w of mq.windows) {
         if (
