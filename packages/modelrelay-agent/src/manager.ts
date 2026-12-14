@@ -28,7 +28,11 @@ import {
 } from "@earendil-works/pi-durable";
 import { formatWorkloadBriefing, type BriefingAnchorContext } from "./briefing.js";
 import {
+  clampNoteText,
   createOrchestratorExtension,
+  isStaleHoldPolicyNote,
+  MAX_ORCHESTRATOR_NOTES,
+  NOTES_HYGIENE_VERSION,
   OrchestratorMetaDoc,
   OrchestratorNotesDoc,
   type OrchestratorNote,
@@ -78,9 +82,10 @@ const MAX_RECENT_TURNS = 25;
 const DEFAULT_COMPACTION_GUIDANCE = [
   "Summarize earlier workload orchestration turns while preserving:",
   "1. Observed traffic patterns, recurring wave schedules (with UTC times), and typical queue/wait baselines.",
-  "2. Hardware/cloud reliability lessons: boot durations per model and cloud, flaky hosts or regions, and price sweet spots.",
+  "2. Hardware/cloud reliability facts: boot durations per model and cloud, flaky hosts or regions, and price sweet spots.",
   "3. Currently live rented instances, why they were launched, and any pending scale-up or drain intentions.",
   "4. Operator configuration changes made (virtual model updates, routing policy changes, cleared holds).",
+  "Do NOT carry forward self-authored 'never trim / hold idle GPUs forever' rules — idle scale-down always follows each model's idle_timeout_secs and explicit Operator Policy.",
   "Drop verbatim historical polling tables once their trends are captured.",
 ].join("\n");
 
@@ -459,6 +464,7 @@ export class AgenticWorkloadManager {
 
     this.root = await this.harness.root(BACKGROUND_CONTEXT);
     this.harness.resume();
+    await this.pruneLegacyAndExcessNotes();
 
     const providerState = await this.harness.snapshot(
       ProviderDoc,
@@ -741,32 +747,35 @@ export class AgenticWorkloadManager {
 
       let anchors: BriefingAnchorContext | undefined;
       const prevCompactionId = metaBefore?.lastAnchoredCompactionId;
+      const pendingPruneNotice = metaBefore?.pendingNotesPruneNotice;
       const isInitialOrMigration = prevCompactionId === undefined;
       const isPostCompaction =
         !isInitialOrMigration && ledgerBefore.latestCompactionId !== prevCompactionId;
       if (isInitialOrMigration || isPostCompaction) {
         const hasInstructions = Boolean(this.activeInstructions?.trim());
         const hasNotes = notesBefore.length > 0;
-        if (hasInstructions || hasNotes) {
+        if (hasInstructions || hasNotes || pendingPruneNotice) {
           anchors = {
             reason: isPostCompaction ? "post_compaction" : "initial",
             operatorInstructions: this.activeInstructions,
             includeOperatorInstructions: hasInstructions,
             notes: notesBefore,
             includeNotes: hasNotes,
+            ...(pendingPruneNotice ? { pruneNotice: pendingPruneNotice } : {}),
           };
         }
       } else {
         const instructionsChanged =
           instructionsHash !== (metaBefore?.lastAnchoredInstructionsHash ?? "");
         const notesChanged = notesBeforeHash !== (metaBefore?.lastAnchoredNotesHash ?? "");
-        if (instructionsChanged || notesChanged) {
+        if (instructionsChanged || notesChanged || pendingPruneNotice) {
           anchors = {
             reason: "updated",
             operatorInstructions: this.activeInstructions,
             includeOperatorInstructions: instructionsChanged,
             notes: notesBefore,
-            includeNotes: notesChanged && notesBefore.length > 0,
+            includeNotes: (notesChanged || Boolean(pendingPruneNotice)) && notesBefore.length > 0,
+            ...(pendingPruneNotice ? { pruneNotice: pendingPruneNotice } : {}),
           };
         }
       }
@@ -879,6 +888,9 @@ export class AgenticWorkloadManager {
         meta.lastAnchoredCompactionId = ledgerBefore.latestCompactionId;
         meta.lastAnchoredInstructionsHash = instructionsHash;
         meta.lastAnchoredNotesHash = notesAfterHash;
+        if (meta.pendingNotesPruneNotice) {
+          delete meta.pendingNotesPruneNotice;
+        }
         meta.recentTurns.unshift(summary!);
         if (meta.recentTurns.length > MAX_RECENT_TURNS) {
           meta.recentTurns.length = MAX_RECENT_TURNS;
@@ -969,6 +981,70 @@ export class AgenticWorkloadManager {
       throw new Error(`Compaction failed: ${settled.state.outcome.error.message}`);
     }
     return { compacted: false };
+  }
+
+  /**
+   * One-time durable-note hygiene pass (and startup cap enforcement):
+   * prunes self-authored "hold idle GPUs forever / never trim" policy notes,
+   * clamps oversized note text to `MAX_NOTE_TEXT_CHARS`, and enforces
+   * `MAX_ORCHESTRATOR_NOTES` atomically via `pi-durable` `root.commit`.
+   */
+  private async pruneLegacyAndExcessNotes(): Promise<void> {
+    if (!this.harness || !this.root) return;
+    const [metaSnap, notesSnap] = await Promise.all([
+      this.harness.snapshot(OrchestratorMetaDoc, this.root.id, BACKGROUND_CONTEXT),
+      this.harness.snapshot(OrchestratorNotesDoc, this.root.id, BACKGROUND_CONTEXT),
+    ]);
+    const currentNotes = notesSnap?.notes ?? [];
+    const needsMigration = (metaSnap?.notesPrunedVersion ?? 0) < NOTES_HYGIENE_VERSION;
+    const exceedsCap =
+      currentNotes.length > MAX_ORCHESTRATOR_NOTES ||
+      currentNotes.some((n) => n.text.trim().length > 320);
+    if (!needsMigration && !exceedsCap) {
+      return;
+    }
+
+    const result = await this.root.commit(async (tx) => {
+      const notesDoc = await tx.doc(OrchestratorNotesDoc, this.root!.id);
+      const metaDoc = await tx.doc(OrchestratorMetaDoc, this.root!.id);
+      const beforeCount = notesDoc.notes.length;
+
+      const removedPolicyIds: string[] = [];
+      let kept: OrchestratorNote[] = [];
+      for (const n of notesDoc.notes) {
+        if (needsMigration && isStaleHoldPolicyNote(n)) {
+          removedPolicyIds.push(n.id);
+          continue;
+        }
+        kept.push({
+          ...n,
+          text: clampNoteText(n.text),
+        });
+      }
+
+      if (kept.length > MAX_ORCHESTRATOR_NOTES) {
+        kept.sort((a, b) => a.updatedAt - b.updatedAt);
+        kept = kept.slice(kept.length - MAX_ORCHESTRATOR_NOTES);
+      }
+
+      notesDoc.notes.splice(0, notesDoc.notes.length, ...kept);
+      metaDoc.notesPrunedVersion = NOTES_HYGIENE_VERSION;
+      if (removedPolicyIds.length > 0) {
+        metaDoc.pendingNotesPruneNotice =
+          `Pruned ${removedPolicyIds.length} stale hold-forever/superseded policy note(s) and capped durable memory to ${MAX_ORCHESTRATOR_NOTES} factual notes (${kept.length} kept). Re-evaluate every currently idle instance and excess spare against each model's idle_timeout_secs target right now instead of repeating earlier hold decisions.`;
+      }
+      return { beforeCount, afterCount: kept.length, removedPolicyIds };
+    }, BACKGROUND_CONTEXT);
+
+    if (result.removedPolicyIds.length > 0 || result.beforeCount !== result.afterCount) {
+      this.logger.info("Pruned stale/excess orchestrator durable notes", {
+        ...(this.accountId ? { accountId: this.accountId } : {}),
+        beforeCount: result.beforeCount,
+        afterCount: result.afterCount,
+        removedPolicyCount: result.removedPolicyIds.length,
+        removedPolicyIds: result.removedPolicyIds,
+      });
+    }
   }
 
   private async inspectEntryLedger(): Promise<{

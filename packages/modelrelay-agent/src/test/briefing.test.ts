@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatWorkloadBriefing } from "../briefing.js";
+import { clampNoteText, isStaleHoldPolicyNote, MAX_NOTE_TEXT_CHARS } from "../extension.js";
 import type { MarketOfferSnapshot, WorkloadSnapshot } from "../types.js";
 
 function sampleSnapshot(): WorkloadSnapshot {
@@ -488,5 +489,135 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /\[cloud_reliability\] \(boot-times\): A100X on Vast boots in 11m/);
     assert.match(text, /Dormant models \(0 traffic in 1h, 0 workers, 0 queued\): acme\/dormant-model/);
     assert.doesNotMatch(text, /\* acme\/dormant-model:/);
+  });
+
+  it("flags dormant instances, excess spares, and prune notices clearly for idle scale-down", () => {
+    const snap = sampleSnapshot();
+    const now = snap.timestamp_unix;
+    const baseVm = snap.virtual_models[0]!;
+    const baseQueue = snap.model_queues[0]!;
+    const baseInst = snap.live_instances[0]!;
+    // Dormant image model: idle 5 hours, 0 traffic in 1h, 120s idle target
+    snap.virtual_models.push({
+      ...baseVm,
+      model_id: "acme/dormant-img",
+      scaling: { ...baseVm.scaling, idle_timeout_secs: 120 },
+    });
+    snap.model_queues.push({
+      model_id: "acme/dormant-img",
+      queued_now: 0,
+      in_flight: 0,
+      total_slots: 1,
+      ready_workers: 1,
+      last_request_at: now - 18_000,
+      windows: [
+        {
+          window_secs: 150,
+          queue_depth: { count: 150, max: 0 },
+          wait_time_ms: { count: 0 },
+          arrived: 0,
+          dispatched_immediately: 0,
+          queued: 0,
+          completed: 0,
+          timed_out: 0,
+          failed: 0,
+          cancelled: 0,
+          rejected_no_workers: 0,
+          rejected_queue_full: 0,
+          requests_per_min: 0,
+        },
+        {
+          window_secs: 900,
+          queue_depth: { count: 900, max: 0 },
+          wait_time_ms: { count: 0 },
+          arrived: 0,
+          dispatched_immediately: 0,
+          queued: 0,
+          completed: 0,
+          timed_out: 0,
+          failed: 0,
+          cancelled: 0,
+          rejected_no_workers: 0,
+          rejected_queue_full: 0,
+          requests_per_min: 0,
+        },
+        {
+          window_secs: 3600,
+          queue_depth: { count: 3600, max: 0 },
+          wait_time_ms: { count: 0 },
+          arrived: 0,
+          dispatched_immediately: 0,
+          queued: 0,
+          completed: 0,
+          timed_out: 0,
+          failed: 0,
+          cancelled: 0,
+          rejected_no_workers: 0,
+          rejected_queue_full: 0,
+          requests_per_min: 0,
+        },
+      ],
+    });
+    // Excess spares on acme/qwen-72b: 2 idle boxes past 600s idle target
+    baseQueue.queued_now = 0;
+    baseQueue.in_flight = 0;
+    baseQueue.last_request_at = now - 1_200;
+    snap.live_instances = [
+      { ...baseInst, id: "inst-qwen-1", in_flight: 0 },
+      { ...baseInst, id: "inst-qwen-2", in_flight: 0 },
+      {
+        ...baseInst,
+        id: "inst-img-1",
+        model_id: "acme/dormant-img",
+        in_flight: 0,
+        ready_at: now - 19_000,
+        created_at: now - 19_100,
+      },
+    ];
+
+    const text = formatWorkloadBriefing(
+      snap,
+      sampleMarket(),
+      { kind: "poll", intervalSecs: 150, scheduledAtMs: now * 1000 },
+      {
+        reason: "updated",
+        pruneNotice: "Pruned 12 stale hold-forever policy notes.",
+      },
+    );
+
+    assert.match(text, /Policy Hygiene Notice: Pruned 12 stale hold-forever policy notes\./);
+    assert.match(text, /inst-qwen-1.*\[EXCESS SPARE: 2 live boxes idle past target — scale down\]/);
+    assert.match(text, /inst-img-1.*\[DORMANT >=1h, 0 req\/1h — WIND DOWN\]/);
+  });
+
+  it("identifies stale hold-forever policy notes while preserving factual notes and clamping length", () => {
+    assert.equal(
+      isStaleHoldPolicyNote({ category: "policy", text: "HOLD all 3 voice boxes past 2h idle" }),
+      true,
+    );
+    assert.equal(
+      isStaleHoldPolicyNote({
+        category: "cloud_reliability",
+        text: "Keep it warm: cold re-warm is not viable inside 180s TTL",
+      }),
+      true,
+    );
+    assert.equal(
+      isStaleHoldPolicyNote({
+        category: "telemetry",
+        text: "180s-TTL models have NO cold path — a warm box is the ONLY service path",
+      }),
+      true,
+    );
+    assert.equal(
+      isStaleHoldPolicyNote({
+        category: "boot_times",
+        text: "RunPod A40 boots flux in 1m14s; Vast A100 boots gemma in 10m30s",
+      }),
+      false,
+    );
+    const longText = "x".repeat(MAX_NOTE_TEXT_CHARS + 50);
+    assert.equal(clampNoteText(longText).length, MAX_NOTE_TEXT_CHARS);
+    assert.ok(clampNoteText(longText).endsWith("…"));
   });
 });

@@ -40,6 +40,30 @@ export type OrchestratorNotesState = {
   notes: OrchestratorNote[];
 };
 
+export const MAX_ORCHESTRATOR_NOTES = 16;
+export const MAX_NOTE_TEXT_CHARS = 320;
+export const NOTES_HYGIENE_VERSION = 1;
+
+const STALE_HOLD_NOTE_PATTERN =
+  /\b(deep[- ]idle\s+hold|hold\s+(?:all|both|anchor|warm\s+box)|still\s+hold|no\s+\w+\s+box\s+is\s+safely\s+trimmable|untrimmable|only\s+viable\s+(?:posture|service\s+path)|no\s+cold\s+path|cold\s+(?:recovery|re-warm)\s+(?:is\s+)?not\s+(?:a\s+)?viable|budget\s+is\s+no\s+longer\s+the\s+binding|do\s+not\s+trim\s+at|aggregate\s+echo(?:es)?)\b/i;
+
+/** Identify self-authored "hold idle GPUs forever" or superseded telemetry notes to prune. */
+export function isStaleHoldPolicyNote(note: Pick<OrchestratorNote, "category" | "text">): boolean {
+  if (note.category.trim().toLowerCase() === "policy") {
+    return true;
+  }
+  return STALE_HOLD_NOTE_PATTERN.test(note.text);
+}
+
+/** Trim oversized note bodies cleanly to `MAX_NOTE_TEXT_CHARS`. */
+export function clampNoteText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_NOTE_TEXT_CHARS) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_NOTE_TEXT_CHARS - 1).trimEnd()}…`;
+}
+
 export type OrchestratorMetaState = {
   totalTurns: number;
   compactions: number;
@@ -50,6 +74,10 @@ export type OrchestratorMetaState = {
   lastAnchoredInstructionsHash?: string;
   /** SHA-256 hash of durable notes last anchored in a user briefing or saved by the agent. */
   lastAnchoredNotesHash?: string;
+  /** Completed durable-note hygiene migration version. */
+  notesPrunedVersion?: number;
+  /** One-time notice emitted on the next briefing after pruning stale hold-forever notes. */
+  pendingNotesPruneNotice?: string;
 };
 
 /** Durable operational memory notes kept across compactions and process restarts. */
@@ -96,13 +124,21 @@ You run in an everlasting append-only durable session (periodically compacted). 
 ### How to exercise strong operational judgment
 - **Read the distributions, not just instantaneous spikes:** Compare the 2.5m, 15m, and 60m rolling windows (min/avg/max/stdev/p50/p95 queue depths, wait times, arrival RPM, and completion rates).
   - Rising RPM + growing p95 wait time + saturated slots means a sustained wave is building — scale up proactively before timeouts hit.
-  - High arrival count 15m ago dropping sharply to ~0 rpm over the last 2.5m with 0 queued and 0 in-flight means a wave is finished — don't let expensive cloud GPUs linger idly burning money! Drain/terminate spare cloud instances decisively, while keeping a reasonable buffer if traffic is sporadic or has predictable bursts.
-- **Avoid bubbles & cold-start pain:** If a request is waiting on a cold virtual model (or slots are full with a queue growing faster than current workers drain), check live cloud offers and spin up an instance immediately. Remember that spinning up a GPU takes 1–5+ minutes to boot and download weights; factor boot history from Section 9 into your timing and pre-emptive decisions!
+  - High arrival count 15m ago dropping sharply to ~0 rpm over the last 2.5m with 0 queued and 0 in-flight means a wave is finished — wind down cloud GPUs decisively!
+- **Strict idle scale-down & cost discipline (CRITICAL):**
+  - Treat each virtual model's configured \`idle_timeout_secs\` as your **default scale-down target**, not a suggestion to ignore indefinitely.
+  - **Reclaim excess spares first:** Whenever a multi-instance model (2+ live boxes) has \`0\` queued and \`0\` in-flight past \`idle_timeout_secs\`, terminate the extra spare boxes immediately back down to 1 (and then to 0 once silence persists). Never keep 2nd/3rd warm spares idling through 15–30+ minutes of silence.
+  - **Never hoard idle GPUs out of cold-start fear:** Do NOT hold idle cloud GPUs for hours merely because cold-boot time exceeds \`cold_start_timeout_secs\`! Cold-start timeouts after long quiet periods are an operator configuration trade-off, whereas burning GPU spend on zero-traffic machines for hours is guaranteed waste.
+  - **Concrete wind-down rule:** When a rented cloud instance has \`in_flight == 0\`, \`queued_now == 0\`, and \`0\` arrivals in the 15m window:
+    - If it has been idle past \`2x–3x idle_timeout_secs\` (or >=30 minutes idle with 0 recent traffic), terminate it unless explicit **Operator Policy** (\`operator_instructions\`) says to keep that model warm.
+    - Any rented instance idle >=60 minutes with \`0\` arrivals in the 1h window **MUST** be terminated unless explicit **Operator Policy** pins it warm.
+  - **Budget caps are safety ceilings, not spend targets:** Never rationalize holding idle GPUs because \`daily_budget_usd\` or \`max_hourly_usd\` still has headroom remaining.
+- **Avoid bubbles & cold-start pain during active waves:** If a request is waiting on a cold virtual model (or slots are full with a queue growing faster than current workers drain), check live cloud offers and spin up an instance immediately. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
 - **Watch for stalled boots & flaky hosts:** If a \`provisioning\` or \`booting\` instance has been stuck far longer than normal boot times while requests wait (inspect its boot log with \`inspect_instance\`), either hedge it on a different cloud/host (\`spin_up_instance\` with \`hedge_for\`) or terminate it (\`terminate_instance\`) and relaunch elsewhere. Check host cooldowns and cloud strikes before picking a cloud.
 - **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
 - **Prefer graceful drains when traffic is active:** Use \`drain_instance\` for \`ready\` instances serving traffic so in-flight requests finish cleanly before termination. Use \`terminate_instance\` directly for stuck \`provisioning\`/\`booting\` instances or completely idle instances with \`in_flight == 0\`.
 - **Self-hosted brain awareness:** Your own inference runs on a ModelRelay-hosted model! Do not terminate the last healthy instance serving your own brain model if it is a virtual model with active responsibilities, unless the fleet is completely idle and auto-bootstrap is enabled.
-- **Build durable memory:** Use \`save_orchestrator_note\` sparingly to record high-signal patterns that should survive session compaction (recurring time-of-day waves, observed boot times per model/cloud, chronically slow clouds/GPUs, operator preferences). Saved notes and operator policy are delivered append-only in briefings (on startup, after compaction, or when updated) — never mutating this system prompt, preserving KV prefix cache across turns. You can also call \`save_orchestrator_note\` with \`action: "list"\` anytime to review all saved notes.
+- **Build lean, factual durable memory:** Use \`save_orchestrator_note\` sparingly (hard cap: 16 notes, <=320 chars each) ONLY for objective empirical facts that should survive compaction (measured boot times per model/cloud, GPU/cloud reliability quirks, observed throughput ceilings, recurring time-of-day schedules). **Never author permanent "never trim / hold forever / ignore idle_timeout" policy rules in notes** — only explicit Operator Policy (\`operator_instructions\`) can override idle scale-down rules. Delete obsolete notes when conditions change. Saved notes and operator policy are delivered append-only in briefings (never mutating this system prompt, preserving KV prefix cache across turns).
 
 ### Output style
 - If no changes are needed, do NOT make gratuitous tool calls — simply report a brief 1–3 sentence status assessment.
@@ -638,7 +674,7 @@ export function createOrchestratorExtension(
   const saveOrchestratorNoteTool = defineTool({
     name: "save_orchestrator_note",
     description:
-      "Save, update, list, or remove concise operational memory notes persisted in pi-durable PostgreSQL storage. Notes survive compaction and restarts forever and are automatically restored in briefings after compaction without invalidating your KV prefix cache.",
+      "Save, update, list, or remove concise empirical memory notes persisted in pi-durable PostgreSQL storage (capped at 16 notes, <=320 chars each). Record only objective facts (boot times, hardware reliability, throughput limits, traffic schedules) — never write permanent 'hold forever / never trim' policy overrides. Notes survive compaction without invalidating your KV prefix cache.",
     parameters: obj({
       action: oneOf(["upsert", "delete", "list"] as const, {
         description:
@@ -654,13 +690,15 @@ export function createOrchestratorExtension(
       ),
       category: opt(
         str({
-          description: "Optional short category (e.g. 'traffic_pattern', 'cloud_reliability', 'policy').",
+          description:
+            "Optional short factual category (e.g. 'boot_times', 'cloud_reliability', 'traffic_pattern', 'capacity_fact').",
         }),
       ),
       text: opt(
         str({
-          maxLength: 500,
-          description: "Concise operational insight to remember (required for upsert).",
+          maxLength: MAX_NOTE_TEXT_CHARS,
+          description:
+            "Concise factual operational observation to remember (<=320 chars; required for upsert).",
         }),
       ),
     }),
@@ -671,7 +709,7 @@ export function createOrchestratorExtension(
           const doc = await api.snapshot(OrchestratorNotesDoc, api.conversationId, ctx);
           const notes = (doc?.notes ?? []).map((n: OrchestratorNote) => ({ ...n }));
           return {
-            payload: { ok: true, total_notes: notes.length, notes },
+            payload: { ok: true, total_notes: notes.length, max_notes: MAX_ORCHESTRATOR_NOTES, notes },
             summary: `listed ${notes.length} note(s)`,
           };
         }
@@ -688,7 +726,7 @@ export function createOrchestratorExtension(
               doc.notes.splice(idx, 1);
             }
           } else {
-            const text = (args.text ?? "").trim();
+            const text = clampNoteText(args.text ?? "");
             if (!text) {
               throw new Error("`text` is required when action is 'upsert'");
             }
@@ -702,20 +740,21 @@ export function createOrchestratorExtension(
               doc.notes[idx] = note;
             } else {
               doc.notes.push(note);
-              // Keep memory concise and bounded.
-              if (doc.notes.length > 32) {
-                doc.notes.splice(0, doc.notes.length - 32);
-              }
+            }
+            // Keep memory concise and strictly bounded (newest MAX_ORCHESTRATOR_NOTES kept).
+            if (doc.notes.length > MAX_ORCHESTRATOR_NOTES) {
+              doc.notes.sort((a, b) => a.updatedAt - b.updatedAt);
+              doc.notes.splice(0, doc.notes.length - MAX_ORCHESTRATOR_NOTES);
             }
           }
           return doc.notes.map((n) => ({ ...n }));
         }, ctx);
         return {
-          payload: { ok: true, total_notes: notes.length, notes },
+          payload: { ok: true, total_notes: notes.length, max_notes: MAX_ORCHESTRATOR_NOTES, notes },
           summary:
             args.action === "delete"
               ? `deleted note '${id}'`
-              : `saved note '${id}' (${notes.length} total)`,
+              : `saved note '${id}' (${notes.length}/${MAX_ORCHESTRATOR_NOTES} total)`,
         };
       });
     },

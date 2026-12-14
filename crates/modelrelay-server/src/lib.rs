@@ -1500,6 +1500,7 @@ impl ProxyServerCore {
             requeue_count: 0,
             cold_output,
             queue_timeout,
+            is_internal_probe: false,
         };
         self.active_requests.insert(
             request.request_id.clone(),
@@ -1740,6 +1741,7 @@ impl ProxyServerCore {
         if let Some(ActiveRequestState::InFlight { request, .. }) =
             self.active_requests.remove(request_id)
             && record_completed
+            && !request.is_internal_probe
         {
             self.workload_telemetry.record_outcome(
                 request.owner_key_id.as_str(),
@@ -2366,13 +2368,15 @@ impl ProxyServerCore {
             "worker reported request error"
         );
 
-        self.workload_telemetry.record_outcome(
-            request.owner_key_id.as_str(),
-            &request.model,
-            workload_telemetry::OutcomeKind::Failed,
-            None,
-            workload_telemetry::now_unix_ms(),
-        );
+        if !request.is_internal_probe {
+            self.workload_telemetry.record_outcome(
+                request.owner_key_id.as_str(),
+                &request.model,
+                workload_telemetry::OutcomeKind::Failed,
+                None,
+                workload_telemetry::now_unix_ms(),
+            );
+        }
 
         let sender = self.pending_http_response_senders.remove(request_id);
         let _ = self.finish_request_inner(worker_id, request_id, false);
@@ -3566,6 +3570,7 @@ impl ProxyServerCore {
             requeue_count: 0,
             cold_output: None,
             queue_timeout: None,
+            is_internal_probe: true,
         };
         let (tx, rx) = oneshot::channel();
         self.pending_http_response_senders
@@ -4782,6 +4787,9 @@ struct RequestRecord {
     /// whose requests wait for a worker to boot, and for no others: it is
     /// kept in step with the set of on-demand models while the request waits.
     queue_timeout: Option<Duration>,
+    /// True for internal server metadata probes (`GET /v1/models`) so they do
+    /// not pollute client `workload_telemetry` completion/failure counters.
+    is_internal_probe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

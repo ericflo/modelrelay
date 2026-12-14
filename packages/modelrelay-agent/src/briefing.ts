@@ -25,6 +25,8 @@ export interface BriefingAnchorContext {
   includeOperatorInstructions?: boolean;
   notes?: readonly OrchestratorNote[];
   includeNotes?: boolean;
+  /** Optional one-time notice when stale hold-forever policy notes were pruned. */
+  pruneNotice?: string;
 }
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -101,7 +103,12 @@ function truncateText(text: string, maxLen: number): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
-function formatInstanceLine(inst: InstanceView, nowUnix: number, historical: boolean): string {
+function formatInstanceLine(
+  inst: InstanceView,
+  nowUnix: number,
+  historical: boolean,
+  idleAudit?: string,
+): string {
   const gpuDesc = inst.gpu
     ? `${inst.gpu_count}x ${inst.gpu}${inst.vram_gb ? ` (${inst.vram_gb}GB)` : ""}`
     : `${inst.gpu_count}x GPU`;
@@ -123,6 +130,7 @@ function formatInstanceLine(inst: InstanceView, nowUnix: number, historical: boo
     parts.push(`in_flight=${inst.in_flight}`);
     parts.push(`age=${fmtDuration(lifetimeSecs)}`);
     if (bootSecs !== undefined) parts.push(`boot=${fmtDuration(bootSecs)}`);
+    if (idleAudit) parts.push(idleAudit);
     if (inst.phase) parts.push(`phase=${inst.phase}${inst.detail ? ` (${inst.detail})` : ""}`);
   } else {
     parts.push(`ended=${fmtAge(nowUnix, inst.ended_at)}`);
@@ -173,7 +181,8 @@ export function formatWorkloadBriefing(
   if (anchors) {
     const showPolicy = Boolean(anchors.includeOperatorInstructions);
     const showNotes = Boolean(anchors.includeNotes && anchors.notes && anchors.notes.length > 0);
-    if (showPolicy || showNotes) {
+    const showPruneNotice = Boolean(anchors.pruneNotice?.trim());
+    if (showPolicy || showNotes || showPruneNotice) {
       const reasonTag =
         anchors.reason === "post_compaction"
           ? "Restored After Compaction"
@@ -182,6 +191,9 @@ export function formatWorkloadBriefing(
             : "Session Baseline";
       lines.push("");
       lines.push(`## 0. Operator Policy & Durable Memory (${reasonTag})`);
+      if (showPruneNotice) {
+        lines.push(`  Policy Hygiene Notice: ${anchors.pruneNotice!.trim()}`);
+      }
       if (showPolicy) {
         const policyText = anchors.operatorInstructions?.trim();
         if (policyText) {
@@ -194,7 +206,7 @@ export function formatWorkloadBriefing(
         }
       }
       if (showNotes && anchors.notes) {
-        lines.push("  Durable Operational Memory (persisted in PostgreSQL across compactions):");
+        lines.push("  Durable Operational Memory (factual notes persisted in PostgreSQL across compactions):");
         for (const n of anchors.notes) {
           lines.push(`    - [${n.category}] (${n.id}): ${n.text}`);
         }
@@ -405,8 +417,49 @@ export function formatWorkloadBriefing(
   if (snapshot.live_instances.length === 0) {
     lines.push("  (no live rented instances)");
   } else {
+    const mqByModel = new Map(snapshot.model_queues.map((m) => [m.model_id, m]));
+    const vmByModel = new Map(snapshot.virtual_models.map((v) => [v.model_id, v]));
+    const liveCountByModel = new Map<string, number>();
     for (const inst of snapshot.live_instances) {
-      lines.push(formatInstanceLine(inst, nowUnix, false));
+      if (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting") {
+        liveCountByModel.set(inst.model_id, (liveCountByModel.get(inst.model_id) ?? 0) + 1);
+      }
+    }
+    for (const inst of snapshot.live_instances) {
+      let idleAudit: string | undefined;
+      if (inst.state === "ready") {
+        const mq = mqByModel.get(inst.model_id);
+        const vm = vmByModel.get(inst.model_id);
+        const idleTarget = vm?.scaling.idle_timeout_secs ?? 0;
+        const lastActivity = mq?.last_request_at ?? inst.ready_at ?? inst.created_at;
+        const idleSecs = Math.max(0, nowUnix - lastActivity);
+        const arr15m = mq?.windows.find((w) => w.window_secs === 900)?.arrived ?? 0;
+        const arr1h = mq?.windows.find((w) => w.window_secs === 3600)?.arrived ?? 0;
+        const queuedNow = mq?.queued_now ?? 0;
+        const liveCopies = liveCountByModel.get(inst.model_id) ?? 1;
+        const base = `idle=${fmtDuration(idleSecs)}${idleTarget > 0 ? `/target=${fmtDuration(idleTarget)}` : ""} (15m_arr=${arr15m}, 1h_arr=${arr1h})`;
+        if (inst.in_flight === 0 && queuedNow === 0) {
+          if (liveCopies > 1 && idleTarget > 0 && idleSecs >= idleTarget) {
+            idleAudit = `${base} [EXCESS SPARE: ${liveCopies} live boxes idle past target — scale down]`;
+          } else if (idleSecs >= 3600 && arr1h === 0) {
+            idleAudit = `${base} [DORMANT >=1h, 0 req/1h — WIND DOWN]`;
+          } else if (
+            idleTarget > 0 &&
+            arr15m === 0 &&
+            (idleSecs >= Math.max(idleTarget * 2, 900) || idleSecs >= 1800)
+          ) {
+            const mult = (idleSecs / idleTarget).toFixed(1);
+            idleAudit = `${base} [IDLE ${mult}x OVER TARGET, 0 req/15m — WIND DOWN]`;
+          } else if (idleTarget > 0 && idleSecs >= idleTarget) {
+            idleAudit = `${base} [past idle target]`;
+          } else {
+            idleAudit = base;
+          }
+        } else {
+          idleAudit = base;
+        }
+      }
+      lines.push(formatInstanceLine(inst, nowUnix, false, idleAudit));
     }
   }
 
