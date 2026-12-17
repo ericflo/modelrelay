@@ -222,6 +222,58 @@ pub struct ImageRequest {
     pub disk_gb: u32,
 }
 
+const fn default_true_flag() -> bool {
+    true
+}
+
+const fn default_generation() -> u64 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_one_u64(value: &u64) -> bool {
+    *value == 1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// What happens to an instance once its in-flight requests finish draining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainTarget {
+    /// End the cloud rental.
+    Terminate,
+    /// Unload the model and hold the GPU warm in [`InstanceState::Standby`].
+    Standby,
+    /// Repurpose the instance directly to another virtual model (or reload an
+    /// updated configuration of the same model) without ending the cloud rental.
+    Reassign {
+        /// Target virtual model ID.
+        model_id: String,
+        /// Allow replacing the container image in place on clouds that support
+        /// it when the target model uses a different Docker image.
+        #[serde(default = "default_true_flag")]
+        allow_reimage: bool,
+    },
+}
+
+/// One period during which a rented instance was assigned to a virtual model
+/// (or parked in warm standby), for attributing spend across repurposed rentals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignmentSpan {
+    /// Virtual model ID served during this span, or `None` for warm standby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Unix seconds when this assignment started.
+    pub from: u64,
+    /// Unix seconds when this assignment ended (`None` while current).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+}
+
 /// One rented instance, live or historical.
 ///
 /// The fields after `failed` are what the fleet observed this run. They are
@@ -334,10 +386,90 @@ pub struct InstanceRecord {
     /// configuration the model no longer has.
     #[serde(default)]
     pub replaces: Option<String>,
+    /// Monotonically increasing assignment generation for this rental (starts
+    /// at `1`; incremented each time the instance enters standby or is
+    /// repurposed to another model or updated config).
+    #[serde(default = "default_generation", skip_serializing_if = "is_one_u64")]
+    pub generation: u64,
+    /// True when the instance's stage-2 supervisor supports in-container
+    /// `"reload"` directives (standby and in-place model switching).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_reload: bool,
+    /// Sealed permanent instance bootstrap/report token (`MR_TOKEN`), kept so
+    /// clouds that support in-place image swaps can re-provision the container
+    /// under the same instance identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_token_sealed: Option<String>,
+    /// Sealed per-assignment worker join token (`MR_WORKER_TOKEN`) for
+    /// repurposed generations (`generation >= 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_token_sealed: Option<String>,
+    /// SHA-256 of the active per-assignment worker join token. On generation 1
+    /// this defaults to `token_hash`; cleared while in warm standby and rotated
+    /// on every repurpose so a departing model's worker cannot reconnect as the
+    /// new model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_token_hash: Option<String>,
+    /// Last virtual model served before entering warm standby or switching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_id: Option<String>,
+    /// What to do once draining completes (`None` means terminate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_target: Option<DrainTarget>,
+    /// Unix seconds when the current model assignment began (used for boot
+    /// timeouts after repurposing so a long-lived rental does not time out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<u64>,
+    /// Unix seconds when the instance first became ready on its initial cold
+    /// boot (never overwritten on repurpose, so cold-start placement history
+    /// stays accurate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ready_at: Option<u64>,
+    /// Unix seconds when the instance entered warm standby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_since: Option<u64>,
+    /// Number of times this rented instance was repurposed without ending the
+    /// underlying cloud rental.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub repurposes: u32,
+    /// Actual rented CPU cores, when known from the offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// Actual rented system memory in GB, when known from the offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_gb: Option<u32>,
+    /// Actual rented disk space in GB, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
+    /// Maximum rental duration in hours advertised by the provider, if capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hours: Option<u32>,
+    /// CUDA driver major version observed by the bootstrap script on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cuda_major: Option<u32>,
+    /// Per-GPU VRAM in GB observed by the bootstrap script on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_vram_gb: Option<u32>,
+    /// Hash of Dockerfile setup instructions baked into the running container
+    /// (for Dockerfile runtimes; `None` for stock runtime images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_hash: Option<String>,
+    /// Cache keys of model weight sources downloaded onto this instance's disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_sources: Vec<String>,
+    /// Virtual model IDs whose weights have been cached on this instance's disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_models: Vec<String>,
+    /// Chronological spans of models (or warm standby) served by this rental.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<AssignmentSpan>,
 
     /// Unix seconds of its last report.
     #[serde(skip)]
     pub last_report_at: Option<u64>,
+    /// Assignment generation of its last report, when reported.
+    #[serde(skip)]
+    pub last_report_generation: Option<u64>,
     /// The end of its boot log.
     #[serde(skip)]
     pub log_tail: Option<String>,
@@ -366,6 +498,133 @@ impl InstanceRecord {
     #[must_use]
     pub fn model_key(&self) -> ModelKey {
         (self.owner.clone(), self.model_id.clone())
+    }
+
+    /// Container image currently loaded on this instance, when known.
+    #[must_use]
+    pub fn current_image(&self) -> Option<&str> {
+        self.image_request.as_ref().map(|req| req.image.as_str())
+    }
+
+    /// Observed per-GPU VRAM when reported, falling back to the cloud quote.
+    #[must_use]
+    pub const fn effective_vram_gb(&self) -> Option<u32> {
+        match self.reported_vram_gb {
+            Some(vram) => Some(vram),
+            None => self.vram_gb,
+        }
+    }
+
+    /// Actual rented CPU cores, falling back to the launch request minimum.
+    #[must_use]
+    pub fn effective_cpu_cores(&self) -> Option<u32> {
+        self.cpu_cores
+            .or_else(|| self.image_request.as_ref().map(|req| req.min_cpu_cores))
+    }
+
+    /// Actual rented system memory in GB, falling back to the launch request minimum.
+    #[must_use]
+    pub fn effective_ram_gb(&self) -> Option<u32> {
+        self.ram_gb
+            .or_else(|| self.image_request.as_ref().map(|req| req.min_ram_gb))
+    }
+
+    /// Actual rented disk space in GB, falling back to the launch request.
+    #[must_use]
+    pub fn effective_disk_gb(&self) -> Option<u32> {
+        self.disk_gb
+            .or_else(|| self.image_request.as_ref().map(|req| req.disk_gb))
+    }
+
+    /// SHA-256 of the worker join token currently authorized for this instance.
+    ///
+    /// Returns `None` while the instance is parked in warm standby or no longer
+    /// live, and uses the rotated `worker_token_hash` after repurposing.
+    #[must_use]
+    pub fn effective_worker_token_hash(&self) -> Option<&str> {
+        if !self.state.is_live() || self.state == InstanceState::Standby {
+            return None;
+        }
+        if let Some(hash) = self.worker_token_hash.as_deref() {
+            return Some(hash);
+        }
+        (self.generation <= 1).then_some(self.token_hash.as_str())
+    }
+
+    /// Unix seconds when the current assignment started, falling back to the
+    /// initial rental time for generation 1.
+    #[must_use]
+    pub const fn assignment_started_at(&self) -> Option<u64> {
+        match self.assigned_at {
+            Some(at) => Some(at),
+            None => self.rented_at,
+        }
+    }
+
+    /// Unix seconds when the instance first became ready on its original cold
+    /// boot (unaffected by later repurposing).
+    #[must_use]
+    pub const fn cold_ready_at(&self) -> Option<u64> {
+        if self.initial_ready_at.is_some() {
+            self.initial_ready_at
+        } else if self.repurposes == 0 {
+            self.ready_at
+        } else {
+            None
+        }
+    }
+
+    /// Target virtual model ID when draining for direct reassignment.
+    #[must_use]
+    pub fn reassign_target(&self) -> Option<&str> {
+        match &self.drain_target {
+            Some(DrainTarget::Reassign { model_id, .. }) => Some(model_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Closes the latest open assignment span at `now`.
+    pub fn close_current_assignment(&mut self, now: u64) {
+        if let Some(last) = self.assignments.last_mut()
+            && last.to.is_none()
+        {
+            last.to = Some(now.max(last.from));
+        }
+    }
+
+    /// Starts a new assignment span (closing any previous open span at `now`).
+    pub fn start_assignment(&mut self, model_id: Option<String>, now: u64) {
+        self.close_current_assignment(now);
+        self.assignments.push(AssignmentSpan {
+            model_id,
+            from: now,
+            to: None,
+        });
+    }
+
+    /// Records that a model's weights are now cached on this instance's disk.
+    pub fn record_cached_model(&mut self, source_key: Option<&str>, model_id: &str) {
+        if let Some(key) = source_key
+            && !key.is_empty()
+            && !self.cached_sources.iter().any(|existing| existing == key)
+        {
+            self.cached_sources.push(key.to_string());
+        }
+        if !model_id.is_empty()
+            && !self
+                .cached_models
+                .iter()
+                .any(|existing| existing == model_id)
+        {
+            self.cached_models.push(model_id.to_string());
+        }
+    }
+
+    /// Clears cached disk weight metadata (e.g. after a cloud reimage that
+    /// replaces ephemeral container storage).
+    pub fn clear_disk_cache(&mut self) {
+        self.cached_sources.clear();
+        self.cached_models.clear();
     }
 
     /// Whether this provider received comparable image and host requirements.
@@ -435,6 +694,12 @@ impl InstanceRecord {
             account_id: self.owner.clone(),
             model_id: self.model_id.clone(),
             runtime: self.runtime,
+            image: self.current_image().map(str::to_string),
+            last_model_id: self.last_model_id.clone(),
+            reassign_to: self.reassign_target().map(str::to_string),
+            standby_since: self.standby_since,
+            repurposes: self.repurposes,
+            cached_models: self.cached_models.clone(),
             cloud: self.cloud,
             cloud_instance_id: self.cloud_instance_id.clone(),
             name: self.name.clone(),

@@ -80,20 +80,19 @@ pub fn summarize(instances: &[&InstanceRecord], now: u64) -> SpendSummary {
         let cloud = instance
             .cloud
             .map_or_else(|| "none".to_string(), |cloud| cloud.as_str().to_string());
-        for (map, key) in [
-            (&mut by_cloud, cloud),
-            (&mut by_model, instance.model_id.clone()),
-        ] {
-            let bucket = map.entry(key.clone()).or_insert_with(|| SpendBucket {
-                key,
+        let cloud_bucket = by_cloud
+            .entry(cloud.clone())
+            .or_insert_with(|| SpendBucket {
+                key: cloud,
                 usd: 0.0,
                 instance_hours: 0.0,
                 launches: 0,
             });
-            bucket.usd += usd;
-            bucket.instance_hours += hours;
-            bucket.launches += 1;
-        }
+        cloud_bucket.usd += usd;
+        cloud_bucket.instance_hours += hours;
+        cloud_bucket.launches += 1;
+
+        attribute_by_model(instance, now, usd, hours, &mut by_model);
     }
 
     let daily = (0..14_u64)
@@ -135,6 +134,92 @@ pub fn summarize(instances: &[&InstanceRecord], now: u64) -> SpendSummary {
         by_cloud: by_usd(by_cloud),
         by_model: by_usd(by_model),
         daily,
+    }
+}
+
+/// Bucket name for spend accrued while a rented GPU lingered in warm standby.
+pub const WARM_SPARE_BUCKET: &str = "warm_spare";
+
+fn span_bucket_key(model_id: Option<&str>) -> String {
+    match model_id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => WARM_SPARE_BUCKET.to_string(),
+    }
+}
+
+fn attribute_by_model(
+    instance: &InstanceRecord,
+    now: u64,
+    total_usd: f64,
+    total_hours: f64,
+    by_model: &mut BTreeMap<String, SpendBucket>,
+) {
+    if instance.assignments.is_empty() {
+        let key = span_bucket_key(Some(instance.model_id.as_str()));
+        let bucket = by_model.entry(key.clone()).or_insert_with(|| SpendBucket {
+            key,
+            usd: 0.0,
+            instance_hours: 0.0,
+            launches: 0,
+        });
+        bucket.usd += total_usd;
+        bucket.instance_hours += total_hours;
+        bucket.launches += 1;
+        return;
+    }
+
+    let Some(rented) = instance.rented_at else {
+        let key = span_bucket_key(
+            instance
+                .assignments
+                .first()
+                .and_then(|span| span.model_id.as_deref())
+                .or(Some(instance.model_id.as_str())),
+        );
+        let bucket = by_model.entry(key.clone()).or_insert_with(|| SpendBucket {
+            key,
+            usd: 0.0,
+            instance_hours: 0.0,
+            launches: 0,
+        });
+        bucket.launches += 1;
+        return;
+    };
+
+    let end = instance.ended_at.unwrap_or(now).max(rented);
+    let count = instance.assignments.len();
+    for (idx, span) in instance.assignments.iter().enumerate() {
+        let start = if idx == 0 {
+            rented
+        } else {
+            span.from.clamp(rented, end)
+        };
+        let finish = if idx + 1 < count {
+            instance.assignments[idx + 1].from.clamp(start, end)
+        } else {
+            end
+        };
+        let secs = finish.saturating_sub(start);
+        let is_first = idx == 0;
+        if secs == 0 && !is_first {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let hours = secs as f64 / 3600.0;
+        let fixed = if is_first { instance.fixed_usd } else { 0.0 };
+        let usd = instance.hourly_usd.mul_add(hours, fixed);
+        let key = span_bucket_key(span.model_id.as_deref());
+        let bucket = by_model.entry(key.clone()).or_insert_with(|| SpendBucket {
+            key,
+            usd: 0.0,
+            instance_hours: 0.0,
+            launches: 0,
+        });
+        bucket.usd += usd;
+        bucket.instance_hours += hours;
+        if is_first {
+            bucket.launches += 1;
+        }
     }
 }
 
@@ -201,5 +286,43 @@ mod tests {
         assert_eq!(summary.daily[13].key, "2026-12-09");
         assert!((summary.daily[12].usd - 2.0).abs() < 1e-9);
         assert!((spent_today(all.iter(), now) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summary_splits_repurposed_instance_spend_across_assignments() {
+        let now = 1_796_808_101;
+        let rented = now - 3600;
+        let mut reused = instance("reused", "model-b", rented, Some(now));
+        reused.hourly_usd = 2.0;
+        reused.fixed_usd = 0.5;
+        reused.start_assignment(Some("model-a".to_string()), rented);
+        reused.start_assignment(None, rented + 1800);
+        reused.start_assignment(Some("model-b".to_string()), rented + 2700);
+        reused.close_current_assignment(now);
+
+        let summary = summarize(&[&reused], now);
+        assert!((summary.total_usd - 2.5).abs() < 1e-9);
+        assert_eq!(summary.total_launches, 1);
+
+        let by_key: BTreeMap<&str, &SpendBucket> = summary
+            .by_model
+            .iter()
+            .map(|b| (b.key.as_str(), b))
+            .collect();
+        // Model A: 0.5h @ $2/h + $0.50 fixed = $1.50, 1 launch
+        assert!((by_key["model-a"].usd - 1.5).abs() < 1e-9);
+        assert!((by_key["model-a"].instance_hours - 0.5).abs() < 1e-9);
+        assert_eq!(by_key["model-a"].launches, 1);
+        // Warm spare: 0.25h @ $2/h = $0.50, 0 launches
+        assert!((by_key[WARM_SPARE_BUCKET].usd - 0.5).abs() < 1e-9);
+        assert!((by_key[WARM_SPARE_BUCKET].instance_hours - 0.25).abs() < 1e-9);
+        assert_eq!(by_key[WARM_SPARE_BUCKET].launches, 0);
+        // Model B: 0.25h @ $2/h = $0.50, 0 launches (reused existing rental)
+        assert!((by_key["model-b"].usd - 0.5).abs() < 1e-9);
+        assert!((by_key["model-b"].instance_hours - 0.25).abs() < 1e-9);
+        assert_eq!(by_key["model-b"].launches, 0);
+
+        let model_sum: f64 = summary.by_model.iter().map(|b| b.usd).sum();
+        assert!((model_sum - summary.total_usd).abs() < 1e-9);
     }
 }

@@ -46,7 +46,8 @@ impl HedgeHistory {
             last_cloud: HashMap::new(),
         };
         let comparable = |r: &InstanceRecord| {
-            r.owner == primary.owner
+            r.repurposes == 0
+                && r.owner == primary.owner
                 && r.model_id == primary.model_id
                 && r.fingerprint == primary.fingerprint
                 && profile.matches_request(r)
@@ -213,20 +214,20 @@ fn race_timing(
         r.ending_at
             .or(r.ended_at)
             .or_else(|| r.state.is_capacity().then_some(now))
-            .or(r.ready_at)
+            .or(r.cold_ready_at())
             .map(|at| at.min(now))
     };
     let end = observed_until(first)?.min(observed_until(backup)?);
     if end < start
-        || first.ready_at.is_some_and(|at| at < start)
-        || backup.ready_at.is_some_and(|at| at < start)
+        || first.cold_ready_at().is_some_and(|at| at < start)
+        || backup.cold_ready_at().is_some_and(|at| at < start)
     {
         return None;
     }
-    let first_ready = first.ready_at.filter(|at| *at <= end);
+    let first_ready = first.cold_ready_at().filter(|at| *at <= end);
     let finish = first_ready.unwrap_or(end);
     let completed = backup
-        .ready_at
+        .cold_ready_at()
         .filter(|at| *at <= finish)
         .map(|at| at - start);
     Some((completed, completed.unwrap_or(finish - start)))

@@ -39,7 +39,7 @@ use modelrelay_fleet::{
 use modelrelay_protocol::fleet_api::{
     ClearModelHoldRequest, CredentialInput, CredentialProvider, FleetSettings,
     FleetTransferRequest, InstanceActionRequest, InstanceState, LaunchInstanceRequest,
-    ResourceConstraints, VirtualModelSpec,
+    ReallocateInstanceRequest, ResourceConstraints, VirtualModelSpec,
 };
 use modelrelay_protocol::workload_api::{
     AgentCompactRequest, AgentStatusReport, AgentTriggerRequest, AgenticAccountsResponse,
@@ -234,6 +234,14 @@ fn management(prefix: &str) -> Router<FleetState> {
         .route(
             &at("/fleet/instances/{id}/drain"),
             post(drain_instance_handler),
+        )
+        .route(
+            &at("/fleet/instances/{id}/reallocate"),
+            post(reallocate_instance_handler),
+        )
+        .route(
+            &at("/fleet/instances/{id}/standby"),
+            post(standby_instance_handler),
         )
         .route(
             &at("/fleet/models/clear-hold"),
@@ -749,6 +757,49 @@ async fn drain_instance_handler(
     }
 }
 
+async fn reallocate_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(instance_id): Path<String>,
+    Json(body): Json<ReallocateInstanceRequest>,
+) -> Response {
+    let scopes = match state.listing(&headers, &query).await {
+        Ok(scopes) => scopes,
+        Err(response) => return *response,
+    };
+    match state
+        .fleet
+        .reallocate_instance(&scopes, &instance_id, body)
+        .await
+    {
+        Ok(instance) => (StatusCode::ACCEPTED, Json(instance)).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
+async fn standby_instance_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(instance_id): Path<String>,
+    body: Option<Json<InstanceActionRequest>>,
+) -> Response {
+    let scopes = match state.listing(&headers, &query).await {
+        Ok(scopes) => scopes,
+        Err(response) => return *response,
+    };
+    let reason = body.and_then(|Json(req)| req.reason);
+    match state
+        .fleet
+        .park_instance_standby(&scopes, &instance_id, reason.as_deref())
+        .await
+    {
+        Ok(instance) => (StatusCode::ACCEPTED, Json(instance)).into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct EndInstanceQuery {
     #[serde(default, alias = "owner_key_id")]
@@ -1184,7 +1235,8 @@ async fn bootstrap_handler(
     }
 }
 
-/// An instance's report on itself. The reply `terminate` tells it to stop.
+/// An instance's report on itself. The reply `reload` tells it to switch
+/// assignment in place; `terminate` tells it to stop.
 async fn report_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -1200,12 +1252,15 @@ async fn report_handler(
             "detail" => report.detail = value,
             "log" => report.log = value,
             "cloud_id" => report.cloud_id = value,
+            "generation" => report.generation = value.trim().parse().ok(),
+            "cuda_major" => report.cuda_major = value.trim().parse().ok(),
+            "vram_gb" => report.vram_gb = value.trim().parse().ok(),
+            "gpu_count" => report.gpu_count = value.trim().parse().ok(),
             _ => {}
         }
     }
     match state.fleet.report(token, report).await {
-        Some(true) => plain_text(StatusCode::OK, "terminate"),
-        Some(false) => plain_text(StatusCode::OK, "ok"),
+        Some(directive) => plain_text(StatusCode::OK, directive.as_str()),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1261,7 +1316,7 @@ async fn worker_binary_handler(State(state): State<FleetState>, headers: HeaderM
     let Some(token) = join_token(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if state.fleet.authorize_worker(token).await.is_none() {
+    if !state.fleet.authorize_instance(token).await {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(path) = &state.options.worker_binary else {

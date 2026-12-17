@@ -5,7 +5,7 @@
 //! behaviour testable: every way a GPU cloud can misbehave is a `World` that
 //! can be written down, and the right response is an [`Action`] to assert.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use modelrelay_protocol::fleet_api::{
     CloudKind, FleetSettings, InstanceState, OrchestratorMode, VirtualModelState,
@@ -14,13 +14,26 @@ use modelrelay_protocol::fleet_api::{
 
 use crate::cloud::RentalState;
 use crate::diagnose::diagnose;
-use crate::runtime::{default_concurrency, fingerprint};
-use crate::state::{InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
+use crate::reuse::{self, ReuseMode};
+use crate::runtime::{self, default_concurrency, fingerprint};
+use crate::state::{DrainTarget, InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
 
 pub(crate) const NO_FIRST_CONTACT: &str =
     "the instance never contacted the relay; the image may have failed to pull or start";
 pub(crate) const BOOT_TIMEOUT: &str = "the instance took longer than the boot timeout";
 pub(crate) const LOST_BOOT_REPORTS: &str = "the instance stopped reporting while booting";
+
+/// Minimum seconds a ready instance must serve before oversubscribed fair-share
+/// rebalancing may preempt it for another model (prevents ping-pong thrashing).
+pub const REBALANCE_HOLD_SECS: u64 = 120;
+
+/// Minimum seconds a ready instance must have been ready before an unconstrained
+/// surplus donor or constrained idle donor is reallocated to another model.
+pub const SURPLUS_REALLOC_GRACE_SECS: u64 = 30;
+
+/// Seconds of zero-demand idleness before an unconstrained surplus instance
+/// may be repurposed to a waiting model instead of renting a fresh GPU.
+pub const UNCONSTRAINED_IDLE_REALLOC_SECS: u64 = 60;
 
 /// How patient the fleet is, in seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +94,9 @@ pub struct World<'a> {
     pub clouds: &'a HashMap<Scope, Vec<CloudKind>>,
     /// Dollars each account has spent since midnight UTC.
     pub spent_today: &'a HashMap<Scope, f64>,
+    /// Learned minimum CUDA driver major version per model, when a server has
+    /// previously hit an older driver.
+    pub driver_floors: &'a HashMap<ModelKey, u32>,
 }
 
 /// One thing to do.
@@ -95,6 +111,36 @@ pub enum Action {
     Drain {
         /// The instance.
         instance_id: String,
+        /// Why.
+        reason: String,
+    },
+    /// Stop sending the instance new requests (or retarget an already-draining
+    /// instance), then park it in warm standby or repurpose it directly once
+    /// in-flight requests finish.
+    DrainForReuse {
+        /// The instance.
+        instance_id: String,
+        /// What to do when draining completes.
+        target: DrainTarget,
+        /// Why.
+        reason: String,
+    },
+    /// Unload the instance's model and hold the GPU warm in standby awaiting reuse.
+    Standby {
+        /// The instance.
+        instance_id: String,
+        /// Why.
+        reason: String,
+    },
+    /// Repurpose an existing live GPU instance to serve `key`, either in-place
+    /// inside its container or via an in-place cloud container image swap.
+    Repurpose {
+        /// The existing live instance to reuse.
+        instance_id: String,
+        /// The target virtual model.
+        key: ModelKey,
+        /// Whether to reload in-place or replace the container image on the cloud.
+        mode: ReuseMode,
         /// Why.
         reason: String,
     },
@@ -160,6 +206,7 @@ pub struct Plan {
 
 /// Decides what to do about the world as observed.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn plan(world: &World<'_>) -> Plan {
     let mut out = Plan::default();
     let models = world
@@ -167,62 +214,394 @@ pub fn plan(world: &World<'_>) -> Plan {
         .iter()
         .map(|model| (model.key(), model))
         .collect::<HashMap<_, _>>();
+    let plans = world
+        .models
+        .iter()
+        .filter_map(|model| Some((model.key(), runtime::plan(&model.spec).ok()?)))
+        .collect::<HashMap<_, _>>();
 
     // Instances the lifecycle rules have already dealt with this tick; the
     // scaling rules leave them alone.
-    let mut settled = Vec::new();
+    let mut settled = HashSet::new();
     // Models with an instance failing right now. Their replacement waits for
     // the next tick, by when the failure has set the pause before a retry.
     let mut failing = Vec::new();
+    // Instances repurposed directly during lifecycle (e.g. finished draining for
+    // reassignment) count toward their target model immediately this tick.
+    let mut incoming_reassignments: HashMap<ModelKey, u32> = HashMap::new();
     for instance in world.instances {
         let model = models.get(&instance.model_key()).copied();
-        if let Some(action) = judge(world, instance, model) {
+        if let Some(action) = judge(world, instance, model, &models, &plans) {
             if !matches!(action, Action::Ready { .. }) {
-                settled.push(instance.id.as_str());
+                settled.insert(instance.id.as_str());
             }
             if matches!(action, Action::End { failed: true, .. }) {
                 failing.push(instance.model_key());
             }
+            if let Action::Repurpose { ref key, .. } = action {
+                *incoming_reassignments.entry(key.clone()).or_default() += 1;
+            }
             out.actions.push(action);
+        } else if instance.state == InstanceState::Draining
+            && let Some(target_model) = instance.reassign_target()
+        {
+            *incoming_reassignments
+                .entry((instance.owner.clone(), target_model.to_string()))
+                .or_default() += 1;
         }
     }
 
     let mut scope_usage: HashMap<&Scope, (u32, f64)> = HashMap::new();
     for instance in world.instances {
-        if instance.state != InstanceState::Terminating && !settled.contains(&instance.id.as_str())
-        {
+        if instance.state != InstanceState::Terminating && !settled.contains(instance.id.as_str()) {
             let usage = scope_usage.entry(&instance.owner).or_default();
             usage.0 += 1;
             usage.1 += instance.hourly_usd;
         }
     }
 
+    let mut enabled_models_by_scope: HashMap<&Scope, usize> = HashMap::new();
     let mut reserved: HashMap<&Scope, u64> = HashMap::new();
-    for model in world
-        .models
-        .iter()
-        .filter(|m| m.spec.enabled && m.spec.scaling.min_instances > 0)
-    {
-        *reserved.entry(&model.owner).or_default() += u64::from(model.spec.scaling.min_instances);
+    for model in world.models.iter().filter(|m| m.spec.enabled) {
+        *enabled_models_by_scope.entry(&model.owner).or_default() += 1;
+        if model.spec.scaling.min_instances > 0 {
+            *reserved.entry(&model.owner).or_default() +=
+                u64::from(model.spec.scaling.min_instances);
+        }
     }
-    for model in world.models {
+
+    // Track warm standby spares and already-draining reusable instances per scope.
+    let mut available_standby: Vec<&InstanceRecord> = world
+        .instances
+        .iter()
+        .filter(|i| i.state == InstanceState::Standby && !settled.contains(i.id.as_str()))
+        .collect();
+    let mut available_draining: Vec<&InstanceRecord> = world
+        .instances
+        .iter()
+        .filter(|i| {
+            i.state == InstanceState::Draining
+                && !settled.contains(i.id.as_str())
+                && i.reassign_target().is_none()
+        })
+        .collect();
+    let mut standby_pool_count: HashMap<&Scope, u32> = HashMap::new();
+    for instance in world.instances {
+        if settled.contains(instance.id.as_str()) {
+            continue;
+        }
+        if instance.state == InstanceState::Standby
+            || (instance.state == InstanceState::Draining
+                && matches!(instance.drain_target, Some(DrainTarget::Standby)))
+        {
+            *standby_pool_count.entry(&instance.owner).or_default() += 1;
+        }
+    }
+
+    // Compute per-account fair-share GPU targets and donor budgets across all
+    // enabled deterministic models so shifting demand dynamically reallocates GPUs.
+    let (fair_targets, mut donor_pool) =
+        compute_reallocation_state(world, &settled, &incoming_reassignments);
+    let mut claimed: HashSet<String> = HashSet::new();
+
+    // Order models so those with active demand claim warm spares and donors
+    // before zero-demand models with only min_instances, keeping deterministic
+    // ties by original registration order.
+    let mut model_indices: Vec<usize> = (0..world.models.len()).collect();
+    model_indices.sort_by_key(|&idx| {
+        let m = &world.models[idx];
+        let q = world.queued.get(&m.key()).copied().unwrap_or(0);
+        (q == 0, idx)
+    });
+
+    let mut outlooks_by_index: Vec<Option<Outlook>> = vec![None; world.models.len()];
+    for idx in model_indices {
+        let model = &world.models[idx];
         let pause = failing.contains(&model.key());
         let other_minimums = reserved
             .get(&model.owner)
             .copied()
             .unwrap_or(0)
             .saturating_sub(u64::from(model.spec.scaling.min_instances));
-        scale(
-            world,
-            model,
-            &settled,
+        let ctx = ScaleContext {
+            settled: &settled,
+            claimed: &mut claimed,
+            plans: &plans,
+            incoming_reassignments: &mut incoming_reassignments,
+            available_standby: &mut available_standby,
+            available_draining: &mut available_draining,
+            standby_pool_count: &mut standby_pool_count,
+            enabled_models_count: enabled_models_by_scope
+                .get(&model.owner)
+                .copied()
+                .unwrap_or(0),
+            fair_target: fair_targets.get(&model.key()).copied(),
+            donor_pool: &mut donor_pool,
             pause,
-            &mut scope_usage,
+            scope_usage: &mut scope_usage,
             other_minimums,
-            &mut out,
-        );
+        };
+        let outlook = scale(world, model, ctx, &mut out);
+        outlooks_by_index[idx] = Some(outlook);
     }
+    out.outlooks = outlooks_by_index.into_iter().flatten().collect();
+
+    // Trim any excess warm spares beyond warm_spare_max_instances (oldest and
+    // most expensive first).
+    let mut standby_by_scope: HashMap<&Scope, Vec<&InstanceRecord>> = HashMap::new();
+    for instance in &available_standby {
+        if !claimed.contains(&instance.id) {
+            standby_by_scope
+                .entry(&instance.owner)
+                .or_default()
+                .push(*instance);
+        }
+    }
+    let default_settings = FleetSettings::default();
+    for (owner, mut spares) in standby_by_scope {
+        let settings = world.settings.get(owner).unwrap_or(&default_settings);
+        let limit = if settings.reuse_instances && settings.warm_spare_ttl_secs > 0 {
+            settings.warm_spare_max_instances as usize
+        } else {
+            0
+        };
+        if spares.len() > limit {
+            spares.sort_by(|a, b| {
+                a.standby_since
+                    .unwrap_or(0)
+                    .cmp(&b.standby_since.unwrap_or(0))
+                    .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let excess = spares.len() - limit;
+            for spare in spares.into_iter().take(excess) {
+                out.actions.push(Action::End {
+                    instance_id: spare.id.clone(),
+                    reason: "warm standby pool limit reached".to_string(),
+                    failed: false,
+                    hold: false,
+                });
+            }
+        }
+    }
+
     out
+}
+
+/// Active donor instances that can be gracefully reallocated from one model to
+/// another without dropping the donor below its fair-share target or minimum.
+#[derive(Debug, Default)]
+struct DonorPool<'a> {
+    /// Per donor model: `(can_donate_unconstrained, can_donate_constrained, ready_candidates)`.
+    by_model: HashMap<ModelKey, ModelDonors<'a>>,
+}
+
+#[derive(Debug)]
+struct ModelDonors<'a> {
+    /// Surplus above current demand (idle/excess instances).
+    surplus: u32,
+    /// Surplus above fair-share target under account contention (includes `surplus`).
+    over_fair_target: u32,
+    /// Whether this donor model has been idle long enough for unconstrained reuse.
+    idle_long_enough: bool,
+    /// Donor's `Ready` capacity instances (candidate pool).
+    instances: Vec<&'a InstanceRecord>,
+}
+
+/// Computes fair-share GPU targets per model under account `max_instances`
+/// contention and identifies models with donate-able surplus or over-allocated
+/// instances.
+#[allow(clippy::too_many_lines)]
+fn compute_reallocation_state<'a>(
+    world: &World<'a>,
+    settled: &HashSet<&str>,
+    incoming: &HashMap<ModelKey, u32>,
+) -> (HashMap<ModelKey, u32>, DonorPool<'a>) {
+    struct ModelInfo<'a> {
+        model: &'a ModelRecord,
+        key: ModelKey,
+        demand: u32,
+        concurrency: u32,
+        raw_desired: u32,
+        min_instances: u32,
+        have_total: u32,
+        ready_instances: Vec<&'a InstanceRecord>,
+        idle_long_enough: bool,
+    }
+
+    let default_settings = FleetSettings::default();
+
+    let mut by_scope: HashMap<&Scope, Vec<&ModelRecord>> = HashMap::new();
+    for model in world.models {
+        by_scope.entry(&model.owner).or_default().push(model);
+    }
+
+    let mut targets: HashMap<ModelKey, u32> = HashMap::new();
+    let mut donors = DonorPool::default();
+
+    for (owner, scope_models) in by_scope {
+        let settings = world.settings.get(owner).unwrap_or(&default_settings);
+        if settings.orchestrator_mode != OrchestratorMode::Deterministic
+            || !settings.enabled
+            || !settings.reuse_instances
+        {
+            continue;
+        }
+        let enabled: Vec<&ModelRecord> = scope_models
+            .into_iter()
+            .filter(|m| m.spec.enabled)
+            .collect();
+        if enabled.len() < 2 {
+            continue;
+        }
+
+        let mut infos = Vec::with_capacity(enabled.len());
+        let mut raw_sum = 0_u64;
+        for model in enabled {
+            let key = model.key();
+            let cap: Vec<&InstanceRecord> = world
+                .instances
+                .iter()
+                .filter(|i| {
+                    i.owner == model.owner
+                        && i.model_id == model.spec.model_id
+                        && i.state.is_capacity()
+                        && !settled.contains(i.id.as_str())
+                })
+                .collect();
+            let load: u32 = cap
+                .iter()
+                .filter_map(|i| i.worker.as_ref())
+                .map(|w| w.in_flight)
+                .sum();
+            let queued = world.queued.get(&key).copied().unwrap_or(0);
+            let demand = queued + load;
+            let concurrency = model
+                .spec
+                .scaling
+                .max_concurrency
+                .unwrap_or_else(|| default_concurrency(model.spec.runtime))
+                .max(1);
+            let raw_desired = demand.div_ceil(concurrency).clamp(
+                model.spec.scaling.min_instances,
+                model.spec.scaling.max_instances,
+            );
+            raw_sum += u64::from(raw_desired);
+
+            let ready_instances: Vec<&InstanceRecord> = cap
+                .iter()
+                .copied()
+                .filter(|i| i.state == InstanceState::Ready && i.worker.is_some())
+                .collect();
+            let have_total = u32::try_from(cap.len()).unwrap_or(u32::MAX)
+                + incoming.get(&key).copied().unwrap_or(0);
+            let note = world.notes.get(&key);
+            let idle_threshold = model
+                .spec
+                .scaling
+                .idle_timeout_secs
+                .min(UNCONSTRAINED_IDLE_REALLOC_SECS);
+            let idle_long_enough = demand == 0
+                && note
+                    .and_then(|n| n.surplus_since)
+                    .is_some_and(|since| world.now.saturating_sub(since) >= idle_threshold);
+
+            infos.push(ModelInfo {
+                model,
+                key,
+                demand,
+                concurrency,
+                raw_desired,
+                min_instances: model.spec.scaling.min_instances,
+                have_total,
+                ready_instances,
+                idle_long_enough,
+            });
+        }
+
+        let budget = settings.max_instances;
+        let mut alloc = vec![0_u32; infos.len()];
+        if raw_sum <= u64::from(budget) {
+            for (idx, info) in infos.iter().enumerate() {
+                alloc[idx] = info.raw_desired;
+            }
+        } else {
+            // 1. Honor min_instances floors first.
+            let mut used = 0_u32;
+            for (idx, info) in infos.iter().enumerate() {
+                let floor = info.min_instances.min(budget.saturating_sub(used));
+                alloc[idx] = floor;
+                used += floor;
+            }
+            // 2. Anti-starvation: give at least 1 GPU to every active model with demand > 0.
+            let mut starving: Vec<usize> = infos
+                .iter()
+                .enumerate()
+                .filter(|(idx, info)| alloc[*idx] == 0 && info.raw_desired > 0)
+                .map(|(idx, _)| idx)
+                .collect();
+            starving.sort_by(|&a, &b| {
+                infos[b].demand.cmp(&infos[a].demand).then_with(|| {
+                    infos[a]
+                        .model
+                        .spec
+                        .model_id
+                        .cmp(&infos[b].model.spec.model_id)
+                })
+            });
+            for idx in starving {
+                if used >= budget {
+                    break;
+                }
+                alloc[idx] = 1;
+                used += 1;
+            }
+            // 3. D'Hondt highest-averages proportional distribution for remaining slots.
+            while used < budget {
+                let best = infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, info)| alloc[*idx] < info.raw_desired)
+                    .max_by(|&(a, ia), &(b, ib)| {
+                        // Compare demand_a / (conc_a * (alloc_a + 1)) vs demand_b / (conc_b * (alloc_b + 1))
+                        let lhs = u128::from(ia.demand)
+                            * u128::from(ib.concurrency)
+                            * u128::from(alloc[b] + 1);
+                        let rhs = u128::from(ib.demand)
+                            * u128::from(ia.concurrency)
+                            * u128::from(alloc[a] + 1);
+                        lhs.cmp(&rhs)
+                            .then_with(|| ia.demand.cmp(&ib.demand))
+                            .then_with(|| ib.model.spec.model_id.cmp(&ia.model.spec.model_id))
+                    })
+                    .map(|(idx, _)| idx);
+                let Some(idx) = best else { break };
+                alloc[idx] += 1;
+                used += 1;
+            }
+        }
+
+        for (idx, info) in infos.into_iter().enumerate() {
+            let target = alloc[idx];
+            targets.insert(info.key.clone(), target);
+            let floor = info.min_instances;
+            let surplus = info.have_total.saturating_sub(info.raw_desired.max(floor));
+            let over_fair_target = info.have_total.saturating_sub(target.max(floor));
+            if over_fair_target > 0 && !info.ready_instances.is_empty() {
+                donors.by_model.insert(
+                    info.key,
+                    ModelDonors {
+                        surplus,
+                        over_fair_target,
+                        idle_long_enough: info.idle_long_enough,
+                        instances: info.ready_instances,
+                    },
+                );
+            }
+        }
+    }
+
+    (targets, donors)
 }
 
 /// The lifecycle rules: what one instance's own state calls for.
@@ -231,6 +610,8 @@ fn judge(
     world: &World<'_>,
     instance: &InstanceRecord,
     model: Option<&ModelRecord>,
+    all_models: &HashMap<ModelKey, &ModelRecord>,
+    all_plans: &HashMap<ModelKey, runtime::RuntimePlan>,
 ) -> Option<Action> {
     let now = world.now;
     let config = world.config;
@@ -244,6 +625,19 @@ fn judge(
         })
     };
     let since = |at: Option<u64>| now.saturating_sub(at.unwrap_or(now).max(world.started_at));
+    let default_settings = FleetSettings::default();
+    let settings = world
+        .settings
+        .get(&instance.owner)
+        .unwrap_or(&default_settings);
+    let over_budget = settings.daily_budget_usd.is_some_and(|budget| {
+        world
+            .spent_today
+            .get(&instance.owner)
+            .copied()
+            .unwrap_or(0.0)
+            >= budget
+    });
 
     match instance.state {
         InstanceState::Terminated => return None,
@@ -276,6 +670,7 @@ fn judge(
 
     // From here the instance is rented and has not been asked to end.
     let draining = instance.state == InstanceState::Draining;
+    let standby = instance.state == InstanceState::Standby;
     if let Some(remote) = &instance.remote
         && matches!(remote.state, RentalState::Gone | RentalState::Stopped)
     {
@@ -292,10 +687,13 @@ fn judge(
             ),
             None => format!("the cloud stopped the instance ({})", remote.status),
         };
-        return end(&reason, !draining);
+        return end(&reason, !draining && !standby);
     }
     if instance.missing >= config.missing_listings {
-        return end("the instance disappeared from the cloud", !draining);
+        return end(
+            "the instance disappeared from the cloud",
+            !draining && !standby,
+        );
     }
     if instance.phase.as_deref() == Some("failed") {
         let found = diagnose(
@@ -309,9 +707,51 @@ fn judge(
         return Some(Action::End {
             instance_id: id(),
             reason: found.reason,
-            failed: !draining,
-            hold: found.hold && !draining,
+            failed: !draining && !standby,
+            hold: found.hold && !draining && !standby,
         });
+    }
+
+    if standby {
+        if !settings.enabled {
+            return end("renting is turned off for this account", false);
+        }
+        if over_budget {
+            return end("today's spending budget is used up", false);
+        }
+        if !settings.reuse_instances
+            || settings.warm_spare_max_instances == 0
+            || settings.warm_spare_ttl_secs == 0
+        {
+            return end("warm standby is disabled", false);
+        }
+        let has_enabled_model = world
+            .models
+            .iter()
+            .any(|m| m.owner == instance.owner && m.spec.enabled);
+        if !has_enabled_model {
+            return end("no virtual models are enabled", false);
+        }
+        if let Some(entered) = instance.standby_since
+            && now.saturating_sub(entered) >= settings.warm_spare_ttl_secs
+        {
+            return end("warm standby TTL expired", false);
+        }
+        if reuse::remaining_rental_secs(instance, now)
+            .is_some_and(|rem| rem < reuse::MIN_REMAINING_RENTAL_SECS)
+        {
+            return end("rental expires too soon to reuse", false);
+        }
+        if since(
+            instance
+                .last_report_at
+                .or(instance.standby_since)
+                .or(instance.contact_at),
+        ) > config.report_lost_secs
+        {
+            return end("the warm spare stopped reporting", false);
+        }
+        return None;
     }
 
     let stale = model.is_some_and(|model| fingerprint(&model.spec) != instance.fingerprint);
@@ -330,22 +770,55 @@ fn judge(
             if let Some(reason) = unwanted {
                 return end(reason, false);
             }
-            if since(instance.rented_at) > config.first_contact_secs {
+            if since(instance.assignment_started_at()) > config.first_contact_secs {
                 return end(NO_FIRST_CONTACT, true);
             }
         }
         InstanceState::Booting => {
             if let Some(reason) = unwanted {
+                // If only the model's config changed and the container is already
+                // up and supports reload, reload in place instead of throwing
+                // away the GPU rental.
+                if gone.is_none()
+                    && stale
+                    && settings.enabled
+                    && !over_budget
+                    && settings.reuse_instances
+                    && let Some(target) = model
+                    && let Some(target_plan) = all_plans.get(&target.key())
+                    && let Ok(ReuseMode::InPlace) = reuse::check_reuse(
+                        instance,
+                        &target.spec,
+                        target_plan,
+                        settings,
+                        world.driver_floors.get(&target.key()).copied(),
+                        false,
+                        now,
+                    )
+                {
+                    return Some(Action::Repurpose {
+                        instance_id: id(),
+                        key: target.key(),
+                        mode: ReuseMode::InPlace,
+                        reason: CONFIGURATION_CHANGED.to_string(),
+                    });
+                }
                 return end(reason, false);
             }
             if instance.worker.is_some() {
                 return Some(Action::Ready { instance_id: id() });
             }
             let limit = model.map_or(0, |model| model.spec.scaling.boot_timeout_secs);
-            if since(instance.rented_at.or(instance.contact_at)) > limit {
+            if since(instance.assignment_started_at().or(instance.contact_at)) > limit {
                 return end(BOOT_TIMEOUT, true);
             }
-            if since(instance.last_report_at.or(instance.contact_at)) > config.report_lost_secs {
+            if since(
+                instance
+                    .last_report_at
+                    .or(instance.assigned_at)
+                    .or(instance.contact_at),
+            ) > config.report_lost_secs
+            {
                 return end(LOST_BOOT_REPORTS, true);
             }
         }
@@ -376,7 +849,63 @@ fn judge(
                     .end_reason
                     .clone()
                     .unwrap_or_else(|| "no longer needed".to_string());
-                return end(&reason, false);
+                let can_standby = settings.enabled
+                    && !over_budget
+                    && settings.reuse_instances
+                    && settings.warm_spare_max_instances > 0
+                    && settings.warm_spare_ttl_secs > 0
+                    && instance.supports_reload
+                    && instance.contact_at.is_some()
+                    && reuse::remaining_rental_secs(instance, now)
+                        .is_none_or(|rem| rem >= reuse::MIN_REMAINING_RENTAL_SECS);
+                match &instance.drain_target {
+                    None | Some(DrainTarget::Terminate) => return end(&reason, false),
+                    Some(DrainTarget::Standby) => {
+                        if can_standby {
+                            return Some(Action::Standby {
+                                instance_id: id(),
+                                reason,
+                            });
+                        }
+                        return end(&reason, false);
+                    }
+                    Some(DrainTarget::Reassign {
+                        model_id,
+                        allow_reimage,
+                    }) => {
+                        let target_key = (instance.owner.clone(), model_id.clone());
+                        if settings.enabled
+                            && !over_budget
+                            && let Some(target) = all_models.get(&target_key).copied()
+                            && target.spec.enabled
+                            && let Some(target_plan) = all_plans.get(&target_key)
+                            && let Ok(mode) = reuse::check_reuse(
+                                instance,
+                                &target.spec,
+                                target_plan,
+                                settings,
+                                world.driver_floors.get(&target_key).copied(),
+                                *allow_reimage,
+                                now,
+                            )
+                        {
+                            return Some(Action::Repurpose {
+                                instance_id: id(),
+                                key: target_key,
+                                mode,
+                                reason,
+                            });
+                        }
+                        if can_standby {
+                            return Some(Action::Standby {
+                                instance_id: id(),
+                                reason: "reassignment target unavailable; parked in warm standby"
+                                    .to_string(),
+                            });
+                        }
+                        return end(&reason, false);
+                    }
+                }
             }
         }
         _ => {}
@@ -416,17 +945,119 @@ fn pair<'a>(capacity: &[&'a InstanceRecord]) -> Option<(&'a InstanceRecord, &'a 
     })
 }
 
+struct ScaleContext<'a, 'b> {
+    settled: &'b HashSet<&'a str>,
+    claimed: &'b mut HashSet<String>,
+    plans: &'b HashMap<ModelKey, runtime::RuntimePlan>,
+    incoming_reassignments: &'b mut HashMap<ModelKey, u32>,
+    available_standby: &'b mut Vec<&'a InstanceRecord>,
+    available_draining: &'b mut Vec<&'a InstanceRecord>,
+    standby_pool_count: &'b mut HashMap<&'a Scope, u32>,
+    enabled_models_count: usize,
+    fair_target: Option<u32>,
+    donor_pool: &'b mut DonorPool<'a>,
+    pause: bool,
+    scope_usage: &'b mut HashMap<&'a Scope, (u32, f64)>,
+    other_minimums: u64,
+}
+
+/// Picks the best reusable donor instance from another model in the same
+/// account, respecting anti-thrash hold times and fair-share donor budgets.
+fn take_donor<'a>(
+    world: &World<'a>,
+    target_model: &ModelRecord,
+    target_plan: &runtime::RuntimePlan,
+    settings: &FleetSettings,
+    constrained: bool,
+    claimed: &mut HashSet<String>,
+    donor_pool: &mut DonorPool<'a>,
+) -> Option<(&'a InstanceRecord, ReuseMode)> {
+    let now = world.now;
+    let target_key = target_model.key();
+    let driver_floor = world.driver_floors.get(&target_key).copied();
+    let mut eligible: Vec<&'a InstanceRecord> = Vec::new();
+    for (donor_key, group) in &donor_pool.by_model {
+        if *donor_key == target_key || donor_key.0 != target_model.owner {
+            continue;
+        }
+        let allow_surplus = group.surplus > 0 && (constrained || group.idle_long_enough);
+        let allow_rebalance = constrained && group.over_fair_target > 0;
+        if !allow_surplus && !allow_rebalance {
+            continue;
+        }
+        for inst in &group.instances {
+            if claimed.contains(&inst.id) {
+                continue;
+            }
+            let in_flight = inst.worker.as_ref().map_or(0, |w| w.in_flight);
+            let ready_age = inst
+                .ready_at
+                .max(inst.assigned_at)
+                .map_or(u64::MAX, |at| now.saturating_sub(at));
+            let ok = if allow_surplus {
+                // Surplus donors with 0 in-flight requests can be reallocated
+                // once past the brief post-boot grace period.
+                in_flight == 0 && ready_age >= SURPLUS_REALLOC_GRACE_SECS
+            } else {
+                // Active fair-share preemption requires the donor to have served
+                // for REBALANCE_HOLD_SECS to prevent ping-ponging.
+                ready_age >= REBALANCE_HOLD_SECS
+            };
+            if ok {
+                eligible.push(*inst);
+            }
+        }
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    let ranked = reuse::rank_reusable(
+        eligible,
+        &target_model.spec,
+        target_plan,
+        settings,
+        driver_floor,
+        true,
+        now,
+    );
+    // Among equally-ranked mode/cache candidates, prefer idle (in_flight == 0) donors.
+    let (picked, mode) = ranked.into_iter().min_by_key(|(inst, mode)| {
+        let cache_hit = reuse::has_warm_cache(inst, &target_model.spec, *mode);
+        let in_flight = inst.worker.as_ref().map_or(0, |w| w.in_flight);
+        (*mode, !cache_hit, in_flight > 0, in_flight)
+    })?;
+    let donor_key = picked.model_key();
+    if let Some(group) = donor_pool.by_model.get_mut(&donor_key) {
+        group.surplus = group.surplus.saturating_sub(1);
+        group.over_fair_target = group.over_fair_target.saturating_sub(1);
+    }
+    claimed.insert(picked.id.clone());
+    Some((picked, mode))
+}
+
 /// The scaling rules: how many instances one model should have.
 #[allow(clippy::too_many_lines)]
 fn scale<'a>(
     world: &World<'a>,
     model: &'a ModelRecord,
-    settled: &[&str],
-    pause: bool,
-    scope_usage: &mut HashMap<&'a Scope, (u32, f64)>,
-    other_minimums: u64,
+    ctx: ScaleContext<'a, '_>,
     out: &mut Plan,
-) {
+) -> Outlook {
+    let ScaleContext {
+        settled,
+        claimed,
+        plans,
+        incoming_reassignments,
+        available_standby,
+        available_draining,
+        standby_pool_count,
+        enabled_models_count,
+        fair_target,
+        donor_pool,
+        pause,
+        scope_usage,
+        other_minimums,
+    } = ctx;
     let now = world.now;
     let key = model.key();
     let spec = &model.spec;
@@ -436,6 +1067,8 @@ fn scale<'a>(
         .settings
         .get(&model.owner)
         .unwrap_or(&default_settings);
+    let target_plan = plans.get(&key);
+    let driver_floor = world.driver_floors.get(&key).copied();
 
     let mine = world
         .instances
@@ -444,10 +1077,14 @@ fn scale<'a>(
         .collect::<Vec<_>>();
     let mut capacity = mine
         .iter()
-        .filter(|instance| instance.state.is_capacity() && !settled.contains(&instance.id.as_str()))
+        .filter(|instance| {
+            instance.state.is_capacity()
+                && !settled.contains(instance.id.as_str())
+                && !claimed.contains(&instance.id)
+        })
         .copied()
         .collect::<Vec<_>>();
-    let ready = mine
+    let ready = capacity
         .iter()
         .filter(|instance| instance.state == InstanceState::Ready && instance.worker.is_some())
         .count();
@@ -478,13 +1115,24 @@ fn scale<'a>(
     } else {
         None
     };
-    let desired = if off.is_some() {
+    let raw_desired = if off.is_some() {
         0
     } else {
         demand
             .div_ceil(concurrency)
             .clamp(spec.scaling.min_instances, spec.scaling.max_instances)
     };
+    let desired = raw_desired;
+    // When oversubscribed across multiple models with reuse enabled, cap new
+    // acquisitions to this model's fair-share allocation target.
+    let alloc_target = if off.is_some() {
+        0
+    } else {
+        fair_target.map_or(raw_desired, |t| t.min(raw_desired))
+    };
+    let incoming = incoming_reassignments.get(&key).copied().unwrap_or(0);
+    let mut added_starting = 0_u32;
+
     // Two instances rented for the one place, the second because the first
     // was slow to start: when either serves, the other is not waited for.
     if off.is_none() {
@@ -609,10 +1257,11 @@ fn scale<'a>(
         }
     }
 
-    let mut have = count(capacity.len());
+    let mut have = count(capacity.len()) + incoming;
     let leaving = count(outgoing.len());
-    // Instances of the current configuration, serving or on their way.
-    let current = have - leaving;
+    // Instances of the current configuration, serving or on their way (including
+    // incoming reassignments).
+    let mut current = have - leaving;
     // A pair still racing is one place, not a surplus of one.
     let racing = u32::from(ready == 0 && pair(&capacity).is_some());
     // Of the old, as many are still wanted as the new cannot yet stand in
@@ -681,90 +1330,356 @@ fn scale<'a>(
                 cfg.auto_bootstrap_agent_model
                     && cfg.model_id.as_deref() == Some(spec.model_id.as_str())
             });
-            if bootstrap_self
-                && have == 0
-                && queued > 0
-                && !pause
-                && now >= note.retry_at
-                && no_room(settings, per_instance, *usage, 0.0).is_none()
-            {
-                let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
-                usage.0 += 1;
-                out.actions.push(Action::Launch {
-                    key: key.clone(),
-                    price_cap,
-                    hedge_for: None,
-                    replaces: None,
-                });
+            if bootstrap_self && have == 0 && queued > 0 && !pause && now >= note.retry_at {
+                // Prefer claiming a compatible warm spare before cold-launching
+                // the agent's own model.
+                let claimed_spare = settings
+                    .reuse_instances
+                    .then_some(target_plan)
+                    .flatten()
+                    .and_then(|plan| {
+                        let pool = available_standby
+                            .iter()
+                            .copied()
+                            .filter(|i| i.owner == model.owner && !claimed.contains(&i.id));
+                        reuse::rank_reusable(pool, spec, plan, settings, driver_floor, true, now)
+                            .into_iter()
+                            .next()
+                    });
+                if let Some((spare, mode)) = claimed_spare {
+                    claimed.insert(spare.id.clone());
+                    available_standby.retain(|i| i.id != spare.id);
+                    let count_ref = standby_pool_count.entry(&model.owner).or_default();
+                    *count_ref = count_ref.saturating_sub(1);
+                    added_starting += 1;
+                    out.actions.push(Action::Repurpose {
+                        instance_id: spare.id.clone(),
+                        key: key.clone(),
+                        mode,
+                        reason: format!("claimed warm standby instance ({})", mode.as_str()),
+                    });
+                } else if no_room(settings, per_instance, *usage, 0.0).is_none() {
+                    let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+                    usage.0 += 1;
+                    out.actions.push(Action::Launch {
+                        key: key.clone(),
+                        price_cap,
+                        hedge_for: None,
+                        replaces: None,
+                    });
+                }
             }
         }
     } else if current < desired {
-        // The account's limits leave no room for a machine beside the one
-        // it would take over from, and would with that one gone: it goes
-        // first, and the model is without until the new one serves.
+        // First try to satisfy the shortfall (up to this model's fair-share
+        // target) by reusing existing rented GPUs:
+        // 1. Warm Standby spares
+        // 2. Already-draining instances (retargeting their drain)
+        // 3. Active surplus or fair-share donors from other models
+        let mut reused_any = false;
         if hard.is_none()
             && !pause
             && now >= note.retry_at
-            && let Some(first) = outgoing.first().copied()
-            && no_room(settings, per_instance, *usage, first.hourly_usd).is_some()
-            && no_room(
-                settings,
-                per_instance,
-                (usage.0.saturating_sub(1), usage.1 - first.hourly_usd),
-                0.0,
-            )
-            .is_none()
+            && settings.reuse_instances
+            && let Some(plan) = target_plan
         {
-            outgoing.remove(0);
-            capacity.retain(|other| other.id != first.id);
-            usage.0 = usage.0.saturating_sub(1);
-            usage.1 -= first.hourly_usd;
-            have -= 1;
-            out.actions.push(Action::Drain {
-                instance_id: first.id.clone(),
-                reason: CONFIGURATION_CHANGED.to_string(),
-            });
+            while current < alloc_target {
+                // 1. Claim compatible warm Standby spare (costs zero new slots).
+                let spare_pick = {
+                    let pool = available_standby
+                        .iter()
+                        .copied()
+                        .filter(|i| i.owner == model.owner && !claimed.contains(&i.id));
+                    reuse::rank_reusable(pool, spec, plan, settings, driver_floor, true, now)
+                        .into_iter()
+                        .next()
+                };
+                if let Some((spare, mode)) = spare_pick {
+                    claimed.insert(spare.id.clone());
+                    available_standby.retain(|i| i.id != spare.id);
+                    let count_ref = standby_pool_count.entry(&model.owner).or_default();
+                    *count_ref = count_ref.saturating_sub(1);
+                    added_starting += 1;
+                    have += 1;
+                    current += 1;
+                    out.actions.push(Action::Repurpose {
+                        instance_id: spare.id.clone(),
+                        key: key.clone(),
+                        mode,
+                        reason: format!("claimed warm standby instance ({})", mode.as_str()),
+                    });
+                    reused_any = true;
+                    continue;
+                }
+                // 2. Retarget an already-draining instance not promised elsewhere.
+                let draining_pick = {
+                    let pool = available_draining
+                        .iter()
+                        .copied()
+                        .filter(|i| i.owner == model.owner && !claimed.contains(&i.id));
+                    reuse::rank_reusable(pool, spec, plan, settings, driver_floor, true, now)
+                        .into_iter()
+                        .next()
+                };
+                if let Some((drainer, mode)) = draining_pick {
+                    claimed.insert(drainer.id.clone());
+                    available_draining.retain(|i| i.id != drainer.id);
+                    if matches!(drainer.drain_target, Some(DrainTarget::Standby)) {
+                        let count_ref = standby_pool_count.entry(&model.owner).or_default();
+                        *count_ref = count_ref.saturating_sub(1);
+                    }
+                    *incoming_reassignments.entry(key.clone()).or_default() += 1;
+                    added_starting += 1;
+                    have += 1;
+                    current += 1;
+                    out.actions.push(Action::DrainForReuse {
+                        instance_id: drainer.id.clone(),
+                        target: DrainTarget::Reassign {
+                            model_id: spec.model_id.clone(),
+                            allow_reimage: true,
+                        },
+                        reason: format!(
+                            "reassigned draining instance to {} ({})",
+                            spec.model_id,
+                            mode.as_str()
+                        ),
+                    });
+                    reused_any = true;
+                    continue;
+                }
+                // 3. Reallocate a surplus or fair-share donor from another model.
+                let constrained = no_room(settings, per_instance, *usage, 0.0).is_some();
+                if let Some((donor, mode)) = take_donor(
+                    world,
+                    model,
+                    plan,
+                    settings,
+                    constrained,
+                    claimed,
+                    donor_pool,
+                ) {
+                    *incoming_reassignments.entry(key.clone()).or_default() += 1;
+                    added_starting += 1;
+                    have += 1;
+                    current += 1;
+                    out.actions.push(Action::DrainForReuse {
+                        instance_id: donor.id.clone(),
+                        target: DrainTarget::Reassign {
+                            model_id: spec.model_id.clone(),
+                            allow_reimage: true,
+                        },
+                        reason: format!(
+                            "reallocated from {} to {} ({})",
+                            donor.model_id,
+                            spec.model_id,
+                            mode.as_str()
+                        ),
+                    });
+                    reused_any = true;
+                    continue;
+                }
+                break;
+            }
         }
-        let barred = hard
-            .clone()
-            .or_else(|| no_room(settings, per_instance, *usage, 0.0));
-        if let Some(reason) = barred {
-            if have == 0 {
-                // An on-demand rental elsewhere in the account can end during the
-                // request's existing queue deadline. Only refuse immediately if
-                // the configured floors, a hard error or a limit rule out a slot.
-                let can_wait = hard.is_none()
-                    && usage.0 >= settings.max_instances
-                    && per_instance.min(settings.max_hourly_usd) >= 0.01
-                    && note.blocked_until.is_none_or(|until| now >= until)
-                    && other_minimums < u64::from(settings.max_instances);
-                if can_wait {
-                    waiting_for_slot = queued > 0;
+
+        if !reused_any && current < desired {
+            // The account's limits leave no room for a machine beside the one
+            // it would take over from, and would with that one gone: prefer
+            // reloading that outdated instance in place if compatible, else let
+            // it go first and rent a new one.
+            let mut reloaded_outdated = false;
+            if hard.is_none()
+                && !pause
+                && now >= note.retry_at
+                && let Some(first) = outgoing.first().copied()
+                && no_room(settings, per_instance, *usage, first.hourly_usd).is_some()
+                && no_room(
+                    settings,
+                    per_instance,
+                    (usage.0.saturating_sub(1), usage.1 - first.hourly_usd),
+                    0.0,
+                )
+                .is_none()
+            {
+                if settings.reuse_instances
+                    && let Some(plan) = target_plan
+                    && reuse::check_reuse(first, spec, plan, settings, driver_floor, true, now)
+                        .is_ok()
+                {
+                    outgoing.remove(0);
+                    capacity.retain(|other| other.id != first.id);
+                    claimed.insert(first.id.clone());
+                    *incoming_reassignments.entry(key.clone()).or_default() += 1;
+                    added_starting += 1;
+                    out.actions.push(Action::DrainForReuse {
+                        instance_id: first.id.clone(),
+                        target: DrainTarget::Reassign {
+                            model_id: spec.model_id.clone(),
+                            allow_reimage: true,
+                        },
+                        reason: CONFIGURATION_CHANGED.to_string(),
+                    });
+                    reloaded_outdated = true;
                 } else {
-                    block = Some(reason);
+                    outgoing.remove(0);
+                    capacity.retain(|other| other.id != first.id);
+                    usage.0 = usage.0.saturating_sub(1);
+                    usage.1 -= first.hourly_usd;
+                    have -= 1;
+                    out.actions.push(Action::Drain {
+                        instance_id: first.id.clone(),
+                        reason: CONFIGURATION_CHANGED.to_string(),
+                    });
                 }
             }
-        } else if pause {
-            // An instance of this model failed this very tick.
-        } else if now >= note.retry_at {
-            let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
-            usage.0 += 1;
-            out.actions.push(Action::Launch {
-                key: key.clone(),
-                price_cap,
-                hedge_for: None,
-                // Each of the new still on its way is there for one of
-                // the old; this one is for the next of them, if any is left.
-                replaces: outgoing
-                    .get((current - current_ready.min(current)) as usize)
-                    .map(|instance| instance.id.clone()),
-            });
-        } else if have == 0 && note.blocked_until.is_some_and(|until| now < until) {
-            block = Some(
-                note.last_error
+            if !reloaded_outdated {
+                // If blocked by instance/hourly limits solely because an
+                // incompatible warm Standby spare is occupying a slot, evict
+                // that spare to make room for a fresh launch.
+                if hard.is_none()
+                    && !pause
+                    && now >= note.retry_at
+                    && current < alloc_target
+                    && no_room(settings, per_instance, *usage, 0.0).is_some()
+                {
+                    let mut evictable: Vec<&InstanceRecord> = available_standby
+                        .iter()
+                        .copied()
+                        .filter(|i| i.owner == model.owner && !claimed.contains(&i.id))
+                        .collect();
+                    evictable.sort_by(|a, b| {
+                        a.standby_since
+                            .unwrap_or(0)
+                            .cmp(&b.standby_since.unwrap_or(0))
+                            .then_with(|| b.hourly_usd.total_cmp(&a.hourly_usd))
+                    });
+                    for spare in evictable {
+                        if no_room(settings, per_instance, *usage, 0.0).is_none() {
+                            break;
+                        }
+                        claimed.insert(spare.id.clone());
+                        available_standby.retain(|i| i.id != spare.id);
+                        let count_ref = standby_pool_count.entry(&model.owner).or_default();
+                        *count_ref = count_ref.saturating_sub(1);
+                        usage.0 = usage.0.saturating_sub(1);
+                        usage.1 = (usage.1 - spare.hourly_usd).max(0.0);
+                        out.actions.push(Action::End {
+                            instance_id: spare.id.clone(),
+                            reason: format!(
+                                "evicted incompatible warm spare to free capacity for {}",
+                                spec.model_id
+                            ),
+                            failed: false,
+                            hold: false,
+                        });
+                    }
+                    // If still blocked by limits and another model has an
+                    // incompatible surplus/over-fair-share GPU, drain one to
+                    // free a slot for this model on the next tick.
+                    if settings.reuse_instances
+                        && no_room(settings, per_instance, *usage, 0.0).is_some()
+                    {
+                        let mut candidate: Option<(&InstanceRecord, bool, u32)> = None;
+                        for (donor_key, group) in &donor_pool.by_model {
+                            if *donor_key == key
+                                || donor_key.0 != model.owner
+                                || group.over_fair_target == 0
+                            {
+                                continue;
+                            }
+                            let is_surplus = group.surplus > 0;
+                            for inst in &group.instances {
+                                if claimed.contains(&inst.id) || !inst.supports_reload {
+                                    continue;
+                                }
+                                let in_flight = inst.worker.as_ref().map_or(0, |w| w.in_flight);
+                                let ready_age = inst
+                                    .ready_at
+                                    .max(inst.assigned_at)
+                                    .map_or(u64::MAX, |at| now.saturating_sub(at));
+                                let eligible = if is_surplus {
+                                    in_flight == 0 && ready_age >= SURPLUS_REALLOC_GRACE_SECS
+                                } else {
+                                    ready_age >= REBALANCE_HOLD_SECS
+                                };
+                                if !eligible {
+                                    continue;
+                                }
+                                let better =
+                                    candidate.is_none_or(|(_, prev_surplus, prev_busy)| {
+                                        (!is_surplus, in_flight) < (!prev_surplus, prev_busy)
+                                    });
+                                if better {
+                                    candidate = Some((*inst, is_surplus, in_flight));
+                                }
+                            }
+                        }
+                        if let Some((donor, _, _)) = candidate {
+                            let donor_key = donor.model_key();
+                            if let Some(group) = donor_pool.by_model.get_mut(&donor_key) {
+                                group.surplus = group.surplus.saturating_sub(1);
+                                group.over_fair_target = group.over_fair_target.saturating_sub(1);
+                            }
+                            claimed.insert(donor.id.clone());
+                            out.actions.push(Action::Drain {
+                                instance_id: donor.id.clone(),
+                                reason: format!(
+                                    "draining incompatible instance to free capacity for {}",
+                                    spec.model_id
+                                ),
+                            });
+                        }
+                    }
+                }
+                let fair_capped = current >= alloc_target
+                    && hard.is_none()
+                    && no_room(settings, per_instance, *usage, 0.0).is_none();
+                let barred = hard
                     .clone()
-                    .unwrap_or_else(|| "no machine could be rented".to_string()),
-            );
+                    .or_else(|| no_room(settings, per_instance, *usage, 0.0))
+                    .or_else(|| {
+                        fair_capped.then(|| "the scope's instance limit is reached".to_string())
+                    });
+                if let Some(reason) = barred {
+                    if have == 0 {
+                        // An on-demand rental elsewhere in the account can end during the
+                        // request's existing queue deadline. Only refuse immediately if
+                        // the configured floors, a hard error or a limit rule out a slot.
+                        let can_wait = hard.is_none()
+                            && (usage.0 >= settings.max_instances || fair_capped)
+                            && settings.max_instances > 0
+                            && per_instance.min(settings.max_hourly_usd) >= 0.01
+                            && note.blocked_until.is_none_or(|until| now >= until)
+                            && other_minimums < u64::from(settings.max_instances);
+                        if can_wait {
+                            waiting_for_slot = queued > 0;
+                        } else {
+                            block = Some(reason);
+                        }
+                    }
+                } else if pause {
+                    // An instance of this model failed this very tick.
+                } else if now >= note.retry_at {
+                    let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
+                    usage.0 += 1;
+                    out.actions.push(Action::Launch {
+                        key: key.clone(),
+                        price_cap,
+                        hedge_for: None,
+                        // Each of the new still on its way is there for one of
+                        // the old; this one is for the next of them, if any is left.
+                        replaces: outgoing
+                            .get((current - current_ready.min(current)) as usize)
+                            .map(|instance| instance.id.clone()),
+                    });
+                } else if have == 0 && note.blocked_until.is_some_and(|until| now < until) {
+                    block = Some(
+                        note.last_error
+                            .clone()
+                            .unwrap_or_else(|| "no machine could be rented".to_string()),
+                    );
+                }
+            }
         }
     } else if have == desired {
         // A request waits, nothing serves, and the one instance on its way
@@ -775,7 +1690,7 @@ fn scale<'a>(
         let wait = spec.scaling.hedge_after_secs;
         let rented_for = |instance: &InstanceRecord| {
             instance
-                .rented_at
+                .assignment_started_at()
                 .map(|at| now.saturating_sub(at.max(world.started_at)))
         };
         let stalled = capacity
@@ -789,10 +1704,11 @@ fn scale<'a>(
         let slowest = capacity
             .iter()
             .filter(|instance| instance.state == InstanceState::Provisioning)
-            .min_by_key(|instance| instance.rented_at);
+            .min_by_key(|instance| instance.assignment_started_at());
         if wait > 0
             && off.is_none()
             && ready == 0
+            && incoming == 0
             && queued > 0
             && racing == 0
             && stalled
@@ -868,20 +1784,42 @@ fn scale<'a>(
             if spare.iter().any(|instance| fresh(instance)) {
                 surplus_since = Some(since);
             }
+            let standby_allowed = off.is_none()
+                && !over_budget
+                && settings.reuse_instances
+                && settings.warm_spare_max_instances > 0
+                && settings.warm_spare_ttl_secs > 0
+                && enabled_models_count >= 2;
             for instance in spare.iter().filter(|instance| !fresh(instance)) {
-                out.actions.push(if instance.state == InstanceState::Ready {
-                    Action::Drain {
-                        instance_id: instance.id.clone(),
-                        reason: off.map_or("idle", |_| "switched off").to_string(),
+                if instance.state == InstanceState::Ready {
+                    let pool_used = standby_pool_count.entry(&model.owner).or_default();
+                    let can_park = standby_allowed
+                        && *pool_used < settings.warm_spare_max_instances
+                        && instance.supports_reload
+                        && instance.contact_at.is_some()
+                        && reuse::remaining_rental_secs(instance, now)
+                            .is_none_or(|rem| rem >= reuse::MIN_REMAINING_RENTAL_SECS);
+                    if can_park {
+                        *pool_used += 1;
+                        out.actions.push(Action::DrainForReuse {
+                            instance_id: instance.id.clone(),
+                            target: DrainTarget::Standby,
+                            reason: "idle; parking in warm standby".to_string(),
+                        });
+                    } else {
+                        out.actions.push(Action::Drain {
+                            instance_id: instance.id.clone(),
+                            reason: off.map_or("idle", |_| "switched off").to_string(),
+                        });
                     }
                 } else {
-                    Action::End {
+                    out.actions.push(Action::End {
                         instance_id: instance.id.clone(),
                         reason: "no longer needed".to_string(),
                         failed: false,
                         hold: false,
-                    }
-                });
+                    });
+                }
             }
         } else {
             surplus_since = Some(since);
@@ -902,21 +1840,23 @@ fn scale<'a>(
             .filter(|instance| instance.state != InstanceState::Ready)
             .count(),
     )
-    .unwrap_or(u32::MAX);
+    .unwrap_or(u32::MAX)
+        + incoming
+        + added_starting;
     let state = if !spec.enabled {
         VirtualModelState::Disabled
     } else if off.is_some() {
         VirtualModelState::Blocked
     } else if ready > 0 {
         VirtualModelState::Ready
-    } else if have > 0 {
+    } else if have > 0 || starting > 0 {
         VirtualModelState::Starting
     } else if block.is_some() || (!agentic && demand > 0 && now < note.retry_at) {
         VirtualModelState::Blocked
     } else {
         VirtualModelState::Cold
     };
-    out.outlooks.push(Outlook {
+    Outlook {
         status: VirtualModelStatus {
             state,
             instances_ready: u32::try_from(ready).unwrap_or(u32::MAX),
@@ -930,7 +1870,7 @@ fn scale<'a>(
         key,
         surplus_since,
         block,
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1005,6 +1945,7 @@ mod tests {
         settings: HashMap<Scope, FleetSettings>,
         clouds: HashMap<Scope, Vec<CloudKind>>,
         spent: HashMap<Scope, f64>,
+        driver_floors: HashMap<ModelKey, u32>,
         halt: Option<&'static str>,
     }
 
@@ -1036,6 +1977,7 @@ mod tests {
                 settings: &self.settings,
                 clouds: &self.clouds,
                 spent_today: &self.spent,
+                driver_floors: &self.driver_floors,
             })
         }
     }
@@ -1690,6 +2632,7 @@ mod tests {
         let settings = HashMap::new();
         let clouds = HashMap::from([(acct(), vec![CloudKind::Runpod])]);
         let spent = HashMap::new();
+        let driver_floors = HashMap::new();
         let plan = plan(&World {
             now: NOW,
             started_at: NOW - 30,
@@ -1702,6 +2645,7 @@ mod tests {
             settings: &settings,
             clouds: &clouds,
             spent_today: &spent,
+            driver_floors: &driver_floors,
         });
         assert!(plan.actions.is_empty(), "{:?}", plan.actions);
     }
@@ -2315,6 +3259,343 @@ mod tests {
             stop_plan.actions.as_slice(),
             [Action::Drain { instance_id, reason }]
                 if instance_id == "idle-1" && reason == "switched off"
+        ));
+    }
+
+    fn reusable_instance(id: &str, m: &ModelRecord, state: InstanceState) -> InstanceRecord {
+        let mut record = instance(id, m, state);
+        record.supports_reload = true;
+        record.boot_token_sealed = Some("sealed-boot-token".to_string());
+        record.generation = 1;
+        record.gpu = Some("RTX 4090".to_string());
+        record.gpu_count = 1;
+        record.vram_gb = Some(24);
+        record.cpu_cores = Some(8);
+        record.ram_gb = Some(32);
+        record.disk_gb = Some(80);
+        record.image_request = Some(crate::state::ImageRequest {
+            image: "vllm/vllm-openai:latest".to_string(),
+            min_cpu_cores: 8,
+            min_ram_gb: 32,
+            disk_gb: 80,
+        });
+        record.assigned_at = Some(NOW - 600);
+        if !matches!(
+            state,
+            InstanceState::Requested | InstanceState::Provisioning
+        ) {
+            record.contact_at = Some(NOW - 3500);
+        }
+        if state == InstanceState::Ready {
+            record.initial_ready_at = record.ready_at;
+        }
+        record
+    }
+
+    fn standby_instance(id: &str, last_model_id: &str, since: u64) -> InstanceRecord {
+        let mut m = model(last_model_id);
+        m.spec.constraints.min_vram_gb = 24;
+        let mut record = reusable_instance(id, &m, InstanceState::Standby);
+        record.model_id.clear();
+        record.last_model_id = Some(last_model_id.to_string());
+        record.standby_since = Some(since);
+        record.assigned_at = Some(since);
+        record.worker = None;
+        record.contact_at = Some(NOW - 5);
+        record
+    }
+
+    #[test]
+    fn multi_model_idle_parks_in_standby_while_single_model_terminates() {
+        let a = model("a");
+        let b = model("b");
+
+        // Single-model account still drains for termination.
+        let mut single = Fixture::new(vec![a.clone()]);
+        single.instances = vec![reusable_instance("i1", &a, InstanceState::Ready)];
+        single.notes.insert(
+            a.key(),
+            ModelNote {
+                surplus_since: Some(NOW - 601),
+                ..ModelNote::default()
+            },
+        );
+        assert!(matches!(
+            single.plan().actions.as_slice(),
+            [Action::Drain { instance_id, reason }] if instance_id == "i1" && reason == "idle"
+        ));
+
+        // Multi-model account drains idle GPU into warm standby.
+        let mut multi = Fixture::new(vec![a.clone(), b]);
+        multi.instances = vec![reusable_instance("i1", &a, InstanceState::Ready)];
+        multi.notes.insert(
+            a.key(),
+            ModelNote {
+                surplus_since: Some(NOW - 601),
+                ..ModelNote::default()
+            },
+        );
+        assert!(matches!(
+            multi.plan().actions.as_slice(),
+            [Action::DrainForReuse { instance_id, target: DrainTarget::Standby, .. }]
+                if instance_id == "i1"
+        ));
+
+        // Once draining for Standby has 0 in-flight requests, transition to Standby.
+        let mut draining = reusable_instance("i1", &a, InstanceState::Draining);
+        draining.drain_target = Some(DrainTarget::Standby);
+        draining.worker = Some(worker(0));
+        multi.instances = vec![draining];
+        assert!(matches!(
+            multi.plan().actions.as_slice(),
+            [Action::Standby { instance_id, .. }] if instance_id == "i1"
+        ));
+    }
+
+    #[test]
+    fn claiming_compatible_standby_emits_repurpose_even_at_max_instances() {
+        let a = model("a");
+        let b = model("b");
+        let mut fixture = Fixture::new(vec![a, b]).queue("b", 1);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        fixture.instances = vec![standby_instance("spare-1", "a", NOW - 30)];
+
+        let plan = fixture.plan();
+        assert_eq!(
+            launches(&plan),
+            0,
+            "must reuse spare instead of cold launch"
+        );
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [Action::Repurpose { instance_id, key, mode: ReuseMode::InPlace, .. }]
+                if instance_id == "spare-1" && key.1 == "b"
+        ));
+    }
+
+    #[test]
+    fn standby_ttl_expiry_and_excess_standby_trimming_emit_end() {
+        let a = model("a");
+        let b = model("b");
+        let mut fixture = Fixture::new(vec![a, b]);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                warm_spare_max_instances: 1,
+                warm_spare_ttl_secs: 300,
+                ..FleetSettings::default()
+            },
+        );
+
+        // Expired standby is ended.
+        fixture.instances = vec![standby_instance("old-spare", "a", NOW - 301)];
+        assert!(matches!(
+            fixture.plan().actions.as_slice(),
+            [Action::End { instance_id, reason, failed: false, .. }]
+                if instance_id == "old-spare" && reason.contains("standby")
+        ));
+
+        // Two fresh standbys when max is 1 -> older standby is trimmed.
+        fixture.instances = vec![
+            standby_instance("older", "a", NOW - 120),
+            standby_instance("newer", "b", NOW - 20),
+        ];
+        assert!(matches!(
+            fixture.plan().actions.as_slice(),
+            [Action::End { instance_id, failed: false, .. }] if instance_id == "older"
+        ));
+    }
+
+    #[test]
+    fn incompatible_standby_is_evicted_when_slot_blocked() {
+        let a = model("a");
+        let mut big = model("big");
+        big.spec.constraints.min_vram_gb = 80;
+        let mut fixture = Fixture::new(vec![a, big]).queue("big", 1);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        // 24GB standby cannot run 80GB model `big`, and blocks the sole slot.
+        fixture.instances = vec![standby_instance("small-spare", "a", NOW - 30)];
+
+        let plan = fixture.plan();
+        assert!(
+            matches!(
+                plan.actions.as_slice(),
+                [
+                    Action::End { instance_id, failed: false, .. },
+                    Action::Launch { key, .. }
+                ] if instance_id == "small-spare" && key.1 == "big"
+            ),
+            "expected evict small-spare + launch big, got {:?}",
+            plan.actions
+        );
+    }
+
+    #[test]
+    fn draining_instance_is_retargeted_and_counts_as_starting_for_target() {
+        let a = model("a");
+        let b = model("b");
+        let mut fixture = Fixture::new(vec![a.clone(), b]).queue("b", 1);
+
+        // An instance draining for termination with 1 in-flight request gets retargeted to b.
+        let mut draining = reusable_instance("i1", &a, InstanceState::Draining);
+        draining.drain_target = Some(DrainTarget::Terminate);
+        draining.worker = Some(worker(1));
+        fixture.instances = vec![draining];
+
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [Action::DrainForReuse { instance_id, target: DrainTarget::Reassign { model_id, .. }, .. }]
+                if instance_id == "i1" && model_id == "b"
+        ));
+
+        // Once it is targeting b and finishes its last request, it transitions to Repurpose
+        // and b is reported as Starting (not launching another box).
+        fixture.instances[0].drain_target = Some(DrainTarget::Reassign {
+            model_id: "b".to_string(),
+            allow_reimage: true,
+        });
+        fixture.instances[0].worker = Some(worker(0));
+        let next = fixture.plan();
+        assert_eq!(launches(&next), 0);
+        assert!(matches!(
+            next.actions.as_slice(),
+            [Action::Repurpose { instance_id, key, mode: ReuseMode::InPlace, .. }]
+                if instance_id == "i1" && key.1 == "b"
+        ));
+        let b_outlook = next
+            .outlooks
+            .iter()
+            .find(|o| o.key.1 == "b")
+            .expect("b outlook");
+        assert_eq!(b_outlook.status.state, VirtualModelState::Starting);
+        assert_eq!(b_outlook.status.instances_starting, 1);
+    }
+
+    #[test]
+    fn dynamic_fair_share_rebalances_gpus_as_demand_shifts_and_respects_hold_time() {
+        let mut a = model("a");
+        a.spec.scaling.max_instances = 4;
+        a.spec.scaling.max_concurrency = Some(4);
+        let mut b = model("b");
+        b.spec.scaling.max_instances = 4;
+        b.spec.scaling.max_concurrency = Some(4);
+
+        let mut fixture = Fixture::new(vec![a.clone(), b]).queue("b", 16);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 4,
+                ..FleetSettings::default()
+            },
+        );
+        fixture.instances = (1..=4)
+            .map(|n| {
+                let mut inst = reusable_instance(&format!("a-{n}"), &a, InstanceState::Ready);
+                inst.worker = Some(worker(4));
+                inst.assigned_at = Some(NOW - 300);
+                inst
+            })
+            .collect();
+
+        // A has 4 busy GPUs past hold time; B has equal heavy demand -> shift 2 GPUs from A to B.
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        let reassigned: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|act| match act {
+                Action::DrainForReuse {
+                    instance_id,
+                    target: DrainTarget::Reassign { model_id, .. },
+                    ..
+                } if model_id == "b" => Some(instance_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reassigned.len(),
+            2,
+            "expected 2 GPUs shifted to b: {:?}",
+            plan.actions
+        );
+
+        // Anti-thrash hold: if A's GPUs were assigned only 30s ago and are busy, do not shift yet.
+        for inst in &mut fixture.instances {
+            inst.assigned_at = Some(NOW - 30);
+        }
+        let held_plan = fixture.plan();
+        assert!(
+            held_plan.actions.is_empty(),
+            "busy instances within REBALANCE_HOLD_SECS should not be thrashed: {:?}",
+            held_plan.actions
+        );
+    }
+
+    #[test]
+    fn unconstrained_idle_donor_is_reallocated_after_grace_period() {
+        let a = model("a");
+        let b = model("b");
+        let mut fixture = Fixture::new(vec![a.clone(), b]).queue("b", 1);
+        fixture.instances = vec![reusable_instance("a-idle", &a, InstanceState::Ready)];
+        fixture.notes.insert(
+            a.key(),
+            ModelNote {
+                surplus_since: Some(NOW - 90),
+                ..ModelNote::default()
+            },
+        );
+
+        let plan = fixture.plan();
+        assert_eq!(
+            launches(&plan),
+            0,
+            "should reuse A's idle GPU instead of cold launching"
+        );
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [Action::DrainForReuse { instance_id, target: DrainTarget::Reassign { model_id, .. }, .. }]
+                if instance_id == "a-idle" && model_id == "b"
+        ));
+    }
+
+    #[test]
+    fn outdated_config_reloads_in_place_when_slot_constrained() {
+        let a = model("a");
+        let mut fixture = Fixture::new(vec![a.clone()]).queue("a", 1);
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        let mut outdated = reusable_instance("i1", &a, InstanceState::Ready);
+        outdated.fingerprint = "old-config-hash".to_string();
+        fixture.instances = vec![outdated];
+
+        let plan = fixture.plan();
+        assert_eq!(launches(&plan), 0);
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [Action::DrainForReuse {
+                instance_id,
+                target: DrainTarget::Reassign { model_id, allow_reimage: true },
+                ..
+            }] if instance_id == "i1" && model_id == "a"
         ));
     }
 }

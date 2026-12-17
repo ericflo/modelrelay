@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod hosts;
 mod placement;
 pub mod planner;
+pub mod reuse;
 pub mod runtime;
 pub mod secrets;
 pub mod shell;
@@ -26,7 +27,7 @@ pub mod store;
 pub use api::{ApiError, Scopes};
 pub use fleet::{
     DEFAULT_WORKER_URLS, Fleet, FleetConfig, JOIN_TOKEN_PREFIX, Listing, Relay, RelayView, Report,
-    Route, WorkerGrant,
+    ReportDirective, Route, WorkerGrant,
 };
 pub use secrets::SecretBox;
 pub use state::{ModelKey, Scope, WorkerLoad};

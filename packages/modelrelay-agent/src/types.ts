@@ -18,6 +18,7 @@ export type InstanceState =
   | "provisioning"
   | "booting"
   | "ready"
+  | "standby"
   | "draining"
   | "terminating"
   | "terminated";
@@ -194,6 +195,9 @@ export interface FleetSettings {
   max_hourly_usd: number;
   max_instance_hourly_usd: number;
   daily_budget_usd?: number;
+  reuse_instances?: boolean;
+  warm_spare_max_instances?: number;
+  warm_spare_ttl_secs?: number;
   orchestrator_mode: OrchestratorMode;
   agentic?: AgenticOrchestratorConfig;
 }
@@ -207,6 +211,13 @@ export interface LaunchInstanceRequest {
   reason?: string;
   hedge_for?: string;
   replaces?: string;
+  reuse_standby?: boolean;
+}
+
+export interface ReallocateInstanceRequest {
+  model_id: string;
+  allow_reimage?: boolean;
+  reason?: string;
 }
 
 export interface InstanceActionRequest {
@@ -240,6 +251,12 @@ export interface InstanceView {
   worker_id?: string;
   in_flight: number;
   outdated?: boolean;
+  image?: string;
+  last_model_id?: string;
+  reassign_to?: string;
+  standby_since?: number;
+  repurposes?: number;
+  cached_models?: string[];
   log_tail?: string;
 }
 

@@ -52,7 +52,7 @@ pub fn unfit_reason(offer: &Offer, need: &Need, gpu_models: &[String]) -> Option
 }
 
 /// A name excluded for one host is also excluded for every listing of the same GPU.
-pub(super) fn gpu_name_reason(gpu: &str, gpu_models: &[String]) -> Option<&'static str> {
+pub(crate) fn gpu_name_reason(gpu: &str, gpu_models: &[String]) -> Option<&'static str> {
     let name = normalize(gpu);
     if gpu_models.is_empty() {
         if is_unfit_gpu(&name) {

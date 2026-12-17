@@ -1222,6 +1222,8 @@ mod tests {
             "fleet/settings",
             "fleet/instances/abc",
             "fleet/instances/abc/drain",
+            "fleet/instances/abc/reallocate",
+            "fleet/instances/abc/standby",
             "fleet/events",
             "fleet/spend",
             "fleet/offers",

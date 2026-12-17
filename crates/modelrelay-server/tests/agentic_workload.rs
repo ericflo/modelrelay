@@ -136,6 +136,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
                 instructions: Some("Prefer RunPod for coder workloads".to_string()),
                 auto_bootstrap_agent_model: true,
             }),
+            ..FleetSettings::default()
         })
         .send()
         .await
@@ -312,6 +313,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
             reason: Some("spinning up on demand for queued coder request".to_string()),
             hedge_for: None,
             replaces: None,
+            reuse_standby: true,
         })
         .send()
         .await
@@ -618,4 +620,154 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
 
     pending_client.abort();
     pending_internal.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fleet_http_reuse_endpoints_reallocate_standby_and_reload_report() {
+    let relay = TestRelay::start().await;
+    let runpod = relay.clouds.cloud(CloudKind::Runpod);
+    runpod.set_offers(vec![runpod.offer("rp-4090-1", "RTX 4090", 24, 0.42)]);
+
+    // Store RunPod key and two vLLM virtual models.
+    let resp = relay
+        .http
+        .put(relay.url("/v1/fleet/credentials/runpod"))
+        .bearer_auth(&relay.key)
+        .json(&json!({ "api_key": "rpa_test_key_123456", "enabled": true }))
+        .send()
+        .await
+        .expect("put cred");
+    assert!(resp.status().is_success());
+
+    for (id, src) in [
+        ("acme/a", "Qwen/Qwen2.5-7B-Instruct"),
+        ("acme/b", "Qwen/Qwen2.5-Coder-7B-Instruct"),
+    ] {
+        let resp = relay
+            .http
+            .post(relay.url("/v1/virtual-models"))
+            .bearer_auth(&relay.key)
+            .json(&json!({
+                "model_id": id,
+                "type": "vllm",
+                "source": src,
+                "constraints": { "min_vram_gb": 24 }
+            }))
+            .send()
+            .await
+            .expect("create model");
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    }
+
+    // Round-trip warm spare settings via PUT/GET /v1/fleet/settings.
+    let put_settings = relay
+        .http
+        .put(relay.url("/v1/fleet/settings"))
+        .bearer_auth(&relay.key)
+        .json(&FleetSettings {
+            enabled: true,
+            max_instances: 2,
+            reuse_instances: true,
+            warm_spare_max_instances: 2,
+            warm_spare_ttl_secs: 450,
+            orchestrator_mode: OrchestratorMode::Agentic,
+            ..FleetSettings::default()
+        })
+        .send()
+        .await
+        .expect("put settings");
+    assert_eq!(put_settings.status(), reqwest::StatusCode::OK);
+    let saved: FleetSettings = put_settings.json().await.expect("settings json");
+    assert!(saved.reuse_instances);
+    assert_eq!(saved.warm_spare_max_instances, 2);
+    assert_eq!(saved.warm_spare_ttl_secs, 450);
+
+    // Launch instance on acme/a and fetch bootstrap to transition it to Booting (generation 1).
+    let launched: InstanceView = relay
+        .http
+        .post(relay.url("/v1/fleet/instances"))
+        .bearer_auth(&relay.key)
+        .json(&LaunchInstanceRequest {
+            model_id: "acme/a".to_string(),
+            cloud: Some(CloudKind::Runpod),
+            gpu_models: None,
+            max_hourly_usd: None,
+            offer_id: Some("rp-4090-1".to_string()),
+            reason: Some("http reuse test".to_string()),
+            hedge_for: None,
+            replaces: None,
+            reuse_standby: true,
+        })
+        .send()
+        .await
+        .expect("launch")
+        .json()
+        .await
+        .expect("parse launch");
+
+    let boot_token = runpod.launches()[0]
+        .1
+        .script
+        .lines()
+        .find_map(|line| line.strip_prefix("T='").and_then(|r| r.strip_suffix('\'')))
+        .expect("boot token")
+        .to_string();
+
+    let stage2_resp = relay
+        .http
+        .get(relay.url("/v1/fleet/bootstrap"))
+        .bearer_auth(&boot_token)
+        .send()
+        .await
+        .expect("bootstrap");
+    assert_eq!(stage2_resp.status(), reqwest::StatusCode::OK);
+
+    // Park in warm standby via POST /v1/fleet/instances/{id}/standby.
+    let standby_resp = relay
+        .http
+        .post(relay.url(&format!("/v1/fleet/instances/{}/standby", launched.id)))
+        .bearer_auth(&relay.key)
+        .json(&json!({ "reason": "park for next model" }))
+        .send()
+        .await
+        .expect("standby");
+    assert_eq!(standby_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let parked: InstanceView = standby_resp.json().await.expect("standby json");
+    assert_eq!(parked.state, InstanceState::Standby);
+    assert_eq!(parked.model_id, "");
+
+    // Reporting stale generation 1 returns "reload" over HTTP!
+    let report_resp = relay
+        .http
+        .post(relay.url("/v1/fleet/report"))
+        .bearer_auth(&boot_token)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("phase=loading&detail=old+gen&log=&generation=1&cuda_major=12&vram_gb=24&gpu_count=1")
+        .send()
+        .await
+        .expect("report");
+    assert_eq!(report_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(report_resp.text().await.expect("body"), "reload");
+
+    // Reallocate to acme/b via POST /v1/fleet/instances/{id}/reallocate.
+    let realloc_resp = relay
+        .http
+        .post(relay.url(&format!("/v1/fleet/instances/{}/reallocate", launched.id)))
+        .bearer_auth(&relay.key)
+        .json(&json!({
+            "model_id": "acme/b",
+            "allow_reimage": true,
+            "reason": "switch via HTTP"
+        }))
+        .send()
+        .await
+        .expect("reallocate");
+    assert_eq!(realloc_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let switched: InstanceView = realloc_resp.json().await.expect("reallocate json");
+    assert_eq!(switched.id, launched.id);
+    assert_eq!(switched.model_id, "acme/b");
+    assert_eq!(switched.state, InstanceState::Booting);
+    assert_eq!(switched.repurposes, 1);
+    assert_eq!(runpod.launches().len(), 1, "still only one cloud rental");
 }

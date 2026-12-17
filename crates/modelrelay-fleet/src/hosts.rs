@@ -95,7 +95,8 @@ impl<'a> PoolWorkload<'a> {
     }
 
     fn matches(&self, instance: &InstanceRecord) -> bool {
-        instance.owner == self.owner
+        instance.repurposes == 0
+            && instance.owner == self.owner
             && instance.model_id == self.model
             && instance.fingerprint == self.fingerprint
             && instance.matches_launch_request(self.resources, self.gpu_count, self.min_driver_cuda)
@@ -151,7 +152,7 @@ pub fn track<'a>(
             physical: rents_hosts(cloud),
             marks: Vec::new(),
         });
-        if let Some(ready) = instance.ready_at {
+        if let Some(ready) = instance.cold_ready_at() {
             seen.marks.push((
                 ready,
                 Mark::Served {

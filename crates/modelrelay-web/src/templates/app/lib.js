@@ -454,7 +454,7 @@
   // ── Rented machines ──
   var INSTANCE_STATE = {
     requested: ['busy', 'Finding a machine'], provisioning: ['busy', 'Renting'], booting: ['busy', 'Booting'],
-    ready: ['ok', 'Serving'], draining: ['warn', 'Draining'], terminating: ['warn', 'Ending'],
+    ready: ['ok', 'Serving'], standby: ['ok', 'Warm spare'], draining: ['warn', 'Draining'], terminating: ['warn', 'Ending'],
     terminated: ['off', 'Ended']
   };
   L.gpu = function(i) {
@@ -479,6 +479,20 @@
     if (i.state === 'ready') {
       sub = i.in_flight ? fmt.plural(i.in_flight, 'request') + ' in flight' : 'idle';
       if (i.outdated) sub += ' · being replaced';
+    } else if (i.state === 'standby') {
+      var parts = [];
+      if (i.last_model_id) parts.push('last: ' + i.last_model_id);
+      if (i.standby_since) parts.push('idle ' + fmt.duration(Math.max(0, fmt.now() - i.standby_since)));
+      if (i.cached_models && i.cached_models.length) parts.push(fmt.plural(i.cached_models.length, 'cached model'));
+      sub = parts.join(' · ') || 'ready to reuse';
+    } else if (i.state === 'draining' && i.reassign_to) {
+      return {
+        tone: 'busy',
+        text: 'Switching',
+        sub: (i.in_flight ? 'finishing ' + fmt.plural(i.in_flight, 'request') + ' · ' : '') + 'to ' + i.reassign_to
+      };
+    } else if ((i.state === 'booting' || i.state === 'provisioning') && i.repurposes > 0) {
+      sub = [sub, 'reused ×' + i.repurposes].filter(Boolean).join(' · ');
     }
     return { tone: known[0], text: known[1], sub: sub };
   };
@@ -487,14 +501,60 @@
     return fmt.duration((i.ended_at || fmt.now()) - start);
   };
   L.endInstance = function(i) {
+    var what = i.model_id ? 'rented for ' + i.model_id : 'kept as a warm spare';
     return MR.confirm({
       title: 'End this machine?',
-      body: 'The ' + L.gpu(i) + ' rented for ' + i.model_id + ' is given back. Requests it is serving are sent elsewhere or fail, and it stops being charged.',
+      body: 'The ' + L.gpu(i) + ' ' + what + ' is given back. Requests it is serving are sent elsewhere or fail, and it stops being charged.',
       confirm: 'End machine', danger: true
     }).then(function(sure) {
       if (!sure) return false;
       return L.act(function() { return MR.fleet('DELETE', '/fleet/instances/' + encodeURIComponent(i.id)); },
-        'Ending the machine.', ['instances', 'spend', 'models']);
+        'Ending the machine.', ['instances', 'spend', 'models', 'events']);
+    });
+  };
+  L.parkStandby = function(i) {
+    return L.act(function() {
+      return MR.fleet('POST', '/fleet/instances/' + encodeURIComponent(i.id) + '/standby', { reason: 'parked from dashboard' });
+    }, 'Parking machine in warm standby.', ['instances', 'spend', 'models', 'events']);
+  };
+  L.reallocateDialog = function(i) {
+    var candidates = L.virtualModels().filter(function(v) { return v.enabled && v.model_id !== i.model_id; });
+    if (!candidates.length) {
+      MR.toast('No other enabled virtual model to switch this machine to.', true);
+      return;
+    }
+    var cached = {};
+    (i.cached_models || []).forEach(function(m) { cached[m] = true; });
+    var body = el('div', 'stack-sm');
+    var sel = el('select', 'select');
+    candidates.forEach(function(v) {
+      var tags = [L.runtime(v.runtime)];
+      if (cached[v.model_id]) tags.push('cached on disk');
+      var o = el('option', null, v.model_id + ' (' + tags.join(', ') + ')');
+      o.value = v.model_id;
+      sel.appendChild(o);
+    });
+    body.appendChild(L.field('Target virtual model', sel,
+      'Reuses this rental without ending it. Same-image models reload in place and keep cached weights; different images replace the container on supported clouds.'));
+    var reimage = L.check('Allow replacing the container image if needed (RunPod, Lium, Salad)', true);
+    body.appendChild(reimage);
+    MR.dialog({
+      title: 'Switch model on ' + (i.gpu ? L.gpu(i) : 'machine'),
+      size: 'sm',
+      body: body,
+      actions: [
+        { label: 'Cancel', cls: 'btn btn-sm btn-secondary' },
+        { label: 'Switch model', primary: true, cls: 'btn btn-sm', onClick: function(dlg) {
+          var target = sel.value;
+          var allow = !!reimage.__box.checked;
+          dlg.close();
+          L.act(function() {
+            return MR.fleet('POST', '/fleet/instances/' + encodeURIComponent(i.id) + '/reallocate', {
+              model_id: target, allow_reimage: allow, reason: 'reallocated from dashboard'
+            });
+          }, 'Switching machine to ' + target + '.', ['instances', 'spend', 'models', 'events']);
+        } }
+      ]
     });
   };
   L.instanceDialog = function(i) {
@@ -506,12 +566,18 @@
     body.appendChild(top);
     var dl = el('dl', 'kv');
     [
-      ['Model', i.model_id], ['Served by', L.runtime(i.runtime)],
+      ['Model', i.model_id || (i.last_model_id ? 'Warm spare (last: ' + i.last_model_id + ')' : 'Warm spare')],
+      ['Switching to', i.reassign_to],
+      ['Served by', i.model_id ? L.runtime(i.runtime) : null],
+      ['Image', i.image],
+      ['Reused', i.repurposes ? fmt.plural(i.repurposes, 'time') : null],
+      ['Cached weights', i.cached_models && i.cached_models.length ? i.cached_models.join(', ') : null],
       ['Machine', i.gpu ? L.gpu(i) : null], ['Cloud', i.cloud ? L.cloud(i.cloud) : null], ['Region', i.region],
       ['Price', i.hourly_usd ? fmt.rate(i.hourly_usd) + (i.fixed_usd ? ' + ' + fmt.money(i.fixed_usd) + ' per rental' : '') : null],
       ['Cost so far', fmt.money(i.cost_usd)],
       ['Asked for', fmt.clock(i.created_at)], ['Rented', i.rented_at ? fmt.clock(i.rented_at) : null],
       ['Serving since', i.ready_at ? fmt.clock(i.ready_at) : null],
+      ['Standby since', i.standby_since ? fmt.clock(i.standby_since) : null],
       ['Ended', i.ended_at ? fmt.clock(i.ended_at) + (i.end_reason ? ' — ' + i.end_reason : '') : null],
       ['Instance', i.id], ['Name', i.name], ['Cloud ID', i.cloud_instance_id], ['Worker', i.worker_id]
     ].forEach(function(row) {
@@ -526,12 +592,27 @@
       log.tabIndex = 0;
       body.appendChild(log);
     }
+    var canSwitch = L.isLive(i) && (i.state === 'ready' || i.state === 'standby' || i.state === 'booting' || i.state === 'draining')
+      && L.virtualModels().some(function(v) { return v.enabled && v.model_id !== i.model_id; });
+    var canStandby = L.isLive(i) && (i.state === 'ready' || i.state === 'booting');
     var actions = [];
     if (L.isLive(i) && i.state !== 'terminating') {
       actions.push({ label: 'End machine', cls: 'btn btn-sm btn-quiet-danger', onClick: function(dlg) {
         dlg.close();
         L.endInstance(i);
       } });
+      if (canStandby) {
+        actions.push({ label: 'Warm standby', cls: 'btn btn-sm btn-secondary', onClick: function(dlg) {
+          dlg.close();
+          L.parkStandby(i);
+        } });
+      }
+      if (canSwitch) {
+        actions.push({ label: 'Switch model', cls: 'btn btn-sm btn-secondary', onClick: function(dlg) {
+          dlg.close();
+          L.reallocateDialog(i);
+        } });
+      }
       actions.push({ spacer: true });
     }
     actions.push({ label: 'Close', primary: true, cls: 'btn btn-sm btn-secondary' });
@@ -539,9 +620,15 @@
   };
   // The rented machines as rows: [title, sub, state, rate] for a short list.
   L.instanceMenu = function(i) {
-    return MR.kebab('Actions for the ' + i.model_id + ' machine', function() {
+    var label = i.model_id || 'warm spare';
+    return MR.kebab('Actions for the ' + label + ' machine', function() {
+      var canSwitch = L.isLive(i) && (i.state === 'ready' || i.state === 'standby' || i.state === 'booting' || i.state === 'draining')
+        && L.virtualModels().some(function(v) { return v.enabled && v.model_id !== i.model_id; });
+      var canStandby = L.isLive(i) && (i.state === 'ready' || i.state === 'booting');
       return [
         { label: 'Details and log', onClick: function() { L.instanceDialog(i); } },
+        canSwitch ? { label: 'Switch model…', onClick: function() { L.reallocateDialog(i); } } : null,
+        canStandby ? { label: 'Park as warm spare', onClick: function() { L.parkStandby(i); } } : null,
         L.isLive(i) && i.state !== 'terminating' ? { sep: true } : null,
         L.isLive(i) && i.state !== 'terminating' ? { label: 'End machine', danger: true, onClick: function() { L.endInstance(i); } } : null
       ];

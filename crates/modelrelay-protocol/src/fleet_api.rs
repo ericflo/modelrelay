@@ -624,6 +624,19 @@ const fn default_agent_on_demand_cooldown_secs() -> u64 {
     15
 }
 
+const fn default_warm_spare_max_instances() -> u32 {
+    1
+}
+
+const fn default_warm_spare_ttl_secs() -> u64 {
+    300
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Which workload manager orchestrates GPU rentals for an account.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -715,6 +728,20 @@ pub struct FleetSettings {
     /// Dollars the account may spend in one UTC day. Unset means no daily cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_budget_usd: Option<f64>,
+    /// Whether idle and surplus rented instances may be reused across virtual
+    /// models (in-place or via cloud image swap) and dynamically reallocated as
+    /// request volumes shift.
+    #[serde(default = "default_true")]
+    pub reuse_instances: bool,
+    /// Maximum number of healthy rented instances kept lingering in warm
+    /// standby awaiting reuse across the account's virtual models. `0` disables
+    /// standby parking while still allowing direct cross-model reallocation.
+    #[serde(default = "default_warm_spare_max_instances")]
+    pub warm_spare_max_instances: u32,
+    /// Seconds an unassigned warm spare may linger in standby before its rental
+    /// is ended. `0` ends idle instances immediately rather than parking them.
+    #[serde(default = "default_warm_spare_ttl_secs")]
+    pub warm_spare_ttl_secs: u64,
     /// Which workload manager orchestrates GPU rentals for this account.
     #[serde(default)]
     pub orchestrator_mode: OrchestratorMode,
@@ -731,6 +758,9 @@ impl Default for FleetSettings {
             max_hourly_usd: default_fleet_max_hourly_usd(),
             max_instance_hourly_usd: default_max_instance_hourly_usd(),
             daily_budget_usd: None,
+            reuse_instances: true,
+            warm_spare_max_instances: default_warm_spare_max_instances(),
+            warm_spare_ttl_secs: default_warm_spare_ttl_secs(),
             orchestrator_mode: OrchestratorMode::Deterministic,
             agentic: None,
         }
@@ -766,6 +796,28 @@ pub struct LaunchInstanceRequest {
     /// Optional outdated live instance ID this launch is replacing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// When `true` (default), claim and repurpose a compatible warm standby
+    /// instance before renting a fresh cloud GPU (ignored when `offer_id` or
+    /// `hedge_for` pins a new rental).
+    #[serde(default = "default_true")]
+    pub reuse_standby: bool,
+}
+
+/// Request body for `POST …/fleet/instances/{id}/reallocate` to dynamically
+/// repurpose an existing live GPU instance to another registered virtual model
+/// (or reload its current model's updated configuration) without ending the
+/// cloud rental.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReallocateInstanceRequest {
+    /// Registered virtual model ID to assign to this instance.
+    pub model_id: String,
+    /// Allow replacing the container image in place on clouds that support it
+    /// when the target model uses a different Docker image. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub allow_reimage: bool,
+    /// Human-readable reason logged in the fleet event history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Request body for draining or ending an instance with an audit reason.
@@ -796,6 +848,9 @@ pub enum InstanceState {
     Booting,
     /// The managed worker is connected and serving.
     Ready,
+    /// Rented GPU kept warm with no model loaded, ready for rapid reassignment
+    /// to a compatible virtual model before its standby TTL expires.
+    Standby,
     /// No new requests are sent to it; in-flight ones are finishing.
     Draining,
     /// The cloud has been asked to end it, and has not confirmed.
@@ -813,6 +868,7 @@ impl InstanceState {
             Self::Provisioning => "provisioning",
             Self::Booting => "booting",
             Self::Ready => "ready",
+            Self::Standby => "standby",
             Self::Draining => "draining",
             Self::Terminating => "terminating",
             Self::Terminated => "terminated",
@@ -834,6 +890,12 @@ impl InstanceState {
             Self::Requested | Self::Provisioning | Self::Booting | Self::Ready
         )
     }
+
+    /// True while the instance is parked in the account's warm spare pool.
+    #[must_use]
+    pub const fn is_standby(self) -> bool {
+        matches!(self, Self::Standby)
+    }
 }
 
 impl fmt::Display for InstanceState {
@@ -854,10 +916,30 @@ pub struct InstanceView {
         deserialize_with = "crate::admin_api::stored_account::deserialize"
     )]
     pub account_id: String,
-    /// The virtual model it serves.
+    /// The virtual model it serves (empty when unassigned in warm `standby`).
     pub model_id: String,
     /// The runtime it runs.
     pub runtime: RuntimeKind,
+    /// Container image currently loaded on this instance, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The last virtual model this instance served (shown in warm standby or
+    /// after reallocation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_id: Option<String>,
+    /// Target virtual model this instance will switch to once draining finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reassign_to: Option<String>,
+    /// Unix seconds when this instance entered warm standby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_since: Option<u64>,
+    /// Number of times this rented instance was repurposed without ending the
+    /// underlying cloud rental.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub repurposes: u32,
+    /// Virtual models whose weights have been cached on this instance's disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_models: Vec<String>,
     /// The cloud it is rented from, once one is chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudKind>,

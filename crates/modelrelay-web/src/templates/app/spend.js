@@ -98,8 +98,12 @@
     var hourly = numberField('lim-hourly', 'Total per hour', s.max_hourly_usd, { pre: '$', unit: '/h', step: '0.01', help: 'Everything rented at once, added up.' });
     var each = numberField('lim-each', 'One machine', s.max_instance_hourly_usd, { pre: '$', unit: '/h', step: '0.01', help: 'A dearer machine is never rented.' });
     var day = numberField('lim-day', 'Per day', s.daily_budget_usd, { pre: '$', unit: '/day', step: '0.01', placeholder: 'No limit', help: 'Empty for no limit. Days are UTC.' });
-    [max, hourly, each, day].forEach(function(f) { grid.appendChild(f.node); });
+    var spares = numberField('lim-spares', 'Warm spares', s.warm_spare_max_instances === undefined ? 1 : s.warm_spare_max_instances, { unit: 'machines', help: 'Idle GPUs kept ready for another model (0 disables warm standby).' });
+    var spareTtl = numberField('lim-spare-ttl', 'Warm spare hold time', s.warm_spare_ttl_secs === undefined ? 300 : s.warm_spare_ttl_secs, { unit: 'seconds', help: 'How long an unassigned warm spare waits before it is ended.' });
+    [max, hourly, each, day, spares, spareTtl].forEach(function(f) { grid.appendChild(f.node); });
     node.appendChild(grid);
+    var reuse = L.check('Reuse and dynamically reallocate rented GPUs across models (faster restarts and automatic load shifting)', s.reuse_instances !== false);
+    node.appendChild(reuse);
     var foot = el('div', 'form-actions');
     var save = el('button', 'btn btn-sm', 'Save limits');
     save.type = 'submit';
@@ -112,7 +116,7 @@
     foot.appendChild(reset);
     foot.appendChild(note);
     node.appendChild(foot);
-    var fields = [max, hourly, each, day];
+    var fields = [max, hourly, each, day, spares, spareTtl];
     function mark(bad, text) {
       fields.forEach(function(f) {
         if (f === bad) f.input.setAttribute('aria-invalid', 'true'); else f.input.removeAttribute('aria-invalid');
@@ -120,12 +124,14 @@
       note.textContent = text || '';
       note.classList.toggle('err', !!text);
     }
-    node.addEventListener('input', function() {
+    function onDirty() {
       dirty = true;
       save.disabled = false;
       reset.hidden = false;
       mark(null);
-    });
+    }
+    node.addEventListener('input', onDirty);
+    node.addEventListener('change', onDirty);
     function read(f) {
       var raw = f.input.value.trim();
       if (raw === '') return null;
@@ -136,24 +142,36 @@
       e.preventDefault();
       var current = MR.data('settings') || s;
       var next = Object.assign({}, current, {
-        max_instances: read(max), max_hourly_usd: read(hourly), max_instance_hourly_usd: read(each)
+        max_instances: read(max),
+        max_hourly_usd: read(hourly),
+        max_instance_hourly_usd: read(each),
+        reuse_instances: !!reuse.__box.checked,
+        warm_spare_max_instances: read(spares),
+        warm_spare_ttl_secs: read(spareTtl)
       });
       var budget = read(day);
       if (budget === null) delete next.daily_budget_usd; else next.daily_budget_usd = budget;
-      var bad = [[max, next.max_instances], [hourly, next.max_hourly_usd], [each, next.max_instance_hourly_usd]]
-        .filter(function(pair) { return pair[1] === null || isNaN(pair[1]); })[0];
+      var bad = [
+        [max, next.max_instances],
+        [hourly, next.max_hourly_usd],
+        [each, next.max_instance_hourly_usd],
+        [spares, next.warm_spare_max_instances],
+        [spareTtl, next.warm_spare_ttl_secs]
+      ].filter(function(pair) { return pair[1] === null || isNaN(pair[1]); })[0];
       if (!bad && budget !== null && isNaN(budget)) bad = [day];
       if (bad) {
         // An empty box and a box of letters both read as empty; only the
         // daily budget may be left so.
         var empty = bad[0].input.value.trim() === '' && bad[0].input.validity.valid;
-        mark(bad[0], '“' + bad[0].label + '” ' + (empty ? 'needs a number: 0 stops renting.' : 'needs a number of zero or more.'));
+        mark(bad[0], '“' + bad[0].label + '” ' + (empty ? 'needs a number: 0 disables it.' : 'needs a number of zero or more.'));
         bad[0].input.focus();
         return;
       }
-      if (Math.floor(next.max_instances) !== next.max_instances) {
-        mark(max, '“' + max.label + '” needs a whole number.');
-        max.input.focus();
+      var whole = [[max, next.max_instances], [spares, next.warm_spare_max_instances], [spareTtl, next.warm_spare_ttl_secs]]
+        .filter(function(pair) { return Math.floor(pair[1]) !== pair[1]; })[0];
+      if (whole) {
+        mark(whole[0], '“' + whole[0].label + '” needs a whole number.');
+        whole[0].input.focus();
         return;
       }
       save.disabled = true;
@@ -279,7 +297,9 @@
     });
     L.draw(byModel.body, [sp && sp.by_model], function() {
       if (!sp) return L.skeleton();
-      return L.barList((sp.by_model || []).filter(paid), null);
+      return L.barList((sp.by_model || []).filter(paid), function(key) {
+        return key === 'warm_spare' ? 'Warm standby' : key;
+      });
     });
 
     // ── Limits ── left alone while someone is typing in them.

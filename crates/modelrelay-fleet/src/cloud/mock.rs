@@ -30,7 +30,9 @@ struct MockState {
     rentals: BTreeMap<String, Rental>,
     next_id: u64,
     rent_script: VecDeque<MockRent>,
+    reimage_script: VecDeque<Result<(), CloudError>>,
     launches: Vec<(Offer, Launch)>,
+    reimages: Vec<(String, Launch)>,
     ended: Vec<String>,
     offers_error: Option<CloudError>,
     rentals_error: Option<CloudError>,
@@ -98,6 +100,11 @@ impl MockCloud {
         self.lock().rent_script.push_back(outcome);
     }
 
+    /// Queues the outcome of an upcoming [`Cloud::reimage`]. Unscripted calls succeed.
+    pub fn push_reimage(&self, outcome: Result<(), CloudError>) {
+        self.lock().reimage_script.push_back(outcome);
+    }
+
     /// Makes [`Cloud::offers`] fail until cleared with `None`.
     pub fn set_offers_error(&self, error: Option<CloudError>) {
         self.lock().offers_error = error;
@@ -150,6 +157,12 @@ impl MockCloud {
     #[must_use]
     pub fn launches(&self) -> Vec<(Offer, Launch)> {
         self.lock().launches.clone()
+    }
+
+    /// Every in-place image replacement that reached the cloud, in order.
+    #[must_use]
+    pub fn reimages(&self) -> Vec<(String, Launch)> {
+        self.lock().reimages.clone()
     }
 
     /// IDs passed to [`Cloud::end`], in order.
@@ -211,6 +224,38 @@ impl Cloud for MockCloud {
             ));
         }
         Ok(rental)
+    }
+
+    async fn reimage(
+        &self,
+        rental_id: &str,
+        _aux: Option<&str>,
+        launch: &Launch,
+    ) -> Result<Rental, CloudError> {
+        if !caps_of(self.kind).reimage {
+            return Err(CloudError::Rejected(format!(
+                "{} does not support in-place image replacement",
+                self.kind.title()
+            )));
+        }
+        let mut state = self.lock();
+        state.reimages.push((rental_id.to_string(), launch.clone()));
+        if let Some(Err(error)) = state.reimage_script.pop_front() {
+            return Err(error);
+        }
+        state.next_id += 1;
+        let next_aux = (self.kind == CloudKind::Lium).then(|| format!("tpl-{}", state.next_id));
+        let Some(rental) = state.rentals.get_mut(rental_id) else {
+            return Err(CloudError::NoRoom(format!(
+                "rental `{rental_id}` not found"
+            )));
+        };
+        rental.state = RentalState::Starting;
+        rental.status = "reimaging".to_string();
+        if next_aux.is_some() {
+            rental.aux = next_aux;
+        }
+        Ok(rental.clone())
     }
 
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {

@@ -414,6 +414,7 @@ impl StartupHistory {
         history
     }
 
+    #[allow(clippy::too_many_lines)]
     fn record_instance(
         &mut self,
         instance: &InstanceRecord,
@@ -428,10 +429,13 @@ impl StartupHistory {
         if instance.owner != key.0 || rented > now {
             return;
         }
-        let same = instance.model_id == key.1 && instance.fingerprint == profile.fingerprint;
+        let same = instance.repurposes == 0
+            && instance.model_id == key.1
+            && instance.fingerprint == profile.fingerprint;
+        let cold_ready = instance.cold_ready_at();
         let since = now.saturating_sub(WEEK);
         if same
-            && let Some(ready) = instance.ready_at
+            && let Some(ready) = cold_ready
             && let Some(horizon) = &mut self.service_secs
         {
             let end = instance.ended_at.unwrap_or(now).min(now);
@@ -461,8 +465,7 @@ impl StartupHistory {
         };
         let card = (cloud, gpu.clone(), vram, instance.offer_tier.clone());
         let start = instance.rent_requested_at.unwrap_or(rented);
-        let elapsed = instance
-            .ready_at
+        let elapsed = cold_ready
             .filter(|at| *at <= now)
             .and_then(|ready| ready.checked_sub(start));
         let stopped_after = if !instance.model_fault
@@ -483,7 +486,7 @@ impl StartupHistory {
                 .contact_at
                 .filter(|at| {
                     *at <= now
-                        && instance.ready_at.is_none_or(|ready| *at <= ready)
+                        && cold_ready.is_none_or(|ready| *at <= ready)
                         && instance
                             .ending_at
                             .or(instance.ended_at)
@@ -491,8 +494,8 @@ impl StartupHistory {
                 })
                 .and_then(|at| at.checked_sub(start));
             // A malformed or absent timestamp on a successful boot says nothing about contact speed.
-            if let Some(bound) = contact.or(stopped_after
-                .filter(|_| instance.contact_at.is_none() && instance.ready_at.is_none()))
+            if let Some(bound) = contact
+                .or(stopped_after.filter(|_| instance.contact_at.is_none() && cold_ready.is_none()))
             {
                 self.contacts.entry(card.clone()).or_default().record(
                     instance.offer_key.as_ref(),

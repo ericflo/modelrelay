@@ -10,7 +10,7 @@ use modelrelay_fleet::cloud::{CloudError, RentalState};
 use modelrelay_fleet::diagnose::SERVER_EXITED;
 use modelrelay_fleet::{
     ApiError, FileFleetStore, Fleet, FleetConfig, FleetStore, MemoryFleetStore, RecordKind, Relay,
-    RelayView, Report, Route, Scope, Scopes, SecretBox, WorkerLoad,
+    RelayView, Report, ReportDirective, Route, Scope, Scopes, SecretBox, WorkerLoad,
 };
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialInput, CredentialProvider, FleetSettings, InstanceState, InstanceView,
@@ -313,7 +313,10 @@ async fn a_request_boots_an_instance_and_idleness_ends_it() {
     assert!(script.contains("vllm serve 'org/model' --served-model-name 'acme/chat'"));
     assert!(script.contains(&format!("MR_TOKEN='{token}'")));
     assert_eq!(h.only_instance().await.state, InstanceState::Booting);
-    assert_eq!(h.fleet.report(&token, report("loading")).await, Some(false));
+    assert_eq!(
+        h.fleet.report(&token, report("loading")).await,
+        Some(ReportDirective::Ok)
+    );
     assert_eq!(h.only_instance().await.phase.as_deref(), Some("loading"));
     assert_eq!(h.fleet.bootstrap("mrj_wrong").await, None);
     assert_eq!(h.fleet.report("mrj_wrong", report("x")).await, None);
@@ -363,7 +366,10 @@ async fn a_request_boots_an_instance_and_idleness_ends_it() {
     h.fleet.tick().await;
     assert_eq!(runpod.ended().len(), 1, "the cloud was asked to end it");
     assert!(h.fleet.authorize_worker(&token).await.is_none());
-    assert_eq!(h.fleet.report(&token, report("ready")).await, Some(true));
+    assert_eq!(
+        h.fleet.report(&token, report("ready")).await,
+        Some(ReportDirective::Terminate)
+    );
     h.fleet.tick().await;
     let ended = h.only_instance().await;
     assert_eq!(ended.state, InstanceState::Terminated);
@@ -1103,7 +1109,10 @@ async fn an_unanswered_rental_on_a_cloud_without_names_is_found_when_it_calls_ho
     let token = token_of(&clore, 0);
     let mut hello = report("boot");
     hello.cloud_id.clone_from(&order);
-    assert_eq!(h.fleet.report(&token, hello).await, Some(false));
+    assert_eq!(
+        h.fleet.report(&token, hello).await,
+        Some(ReportDirective::Ok)
+    );
     let instance = h.only_instance().await;
     assert_eq!(instance.state, InstanceState::Booting);
     assert_eq!(instance.cloud_instance_id, Some(order.clone()));
@@ -3186,6 +3195,7 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
                 reason: Some("on-demand burst requires fast 4090".to_string()),
                 hedge_for: None,
                 replaces: None,
+                reuse_standby: true,
             },
         )
         .await
@@ -3209,6 +3219,7 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
                 reason: Some("second instance".to_string()),
                 hedge_for: None,
                 replaces: None,
+                reuse_standby: true,
             },
         )
         .await
@@ -3267,4 +3278,540 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
         ended.state,
         InstanceState::Terminating | InstanceState::Terminated
     ));
+}
+
+fn script_var(script: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    script.lines().find_map(|line| {
+        let val = line.strip_prefix(&prefix)?;
+        let unquoted = val
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap_or(val);
+        Some(unquoted.to_string())
+    })
+}
+
+fn sglang_spec(id: &str) -> VirtualModelSpec {
+    serde_json::from_value(serde_json::json!({
+        "model_id": id,
+        "type": "sglang",
+        "source": "org/sglang-model",
+    }))
+    .expect("sglang spec")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multi_model_warm_standby_repurpose_rotates_tokens_and_splits_spend() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("rp-4090", "RTX 4090", 24, 0.36)]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                max_instances: 1,
+                reuse_instances: true,
+                warm_spare_max_instances: 1,
+                warm_spare_ttl_secs: 600,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+    let mut spec_a = spec("acme/a");
+    spec_a.source = "org/model-a".to_string();
+    let mut spec_b = spec("acme/b");
+    spec_b.source = "org/model-b".to_string();
+    h.fleet.put_model(&home(), spec_a, true).await.expect("a");
+    h.fleet.put_model(&home(), spec_b, true).await.expect("b");
+
+    // 1. Model A boots on a new RunPod GPU.
+    h.relay.queue("acme/a", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    let inst_id = h.only_instance().await.id;
+    let boot_token = token_of(&runpod, 0);
+    let stage2_a = h.fleet.bootstrap(&boot_token).await.expect("stage 2 A");
+    let worker_token_a = script_var(&stage2_a, "MR_WORKER_TOKEN").expect("worker token A");
+    assert_eq!(script_var(&stage2_a, "MR_GENERATION").as_deref(), Some("1"));
+    assert_eq!(worker_token_a, boot_token);
+    assert!(h.fleet.authorize_instance(&boot_token).await);
+    assert_eq!(
+        h.fleet
+            .authorize_worker(&worker_token_a)
+            .await
+            .expect("grant A")
+            .model_id,
+        "acme/a"
+    );
+
+    h.relay.connect(&inst_id, 0);
+    h.relay.queue("acme/a", 0);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+
+    // 2. Serve Model A for 10m + idle past idle_timeout -> transitions to Standby (NOT terminated!).
+    h.advance(605);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Draining);
+    h.fleet.tick().await;
+    let standby = h.only_instance().await;
+    assert_eq!(standby.state, InstanceState::Standby);
+    assert_eq!(standby.model_id, "");
+    assert_eq!(standby.last_model_id.as_deref(), Some("acme/a"));
+    assert!(
+        runpod.ended().is_empty(),
+        "GPU must stay rented as warm spare"
+    );
+    assert!(
+        h.relay
+            .disconnected
+            .lock()
+            .expect("lock")
+            .contains(&inst_id),
+        "entering Standby disconnects the previous worker"
+    );
+    assert!(
+        h.fleet.authorize_worker(&worker_token_a).await.is_none(),
+        "previous model worker token must be revoked on Standby"
+    );
+
+    // Stale generation-1 supervisor gets "reload" directive and fetches standby script.
+    let mut r1 = report("ready");
+    r1.generation = Some(1);
+    assert_eq!(
+        h.fleet.report(&boot_token, r1).await,
+        Some(ReportDirective::Reload)
+    );
+    let standby_script = h
+        .fleet
+        .bootstrap(&boot_token)
+        .await
+        .expect("standby script");
+    assert_eq!(
+        script_var(&standby_script, "MR_GENERATION").as_deref(),
+        Some("2")
+    );
+    assert!(standby_script.contains("stage 2 (warm standby)"));
+    let mut r2 = report("standby");
+    r2.generation = Some(2);
+    assert_eq!(
+        h.fleet.report(&boot_token, r2).await,
+        Some(ReportDirective::Ok)
+    );
+
+    // Wait 120s in warm standby so warm_spare spend bucket accrues measurable spend.
+    h.advance(120);
+
+    // 3. Demand arrives on Model B -> claims warm spare InPlace even at max_instances == 1!
+    h.relay.queue("acme/b", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1, "no second cloud rental");
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+    assert!(
+        runpod.reimages().is_empty(),
+        "same vLLM image -> InPlace reload"
+    );
+
+    let repurposed = h.only_instance().await;
+    assert_eq!(repurposed.id, inst_id);
+    assert_eq!(repurposed.state, InstanceState::Booting);
+    assert_eq!(repurposed.model_id, "acme/b");
+    assert_eq!(repurposed.repurposes, 1);
+
+    // Standby supervisor reporting generation 2 receives Reload and fetches Model B stage-2.
+    let mut r2_stale = report("standby");
+    r2_stale.generation = Some(2);
+    assert_eq!(
+        h.fleet.report(&boot_token, r2_stale).await,
+        Some(ReportDirective::Reload)
+    );
+    let stage2_b = h.fleet.bootstrap(&boot_token).await.expect("stage 2 B");
+    assert_eq!(script_var(&stage2_b, "MR_GENERATION").as_deref(), Some("3"));
+    assert!(stage2_b.contains("org/model-b"));
+    let worker_token_b = script_var(&stage2_b, "MR_WORKER_TOKEN").expect("worker token B");
+    assert_ne!(worker_token_b, worker_token_a);
+    assert!(h.fleet.authorize_worker(&worker_token_a).await.is_none());
+    assert_eq!(
+        h.fleet
+            .authorize_worker(&worker_token_b)
+            .await
+            .expect("grant B")
+            .model_id,
+        "acme/b"
+    );
+    assert!(
+        h.fleet.authorize_instance(&boot_token).await,
+        "boot token still authenticates worker binary fetch"
+    );
+
+    // Model B becomes Ready and serves for 300s.
+    h.relay.connect(&inst_id, 0);
+    h.relay.queue("acme/b", 0);
+    h.fleet.tick().await;
+    h.advance(300);
+    h.fleet.tick().await;
+
+    let ready_b = h.only_instance().await;
+    assert_eq!(ready_b.state, InstanceState::Ready);
+    assert!(ready_b.cached_models.contains(&"acme/a".to_string()));
+    assert!(ready_b.cached_models.contains(&"acme/b".to_string()));
+
+    // 4. Spend is split accurately across acme/a, warm_spare, and acme/b!
+    let spend = h.fleet.spend(&Scopes::All).await;
+    let bucket = |k: &str| {
+        spend
+            .by_model
+            .iter()
+            .find(|b| b.key == k)
+            .map_or(0.0, |b| b.usd)
+    };
+    let a_usd = bucket("acme/a");
+    let spare_usd = bucket("warm_spare");
+    let b_usd = bucket("acme/b");
+    assert!(a_usd > 0.05, "acme/a spend: {a_usd}");
+    assert!(spare_usd > 0.01, "warm_spare spend: {spare_usd}");
+    assert!(b_usd > 0.02, "acme/b spend: {b_usd}");
+    assert!(
+        ((a_usd + spare_usd + b_usd) - spend.total_usd).abs() < 1e-6,
+        "partition must sum to total spend: {a_usd} + {spare_usd} + {b_usd} != {}",
+        spend.total_usd
+    );
+}
+
+#[tokio::test]
+async fn cross_runtime_reimage_repurposes_without_ending_and_recovers_on_failure() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("rp-4090", "RTX 4090", 24, 0.40)]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                max_instances: 1,
+                reuse_instances: true,
+                warm_spare_max_instances: 1,
+                warm_spare_ttl_secs: 600,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+    h.fleet
+        .put_model(&home(), spec("acme/vllm"), true)
+        .await
+        .expect("vllm");
+    h.fleet
+        .put_model(&home(), sglang_spec("acme/sglang"), true)
+        .await
+        .expect("sglang");
+
+    // Boot vLLM and park it in Standby.
+    h.relay.queue("acme/vllm", 1);
+    h.fleet.tick().await;
+    let inst_id = h.only_instance().await.id;
+    let boot_token = token_of(&runpod, 0);
+    h.fleet.bootstrap(&boot_token).await.expect("stage 2");
+    h.relay.connect(&inst_id, 0);
+    h.relay.queue("acme/vllm", 0);
+    h.fleet.tick().await;
+    h.advance(605);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Standby);
+
+    // Inject a transient reimage error first -> instance must recover cleanly back to Standby.
+    runpod.push_reimage(Err(CloudError::Api {
+        status: 503,
+        detail: "temporary runpod hiccup".to_string(),
+    }));
+    h.relay.queue("acme/sglang", 1);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+    assert_eq!(
+        h.only_instance().await.state,
+        InstanceState::Standby,
+        "failed reimage must roll back to Standby without terminating rental"
+    );
+
+    // Next tick succeeds via cloud.reimage() with SGLang's container image.
+    h.advance(5);
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 1);
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+    let reimages = runpod.reimages();
+    assert_eq!(reimages.len(), 2);
+    assert_eq!(reimages[1].1.image, "lmsysorg/sglang:latest");
+
+    let sgl = h.only_instance().await;
+    assert_eq!(sgl.state, InstanceState::Provisioning);
+    assert_eq!(sgl.model_id, "acme/sglang");
+    assert_eq!(sgl.repurposes, 1);
+    assert!(
+        sgl.cached_models.contains(&"acme/vllm".to_string()),
+        "RunPod persistent volume preserves cached weights across reimage"
+    );
+
+    // Container comes up with new image, fetches SGLang stage-2, and serves.
+    let sgl_stage2 = h.fleet.bootstrap(&boot_token).await.expect("sgl stage 2");
+    assert!(sgl_stage2.contains("sglang.launch_server"));
+    h.relay.connect(&inst_id, 0);
+    h.relay.queue("acme/sglang", 0);
+    h.fleet.tick().await;
+    assert_eq!(h.only_instance().await.state, InstanceState::Ready);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dynamic_load_shift_reallocates_gpus_across_models_under_max_instances() {
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("rp-4090", "RTX 4090", 24, 0.40)]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                max_instances: 2,
+                reuse_instances: true,
+                warm_spare_max_instances: 1,
+                warm_spare_ttl_secs: 300,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+    let mut a = spec("acme/a");
+    a.scaling.max_instances = 2;
+    a.scaling.max_concurrency = Some(4);
+    let mut b = spec("acme/b");
+    b.scaling.max_instances = 2;
+    b.scaling.max_concurrency = Some(4);
+    h.fleet.put_model(&home(), a, true).await.expect("a");
+    h.fleet.put_model(&home(), b, true).await.expect("b");
+
+    // 1. Heavy load on Model A launches 2 GPUs (1 per tick).
+    h.relay.queue("acme/a", 8);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(runpod.launches().len(), 2);
+    let ids: Vec<String> = h.instances().await.into_iter().map(|i| i.id).collect();
+    for (idx, id) in ids.iter().enumerate() {
+        let tok = token_of(&runpod, idx);
+        h.fleet.bootstrap(&tok).await.expect("stage 2");
+        h.relay.connect(id, 4);
+    }
+    h.relay.queue("acme/a", 4);
+    h.fleet.tick().await;
+    assert!(
+        h.instances()
+            .await
+            .iter()
+            .all(|i| i.state == InstanceState::Ready && i.model_id == "acme/a")
+    );
+
+    // 2. Advance past REBALANCE_HOLD_SECS; demand surges on Model B while A stays busy.
+    h.advance(150);
+    h.relay.queue("acme/b", 8);
+    h.fleet.tick().await;
+    let after_shift = h.instances().await;
+    let draining_for_b: Vec<&InstanceView> = after_shift
+        .iter()
+        .filter(|i| {
+            i.state == InstanceState::Draining && i.reassign_to.as_deref() == Some("acme/b")
+        })
+        .collect();
+    assert_eq!(
+        draining_for_b.len(),
+        1,
+        "1 of 2 GPUs should shift to B: {after_shift:?}"
+    );
+    let shifted_id = draining_for_b[0].id.clone();
+
+    // In-flight requests on shifted GPU finish -> transitions to Booting for acme/b!
+    h.relay.connect(&shifted_id, 0);
+    h.fleet.tick().await;
+    let shifted = h
+        .fleet
+        .get_instance(&Scopes::One(home()), &shifted_id)
+        .await
+        .expect("shifted");
+    assert_eq!(shifted.state, InstanceState::Booting);
+    assert_eq!(shifted.model_id, "acme/b");
+    assert_eq!(runpod.launches().len(), 2, "zero extra rentals");
+    assert!(runpod.ended().is_empty(), "zero terminations");
+
+    // Shifted GPU becomes ready for B.
+    let tok_idx = ids.iter().position(|id| id == &shifted_id).expect("idx");
+    h.fleet
+        .bootstrap(&token_of(&runpod, tok_idx))
+        .await
+        .expect("stage 2 b");
+    h.relay.connect(&shifted_id, 4);
+    h.fleet.tick().await;
+
+    // 3. Model A goes quiet while B still has heavy queue -> second GPU also shifts to B!
+    let other_id = ids.iter().find(|id| *id != &shifted_id).unwrap().clone();
+    h.relay.queue("acme/a", 0);
+    h.relay.connect(&other_id, 0);
+    h.fleet.tick().await; // records surplus_since on A
+    h.advance(40); // past SURPLUS_REALLOC_GRACE_SECS
+    h.fleet.tick().await; // drains other_id for B
+    h.fleet.tick().await; // in_flight == 0 -> repurposes other_id for B
+    let final_other = h
+        .fleet
+        .get_instance(&Scopes::One(home()), &other_id)
+        .await
+        .expect("other");
+    assert_eq!(final_other.model_id, "acme/b");
+    assert_eq!(final_other.state, InstanceState::Booting);
+    assert_eq!(runpod.launches().len(), 2);
+    assert_eq!(runpod.ended(), Vec::<String>::new());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn manual_standby_reallocate_and_launch_reuse_standby_api() {
+    use modelrelay_protocol::fleet_api::{
+        LaunchInstanceRequest, OrchestratorMode, ReallocateInstanceRequest,
+    };
+
+    let h = Harness::new().await;
+    let runpod = h.key(CloudKind::Runpod).await;
+    runpod.set_offers(vec![runpod.offer("rp-4090", "RTX 4090", 24, 0.40)]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                max_instances: 2,
+                orchestrator_mode: OrchestratorMode::Agentic,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .expect("settings");
+    h.model("acme/a").await;
+    h.model("acme/b").await;
+
+    let inst = h
+        .fleet
+        .launch_manual(
+            &home(),
+            LaunchInstanceRequest {
+                model_id: "acme/a".to_string(),
+                cloud: None,
+                gpu_models: None,
+                max_hourly_usd: None,
+                offer_id: None,
+                reason: Some("initial".to_string()),
+                hedge_for: None,
+                replaces: None,
+                reuse_standby: true,
+            },
+        )
+        .await
+        .expect("launch");
+    let tok = token_of(&runpod, 0);
+    h.fleet.bootstrap(&tok).await.expect("stage 2");
+    h.relay.connect(&inst.id, 0);
+    h.fleet.tick().await;
+
+    // Park in Standby immediately (in_flight == 0).
+    let parked = h
+        .fleet
+        .park_instance_standby(&Scopes::One(home()), &inst.id, Some("parked manually"))
+        .await
+        .expect("park standby");
+    assert_eq!(parked.state, InstanceState::Standby);
+    assert_eq!(parked.model_id, "");
+
+    // Manual launch with reuse_standby: true claims the standby spare!
+    let claimed = h
+        .fleet
+        .launch_manual(
+            &home(),
+            LaunchInstanceRequest {
+                model_id: "acme/b".to_string(),
+                cloud: None,
+                gpu_models: None,
+                max_hourly_usd: None,
+                offer_id: None,
+                reason: Some("claim warm spare".to_string()),
+                hedge_for: None,
+                replaces: None,
+                reuse_standby: true,
+            },
+        )
+        .await
+        .expect("claim");
+    assert_eq!(claimed.id, inst.id);
+    assert_eq!(claimed.model_id, "acme/b");
+    assert_eq!(claimed.repurposes, 1);
+    assert_eq!(runpod.launches().len(), 1);
+
+    // Explicit manual reallocate back to acme/a while in-flight -> gracefully drains first.
+    h.fleet.bootstrap(&tok).await.expect("stage 2 b");
+    h.relay.connect(&inst.id, 2);
+    h.fleet.tick().await;
+    let draining = h
+        .fleet
+        .reallocate_instance(
+            &Scopes::One(home()),
+            &inst.id,
+            ReallocateInstanceRequest {
+                model_id: "acme/a".to_string(),
+                allow_reimage: true,
+                reason: Some("shift back".to_string()),
+            },
+        )
+        .await
+        .expect("reallocate draining");
+    assert_eq!(draining.state, InstanceState::Draining);
+    assert_eq!(draining.reassign_to.as_deref(), Some("acme/a"));
+
+    // Once requests finish, safety tick repurposes it to acme/a.
+    h.relay.connect(&inst.id, 0);
+    h.fleet.tick().await;
+    let switched = h
+        .fleet
+        .get_instance(&Scopes::One(home()), &inst.id)
+        .await
+        .expect("switched");
+    assert_eq!(switched.model_id, "acme/a");
+    assert_eq!(switched.state, InstanceState::Booting);
+    assert_eq!(switched.repurposes, 2);
+
+    // Park again, then launch with reuse_standby: false -> cold launches a second GPU!
+    h.fleet.bootstrap(&tok).await.expect("stage 2 a");
+    h.relay.connect(&inst.id, 0);
+    h.fleet.tick().await;
+    h.fleet
+        .park_instance_standby(&Scopes::One(home()), &inst.id, None)
+        .await
+        .expect("park 2");
+    let fresh = h
+        .fleet
+        .launch_manual(
+            &home(),
+            LaunchInstanceRequest {
+                model_id: "acme/b".to_string(),
+                cloud: None,
+                gpu_models: None,
+                max_hourly_usd: None,
+                offer_id: None,
+                reason: Some("force fresh box".to_string()),
+                hedge_for: None,
+                replaces: None,
+                reuse_standby: false,
+            },
+        )
+        .await
+        .expect("fresh launch");
+    assert_ne!(fresh.id, inst.id);
+    assert_eq!(runpod.launches().len(), 2);
 }

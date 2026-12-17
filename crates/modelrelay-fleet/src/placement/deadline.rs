@@ -42,11 +42,16 @@ impl StartupHistory {
         start: u64,
         rented: u64,
     ) {
-        if rented < self.refresh_before || start > rented || instance.model_fault {
+        if rented < self.refresh_before
+            || start > rented
+            || instance.model_fault
+            || instance.repurposes > 0
+        {
             return;
         }
         let end = instance.ending_at.or(instance.ended_at);
-        let Some(at) = instance.ready_at.or(end) else {
+        let cold_ready = instance.cold_ready_at();
+        let Some(at) = cold_ready.or(end) else {
             return;
         };
         if !(rented..=self.now).contains(&at) || end.is_some_and(|end| at > end) {
@@ -64,14 +69,14 @@ impl StartupHistory {
                     | LOST_BOOT_REPORTS
             )
         );
-        if instance.ready_at.is_none() && !interrupted && !instance.failed {
+        if cold_ready.is_none() && !interrupted && !instance.failed {
             return;
         }
         let elapsed = at - start;
         self.recent_boots.entry(card.clone()).or_default().observe(
             instance.offer_key.as_ref(),
             |s| {
-                if instance.ready_at.is_some() {
+                if cold_ready.is_some() {
                     s.ready.push(elapsed);
                 } else if interrupted {
                     s.interrupted.push(elapsed);

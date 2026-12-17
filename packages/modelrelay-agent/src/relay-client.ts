@@ -21,6 +21,7 @@ import type {
   InstanceView,
   LaunchInstanceRequest,
   OffersResponse,
+  ReallocateInstanceRequest,
   ResourceConstraints,
   RoutingStateResponse,
   TenantRoutingConfig,
@@ -379,6 +380,31 @@ export class RelayClient {
     return this.requestUrlJson<InstanceView>(
       "POST",
       this.scopedUrl(`/fleet/instances/${encodeURIComponent(instanceId)}/drain`),
+      { body: body ?? {}, signal },
+    );
+  }
+
+  async reallocateInstance(
+    instanceId: string,
+    req: ReallocateInstanceRequest,
+    signal?: AbortSignal,
+  ): Promise<InstanceView> {
+    return this.requestUrlJson<InstanceView>(
+      "POST",
+      this.scopedUrl(`/fleet/instances/${encodeURIComponent(instanceId)}/reallocate`),
+      { body: req, signal, timeoutMs: 60_000 },
+    );
+  }
+
+  async parkInstanceStandby(
+    instanceId: string,
+    reason?: string,
+    signal?: AbortSignal,
+  ): Promise<InstanceView> {
+    const body: InstanceActionRequest | undefined = reason ? { reason } : undefined;
+    return this.requestUrlJson<InstanceView>(
+      "POST",
+      this.scopedUrl(`/fleet/instances/${encodeURIComponent(instanceId)}/standby`),
       { body: body ?? {}, signal },
     );
   }

@@ -630,6 +630,67 @@ impl Cloud for Salad {
         }
     }
 
+    async fn reimage(
+        &self,
+        rental_id: &str,
+        _aux: Option<&str>,
+        launch: &Launch,
+    ) -> Result<Rental, CloudError> {
+        let mut environment = serde_json::Map::new();
+        for (key, value) in &launch.env {
+            environment.insert(key.clone(), Value::String(value.clone()));
+        }
+        environment.insert(
+            BOOT_ENV.to_string(),
+            Value::String(encode_script(&launch.script)),
+        );
+        let body = json!({
+            "container": {
+                "image": launch.image,
+                "command": ["bash", "-c", BOOT_COMMAND],
+                "environment_variables": environment,
+            },
+        });
+        let path = format!("{}/{rental_id}", self.containers_path());
+        let reply = match self
+            .api
+            .send_once(
+                Method::PATCH,
+                &path,
+                Some(&body),
+                Some(("content-type", "application/merge-patch+json")),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => return Err(CloudError::Rejected(failure.detail)),
+            Err(failure) => return Err(CloudError::Ambiguous(failure.detail)),
+        };
+        let detail = reply.detail();
+        match reply.status {
+            200..=299 => {
+                let rental = group_to_rental(&reply.json).unwrap_or_else(|| Rental {
+                    id: rental_id.to_string(),
+                    name: Some(launch.name.clone()),
+                    state: RentalState::Starting,
+                    status: "deploying".to_string(),
+                    hourly_usd: None,
+                    detail: None,
+                    aux: None,
+                });
+                Ok(Rental {
+                    id: rental_id.to_string(),
+                    state: RentalState::Starting,
+                    ..rental
+                })
+            }
+            401 | 403 => Err(CloudError::Auth(detail)),
+            404 => Err(CloudError::NoRoom(detail)),
+            408 | 500..=599 => Err(CloudError::Ambiguous(detail)),
+            _ => Err(CloudError::Rejected(detail)),
+        }
+    }
+
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
         let body = self.api.get(&self.containers_path()).await?;
         let groups = body
@@ -732,5 +793,75 @@ mod tests {
             RentalState::Stopped
         );
         assert_eq!(state(json!({})), RentalState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn reimage_sends_merge_patch_to_container_group() {
+        use axum::{Json, Router, http::HeaderMap, routing::patch};
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(None::<(Vec<String>, Value)>));
+        let captured_clone = Arc::clone(&captured);
+        let api = Router::new().route(
+            "/organizations/acme/projects/prod/containers/mr-1",
+            patch(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let content_types = headers
+                    .get_all("content-type")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(str::to_string))
+                    .collect::<Vec<_>>();
+                let parsed: Value = serde_json::from_slice(&body).expect("json");
+                *captured_clone.lock().unwrap() = Some((content_types, parsed));
+                async {
+                    Json(json!({
+                        "name": "mr-1",
+                        "display_name": "mr-1",
+                        "current_state": { "status": "deploying" }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+        let client = Salad::new(reqwest::Client::new(), &base, "key", "acme", "prod");
+        let launch = Launch {
+            name: "mr-1".into(),
+            image: "ghcr.io/ggml-org/llama.cpp:server-cuda".into(),
+            script: "echo hi".into(),
+            env: BTreeMap::new(),
+            need: Need {
+                gpu_count: 1,
+                min_vram_gb: 24,
+                min_cpu_cores: 4,
+                min_ram_gb: 16,
+                disk_gb: 80,
+                max_hourly_usd: 2.0,
+                min_driver_cuda: None,
+            },
+        };
+        let rental = client
+            .reimage("mr-1", None, &launch)
+            .await
+            .expect("reimage");
+        assert_eq!(rental.id, "mr-1");
+        assert_eq!(rental.state, RentalState::Starting);
+        let (content_types, body) = captured.lock().unwrap().clone().expect("captured");
+        assert_eq!(content_types, vec!["application/merge-patch+json"]);
+        assert_eq!(
+            body["container"]["image"],
+            "ghcr.io/ggml-org/llama.cpp:server-cuda"
+        );
+        assert_eq!(
+            body["container"]["command"],
+            json!(["bash", "-c", BOOT_COMMAND])
+        );
+        assert!(
+            body["container"]["environment_variables"][BOOT_ENV]
+                .as_str()
+                .is_some()
+        );
+        server.abort();
     }
 }

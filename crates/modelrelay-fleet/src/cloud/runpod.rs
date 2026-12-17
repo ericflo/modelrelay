@@ -320,6 +320,65 @@ impl Cloud for RunPod {
         }
     }
 
+    async fn reimage(
+        &self,
+        rental_id: &str,
+        _aux: Option<&str>,
+        launch: &Launch,
+    ) -> Result<Rental, CloudError> {
+        let mut env = serde_json::Map::new();
+        for (key, value) in &launch.env {
+            env.insert(key.clone(), Value::String(value.clone()));
+        }
+        env.insert(
+            BOOT_ENV.to_string(),
+            Value::String(encode_script(&launch.script)),
+        );
+        let body = json!({
+            "image": launch.image,
+            "env": env,
+            "entrypoint": ["bash", "-c"],
+            "cmd": [BOOT_COMMAND],
+        });
+        let reply = match self
+            .api
+            .send_once(
+                Method::PATCH,
+                &format!("/pods/{rental_id}"),
+                Some(&body),
+                None,
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.not_sent => return Err(CloudError::Rejected(failure.detail)),
+            Err(failure) => return Err(CloudError::Ambiguous(failure.detail)),
+        };
+        let detail = reply.detail();
+        match reply.status {
+            200..=299 => {
+                let rental = pod_to_rental(&reply.json).unwrap_or_else(|| Rental {
+                    id: rental_id.to_string(),
+                    name: Some(launch.name.clone()),
+                    state: RentalState::Starting,
+                    status: "STARTING".to_string(),
+                    hourly_usd: None,
+                    detail: None,
+                    aux: None,
+                });
+                Ok(Rental {
+                    id: rental_id.to_string(),
+                    state: RentalState::Starting,
+                    ..rental
+                })
+            }
+            401 | 403 => Err(CloudError::Auth(detail)),
+            404 => Err(CloudError::NoRoom(detail)),
+            408 | 500..=599 => Err(CloudError::Ambiguous(detail)),
+            _ => Err(CloudError::Rejected(detail)),
+        }
+    }
+
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
         let mut rentals = Vec::new();
         let mut cursor: Option<String> = None;
@@ -388,5 +447,62 @@ mod tests {
         .expect("rental");
         assert_eq!(rental.id, "abc");
         assert_eq!(rental.hourly_usd, Some(0.69));
+    }
+
+    #[tokio::test]
+    async fn reimage_patches_pod_with_new_image_and_boot_payload() {
+        use axum::{Json, Router, routing::patch};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(None::<Value>));
+        let seen_clone = Arc::clone(&seen);
+        let api = Router::new().route(
+            "/pods/pod-42",
+            patch(move |Json(body): Json<Value>| {
+                *seen_clone.lock().unwrap() = Some(body);
+                async {
+                    Json(json!({
+                        "id": "pod-42",
+                        "name": "mr-1",
+                        "status": "PROVISIONING",
+                        "cost": 0.69
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+        let client = RunPod::new(reqwest::Client::new(), &base, "key");
+        let launch = Launch {
+            name: "mr-1".into(),
+            image: "lmsysorg/sglang:latest".into(),
+            script: "echo hi".into(),
+            env: BTreeMap::from([("FOO".into(), "bar".into())]),
+            need: Need {
+                gpu_count: 1,
+                min_vram_gb: 24,
+                min_cpu_cores: 4,
+                min_ram_gb: 16,
+                disk_gb: 80,
+                max_hourly_usd: 2.0,
+                min_driver_cuda: None,
+            },
+        };
+        let rental = client
+            .reimage("pod-42", None, &launch)
+            .await
+            .expect("reimage");
+        assert_eq!(rental.id, "pod-42");
+        assert_eq!(rental.state, RentalState::Starting);
+        let body = seen.lock().unwrap().clone().expect("request body");
+        assert_eq!(body["image"], "lmsysorg/sglang:latest");
+        assert_eq!(body["env"]["FOO"], "bar");
+        assert!(body["env"][BOOT_ENV].as_str().is_some());
+        assert_eq!(body["entrypoint"], json!(["bash", "-c"]));
+        assert_eq!(body["cmd"], json!([BOOT_COMMAND]));
+        server.abort();
     }
 }

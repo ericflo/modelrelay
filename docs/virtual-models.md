@@ -20,6 +20,7 @@ Nothing is rented, and nothing is spent, until a request names the model.
 - [Machine and scaling](#machine-and-scaling)
 - [What a request sees](#what-a-request-sees)
 - [Measuring cold starts](#measuring-cold-starts)
+- [Dynamic reuse and warm standby](#dynamic-reuse-and-warm-standby)
 - [Spending limits and the off switch](#spending-limits-and-the-off-switch)
 - [Accounts](#accounts)
 - [API](#api)
@@ -951,6 +952,47 @@ larger layer pays off only if it saves more than it costs to deliver.
 [vLLM compilation cache](https://docs.vllm.ai/en/stable/design/torch_compile/#compilation-cache)
 
 
+## Dynamic reuse and warm standby
+
+Rented GPUs are not tied permanently to the virtual model that first launched
+them. Instead of throwing away a healthy rental on wind-down and waiting
+through a full cloud provision, image pull, and weight download for the next
+model, the fleet can repurpose existing rentals across models and keep a small
+warm standby pool:
+
+- **In-place container reuse.** When a target model uses the same container
+  image (and compatible Dockerfile `RUN` setup) as a rented GPU whose hardware
+  satisfies its constraints, the relay signals the instance's supervisor to
+  stop the old server and worker cleanly, free VRAM, and reload into the new
+  model. The `modelrelay-worker` binary and local disk weight caches (Hugging
+  Face Hub cache, llama.cpp cache, and isolated per-source URL directories)
+  stay on disk, with automatic LRU cache pruning when free disk space runs low.
+  When a model returns to a box that already cached its weights, startup skips
+  both image pull and weight download.
+- **In-place cloud image replacement (reimage).** When a target model needs a
+  different Docker image (for example switching between vLLM and SGLang) or a
+  different Dockerfile setup, the fleet can replace the container image on the
+  existing rental without ending it on **RunPod**, **Lium**, and
+  **SaladCloud**. **Vast.ai** and **Clore.ai** use same-image in-place reuse
+  only.
+- **Warm standby spares.** On accounts with multiple enabled virtual models
+  and `reuse_instances` enabled, an idle machine can unload its model server
+  and linger in `standby` (zero VRAM, ready to reload) up to
+  `warm_spare_max_instances` (default `1`) for up to `warm_spare_ttl_secs`
+  (default `300`). New demand claims a compatible warm spare before renting
+  cold, preferring same-image matches and boxes that already have the target
+  model's weights cached on disk. Single-model accounts still end idle machines
+  directly.
+- **Dynamic cross-model reallocation.** As request volumes shift across models,
+  the fleet claims warm spares, retargets machines already draining, shifts
+  idle or surplus GPUs from quiet models, and under `max_instances` pressure
+  rebalances rented GPUs proportionally to live demand (with anti-starvation
+  and hold-time damping to prevent thrashing). In-flight requests always drain
+  gracefully before a machine switches models.
+- **Split spend accounting.** When one rental serves multiple models over its
+  lifetime, `/v1/fleet/spend` partitions its cost accurately across each served
+  model and the `warm_spare` standby bucket.
+
 ## Spending limits and the off switch
 
 Each account has limits, enforced before anything is rented:
@@ -962,6 +1004,9 @@ Each account has limits, enforced before anything is rented:
 | `max_hourly_usd` | 10 | Total hourly price of everything rented. |
 | `max_instance_hourly_usd` | 4 | The most any one machine may cost per hour. |
 | `daily_budget_usd` | none | Spend per UTC day after which nothing new is rented. |
+| `reuse_instances` | `true` | Reuse and dynamically reallocate rented GPUs across models. |
+| `warm_spare_max_instances` | 1 | Maximum idle GPUs kept in warm standby on multi-model accounts (`0` disables warm standby). |
+| `warm_spare_ttl_secs` | 300 | Maximum seconds an unassigned warm standby GPU waits before it is ended. |
 
 ```bash
 curl -X PUT $RELAY/v1/fleet/settings -H "$AUTH" -H 'Content-Type: application/json' \
@@ -1042,6 +1087,10 @@ that key's account.
 | `DELETE` | `/v1/fleet/credentials/{provider}` | Remove it. `409` while a machine rented with it is alive. |
 | `GET` `PUT` | `/v1/fleet/settings` | The account's limits and off switch. |
 | `GET` | `/v1/fleet/instances` | Machines rented now. `?include_ended=true&limit=N` adds history. |
+| `POST` | `/v1/fleet/instances` | Manually launch a machine (claims a compatible warm standby spare first unless `reuse_standby: false`). |
+| `POST` | `/v1/fleet/instances/{id}/drain` | Gracefully drain a machine and end it once in-flight requests finish. Answers `202`. |
+| `POST` | `/v1/fleet/instances/{id}/reallocate` | Repurpose a live or standby machine to another enabled virtual model (`{"model_id": "...", "allow_reimage": true}`). Gracefully drains in-flight requests first. Answers `202`. |
+| `POST` | `/v1/fleet/instances/{id}/standby` | Unload the current model and park the machine in warm standby. Gracefully drains in-flight requests first. Answers `202`. |
 | `DELETE` | `/v1/fleet/instances/{id}` | End one machine now. Answers `202`. |
 | `GET` | `/v1/fleet/events` | What the fleet did and why, newest last. `?limit=N`. |
 | `GET` | `/v1/fleet/spend` | Spend today, over 7 and 30 days and in total, by cloud, by model and by day. |
@@ -1119,9 +1168,12 @@ seconds it runs one loop:
 
 What follows from that:
 
-- **Each machine gets its own token**, which fetches its boot script, lets it
-  report progress, and connects its worker. The worker it connects can serve
-  only that machine's model. The token dies with the machine.
+- **Each machine gets its own boot token and per-assignment worker token.**
+  The boot token fetches its stage-2 script, downloads the worker binary if
+  needed, and reports progress. On every model assignment or repurpose, the
+  relay rotates a separate worker token scoped strictly to that model; once an
+  instance enters standby or switches models, the previous worker token is
+  immediately revoked. Both tokens die with the machine.
 - **A rental the relay is unsure about is found again.** Every machine is
   named after the relay and the instance, so a rental that succeeded after
   the call timed out is recognised in the next listing, or when it calls

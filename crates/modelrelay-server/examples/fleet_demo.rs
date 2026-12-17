@@ -160,7 +160,7 @@ async fn play_instance(fleet: Arc<Fleet>, token: String, backend: SocketAddr) {
         phase: phase.to_string(),
         detail: detail.to_string(),
         log: log.to_string(),
-        cloud_id: String::new(),
+        ..Report::default()
     };
     sleep(Duration::from_secs(3)).await;
     if fleet.bootstrap(&token).await.is_none() {

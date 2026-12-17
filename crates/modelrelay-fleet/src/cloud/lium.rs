@@ -405,6 +405,66 @@ impl Cloud for Lium {
         Err(error)
     }
 
+    async fn reimage(
+        &self,
+        rental_id: &str,
+        aux: Option<&str>,
+        launch: &Launch,
+    ) -> Result<Rental, CloudError> {
+        let template_id = self.create_template(launch).await?;
+        let body = json!({
+            "template_id": template_id,
+        });
+        let reply = self
+            .api
+            .send_once(
+                Method::PUT,
+                &format!("/pods/{rental_id}/switch-template"),
+                Some(&body),
+                None,
+            )
+            .await;
+        let error = match reply {
+            Ok(reply) if reply.ok() && reply.json.get("success") != Some(&Value::Bool(false)) => {
+                if let Some(old_template) = aux
+                    && old_template != template_id
+                {
+                    self.delete_template(old_template).await;
+                }
+                let rental = pod_to_rental(&reply.json).unwrap_or_else(|| Rental {
+                    id: rental_id.to_string(),
+                    name: Some(launch.name.clone()),
+                    state: RentalState::Starting,
+                    status: "REBOOT_PENDING".to_string(),
+                    hourly_usd: None,
+                    detail: None,
+                    aux: Some(template_id.clone()),
+                });
+                return Ok(Rental {
+                    id: rental_id.to_string(),
+                    state: RentalState::Starting,
+                    aux: Some(template_id),
+                    ..rental
+                });
+            }
+            Ok(reply) => {
+                let detail = reply.detail();
+                match reply.status {
+                    401 | 403 => CloudError::Auth(detail),
+                    404 => CloudError::NoRoom(detail),
+                    408 | 500..=599 => CloudError::Ambiguous(detail),
+                    _ => CloudError::Rejected(detail),
+                }
+            }
+            Err(failure) if failure.not_sent => CloudError::Rejected(failure.detail),
+            Err(failure) => CloudError::Ambiguous(failure.detail),
+        };
+        if !matches!(error, CloudError::Ambiguous(_)) {
+            self.delete_template(&template_id).await;
+        }
+        Err(error)
+    }
+
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError> {
         let body = self.api.get("/pods").await?;
         let pods = body
@@ -728,5 +788,64 @@ mod tests {
             pod_to_rental(&named).expect("rental").detail.as_deref(),
             Some("pulling image")
         );
+    }
+
+    #[tokio::test]
+    async fn reimage_creates_new_template_switches_pod_and_deletes_old_template() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{delete, post, put},
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let switched = Arc::new(Mutex::new(None::<Value>));
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let switched_clone = Arc::clone(&switched);
+        let deleted_clone = Arc::clone(&deleted);
+
+        let api = Router::new()
+            .route("/templates", post(async || Json(json!({"id": "tpl-new"}))))
+            .route(
+                "/pods/pod-9/switch-template",
+                put(move |Json(body): Json<Value>| {
+                    *switched_clone.lock().unwrap() = Some(body);
+                    async { Json(json!({"id": "pod-9", "status": "REBOOT_PENDING"})) }
+                }),
+            )
+            .route(
+                "/templates/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        deleted_clone.lock().unwrap().push(id);
+                        async { StatusCode::NO_CONTENT }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+        let client = Lium::new(reqwest::Client::new(), &base, "key");
+        let launch = Launch {
+            name: "mr-1".into(),
+            image: "lmsysorg/sglang:v0.5".into(),
+            script: "true".into(),
+            env: BTreeMap::new(),
+            need: need(1),
+        };
+        let rental = client
+            .reimage("pod-9", Some("tpl-old"), &launch)
+            .await
+            .expect("reimage");
+        assert_eq!(rental.id, "pod-9");
+        assert_eq!(rental.aux.as_deref(), Some("tpl-new"));
+        assert_eq!(
+            switched.lock().unwrap().clone(),
+            Some(json!({"template_id": "tpl-new"}))
+        );
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["tpl-old"]);
+        server.abort();
     }
 }

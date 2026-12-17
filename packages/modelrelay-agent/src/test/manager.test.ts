@@ -41,6 +41,8 @@ class MockRelayServer {
   liveInstances: InstanceView[] = [];
   launchedRequests: Array<{ accountId: string; body: LaunchInstanceRequest }> = [];
   drainedInstances: Array<{ id: string; reason?: string }> = [];
+  reallocatedInstances: Array<{ id: string; model_id: string; allow_reimage?: boolean; reason?: string }> = [];
+  parkedInstances: Array<{ id: string; reason?: string }> = [];
   statusReports: Array<{ accountId: string; report: AgentStatusReport }> = [];
   daemonHeartbeats = 0;
   chatRequests: ChatRequestLog[] = [];
@@ -464,6 +466,41 @@ class MockRelayServer {
         return;
       }
       inst.state = "draining";
+      sendJson(202, inst);
+      return;
+    }
+
+    const reallocateMatch = path.match(/^\/(?:v1|admin)\/fleet\/instances\/([^/]+)\/reallocate$/);
+    if (method === "POST" && reallocateMatch) {
+      const id = decodeURIComponent(reallocateMatch[1]!);
+      const body = (jsonBody ?? {}) as { model_id: string; allow_reimage?: boolean; reason?: string };
+      this.reallocatedInstances.push({ id, ...body });
+      const inst = this.liveInstances.find((i) => i.id === id);
+      if (!inst) {
+        sendJson(404, { error: { message: "not found" } });
+        return;
+      }
+      inst.model_id = body.model_id;
+      inst.state = "booting";
+      inst.repurposes = (inst.repurposes ?? 0) + 1;
+      sendJson(202, inst);
+      return;
+    }
+
+    const standbyMatch = path.match(/^\/(?:v1|admin)\/fleet\/instances\/([^/]+)\/standby$/);
+    if (method === "POST" && standbyMatch) {
+      const id = decodeURIComponent(standbyMatch[1]!);
+      const reason = (jsonBody as { reason?: string } | undefined)?.reason;
+      this.parkedInstances.push({ id, reason });
+      const inst = this.liveInstances.find((i) => i.id === id);
+      if (!inst) {
+        sendJson(404, { error: { message: "not found" } });
+        return;
+      }
+      inst.last_model_id = inst.model_id || inst.last_model_id;
+      inst.model_id = "";
+      inst.state = "standby";
+      inst.standby_since = Math.floor(Date.now() / 1000);
       sendJson(202, inst);
       return;
     }
@@ -903,5 +940,83 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     });
     await waitFor(() => !multi.getActiveAccountIds().includes("acct-beta"));
     assert.deepEqual(multi.getActiveAccountIds(), ["acct-test"]);
+  });
+
+  it("supports park_instance_standby and reallocate_instance tools end to end", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const pgPool = pgliteAdapter(db, { ownsDb: false });
+
+    const relay = new MockRelayServer();
+    relay.liveInstances.push({
+      id: "inst-reuse-1",
+      account_id: "acct-test",
+      model_id: "acme/chat",
+      runtime: "vllm",
+      cloud: "runpod",
+      name: "mr-chat-1",
+      state: "ready",
+      gpu: "RTX 4090",
+      gpu_count: 1,
+      vram_gb: 24,
+      hourly_usd: 0.44,
+      fixed_usd: 0,
+      cost_usd: 0.12,
+      created_at: Math.floor(Date.now() / 1000) - 600,
+      failed: false,
+      in_flight: 0,
+    });
+    relays.push(relay);
+    await relay.start();
+
+    relay.chatScript.push(
+      {
+        toolCalls: [
+          {
+            id: "call-standby-1",
+            name: "park_instance_standby",
+            arguments: {
+              instance_id: "inst-reuse-1",
+              reason: "park idle GPU as warm spare",
+            },
+          },
+          {
+            id: "call-realloc-1",
+            name: "reallocate_instance",
+            arguments: {
+              instance_id: "inst-reuse-1",
+              model_id: "acme/coder",
+              allow_reimage: true,
+              reason: "shift GPU to queued coder workload",
+            },
+          },
+        ],
+      },
+      { text: "Parked and reallocated inst-reuse-1 to acme/coder." },
+    );
+
+    const mgr = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl,
+      apiKey: "test-key",
+      pgPool,
+      pgNamespace: "acct-test",
+      pollOnStart: false,
+      burstCoalesceMs: 50,
+      controlPort: 0,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(mgr);
+    await mgr.start();
+    const turn = await mgr.runTurn({ kind: "manual", reason: "test gpu reuse tools" });
+    assert.ok(turn);
+    assert.equal(relay.parkedInstances.length, 1);
+    assert.equal(relay.parkedInstances[0]?.id, "inst-reuse-1");
+    assert.equal(relay.reallocatedInstances.length, 1);
+    assert.deepEqual(relay.reallocatedInstances[0], {
+      id: "inst-reuse-1",
+      model_id: "acme/coder",
+      allow_reimage: true,
+      reason: "shift GPU to queued coder workload",
+    });
   });
 });

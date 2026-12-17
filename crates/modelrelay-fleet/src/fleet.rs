@@ -19,7 +19,7 @@ use modelrelay_protocol::fleet_api::{
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
-use crate::bootstrap::{self, BootSpec};
+use crate::bootstrap::{self, BootSpec, StandbySpec};
 use crate::cloud::rank::{rank, rank_hedge};
 use crate::cloud::{
     Cloud, CloudConnector, CloudError, CloudSecret, Launch, Need, OPTIONAL_QUOTE_WAIT, Offer,
@@ -30,12 +30,13 @@ use crate::driver;
 use crate::hosts;
 use crate::placement::{HedgeHistory, StartupHistory, StartupProfile};
 use crate::planner::{self, Action, Outlook, PlannerConfig, World};
+use crate::reuse::{self, ReuseMode};
 use crate::runtime::{self, fingerprint};
 use crate::secrets::{SecretBox, random_hex, sha256_hex};
 use crate::spend::spent_today;
 use crate::state::{
-    CredentialRecord, EventRecord, InstanceRecord, ModelKey, ModelNote, ModelRecord, RemoteView,
-    Scope, SettingsRecord, WorkerLoad, scoped_key,
+    AssignmentSpan, CredentialRecord, DrainTarget, EventRecord, ImageRequest, InstanceRecord,
+    ModelKey, ModelNote, ModelRecord, RemoteView, Scope, SettingsRecord, WorkerLoad, scoped_key,
 };
 use crate::store::{FleetStore, RecordKind, StoreError, StoredRecord};
 
@@ -273,6 +274,30 @@ pub struct WorkerGrant {
     pub model_id: String,
 }
 
+/// What the relay tells an instance in reply to a progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportDirective {
+    /// Keep running the current assignment generation.
+    Ok,
+    /// Stop the current model server and worker, preserve disk caches, and
+    /// fetch the updated stage-2 script for a new model or warm standby.
+    Reload,
+    /// End the cloud rental and exit.
+    Terminate,
+}
+
+impl ReportDirective {
+    /// Wire text returned in the body of `POST /v1/fleet/report`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Reload => "reload",
+            Self::Terminate => "terminate",
+        }
+    }
+}
+
 /// An instance's report on itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -284,6 +309,14 @@ pub struct Report {
     pub log: String,
     /// The cloud's ID for the rental, as seen from inside.
     pub cloud_id: String,
+    /// Assignment generation the container's stage-2 supervisor is running.
+    pub generation: Option<u64>,
+    /// CUDA driver major version observed on the machine.
+    pub cuda_major: Option<u32>,
+    /// Per-GPU VRAM in GB observed on the machine.
+    pub vram_gb: Option<u32>,
+    /// Number of GPUs observed on the machine.
+    pub gpu_count: Option<u32>,
 }
 
 /// A change to write through to the store.
@@ -305,6 +338,7 @@ pub(crate) struct Inner {
     pub(crate) settings: HashMap<Scope, FleetSettings>,
     pub(crate) instances: BTreeMap<String, InstanceRecord>,
     pub(crate) tokens: HashMap<String, String>,
+    pub(crate) worker_tokens: HashMap<String, String>,
     pub(crate) events: VecDeque<EventRecord>,
     pub(crate) next_event_id: u64,
     pub(crate) notes: HashMap<ModelKey, ModelNote>,
@@ -370,6 +404,10 @@ impl Inner {
                 let instance = serde_json::from_value::<InstanceRecord>(record.value).ok()?;
                 self.tokens
                     .insert(instance.token_hash.clone(), instance.id.clone());
+                if let Some(worker_hash) = instance.effective_worker_token_hash() {
+                    self.worker_tokens
+                        .insert(worker_hash.to_string(), instance.id.clone());
+                }
                 self.instances.insert(instance.id.clone(), instance);
             }
             RecordKind::Event => {
@@ -600,13 +638,16 @@ impl Inner {
     }
 
     fn routes(&self, halt: Option<&str>) -> Vec<Route> {
-        let starting = self
-            .live()
-            .filter(|instance| {
-                instance.state.is_capacity() && instance.state != InstanceState::Ready
-            })
-            .map(InstanceRecord::model_key)
-            .collect::<BTreeSet<_>>();
+        let mut starting = BTreeSet::new();
+        for instance in self.live() {
+            if instance.state.is_capacity() && instance.state != InstanceState::Ready {
+                starting.insert(instance.model_key());
+            } else if instance.state == InstanceState::Draining
+                && let Some(target_model) = instance.reassign_target()
+            {
+                starting.insert((instance.owner.clone(), target_model.to_string()));
+            }
+        }
         self.models
             .values()
             .map(|model| {
@@ -969,6 +1010,7 @@ impl Fleet {
                 let instances = inner.live().cloned().collect::<Vec<_>>();
                 let mut clouds: HashMap<Scope, Vec<CloudKind>> = HashMap::new();
                 let mut spent: HashMap<Scope, f64> = HashMap::new();
+                let mut driver_floors: HashMap<ModelKey, u32> = HashMap::new();
                 for model in &models {
                     if !clouds.contains_key(&model.owner) {
                         clouds.insert(model.owner.clone(), inner.usable_clouds(&model.owner));
@@ -977,6 +1019,24 @@ impl Fleet {
                             .values()
                             .filter(|instance| instance.owner == model.owner);
                         spent.insert(model.owner.clone(), spent_today(mine, now));
+                    }
+                    let key = model.key();
+                    let fp = fingerprint(&model.spec);
+                    let plan_image = runtime::plan(&model.spec).ok().map(|p| p.image);
+                    if let Some(floor) =
+                        driver::floor(inner.instances.values().filter(|instance| {
+                            instance.owner == key.0
+                                && instance.model_id == key.1
+                                && instance.fingerprint == fp
+                                && plan_image.as_ref().is_none_or(|image| {
+                                    instance
+                                        .image_request
+                                        .as_ref()
+                                        .is_none_or(|req| &req.image == image)
+                                })
+                        }))
+                    {
+                        driver_floors.insert(key, floor);
                     }
                 }
                 let plan = planner::plan(&World {
@@ -991,6 +1051,7 @@ impl Fleet {
                     settings: &inner.settings,
                     clouds: &clouds,
                     spent_today: &spent,
+                    driver_floors: &driver_floors,
                 });
                 inner.outlooks.clear();
                 for outlook in plan.outlooks {
@@ -1028,12 +1089,53 @@ impl Fleet {
                 instance_id,
                 reason,
             } => {
-                let draining = self
-                    .with(|inner| inner.mark_draining(&instance_id, &reason, now))
+                let (draining, _) = self
+                    .with(|inner| {
+                        inner.mark_draining_with_target(
+                            &instance_id,
+                            &reason,
+                            DrainTarget::Terminate,
+                            now,
+                        )
+                    })
                     .await;
                 if draining {
                     let timeout = Duration::from_secs(self.config.planner.drain_secs);
                     self.relay.drain(&instance_id, timeout).await;
+                }
+            }
+            Action::DrainForReuse {
+                instance_id,
+                target,
+                reason,
+            } => {
+                let (started_drain, idle_now) = self
+                    .with(|inner| {
+                        inner.mark_draining_with_target(&instance_id, &reason, target, now)
+                    })
+                    .await;
+                if started_drain {
+                    let timeout = Duration::from_secs(self.config.planner.drain_secs);
+                    self.relay.drain(&instance_id, timeout).await;
+                }
+                if idle_now {
+                    self.wake();
+                }
+            }
+            Action::Standby {
+                instance_id,
+                reason,
+            } => {
+                self.enter_standby(&instance_id, &reason).await;
+            }
+            Action::Repurpose {
+                instance_id,
+                key,
+                mode,
+                reason,
+            } => {
+                if let Err(error) = self.repurpose(&instance_id, key, mode, &reason).await {
+                    tracing::warn!(instance = %instance_id, %error, "fleet: repurpose failed");
                 }
             }
             Action::End {
@@ -1072,6 +1174,8 @@ impl Fleet {
                 }
                 instance.state = InstanceState::Terminating;
                 instance.ending_at = Some(now);
+                instance.drain_target = None;
+                instance.standby_since = None;
                 instance.failed = failed;
                 // A failure of the model's own making says nothing against
                 // the host it happened on.
@@ -1079,18 +1183,28 @@ impl Fleet {
                 if failed || instance.end_reason.is_none() {
                     instance.end_reason = Some(reason.to_string());
                 }
+                let old_worker_hash = instance.worker_token_hash.take();
+                let token_hash = instance.token_hash.clone();
+                instance.worker_token_sealed = None;
                 let instance = instance.clone();
-                if failed {
+                if let Some(hash) = old_worker_hash {
+                    inner.worker_tokens.remove(&hash);
+                }
+                inner.worker_tokens.remove(&token_hash);
+                if failed && !instance.model_id.is_empty() {
                     inner.note_failure(&instance.model_key(), reason, now, hold);
                     inner.strike(&instance, now);
                 }
                 inner.note_host(&instance, now);
                 let kind = if failed { "failed" } else { "ending" };
+                let event_model = (!instance.model_id.is_empty())
+                    .then_some(instance.model_id.as_str())
+                    .or(instance.last_model_id.as_deref());
                 inner.event(
                     now,
                     &instance.owner,
                     kind,
-                    None,
+                    event_model,
                     Some(&instance),
                     format!("ending instance {}: {reason}", instance.id),
                 );
@@ -1101,6 +1215,392 @@ impl Fleet {
         if started {
             self.relay.disconnect(instance_id).await;
             self.try_end(instance_id).await;
+        }
+    }
+
+    /// Unloads an instance's current model and parks the rented GPU in warm
+    /// standby awaiting reuse by another virtual model.
+    pub(crate) async fn enter_standby(&self, instance_id: &str, reason: &str) -> bool {
+        let now = self.now();
+        let entered = self
+            .with(|inner| {
+                let Some(instance) = inner.instances.get_mut(instance_id) else {
+                    return false;
+                };
+                if matches!(
+                    instance.state,
+                    InstanceState::Standby | InstanceState::Terminating | InstanceState::Terminated
+                ) {
+                    return false;
+                }
+                let old_worker_hash = instance.worker_token_hash.take();
+                let token_hash = instance.token_hash.clone();
+                instance.worker_token_sealed = None;
+                let previous_model = (!instance.model_id.is_empty())
+                    .then(|| std::mem::take(&mut instance.model_id))
+                    .or_else(|| instance.last_model_id.clone());
+                instance.last_model_id.clone_from(&previous_model);
+                instance.state = InstanceState::Standby;
+                instance.generation = instance.generation.saturating_add(1);
+                instance.standby_since = Some(now);
+                instance.drain_target = None;
+                instance.draining_at = None;
+                instance.end_reason = None;
+                instance.ready_at = None;
+                instance.worker = None;
+                instance.worker_lost_at = None;
+                instance.last_report_at = Some(now);
+                instance.phase = Some("standby".to_string());
+                instance.detail = Some("warm spare awaiting assignment".to_string());
+                instance.start_assignment(None, now);
+                let snapshot = instance.clone();
+                if let Some(hash) = old_worker_hash {
+                    inner.worker_tokens.remove(&hash);
+                }
+                inner.worker_tokens.remove(&token_hash);
+                inner.event(
+                    now,
+                    &snapshot.owner,
+                    "standby",
+                    previous_model.as_deref(),
+                    Some(&snapshot),
+                    format!(
+                        "parked instance {} ({}) in warm standby: {reason}",
+                        snapshot.id,
+                        snapshot.gpu.as_deref().unwrap_or("GPU"),
+                    ),
+                );
+                inner.save_instance(instance_id);
+                true
+            })
+            .await;
+        if entered {
+            self.relay.disconnect(instance_id).await;
+        }
+        entered
+    }
+
+    /// Dynamically repurposes an existing live GPU instance to serve `key`,
+    /// either in-place inside its container or by swapping its container image
+    /// on the cloud without ending the rental.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn repurpose(
+        &self,
+        instance_id: &str,
+        key: ModelKey,
+        mode: ReuseMode,
+        reason: &str,
+    ) -> Result<InstanceView, String> {
+        struct ReimagePrep {
+            owner: Scope,
+            cloud: CloudKind,
+            rental_id: String,
+            aux: Option<String>,
+            boot_token_sealed: String,
+            name: String,
+            prev_image_request: Option<ImageRequest>,
+            prev_setup_hash: Option<String>,
+            prev_supports_reload: bool,
+            need: Need,
+        }
+
+        let now = self.now();
+        let Some(public_url) = self.config.public_url.clone() else {
+            return Err("the relay has no public URL configured".to_string());
+        };
+        let target_model = {
+            let inner = self.state.lock().await;
+            inner
+                .models
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| format!("there is no virtual model named {}", key.1))?
+        };
+        let target_plan = runtime::plan(&target_model.spec)?;
+        let target_fp = fingerprint(&target_model.spec);
+        let target_setup = reuse::setup_hash(&target_model.spec, &target_plan);
+        let new_worker_token = format!("{JOIN_TOKEN_PREFIX}{}", random_hex(24));
+        let new_worker_hash = sha256_hex(&new_worker_token);
+        let new_worker_sealed = self.secrets.seal(&new_worker_token);
+
+        let prep: Result<(InstanceView, Option<ReimagePrep>), String> = self
+            .with(|inner| {
+                let Some(instance) = inner.instances.get_mut(instance_id) else {
+                    return Err(format!("there is no instance {instance_id}"));
+                };
+                if matches!(
+                    instance.state,
+                    InstanceState::Terminating | InstanceState::Terminated
+                ) {
+                    return Err(format!(
+                        "instance {instance_id} is already {}",
+                        instance.state.as_str()
+                    ));
+                }
+                if instance.owner != key.0 {
+                    return Err("instance belongs to a different account".to_string());
+                }
+                let reimage_prep = if mode == ReuseMode::Reimage {
+                    let (Some(cloud), Some(rental_id)) =
+                        (instance.cloud, instance.cloud_instance_id.clone())
+                    else {
+                        return Err("instance has no active cloud rental to reimage".to_string());
+                    };
+                    let Some(boot_token_sealed) = instance.boot_token_sealed.clone() else {
+                        return Err(
+                            "instance has no stored bootstrap token for cloud reimage".to_string()
+                        );
+                    };
+                    let need = Need {
+                        gpu_count: target_model.spec.constraints.gpu_count,
+                        min_vram_gb: target_model.spec.constraints.min_vram_gb,
+                        min_cpu_cores: target_model.spec.constraints.min_cpu_cores,
+                        min_ram_gb: target_model.spec.constraints.min_ram_gb,
+                        disk_gb: target_model.spec.constraints.disk_gb,
+                        max_hourly_usd: instance.hourly_usd.max(0.01),
+                        min_driver_cuda: None,
+                    };
+                    Some(ReimagePrep {
+                        owner: instance.owner.clone(),
+                        cloud,
+                        rental_id,
+                        aux: instance.cloud_aux.clone(),
+                        boot_token_sealed,
+                        name: instance.name.clone(),
+                        prev_image_request: instance.image_request.clone(),
+                        prev_setup_hash: instance.setup_hash.clone(),
+                        prev_supports_reload: instance.supports_reload,
+                        need,
+                    })
+                } else {
+                    None
+                };
+
+                let old_worker_hash = instance.worker_token_hash.take();
+                let perm_token_hash = instance.token_hash.clone();
+                if !instance.model_id.is_empty() && instance.model_id != key.1 {
+                    instance.last_model_id = Some(instance.model_id.clone());
+                }
+                instance.model_id.clone_from(&key.1);
+                instance.runtime = target_model.spec.runtime;
+                instance.fingerprint.clone_from(&target_fp);
+                instance.generation = instance.generation.saturating_add(1);
+                instance.repurposes = instance.repurposes.saturating_add(1);
+                instance.worker_token_hash = Some(new_worker_hash.clone());
+                instance.worker_token_sealed = Some(new_worker_sealed.clone());
+                instance.assigned_at = Some(now);
+                instance.standby_since = None;
+                instance.drain_target = None;
+                instance.draining_at = None;
+                instance.end_reason = None;
+                instance.ready_at = None;
+                instance.worker = None;
+                instance.worker_lost_at = None;
+                instance.hedge_for = None;
+                instance.replaces = None;
+                instance.last_report_at = Some(now);
+                instance.start_assignment(Some(key.1.clone()), now);
+
+                match mode {
+                    ReuseMode::InPlace => {
+                        instance.state = InstanceState::Booting;
+                        instance.phase = Some("reloading".to_string());
+                        instance.detail = Some(format!("repurposing in place for {}", key.1));
+                        if target_setup.is_some() {
+                            instance.setup_hash.clone_from(&target_setup);
+                        }
+                    }
+                    ReuseMode::Reimage => {
+                        instance.state = InstanceState::Provisioning;
+                        instance.phase = Some("reimaging".to_string());
+                        instance.detail = Some(format!(
+                            "replacing container image with {} for {}",
+                            target_plan.image, key.1
+                        ));
+                        let req = instance.image_request.get_or_insert_with(|| ImageRequest {
+                            image: target_plan.image.clone(),
+                            min_cpu_cores: target_model.spec.constraints.min_cpu_cores,
+                            min_ram_gb: target_model.spec.constraints.min_ram_gb,
+                            disk_gb: target_model.spec.constraints.disk_gb,
+                        });
+                        req.image.clone_from(&target_plan.image);
+                        instance.setup_hash.clone_from(&target_setup);
+                        if let Some(cloud) = instance.cloud
+                            && !reuse::persists_cache_across_reimage(cloud)
+                        {
+                            instance.clear_disk_cache();
+                        }
+                    }
+                }
+                let view = instance.view(now);
+                let snapshot = instance.clone();
+                if let Some(hash) = old_worker_hash {
+                    inner.worker_tokens.remove(&hash);
+                }
+                inner.worker_tokens.remove(&perm_token_hash);
+                inner
+                    .worker_tokens
+                    .insert(new_worker_hash.clone(), instance_id.to_string());
+                let kind = match mode {
+                    ReuseMode::InPlace => "repurposed",
+                    ReuseMode::Reimage => "reimaging",
+                };
+                inner.event(
+                    now,
+                    &snapshot.owner,
+                    kind,
+                    Some(&key.1),
+                    Some(&snapshot),
+                    format!(
+                        "{} instance {} ({}) for {}: {reason}",
+                        match mode {
+                            ReuseMode::InPlace => "repurposing",
+                            ReuseMode::Reimage => "reimaging",
+                        },
+                        snapshot.id,
+                        snapshot.gpu.as_deref().unwrap_or("GPU"),
+                        key.1,
+                    ),
+                );
+                inner.save_instance(instance_id);
+                Ok((view, reimage_prep))
+            })
+            .await;
+
+        let (view, reimage_prep) = prep?;
+        self.relay.disconnect(instance_id).await;
+
+        let Some(reimage) = reimage_prep else {
+            return Ok(view);
+        };
+
+        // Perform the cloud in-place image replacement outside the fleet lock.
+        let boot_token = self.secrets.open(&reimage.boot_token_sealed)?;
+        let launch = Launch {
+            name: reimage.name,
+            image: target_plan.image.clone(),
+            script: bootstrap::stage1(&public_url, &boot_token, instance_id),
+            env: BTreeMap::new(),
+            need: reimage.need,
+        };
+        let outcome = match self.client(&reimage.owner, reimage.cloud).await {
+            Ok(client) => tokio::time::timeout(
+                RENT_TIMEOUT,
+                client.reimage(&reimage.rental_id, reimage.aux.as_deref(), &launch),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(CloudError::Ambiguous(
+                    "the cloud did not answer in time".to_string(),
+                ))
+            }),
+            Err(error) => Err(CloudError::Rejected(error)),
+        };
+
+        let done_at = self.now();
+        match outcome {
+            Ok(rental) => {
+                let updated = self
+                    .with(|inner| {
+                        let instance = inner.instances.get_mut(instance_id)?;
+                        if rental.aux.is_some() {
+                            instance.cloud_aux = rental.aux;
+                        }
+                        instance.assigned_at = Some(done_at);
+                        let snapshot = instance.clone();
+                        inner.event(
+                            done_at,
+                            &snapshot.owner,
+                            "repurposed",
+                            Some(&key.1),
+                            Some(&snapshot),
+                            format!(
+                                "replaced container image on instance {} ({}) with {} for {}",
+                                snapshot.id,
+                                reimage.cloud.title(),
+                                target_plan.image,
+                                key.1
+                            ),
+                        );
+                        inner.save_instance(instance_id);
+                        Some(snapshot.view(done_at))
+                    })
+                    .await;
+                Ok(updated.unwrap_or(view))
+            }
+            Err(CloudError::Ambiguous(detail)) => {
+                self.with(|inner| {
+                    if let Some(instance) = inner.instances.get(instance_id).cloned() {
+                        inner.event(
+                            done_at,
+                            &instance.owner,
+                            "reimage_unknown",
+                            Some(&key.1),
+                            Some(&instance),
+                            format!(
+                                "{} did not confirm image swap on instance {} ({detail}); waiting for container contact",
+                                reimage.cloud.title(),
+                                instance.id
+                            ),
+                        );
+                    }
+                })
+                .await;
+                Ok(view)
+            }
+            Err(CloudError::NoRoom(detail)) => {
+                let msg = format!(
+                    "{} no longer has rental {} during image swap: {detail}",
+                    reimage.cloud.title(),
+                    reimage.rental_id
+                );
+                self.end(instance_id, &msg, true, false).await;
+                Err(msg)
+            }
+            Err(error) => {
+                let msg = format!(
+                    "could not replace image on {} for instance {}: {error}",
+                    reimage.cloud.title(),
+                    instance_id
+                );
+                // The existing container is untouched; restore its image/setup metadata
+                // and park it in warm standby if reloadable so the rented GPU is not wasted.
+                self.with(|inner| {
+                    if let Some(instance) = inner.instances.get_mut(instance_id) {
+                        let old_hash = instance.worker_token_hash.take();
+                        instance.worker_token_sealed = None;
+                        instance.image_request = reimage.prev_image_request;
+                        instance.setup_hash = reimage.prev_setup_hash;
+                        instance.repurposes = instance.repurposes.saturating_sub(1);
+                        instance.model_id.clear();
+                        instance.state = InstanceState::Standby;
+                        instance.generation = instance.generation.saturating_add(1);
+                        instance.standby_since = Some(done_at);
+                        instance.phase = Some("standby".to_string());
+                        instance.detail =
+                            Some("reimage failed; returned to warm standby".to_string());
+                        instance.start_assignment(None, done_at);
+                        let snapshot = instance.clone();
+                        if let Some(hash) = old_hash {
+                            inner.worker_tokens.remove(&hash);
+                        }
+                        inner.event(
+                            done_at,
+                            &snapshot.owner,
+                            "reimage_failed",
+                            Some(&key.1),
+                            Some(&snapshot),
+                            msg.clone(),
+                        );
+                        inner.save_instance(instance_id);
+                    }
+                })
+                .await;
+                if !reimage.prev_supports_reload {
+                    self.end(instance_id, &msg, true, false).await;
+                }
+                Err(msg)
+            }
         }
     }
 
@@ -1496,6 +1996,9 @@ impl Fleet {
         // Write the instance down before any money is spent, so a crash
         // between here and the cloud's answer leaves a record to reconcile.
         let token = format!("{JOIN_TOKEN_PREFIX}{}", random_hex(24));
+        let token_hash = sha256_hex(&token);
+        let boot_token_sealed = self.secrets.seal(&token);
+        let initial_setup_hash = reuse::setup_hash(&model.spec, &plan);
         let name = format!("mr-{fleet_id}-{instance_id}");
         let launch = Launch {
             name: name.clone(),
@@ -1514,7 +2017,7 @@ impl Fleet {
                 image_request: Some(profile.image_request.clone()),
                 min_driver_cuda: None,
                 name,
-                token_hash: sha256_hex(&token),
+                token_hash: token_hash.clone(),
                 cloud: None,
                 cloud_instance_id: None,
                 cloud_aux: None,
@@ -1542,7 +2045,33 @@ impl Fleet {
                 model_fault: false,
                 hedge_for: hedge_for.clone(),
                 replaces: replaces.clone(),
+                generation: 1,
+                supports_reload: true,
+                boot_token_sealed: Some(boot_token_sealed),
+                worker_token_sealed: None,
+                worker_token_hash: Some(token_hash.clone()),
+                last_model_id: None,
+                drain_target: None,
+                assigned_at: Some(now),
+                initial_ready_at: None,
+                standby_since: None,
+                repurposes: 0,
+                cpu_cores: None,
+                ram_gb: None,
+                disk_gb: Some(need.disk_gb),
+                max_hours: None,
+                reported_cuda_major: None,
+                reported_vram_gb: None,
+                setup_hash: initial_setup_hash,
+                cached_sources: Vec::new(),
+                cached_models: Vec::new(),
+                assignments: vec![AssignmentSpan {
+                    model_id: Some(key.1.clone()),
+                    from: now,
+                    to: None,
+                }],
                 last_report_at: None,
+                last_report_generation: None,
                 log_tail: None,
                 remote: None,
                 missing: 0,
@@ -1566,6 +2095,9 @@ impl Fleet {
             }
             inner
                 .tokens
+                .insert(record.token_hash.clone(), record.id.clone());
+            inner
+                .worker_tokens
                 .insert(record.token_hash.clone(), record.id.clone());
             inner.instances.insert(record.id.clone(), record);
             inner.save_instance(&instance_id);
@@ -1985,9 +2517,12 @@ impl Fleet {
         let found = self
             .with(|inner| {
                 let id = inner.tokens.get(&hash)?.clone();
-                let alive = inner.call_home(&id, now, cloud_id.unwrap_or_default(), None);
+                let directive = inner.call_home(&id, now, cloud_id.unwrap_or_default(), None);
+                let alive = directive != ReportDirective::Terminate;
                 let instance = inner.instances.get(&id)?.clone();
-                let model = inner.models.get(&instance.model_key()).cloned();
+                let model = (!instance.model_id.is_empty())
+                    .then(|| inner.models.get(&instance.model_key()).cloned())
+                    .flatten();
                 let hf = inner
                     .credentials
                     .get(&(instance.owner.clone(), CredentialProvider::Huggingface))
@@ -1999,7 +2534,19 @@ impl Fleet {
         let (alive, instance, model, hf) = found?;
         self.wake();
         let public_url = self.config.public_url.as_deref()?;
-        let model = model.filter(|model| alive && model.spec.enabled);
+        if !alive {
+            return Some(bootstrap::goodbye());
+        }
+        if instance.state == InstanceState::Standby {
+            return Some(bootstrap::stage2_standby(&StandbySpec {
+                relay_url: public_url,
+                token,
+                instance_id: &instance.id,
+                generation: instance.generation,
+                deadman_secs: self.config.deadman_secs,
+            }));
+        }
+        let model = model.filter(|model| model.spec.enabled);
         let Some(model) = model else {
             return Some(bootstrap::goodbye());
         };
@@ -2007,12 +2554,20 @@ impl Fleet {
             return Some(bootstrap::goodbye());
         };
         let hf_token = hf.and_then(|sealed| self.secrets.open(&sealed).ok());
+        let worker_token = instance
+            .worker_token_sealed
+            .as_deref()
+            .and_then(|sealed| self.secrets.open(sealed).ok());
+        let source_cache_key = reuse::url_cache_dir_key(&model.spec);
         Some(bootstrap::stage2_for_bootstrap(
             &BootSpec {
                 relay_url: public_url,
                 token,
+                worker_token: worker_token.as_deref(),
                 instance_id: &instance.id,
                 model_id: &instance.model_id,
+                generation: instance.generation,
+                source_cache_key: source_cache_key.as_deref(),
                 plan: &plan,
                 hf_token: hf_token.as_deref(),
                 worker_urls: &self.config.worker_urls,
@@ -2024,37 +2579,59 @@ impl Fleet {
         ))
     }
 
-    /// Takes an instance's report. `Some(true)` tells it to end itself;
-    /// `None` means the token is not one of this fleet's.
-    pub async fn report(&self, token: &str, report: Report) -> Option<bool> {
+    /// Takes an instance's report and returns the directive it should act on
+    /// (`Ok`, `Reload`, or `Terminate`), or `None` when the token is not one
+    /// of this fleet's.
+    pub async fn report(&self, token: &str, report: Report) -> Option<ReportDirective> {
         let now = self.now();
         let hash = sha256_hex(token);
-        let (alive, changed) = self
+        let (directive, changed) = self
             .with(|inner| {
                 let id = inner.tokens.get(&hash)?.clone();
                 let before = inner
                     .instances
                     .get(&id)
                     .map(|instance| (instance.state, instance.phase.clone()));
-                let alive = inner.call_home(&id, now, &report.cloud_id, Some(&report));
+                let directive = inner.call_home(&id, now, &report.cloud_id, Some(&report));
                 let after = inner
                     .instances
                     .get(&id)
                     .map(|instance| (instance.state, instance.phase.clone()));
-                Some((alive, before != after))
+                Some((directive, before != after))
             })
             .await?;
         if changed {
             self.wake();
         }
-        Some(!alive)
+        Some(directive)
+    }
+
+    /// Whether `token` belongs to a live non-terminating instance of this
+    /// fleet (used to authorize instance-scoped downloads such as the worker
+    /// binary even after a per-assignment worker token rotation).
+    pub async fn authorize_instance(&self, token: &str) -> bool {
+        let hash = sha256_hex(token);
+        let inner = self.state.lock().await;
+        let Some(id) = inner.tokens.get(&hash) else {
+            return false;
+        };
+        inner.instances.get(id).is_some_and(|instance| {
+            instance.state.is_live() && instance.state != InstanceState::Terminating
+        })
     }
 
     /// What the worker presenting `token` may do, when it may connect.
     pub async fn authorize_worker(&self, token: &str) -> Option<WorkerGrant> {
         let hash = sha256_hex(token);
         let inner = self.state.lock().await;
-        let instance = inner.instances.get(inner.tokens.get(&hash)?)?;
+        let id = inner
+            .worker_tokens
+            .get(&hash)
+            .or_else(|| inner.tokens.get(&hash))?;
+        let instance = inner.instances.get(id)?;
+        if instance.effective_worker_token_hash() != Some(hash.as_str()) {
+            return None;
+        }
         let serving = matches!(
             instance.state,
             InstanceState::Provisioning | InstanceState::Booting | InstanceState::Ready
@@ -2117,7 +2694,7 @@ impl Inner {
                 .worker
                 .as_ref()
                 .is_some_and(|worker| worker.in_flight > 0);
-            if busy {
+            if busy && !instance.model_id.is_empty() {
                 self.notes
                     .entry(instance.model_key())
                     .or_default()
@@ -2277,11 +2854,17 @@ impl Inner {
     }
 
     /// Handles a call from an instance: its first contact moves it to
-    /// booting, and a report updates what it says it is doing. Returns
-    /// whether the instance should keep running.
-    fn call_home(&mut self, id: &str, now: u64, cloud_id: &str, report: Option<&Report>) -> bool {
+    /// booting, and a report updates what it says it is doing. Returns the
+    /// directive the container supervisor should follow.
+    fn call_home(
+        &mut self,
+        id: &str,
+        now: u64,
+        cloud_id: &str,
+        report: Option<&Report>,
+    ) -> ReportDirective {
         let Some(instance) = self.instances.get_mut(id) else {
-            return false;
+            return ReportDirective::Terminate;
         };
         if matches!(
             instance.state,
@@ -2299,7 +2882,7 @@ impl Inner {
                 instance.ended_at = None;
                 self.save_instance(id);
             }
-            return false;
+            return ReportDirective::Terminate;
         }
         let mut changed = false;
         let mut started = None;
@@ -2307,7 +2890,51 @@ impl Inner {
         if instance.contact_at.is_none() {
             instance.contact_at = Some(now);
             changed = true;
-            started = instance.cloud.map(|cloud| (instance.model_key(), cloud));
+            if !instance.model_id.is_empty() {
+                started = instance.cloud.map(|cloud| (instance.model_key(), cloud));
+            }
+        }
+        if instance.cloud_instance_id.is_none() && valid_cloud_id(cloud_id) {
+            instance.cloud_instance_id = Some(cloud_id.to_string());
+            changed = true;
+        }
+        if let Some(report) = report {
+            if report.generation.is_some() && !instance.supports_reload {
+                instance.supports_reload = true;
+                changed = true;
+            }
+            if let Some(cuda) = report.cuda_major.filter(|&v| v > 0)
+                && instance.reported_cuda_major != Some(cuda)
+            {
+                instance.reported_cuda_major = Some(cuda);
+                changed = true;
+            }
+            if let Some(vram) = report.vram_gb.filter(|&v| v > 0)
+                && instance.reported_vram_gb != Some(vram)
+            {
+                instance.reported_vram_gb = Some(vram);
+                changed = true;
+            }
+            if let Some(count) = report.gpu_count.filter(|&v| v > 0)
+                && instance.gpu_count == 0
+            {
+                instance.gpu_count = count;
+                changed = true;
+            }
+            instance.last_report_generation = report.generation;
+            // If the container is still running an older generation than the
+            // relay's current assignment (e.g. just moved to Standby or
+            // repurposed to a new model), instruct it to reload without letting
+            // the stale generation overwrite current phase/detail/logs.
+            let reported_gen = report.generation.unwrap_or(1);
+            let stale_gen = reported_gen < instance.generation
+                || (instance.state == InstanceState::Standby && report.phase != "standby");
+            if stale_gen {
+                if changed {
+                    self.save_instance(id);
+                }
+                return ReportDirective::Reload;
+            }
         }
         if matches!(
             instance.state,
@@ -2317,10 +2944,6 @@ impl Inner {
             instance.rented_at.get_or_insert(instance.created_at);
             instance.phase = Some("boot".to_string());
             instance.detail = Some("the container is up".to_string());
-            changed = true;
-        }
-        if instance.cloud_instance_id.is_none() && valid_cloud_id(cloud_id) {
-            instance.cloud_instance_id = Some(cloud_id.to_string());
             changed = true;
         }
         if let Some(report) = report {
@@ -2341,7 +2964,7 @@ impl Inner {
         if changed {
             self.save_instance(id);
         }
-        true
+        ReportDirective::Ok
     }
 
     /// Records which offer a launch is about to try.
@@ -2355,6 +2978,9 @@ impl Inner {
             instance.gpu = Some(offer.gpu.clone());
             instance.gpu_count = offer.gpu_count;
             instance.vram_gb = Some(offer.vram_gb);
+            instance.cpu_cores = offer.cpu_cores;
+            instance.ram_gb = offer.ram_gb;
+            instance.max_hours = offer.max_hours;
             instance.region.clone_from(&offer.region);
             instance.offer_tier.clone_from(&offer.trust);
             instance.hourly_usd = offer.hourly_usd;
@@ -2370,6 +2996,7 @@ impl Inner {
         instance.cloud_instance_id = Some(rental.id.clone());
         instance.cloud_aux.clone_from(&rental.aux);
         instance.rented_at = Some(now);
+        instance.assigned_at = Some(now);
         // The instance may have called home before the cloud answered.
         if instance.state == InstanceState::Requested {
             instance.state = InstanceState::Provisioning;
@@ -2403,6 +3030,11 @@ impl Inner {
     }
 
     fn mark_ready(&mut self, id: &str, now: u64) {
+        let source_key = self
+            .instances
+            .get(id)
+            .and_then(|instance| self.models.get(&instance.model_key()))
+            .and_then(|model| reuse::source_cache_key(&model.spec));
         let Some(instance) = self.instances.get_mut(id) else {
             return;
         };
@@ -2411,8 +3043,11 @@ impl Inner {
         }
         instance.state = InstanceState::Ready;
         instance.ready_at = Some(now);
+        instance.initial_ready_at.get_or_insert(now);
         instance.phase = Some("ready".to_string());
         instance.detail = None;
+        let model_id_copy = instance.model_id.clone();
+        instance.record_cached_model(source_key.as_deref(), &model_id_copy);
         let instance = instance.clone();
         let note = self.notes.entry(instance.model_key()).or_default();
         note.failures = 0;
@@ -2420,7 +3055,16 @@ impl Inner {
         note.last_error = None;
         note.blocked_until = None;
         note.hold = None;
-        let took = now.saturating_sub(instance.rented_at.unwrap_or(instance.created_at));
+        let took = now.saturating_sub(
+            instance
+                .assignment_started_at()
+                .unwrap_or(instance.created_at),
+        );
+        let since_label = if instance.repurposes > 0 {
+            "after reassignment"
+        } else {
+            "after rental"
+        };
         self.event(
             now,
             &instance.owner,
@@ -2428,7 +3072,7 @@ impl Inner {
             None,
             Some(&instance),
             format!(
-                "instance {} is serving {} ({} after rental)",
+                "instance {} is serving {} ({} {since_label})",
                 instance.id,
                 instance.model_id,
                 duration_text(took)
@@ -2437,27 +3081,47 @@ impl Inner {
         self.save_instance(id);
     }
 
-    pub(crate) fn mark_draining(&mut self, id: &str, reason: &str, now: u64) -> bool {
+    pub(crate) fn mark_draining_with_target(
+        &mut self,
+        id: &str,
+        reason: &str,
+        target: DrainTarget,
+        now: u64,
+    ) -> (bool, bool) {
         let Some(instance) = self.instances.get_mut(id) else {
-            return false;
+            return (false, false);
         };
-        if instance.state != InstanceState::Ready {
-            return false;
-        }
-        instance.state = InstanceState::Draining;
-        instance.draining_at = Some(now);
+        let idle = instance
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.in_flight == 0);
+        let started_drain = match instance.state {
+            InstanceState::Ready => {
+                instance.state = InstanceState::Draining;
+                instance.draining_at = Some(now);
+                true
+            }
+            InstanceState::Draining => false,
+            _ => return (false, false),
+        };
+        let changed = started_drain
+            || instance.drain_target.as_ref() != Some(&target)
+            || instance.end_reason.as_deref() != Some(reason);
         instance.end_reason = Some(reason.to_string());
-        let instance = instance.clone();
-        self.event(
-            now,
-            &instance.owner,
-            "draining",
-            None,
-            Some(&instance),
-            format!("draining instance {}: {reason}", instance.id),
-        );
-        self.save_instance(id);
-        true
+        instance.drain_target = Some(target);
+        if changed {
+            let snapshot = instance.clone();
+            self.event(
+                now,
+                &snapshot.owner,
+                "draining",
+                None,
+                Some(&snapshot),
+                format!("draining instance {}: {reason}", snapshot.id),
+            );
+            self.save_instance(id);
+        }
+        (started_drain, idle)
     }
 
     /// Closes an instance's record: the cloud agrees it is gone, or nothing
@@ -2473,17 +3137,31 @@ impl Inner {
         if instance.rented_at.is_some() {
             instance.ended_at.get_or_insert(now);
         }
+        let close_at = instance.ended_at.unwrap_or(now);
+        instance.close_current_assignment(close_at);
+        let old_worker_hash = instance.worker_token_hash.take();
+        let token_hash = instance.token_hash.clone();
+        instance.worker_token_sealed = None;
+        instance.drain_target = None;
+        instance.standby_since = None;
         instance.worker = None;
         instance.remote = None;
         let instance = instance.clone();
+        if let Some(hash) = old_worker_hash {
+            self.worker_tokens.remove(&hash);
+        }
+        self.worker_tokens.remove(&token_hash);
         let ran = instance
             .rented_at
             .map_or(0, |at| instance.ended_at.unwrap_or(now).saturating_sub(at));
+        let event_model = (!instance.model_id.is_empty())
+            .then_some(instance.model_id.as_str())
+            .or(instance.last_model_id.as_deref());
         self.event(
             now,
             &instance.owner,
             "ended",
-            None,
+            event_model,
             Some(&instance),
             format!(
                 "instance {} ended after {}, about ${:.2}: {}",
@@ -2564,6 +3242,10 @@ impl Inner {
         for (_, id) in ended.into_iter().take(excess) {
             if let Some(instance) = self.instances.remove(&id) {
                 self.tokens.remove(&instance.token_hash);
+                if let Some(hash) = &instance.worker_token_hash {
+                    self.worker_tokens.remove(hash);
+                }
+                self.worker_tokens.remove(&instance.token_hash);
                 self.pending.push(Write::Delete(RecordKind::Instance, id));
             }
         }

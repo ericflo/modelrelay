@@ -217,11 +217,26 @@ impl Api {
             .request(method, &url)
             .header(self.auth_header, &self.auth_value)
             .header("accept", "application/json");
-        if let Some((name, value)) = extra_header {
+        let custom_content_type = extra_header
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value);
+        if let Some((name, value)) = extra_header
+            && custom_content_type.is_none()
+        {
             request = request.header(name, value);
         }
         if let Some(body) = body {
-            request = request.json(body);
+            if let Some(content_type) = custom_content_type {
+                let payload = serde_json::to_vec(body).map_err(|error| SendFailure {
+                    not_sent: true,
+                    detail: error.to_string(),
+                })?;
+                request = request.header("content-type", content_type).body(payload);
+            } else {
+                request = request.json(body);
+            }
+        } else if let Some(content_type) = custom_content_type {
+            request = request.header("content-type", content_type);
         }
         let response = request.send().await.map_err(|error| SendFailure {
             not_sent: error.is_connect(),

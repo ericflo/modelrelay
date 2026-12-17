@@ -668,4 +668,51 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /reason=cold_virtual_model.*\[COLD WITH QUEUED DEMAND — LAUNCH NOW\]/);
     assert.match(text, /\* acme\/qwen-72b: queued_now=5.*\[COLD WITH QUEUED DEMAND — LAUNCH NOW\]/);
   });
+
+  it("shows warm standby spares, cached models, draining reassignments, and reusable-spare cue", () => {
+    const snap = sampleSnapshot();
+    const now = snap.timestamp_unix;
+    snap.fleet_settings.reuse_instances = true;
+    snap.fleet_settings.warm_spare_max_instances = 2;
+    snap.fleet_settings.warm_spare_ttl_secs = 300;
+    snap.model_queues[0]!.ready_workers = 0;
+    snap.model_queues[0]!.queued_now = 2;
+    snap.live_instances = [
+      {
+        ...snap.live_instances[0]!,
+        id: "inst-spare-1",
+        model_id: "",
+        last_model_id: "acme/qwen-72b",
+        state: "standby",
+        in_flight: 0,
+        standby_since: now - 45,
+        repurposes: 2,
+        image: "vllm/vllm-openai:latest",
+        cached_models: ["acme/qwen-72b", "acme/llama-70b"],
+      },
+      {
+        ...snap.live_instances[0]!,
+        id: "inst-spare-expired",
+        model_id: "",
+        last_model_id: "acme/old",
+        state: "standby",
+        in_flight: 0,
+        standby_since: now - 400,
+      },
+    ];
+
+    const text = formatWorkloadBriefing(snap, sampleMarket(), {
+      kind: "poll",
+      intervalSecs: 150,
+      scheduledAtMs: now * 1000,
+    });
+
+    assert.match(text, /GPU Reuse & Warm Spares: reuse=ON \| standby=2\/2 \| standby_ttl=5m/);
+    assert.match(text, /\[COLD WITH QUEUED DEMAND — LAUNCH NOW\] \[REUSABLE WARM SPARE AVAILABLE\]/);
+    assert.match(
+      text,
+      /inst-spare-1 \[standby\] \| model=\(warm standby\).*last_model=acme\/qwen-72b.*image=vllm\/vllm-openai:latest.*repurposes=2.*cached=\[acme\/qwen-72b,acme\/llama-70b\].*standby=45s\/ttl=5m \[WARM SPARE — READY TO REALLOCATE\]/,
+    );
+    assert.match(text, /inst-spare-expired \[standby\].*\[STANDBY TTL EXPIRED — TERMINATE\]/);
+  });
 });

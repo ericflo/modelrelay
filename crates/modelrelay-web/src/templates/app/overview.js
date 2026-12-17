@@ -240,9 +240,13 @@
       && !L.virtualModels().length && !live.length && !(sp && sp.total_usd > 0) && !(events && events.length);
     if (!noFleet && !unused) {
       var burn = sp ? split(fmt.rate(sp.current_hourly_usd), '/') : ['—', ''];
-      var starting = live.filter(function(i) { return i.state !== 'ready'; }).length;
+      var standby = live.filter(function(i) { return i.state === 'standby'; }).length;
+      var starting = live.filter(function(i) { return i.state !== 'ready' && i.state !== 'standby'; }).length;
+      var rentSub = [fmt.plural(live.length, 'machine')];
+      if (starting) rentSub.push(starting + ' starting');
+      if (standby) rentSub.push(fmt.plural(standby, 'warm spare'));
       tiles.push({ label: 'Renting now', value: burn[0], unit: burn[1], href: paths.spend,
-        sub: !sp ? '' : live.length ? fmt.plural(live.length, 'machine') + (starting ? ' · ' + starting + ' starting' : '') : 'nothing rented' });
+        sub: !sp ? '' : live.length ? rentSub.join(' · ') : 'nothing rented' });
       var budget = settings ? Number(settings.daily_budget_usd) || 0 : 0;
       var today = sp ? Number(sp.today_usd) || 0 : 0;
       var share = budget > 0 ? (today / budget) * 100 : null;
@@ -328,7 +332,7 @@
     });
 
     rented.count(live.length);
-    L.draw(rented.body, [live.map(function(i) { return [i.id, i.state, i.phase, i.detail, i.in_flight, i.hourly_usd, i.gpu, i.outdated]; }), MR.loaded('instances'), beat], function() {
+    L.draw(rented.body, [live.map(function(i) { return [i.id, i.model_id, i.last_model_id, i.reassign_to, i.state, i.phase, i.detail, i.in_flight, i.hourly_usd, i.gpu, i.outdated, i.repurposes, i.standby_since]; }), MR.loaded('instances'), beat], function() {
       if (!MR.loaded('instances')) return L.skeleton();
       if (!live.length) return L.empty(null, 'Nothing is rented right now, so nothing is being spent.');
       var rows = el('div', 'rows');
@@ -339,7 +343,8 @@
         row.addEventListener('click', function() { L.instanceDialog(i); });
         var main = el('div', 'row-main');
         var title = el('div', 'row-title');
-        title.appendChild(el('span', 'mono truncate', i.model_id));
+        title.appendChild(el('span', (i.model_id ? 'mono ' : '') + 'truncate', i.model_id || 'Warm spare'));
+        if (i.repurposes > 0) title.appendChild(L.tag('reused ×' + i.repurposes, ''));
         main.appendChild(title);
         main.appendChild(el('div', 'row-sub truncate', i.gpu
           ? L.gpu(i) + ' · ' + L.cloud(i.cloud) + ' · ' + fmt.rate(i.hourly_usd) + ' · up ' + L.upFor(i)

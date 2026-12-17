@@ -149,6 +149,11 @@ You run in an everlasting append-only durable session (periodically compacted). 
   - **Always serve cold virtual models with active demand:** Whenever an enabled virtual model has \`ready_workers == 0\`, zero \`provisioning\`/\`booting\` instances, and \`queued_now > 0\` (flagged \`[COLD WITH QUEUED DEMAND — LAUNCH NOW]\` in Section 4) or active/retrying arrivals, **you MUST launch an instance immediately** (within account guardrails when matching cloud offers exist).
   - **Never boycott a model because boot time exceeds a single client's timeout:** Even if individual clients cancel at 180s–300s while a model takes 5–20+ minutes to cold-boot, real traffic arrives as streams and retries — booting warms the model so all subsequent requests and retries succeed immediately. Refusing to boot because *"the first request will cancel before boot completes"* creates a permanent zero-availability deadlock (\`0 done / 100% cancelled\`) and is strictly forbidden.
   - **Always retry on a fresh host after a boot failure:** If an instance fails to boot (e.g., old NVIDIA/CUDA driver, bad host, download stall), the server automatically blacklists the bad host and records driver/host requirements (such as \`min_driver_cuda\`). While demand is still queued or arriving, immediately retry launching on a clean host rather than giving up on the model.
+- **Dynamic GPU reuse, warm standby spares, and cross-model reallocation:**
+  - **Reuse before renting cold:** Before calling \`spin_up_instance\` for a cold or overloaded model, check Section 7 for warm \`standby\` spares or idle/surplus rented GPUs serving quiet models whose hardware (GPU count, VRAM, cloud/GPU constraints) fits the target model.
+  - **Prefer \`reallocate_instance\` to repurpose existing rentals:** Repurposing an already-rented GPU avoids cloud provisioning and container-pull delays. Same-image in-place reload preserves the worker binary and local disk weight caches (\`cached_models\`), making reloads of previously cached models dramatically faster than cold starts. When the target model requires a different container image, \`reallocate_instance\` with \`allow_reimage: true\` replaces the image in-place on supported clouds (RunPod, Lium, Salad) without ending the rental. Note that \`spin_up_instance\` also claims a compatible warm \`standby\` spare automatically unless \`reuse_standby: false\` is passed.
+  - **Use warm standby sparingly on multi-model fleets:** When winding down an idle GPU on an account with multiple enabled virtual models (and \`reuse_instances\` is on with \`warm_spare_max_instances > 0\`), you can park it via \`park_instance_standby\` so another model can claim it quickly — while still respecting \`warm_spare_ttl_secs\` and terminating expired or excess spares during prolonged silence.
+  - **Rebalance GPUs dynamically as demand shifts:** When traffic shifts from Model A to Model B (especially near \`max_instances\` or \`max_hourly_usd\`), shift idle or surplus GPUs from Model A to Model B via \`reallocate_instance\` (which gracefully drains in-flight requests before switching) rather than leaving Model B starved or burning spend on idle rentals.
 - **Avoid bubbles & cold-start pain during active waves:** If slots are full with a queue growing faster than current workers drain, check live cloud offers and spin up additional capacity before timeouts hit. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
 - **Watch for stalled boots & flaky hosts:** If a \`provisioning\` or \`booting\` instance has been stuck far longer than normal boot times while requests wait (inspect its boot log with \`inspect_instance\`), either hedge it on a different cloud/host (\`spin_up_instance\` with \`hedge_for\`) or terminate it (\`terminate_instance\`) and relaunch elsewhere. Check host cooldowns and cloud strikes before picking a cloud.
 - **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
@@ -275,7 +280,7 @@ export function createOrchestratorExtension(
         const inst = await relay.getInstance(args.instance_id, ctx.abortSignal);
         return {
           payload: inst,
-          summary: `${inst.id} (${inst.model_id}): ${inst.state}${inst.phase ? `/${inst.phase}` : ""}`,
+          summary: `${inst.id} (${inst.model_id || "standby"}): ${inst.state}${inst.phase ? `/${inst.phase}` : ""}`,
         };
       });
     },
@@ -466,6 +471,12 @@ export function createOrchestratorExtension(
           description: "Optional outdated live instance ID that this new instance will replace.",
         }),
       ),
+      reuse_standby: opt(
+        bool({
+          description:
+            "Claim a compatible warm standby spare instead of cold-launching when available (default true).",
+        }),
+      ),
       reason: str({
         description: "Clear human-readable reason logged in the fleet audit history.",
       }),
@@ -482,6 +493,7 @@ export function createOrchestratorExtension(
             ...(args.offer_id ? { offer_id: args.offer_id } : {}),
             ...(args.hedge_for ? { hedge_for: args.hedge_for } : {}),
             ...(args.replaces ? { replaces: args.replaces } : {}),
+            ...(args.reuse_standby !== undefined ? { reuse_standby: args.reuse_standby } : {}),
             reason: args.reason,
           },
           ctx.abortSignal,
@@ -489,6 +501,61 @@ export function createOrchestratorExtension(
         return {
           payload: inst,
           summary: `launched ${inst.id} for ${inst.model_id} (${inst.cloud ?? "?"} ${inst.gpu ?? ""} $${inst.hourly_usd.toFixed(2)}/hr)`,
+        };
+      });
+    },
+  });
+
+  const reallocateInstanceTool = defineTool({
+    name: "reallocate_instance",
+    description:
+      "Repurpose an existing rented GPU instance (warm standby spare or live/idle model box) to serve another registered virtual model — reusing the container in-place when images match (preserving disk weight caches) or replacing the container image in-place on supported clouds (RunPod, Lium, Salad). Gracefully drains any in-flight requests before switching.",
+    parameters: obj({
+      instance_id: str({ description: "Live fleet instance ID to repurpose." }),
+      model_id: str({ description: "Target enabled virtual model ID to load on this GPU." }),
+      allow_reimage: opt(
+        bool({
+          description:
+            "Allow cloud in-place image replacement if the target model needs a different Docker image (default true; set false to require same-image in-place reload).",
+        }),
+      ),
+      reason: str({ description: "Clear reason logged in fleet audit history." }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("reallocate_instance", args, async () => {
+        const inst = await relay.reallocateInstance(
+          args.instance_id,
+          {
+            model_id: args.model_id,
+            ...(args.allow_reimage !== undefined ? { allow_reimage: args.allow_reimage } : {}),
+            reason: args.reason,
+          },
+          ctx.abortSignal,
+        );
+        return {
+          payload: inst,
+          summary: `reallocated ${inst.id} -> ${args.model_id} (state=${inst.state}${inst.reassign_to ? `, draining for ${inst.reassign_to}` : ""})`,
+        };
+      });
+    },
+  });
+
+  const parkInstanceStandbyTool = defineTool({
+    name: "park_instance_standby",
+    description:
+      "Unload the current model server from a rented GPU instance and park it in warm standby (freeing VRAM while keeping the rental, worker binary, and disk weight caches alive for fast reallocation). Gracefully drains any in-flight requests first.",
+    parameters: obj({
+      instance_id: str({ description: "Live fleet instance ID to park in warm standby." }),
+      reason: str({ description: "Clear reason logged in fleet audit history." }),
+    }),
+    replay: "unsafe",
+    async execute(args, _api, ctx) {
+      return wrap("park_instance_standby", args, async () => {
+        const inst = await relay.parkInstanceStandby(args.instance_id, args.reason, ctx.abortSignal);
+        return {
+          payload: inst,
+          summary: `parked ${inst.id} in standby (state=${inst.state})`,
         };
       });
     },
@@ -804,6 +871,8 @@ export function createOrchestratorExtension(
       getVirtualModelTool,
       getRoutingStateTool,
       spinUpInstanceTool,
+      reallocateInstanceTool,
+      parkInstanceStandbyTool,
       drainInstanceTool,
       terminateInstanceTool,
       updateVirtualModelTool,

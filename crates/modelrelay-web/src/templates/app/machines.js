@@ -10,7 +10,7 @@
 
   var notice = el('div');
   var own = L.panel({ title: 'Your machines', sub: 'Connected with one of your API keys. They cost nothing here.' });
-  var rented = L.panel({ title: 'Rented now', sub: 'GPUs rented for virtual models. Each is given back when it has been idle for as long as its model allows.' });
+  var rented = L.panel({ title: 'Rented now', sub: 'GPUs rented for virtual models. Idle machines can linger briefly in warm standby or be repurposed across models as demand shifts.' });
   var history = L.panel({ title: 'Rental history' });
   var activity = L.panel({ title: 'Activity' });
   activity.node.id = 'activity';
@@ -86,8 +86,12 @@
       var state = [L.status(st.tone, st.text)];
       if (st.sub) state.push(el('span', 'cell-sub', st.sub));
       if (w && i.state === 'ready') state = [L.status(st.tone, st.text), L.load(Number(w.in_flight_count) || 0, Number(w.max_concurrent) || 0)];
+      var modelSub = [
+        i.model_id ? L.runtime(i.runtime) : (i.last_model_id ? 'last: ' + i.last_model_id : 'ready to reuse'),
+        i.repurposes ? 'reused ×' + i.repurposes : ''
+      ].filter(Boolean).join(' · ');
       return [
-        { main: i.model_id, sub: L.runtime(i.runtime), mono: true },
+        { main: i.model_id || 'Warm spare', sub: modelSub, mono: !!i.model_id },
         i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region].filter(Boolean).join(' · ') } : el('span', 'muted', 'Not rented yet'),
         state,
         L.upFor(i),
@@ -111,8 +115,13 @@
       var st = L.instanceState(i);
       var ended = [i.failed ? L.status('err', 'Failed') : el('span', 'cell-main', fmt.clock(i.ended_at))];
       ended.push(el('span', 'cell-sub', (i.failed ? fmt.clock(i.ended_at) + (st.sub ? ' · ' : '') : '') + (st.sub || '')));
+      var histModel = i.model_id || i.last_model_id || 'Warm spare';
+      var histSub = [
+        i.model_id ? L.runtime(i.runtime) : 'warm spare',
+        i.repurposes ? 'reused ×' + i.repurposes : ''
+      ].filter(Boolean).join(' · ');
       return [
-        { main: i.model_id, sub: L.runtime(i.runtime), mono: true },
+        { main: histModel, sub: histSub, mono: !!(i.model_id || i.last_model_id) },
         i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region].filter(Boolean).join(' · ') } : el('span', 'muted', 'Never rented'),
         ended,
         L.upFor(i),

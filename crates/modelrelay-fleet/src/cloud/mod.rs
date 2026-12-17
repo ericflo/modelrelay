@@ -246,6 +246,7 @@ pub struct Account {
 /// template, and Clore swaps in its own entrypoint and runs the command
 /// beside it. The Lium and Clore behaviour was confirmed by renting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CloudCaps {
     /// Rentals carry the name they were launched with, so strays can be
     /// recognised in a listing.
@@ -254,6 +255,9 @@ pub struct CloudCaps {
     pub multi_gpu: bool,
     /// A container can end its own rental from inside.
     pub self_end: bool,
+    /// An existing rental's container image and start payload can be replaced
+    /// in place without ending the cloud rental.
+    pub reimage: bool,
 }
 
 /// Why a cloud call failed, sorted by what the fleet should do next.
@@ -399,6 +403,21 @@ pub trait Cloud: Send + Sync {
 
     /// Rents one machine. This call spends money and is never retried here.
     async fn rent(&self, offer: &Offer, launch: &Launch) -> Result<Rental, CloudError>;
+
+    /// Replaces the container image and boot payload on an existing rental in
+    /// place without ending it, reusing the rented GPU and any persistent
+    /// storage or cached image layers.
+    async fn reimage(
+        &self,
+        _rental_id: &str,
+        _aux: Option<&str>,
+        _launch: &Launch,
+    ) -> Result<Rental, CloudError> {
+        Err(CloudError::Rejected(format!(
+            "{} does not support in-place image replacement",
+            self.kind().title()
+        )))
+    }
 
     /// The rentals on the account. Ended ones may not be listed.
     async fn rentals(&self) -> Result<Vec<Rental>, CloudError>;
@@ -550,25 +569,35 @@ impl CloudConnector for HttpConnector {
 #[must_use]
 pub const fn caps_of(cloud: CloudKind) -> CloudCaps {
     match cloud {
-        CloudKind::Runpod | CloudKind::Vast => CloudCaps {
+        CloudKind::Runpod => CloudCaps {
             named: true,
             multi_gpu: true,
             self_end: true,
+            reimage: true,
+        },
+        CloudKind::Vast => CloudCaps {
+            named: true,
+            multi_gpu: true,
+            self_end: true,
+            reimage: false,
         },
         CloudKind::Lium => CloudCaps {
             named: true,
             multi_gpu: true,
             self_end: false,
+            reimage: true,
         },
         CloudKind::Salad => CloudCaps {
             named: true,
             multi_gpu: false,
             self_end: false,
+            reimage: true,
         },
         CloudKind::Clore => CloudCaps {
             named: false,
             multi_gpu: true,
             self_end: false,
+            reimage: false,
         },
     }
 }

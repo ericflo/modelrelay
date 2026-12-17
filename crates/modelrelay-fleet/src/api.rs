@@ -8,8 +8,8 @@ use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialInput, CredentialProvider, CredentialView,
     CredentialsResponse, FleetEventsResponse, FleetHealth, FleetSettings, FleetTransferReport,
     InstanceState, InstanceView, InstancesResponse, LaunchInstanceRequest, OfferView,
-    OffersResponse, OrchestratorMode, ResourceConstraints, SkippedCloud, SpendSummary,
-    VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
+    OffersResponse, OrchestratorMode, ReallocateInstanceRequest, ResourceConstraints, SkippedCloud,
+    SpendSummary, VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
     VirtualModelsResponse,
 };
 use modelrelay_protocol::workload_api::{
@@ -20,9 +20,12 @@ use crate::cloud::{Need, caps_of};
 use crate::driver;
 use crate::fleet::{Fleet, Inner, LaunchOptions, RETIRED_PREFIX, Write, event_key};
 use crate::hosts;
+use crate::reuse;
 use crate::runtime;
 use crate::spend::{spent_today, summarize};
-use crate::state::{CredentialRecord, EventRecord, InstanceRecord, ModelRecord, Scope, scoped_key};
+use crate::state::{
+    CredentialRecord, DrainTarget, EventRecord, InstanceRecord, ModelRecord, Scope, scoped_key,
+};
 use crate::store::RecordKind;
 
 /// Most virtual models one account may register.
@@ -146,18 +149,21 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
     // The plan is from the start of the last tick. What has been rented and
     // what has failed since then is newer.
     let mut status = status;
-    let mine = inner
-        .live()
-        .filter(|instance| {
-            instance.owner == record.owner && instance.model_id == record.spec.model_id
-        })
-        .filter(|instance| instance.state.is_capacity());
     let (mut ready, mut starting) = (0_u32, 0_u32);
-    for instance in mine {
-        if instance.state != InstanceState::Ready {
+    for instance in inner
+        .live()
+        .filter(|instance| instance.owner == record.owner)
+    {
+        if instance.model_id == record.spec.model_id && instance.state.is_capacity() {
+            if instance.state != InstanceState::Ready {
+                starting += 1;
+            } else if instance.worker.is_some() {
+                ready += 1;
+            }
+        } else if instance.state == InstanceState::Draining
+            && instance.reassign_target() == Some(record.spec.model_id.as_str())
+        {
             starting += 1;
-        } else if instance.worker.is_some() {
-            ready += 1;
         }
     }
     status.instances_ready = ready;
@@ -913,6 +919,7 @@ impl Fleet {
     /// # Errors
     ///
     /// Returns [`ApiError::BadRequest`] when a limit or agentic setting is out of range.
+    #[allow(clippy::too_many_lines)]
     pub async fn put_settings(
         &self,
         owner: &Scope,
@@ -922,6 +929,16 @@ impl Fleet {
         if settings.max_instances > 1000 {
             return Err(ApiError::BadRequest(
                 "the instance limit must be at most 1000".to_string(),
+            ));
+        }
+        if settings.warm_spare_max_instances > 1000 {
+            return Err(ApiError::BadRequest(
+                "warm_spare_max_instances must be at most 1000".to_string(),
+            ));
+        }
+        if settings.warm_spare_ttl_secs > 604_800 {
+            return Err(ApiError::BadRequest(
+                "warm_spare_ttl_secs must be at most 604800 seconds (7 days)".to_string(),
             ));
         }
         if !money(settings.max_hourly_usd)
@@ -985,6 +1002,17 @@ impl Fleet {
                         format!("; orchestrator=agentic (model: {model})")
                     }
                 };
+                let spare_note = if !settings.reuse_instances {
+                    "; instance reuse off".to_string()
+                } else if settings.warm_spare_max_instances == 0 || settings.warm_spare_ttl_secs == 0
+                {
+                    "; warm spares off".to_string()
+                } else {
+                    format!(
+                        "; warm spares up to {} for {}s",
+                        settings.warm_spare_max_instances, settings.warm_spare_ttl_secs
+                    )
+                };
                 inner.event(
                     now,
                     owner,
@@ -992,7 +1020,7 @@ impl Fleet {
                     None,
                     None,
                     format!(
-                        "fleet limits set: {} instances, ${:.2}/h in all, ${:.2}/h each{}{}{mode_note}",
+                        "fleet limits set: {} instances, ${:.2}/h in all, ${:.2}/h each{}{}{spare_note}{mode_note}",
                         settings.max_instances,
                         settings.max_hourly_usd,
                         settings.max_instance_hourly_usd,
@@ -1030,6 +1058,18 @@ impl Fleet {
         owner: &Scope,
         req: LaunchInstanceRequest,
     ) -> Result<InstanceView, ApiError> {
+        enum LaunchDecision {
+            ReuseSpare {
+                instance_id: String,
+                mode: reuse::ReuseMode,
+            },
+            RentFresh {
+                price_cap: f64,
+                hedge_for: Option<String>,
+                replaces: Option<String>,
+            },
+        }
+
         let model_id = req.model_id.trim().to_string();
         if model_id.is_empty() {
             return Err(ApiError::BadRequest("model_id is required".to_string()));
@@ -1046,7 +1086,10 @@ impl Fleet {
         }
         let now = self.now();
         let key = (owner.clone(), model_id.clone());
-        let (price_cap, hedge_for, replaces) = {
+        let offer_id = clean(req.offer_id);
+        let reason_text = clean(req.reason);
+
+        let decision = {
             let inner = self.state.lock().await;
             let model = inner.models.get(&key).ok_or_else(|| {
                 ApiError::NotFound(format!("there is no virtual model named {model_id}"))
@@ -1072,44 +1115,6 @@ impl Fleet {
                         "today's spending budget is used up".to_string(),
                     ));
                 }
-            }
-            let live_active = inner
-                .live()
-                .filter(|instance| {
-                    instance.owner == *owner && instance.state != InstanceState::Terminating
-                })
-                .collect::<Vec<_>>();
-            let active_count = u32::try_from(live_active.len()).unwrap_or(u32::MAX);
-            if active_count >= settings.max_instances {
-                return Err(ApiError::Conflict(format!(
-                    "the account's instance limit ({}) is reached",
-                    settings.max_instances
-                )));
-            }
-            let committed_hourly = live_active
-                .iter()
-                .map(|instance| instance.hourly_usd)
-                .sum::<f64>();
-            let remaining_hourly = settings.max_hourly_usd - committed_hourly;
-            if remaining_hourly < 0.01 {
-                return Err(ApiError::Conflict(
-                    "the account's hourly spending limit is reached".to_string(),
-                ));
-            }
-            let per_instance = model
-                .spec
-                .constraints
-                .max_hourly_usd
-                .unwrap_or(settings.max_instance_hourly_usd)
-                .min(settings.max_instance_hourly_usd);
-            let requested_cap = req.max_hourly_usd.unwrap_or(per_instance);
-            let cap = requested_cap
-                .min(settings.max_instance_hourly_usd)
-                .min(remaining_hourly);
-            if cap < 0.01 {
-                return Err(ApiError::Conflict(
-                    "no hourly spending headroom remains for another instance".to_string(),
-                ));
             }
             if let Some(cloud) = req.cloud {
                 if !model.spec.constraints.clouds.is_empty()
@@ -1145,27 +1150,414 @@ impl Fleet {
                     "replaces instance {target} is not a live instance of {model_id}"
                 )));
             }
-            (cap, req.hedge_for, req.replaces)
+
+            // When allowed, claim a compatible warm Standby spare before
+            // renting a new GPU (uses no extra slot or hourly budget).
+            let reusable_spare = if req.reuse_standby
+                && settings.reuse_instances
+                && offer_id.is_none()
+                && req.hedge_for.is_none()
+                && let Ok(target_plan) = runtime::plan(&model.spec)
+            {
+                let mut effective_spec = model.spec.clone();
+                if let Some(cloud) = req.cloud {
+                    effective_spec.constraints.clouds = vec![cloud];
+                }
+                if let Some(ref gpus) = req.gpu_models
+                    && !gpus.is_empty()
+                {
+                    effective_spec.constraints.gpu_models.clone_from(gpus);
+                }
+                if let Some(cap) = req.max_hourly_usd {
+                    effective_spec.constraints.max_hourly_usd = Some(
+                        effective_spec
+                            .constraints
+                            .max_hourly_usd
+                            .map_or(cap, |existing| existing.min(cap)),
+                    );
+                }
+                let fp = runtime::fingerprint(&model.spec);
+                let driver_floor = driver::floor(inner.instances.values().filter(|instance| {
+                    instance.owner == key.0
+                        && instance.model_id == key.1
+                        && instance.fingerprint == fp
+                        && instance
+                            .image_request
+                            .as_ref()
+                            .is_none_or(|r| r.image == target_plan.image)
+                }));
+                let spares = inner
+                    .live()
+                    .filter(|i| i.owner == *owner && i.state == InstanceState::Standby);
+                reuse::rank_reusable(
+                    spares,
+                    &effective_spec,
+                    &target_plan,
+                    &settings,
+                    driver_floor,
+                    true,
+                    now,
+                )
+                .into_iter()
+                .next()
+                .map(|(inst, mode)| (inst.id.clone(), mode))
+            } else {
+                None
+            };
+
+            if let Some((instance_id, mode)) = reusable_spare {
+                LaunchDecision::ReuseSpare { instance_id, mode }
+            } else {
+                let live_active = inner
+                    .live()
+                    .filter(|instance| {
+                        instance.owner == *owner && instance.state != InstanceState::Terminating
+                    })
+                    .collect::<Vec<_>>();
+                let active_count = u32::try_from(live_active.len()).unwrap_or(u32::MAX);
+                if active_count >= settings.max_instances {
+                    return Err(ApiError::Conflict(format!(
+                        "the account's instance limit ({}) is reached",
+                        settings.max_instances
+                    )));
+                }
+                let committed_hourly = live_active
+                    .iter()
+                    .map(|instance| instance.hourly_usd)
+                    .sum::<f64>();
+                let remaining_hourly = settings.max_hourly_usd - committed_hourly;
+                if remaining_hourly < 0.01 {
+                    return Err(ApiError::Conflict(
+                        "the account's hourly spending limit is reached".to_string(),
+                    ));
+                }
+                let per_instance = model
+                    .spec
+                    .constraints
+                    .max_hourly_usd
+                    .unwrap_or(settings.max_instance_hourly_usd)
+                    .min(settings.max_instance_hourly_usd);
+                let requested_cap = req.max_hourly_usd.unwrap_or(per_instance);
+                let cap = requested_cap
+                    .min(settings.max_instance_hourly_usd)
+                    .min(remaining_hourly);
+                if cap < 0.01 {
+                    return Err(ApiError::Conflict(
+                        "no hourly spending headroom remains for another instance".to_string(),
+                    ));
+                }
+                LaunchDecision::RentFresh {
+                    price_cap: cap,
+                    hedge_for: req.hedge_for,
+                    replaces: req.replaces,
+                }
+            }
         };
 
-        let result = self
-            .launch_with_options(
-                key,
-                LaunchOptions {
-                    price_cap,
-                    hedge_for,
-                    replaces,
-                    cloud: req.cloud,
-                    gpu_models: req.gpu_models,
-                    offer_id: clean(req.offer_id),
-                    reason: clean(req.reason),
-                },
-            )
-            .await
-            .map_err(ApiError::Conflict)?;
+        let result = match decision {
+            LaunchDecision::ReuseSpare { instance_id, mode } => {
+                let why = reason_text.unwrap_or_else(|| {
+                    format!("claimed warm standby instance ({})", mode.as_str())
+                });
+                self.repurpose(&instance_id, key, mode, &why)
+                    .await
+                    .map_err(ApiError::Conflict)?
+            }
+            LaunchDecision::RentFresh {
+                price_cap,
+                hedge_for,
+                replaces,
+            } => self
+                .launch_with_options(
+                    key,
+                    LaunchOptions {
+                        price_cap,
+                        hedge_for,
+                        replaces,
+                        cloud: req.cloud,
+                        gpu_models: req.gpu_models,
+                        offer_id,
+                        reason: reason_text,
+                    },
+                )
+                .await
+                .map_err(ApiError::Conflict)?,
+        };
         self.publish().await;
         self.wake();
         Ok(result)
+    }
+
+    /// Dynamically reallocates an existing live GPU instance to another
+    /// registered virtual model (or reloads its current model's updated
+    /// configuration) without ending the cloud rental.
+    ///
+    /// If the instance is idle or in warm standby, repurposing begins
+    /// immediately; if it is currently serving in-flight requests, it enters
+    /// graceful draining and repurposes as soon as those requests complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] when `model_id` is empty,
+    /// [`ApiError::NotFound`] when the instance or model does not exist, and
+    /// [`ApiError::Conflict`] when the instance cannot safely serve the target
+    /// model (incompatible hardware/image/limits/state).
+    #[allow(clippy::too_many_lines)]
+    pub async fn reallocate_instance(
+        &self,
+        scopes: &Scopes,
+        instance_id: &str,
+        req: ReallocateInstanceRequest,
+    ) -> Result<InstanceView, ApiError> {
+        enum ReallocStep {
+            RepurposeNow {
+                key: crate::state::ModelKey,
+                mode: reuse::ReuseMode,
+            },
+            DrainFirst {
+                needs_relay_drain: bool,
+            },
+        }
+
+        let target_model_id = req.model_id.trim().to_string();
+        if target_model_id.is_empty() {
+            return Err(ApiError::BadRequest("model_id is required".to_string()));
+        }
+        if let Some(reason) = self.halt() {
+            return Err(ApiError::Conflict(reason.to_string()));
+        }
+        let now = self.now();
+        let why = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("reallocated by operator")
+            .to_string();
+
+        let step = self
+            .with(|inner| {
+                let Some(instance) = inner
+                    .instances
+                    .get(instance_id)
+                    .filter(|instance| scopes.covers(&instance.owner))
+                    .cloned()
+                else {
+                    return Err(ApiError::NotFound(format!(
+                        "there is no instance {instance_id}"
+                    )));
+                };
+                if !matches!(
+                    instance.state,
+                    InstanceState::Standby
+                        | InstanceState::Ready
+                        | InstanceState::Draining
+                        | InstanceState::Booting
+                ) {
+                    return Err(ApiError::Conflict(format!(
+                        "instance {instance_id} cannot be reallocated while {}",
+                        instance.state.as_str()
+                    )));
+                }
+                let owner = instance.owner.clone();
+                let settings = inner.settings_for(&owner);
+                if !settings.enabled {
+                    return Err(ApiError::Conflict(
+                        "renting is turned off for this account".to_string(),
+                    ));
+                }
+                if let Some(budget) = settings.daily_budget_usd {
+                    let mine = inner.instances.values().filter(|i| i.owner == owner);
+                    if spent_today(mine, now) >= budget {
+                        return Err(ApiError::Conflict(
+                            "today's spending budget is used up".to_string(),
+                        ));
+                    }
+                }
+                let key = (owner.clone(), target_model_id.clone());
+                let model = inner.models.get(&key).cloned().ok_or_else(|| {
+                    ApiError::NotFound(format!(
+                        "there is no virtual model named {target_model_id}"
+                    ))
+                })?;
+                if !model.spec.enabled {
+                    return Err(ApiError::Conflict(format!(
+                        "virtual model {target_model_id} is disabled"
+                    )));
+                }
+                let target_plan = runtime::plan(&model.spec).map_err(ApiError::BadRequest)?;
+                let fp = runtime::fingerprint(&model.spec);
+                let driver_floor = driver::floor(inner.instances.values().filter(|i| {
+                    i.owner == key.0
+                        && i.model_id == key.1
+                        && i.fingerprint == fp
+                        && i.image_request
+                            .as_ref()
+                            .is_none_or(|r| r.image == target_plan.image)
+                }));
+                let mode = reuse::check_reuse(
+                    &instance,
+                    &model.spec,
+                    &target_plan,
+                    &settings,
+                    driver_floor,
+                    req.allow_reimage,
+                    now,
+                )
+                .map_err(|reason| {
+                    ApiError::Conflict(format!(
+                        "instance {instance_id} cannot be reallocated to {target_model_id}: {reason}"
+                    ))
+                })?;
+                let in_flight = instance.worker.as_ref().map_or(0, |w| w.in_flight);
+                if matches!(
+                    instance.state,
+                    InstanceState::Standby | InstanceState::Booting
+                ) || in_flight == 0
+                {
+                    Ok(ReallocStep::RepurposeNow { key, mode })
+                } else {
+                    let (started_drain, _) = inner.mark_draining_with_target(
+                        instance_id,
+                        &why,
+                        DrainTarget::Reassign {
+                            model_id: target_model_id.clone(),
+                            allow_reimage: req.allow_reimage,
+                        },
+                        now,
+                    );
+                    Ok(ReallocStep::DrainFirst {
+                        needs_relay_drain: started_drain,
+                    })
+                }
+            })
+            .await?;
+
+        let view = match step {
+            ReallocStep::RepurposeNow { key, mode } => self
+                .repurpose(instance_id, key, mode, &why)
+                .await
+                .map_err(ApiError::Conflict)?,
+            ReallocStep::DrainFirst { needs_relay_drain } => {
+                if needs_relay_drain {
+                    let timeout = Duration::from_secs(self.config.planner.drain_secs);
+                    self.relay.drain(instance_id, timeout).await;
+                }
+                self.get_instance(scopes, instance_id)
+                    .await
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!("there is no instance {instance_id}"))
+                    })?
+            }
+        };
+        self.publish().await;
+        self.wake();
+        Ok(view)
+    }
+
+    /// Unloads an instance's current model and parks the rented GPU in warm
+    /// standby awaiting reuse before its standby TTL expires.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when no such instance exists in `scopes`,
+    /// or [`ApiError::Conflict`] when warm standby is disabled or the instance
+    /// cannot enter standby in its current state.
+    pub async fn park_instance_standby(
+        &self,
+        scopes: &Scopes,
+        instance_id: &str,
+        reason: Option<&str>,
+    ) -> Result<InstanceView, ApiError> {
+        enum StandbyStep {
+            AlreadyStandby,
+            EnterNow,
+            DrainFirst { needs_relay_drain: bool },
+        }
+
+        let now = self.now();
+        let why = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("parked in warm standby by operator");
+
+        let step = self
+            .with(|inner| {
+                let Some(instance) = inner
+                    .instances
+                    .get(instance_id)
+                    .filter(|instance| scopes.covers(&instance.owner))
+                    .cloned()
+                else {
+                    return Err(ApiError::NotFound(format!(
+                        "there is no instance {instance_id}"
+                    )));
+                };
+                if instance.state == InstanceState::Standby {
+                    return Ok(StandbyStep::AlreadyStandby);
+                }
+                let settings = inner.settings_for(&instance.owner);
+                if !settings.enabled {
+                    return Err(ApiError::Conflict(
+                        "renting is turned off for this account".to_string(),
+                    ));
+                }
+                if !settings.reuse_instances
+                    || settings.warm_spare_max_instances == 0
+                    || settings.warm_spare_ttl_secs == 0
+                {
+                    return Err(ApiError::Conflict(
+                        "warm standby is disabled in fleet settings".to_string(),
+                    ));
+                }
+                if !instance.supports_reload || instance.contact_at.is_none() {
+                    return Err(ApiError::Conflict(format!(
+                        "instance {instance_id} does not support warm standby reload"
+                    )));
+                }
+                if !matches!(
+                    instance.state,
+                    InstanceState::Ready | InstanceState::Draining | InstanceState::Booting
+                ) {
+                    return Err(ApiError::Conflict(format!(
+                        "instance {instance_id} cannot enter warm standby while {}",
+                        instance.state.as_str()
+                    )));
+                }
+                let in_flight = instance.worker.as_ref().map_or(0, |w| w.in_flight);
+                if instance.state == InstanceState::Booting || in_flight == 0 {
+                    Ok(StandbyStep::EnterNow)
+                } else {
+                    let (started_drain, _) = inner.mark_draining_with_target(
+                        instance_id,
+                        why,
+                        DrainTarget::Standby,
+                        now,
+                    );
+                    Ok(StandbyStep::DrainFirst {
+                        needs_relay_drain: started_drain,
+                    })
+                }
+            })
+            .await?;
+
+        match step {
+            StandbyStep::AlreadyStandby => {}
+            StandbyStep::EnterNow => {
+                self.enter_standby(instance_id, why).await;
+            }
+            StandbyStep::DrainFirst { needs_relay_drain } => {
+                if needs_relay_drain {
+                    let timeout = Duration::from_secs(self.config.planner.drain_secs);
+                    self.relay.drain(instance_id, timeout).await;
+                }
+            }
+        }
+        self.publish().await;
+        self.wake();
+        self.get_instance(scopes, instance_id)
+            .await
+            .ok_or_else(|| ApiError::NotFound(format!("there is no instance {instance_id}")))
     }
 
     /// One instance in `scopes`, live or historical.
@@ -1225,16 +1617,31 @@ impl Fleet {
                 )));
             }
             InstanceState::Ready => {
-                let draining = self
-                    .with(|inner| inner.mark_draining(instance_id, why, now))
+                let (draining, _) = self
+                    .with(|inner| {
+                        inner.mark_draining_with_target(
+                            instance_id,
+                            why,
+                            DrainTarget::Terminate,
+                            now,
+                        )
+                    })
                     .await;
                 if draining {
                     let timeout = Duration::from_secs(self.config.planner.drain_secs);
                     self.relay.drain(instance_id, timeout).await;
                 }
             }
-            InstanceState::Draining => {}
-            InstanceState::Requested | InstanceState::Provisioning | InstanceState::Booting => {
+            InstanceState::Draining => {
+                self.with(|inner| {
+                    inner.mark_draining_with_target(instance_id, why, DrainTarget::Terminate, now)
+                })
+                .await;
+            }
+            InstanceState::Requested
+            | InstanceState::Provisioning
+            | InstanceState::Booting
+            | InstanceState::Standby => {
                 self.end(instance_id, why, false, false).await;
             }
         }

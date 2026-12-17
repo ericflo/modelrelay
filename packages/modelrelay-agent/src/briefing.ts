@@ -121,11 +121,18 @@ function formatInstanceLine(
 
   const parts = [
     `  - ${inst.id} [${inst.state}${inst.failed ? ", FAILED" : ""}${inst.outdated ? ", outdated" : ""}]`,
-    `model=${inst.model_id}`,
+    `model=${inst.model_id || "(warm standby)"}`,
     `cloud=${inst.cloud ?? "unassigned"}${inst.region ? `/${inst.region}` : ""}`,
     `gpu="${gpuDesc}"`,
     `rate=${fmtUsd(inst.hourly_usd)}/hr (cost=${fmtUsd(inst.cost_usd)})`,
   ];
+  if (!inst.model_id && inst.last_model_id) parts.push(`last_model=${inst.last_model_id}`);
+  if (inst.reassign_to) parts.push(`reassign_to=${inst.reassign_to}`);
+  if (inst.image) parts.push(`image=${inst.image}`);
+  if (inst.repurposes && inst.repurposes > 0) parts.push(`repurposes=${inst.repurposes}`);
+  if (inst.cached_models && inst.cached_models.length > 0) {
+    parts.push(`cached=[${inst.cached_models.join(",")}]`);
+  }
   if (!historical) {
     parts.push(`in_flight=${inst.in_flight}`);
     parts.push(`age=${fmtDuration(lifetimeSecs)}`);
@@ -219,11 +226,23 @@ export function formatWorkloadBriefing(
     snapshot.virtual_models.filter((v) => v.enabled).map((v) => v.model_id),
   );
   const liveOrStartingByModel = new Map<string, number>();
+  let standbyCount = 0;
   for (const inst of snapshot.live_instances) {
-    if (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting") {
+    if (inst.state === "standby") {
+      standbyCount += 1;
+    } else if (inst.state === "draining" && inst.reassign_to) {
+      liveOrStartingByModel.set(
+        inst.reassign_to,
+        (liveOrStartingByModel.get(inst.reassign_to) ?? 0) + 1,
+      );
+    } else if (
+      inst.model_id &&
+      (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting")
+    ) {
       liveOrStartingByModel.set(inst.model_id, (liveOrStartingByModel.get(inst.model_id) ?? 0) + 1);
     }
   }
+  const standbyCue = standbyCount > 0 ? " [REUSABLE WARM SPARE AVAILABLE]" : "";
 
   // Trigger specifics for on-demand wakes
   if (trigger.kind === "on_demand") {
@@ -242,7 +261,7 @@ export function formatWorkloadBriefing(
         ev.is_virtual_model &&
         enabledVirtualModels.has(ev.model_id) &&
         (liveOrStartingByModel.get(ev.model_id) ?? 0) === 0
-          ? " [COLD WITH QUEUED DEMAND — LAUNCH NOW]"
+          ? ` [COLD WITH QUEUED DEMAND — LAUNCH NOW]${standbyCue}`
           : "";
       lines.push(
         `  - model=${ev.model_id} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}${coldCue}`,
@@ -275,6 +294,12 @@ export function formatWorkloadBriefing(
   );
   lines.push(
     `  Capacity Caps: instances=${activeCount}/${s.max_instances} | hourly=${fmtUsd(sp.current_hourly_usd)}/${fmtUsd(s.max_hourly_usd)}/hr (headroom=${fmtUsd(hourlyRemaining)}/hr) | per_instance_cap=${fmtUsd(s.max_instance_hourly_usd)}/hr`,
+  );
+  const reuseOn = s.reuse_instances !== false;
+  const maxSpares = s.warm_spare_max_instances ?? 1;
+  const spareTtl = s.warm_spare_ttl_secs ?? 300;
+  lines.push(
+    `  GPU Reuse & Warm Spares: reuse=${reuseOn ? "ON" : "OFF"} | standby=${standbyCount}/${maxSpares} | standby_ttl=${fmtDuration(spareTtl)}`,
   );
   lines.push(
     `  Spend: today=${fmtUsd(sp.today_usd)}${s.daily_budget_usd !== undefined ? `/${fmtUsd(s.daily_budget_usd)} daily cap` : " (no daily cap)"} | 7d=${fmtUsd(sp.last_7d_usd)} | 30d=${fmtUsd(sp.last_30d_usd)} | launches=${sp.total_launches} (failed=${sp.failed_launches})`,
@@ -348,7 +373,7 @@ export function formatWorkloadBriefing(
         mq.ready_workers === 0 &&
         enabledVirtualModels.has(mq.model_id) &&
         (liveOrStartingByModel.get(mq.model_id) ?? 0) === 0
-          ? " [COLD WITH QUEUED DEMAND — LAUNCH NOW]"
+          ? ` [COLD WITH QUEUED DEMAND — LAUNCH NOW]${standbyCue}`
           : "";
       lines.push(
         `  * ${mq.model_id}: queued_now=${mq.queued_now}${oldestPart}${deadlinePart} | in_flight=${mq.in_flight}/${mq.total_slots} slots | ready_workers=${mq.ready_workers} | last_req=${fmtAge(nowUnix, mq.last_request_at)}${coldQueuedCue}`,
@@ -402,8 +427,11 @@ export function formatWorkloadBriefing(
       if (note?.min_driver_cuda) noteBits.push(`min_cuda=${note.min_driver_cuda}`);
       if (vm.status.last_error) noteBits.push(`last_err="${vm.status.last_error}"`);
 
+      const fromMatch = vm.dockerfile?.match(/^\s*FROM\s+(\S+)/im);
+      const imageSpec = vm.image ?? fromMatch?.[1];
+      const imageBit = imageSpec ? ` image=${imageSpec}` : "";
       lines.push(
-        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}`,
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}`,
       );
     }
   }
@@ -445,13 +473,27 @@ export function formatWorkloadBriefing(
     const vmByModel = new Map(snapshot.virtual_models.map((v) => [v.model_id, v]));
     const liveCountByModel = new Map<string, number>();
     for (const inst of snapshot.live_instances) {
-      if (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting") {
+      if (
+        inst.model_id &&
+        (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting")
+      ) {
         liveCountByModel.set(inst.model_id, (liveCountByModel.get(inst.model_id) ?? 0) + 1);
       }
     }
     for (const inst of snapshot.live_instances) {
       let idleAudit: string | undefined;
-      if (inst.state === "ready") {
+      if (inst.state === "standby") {
+        const since = inst.standby_since ?? inst.ready_at ?? inst.created_at;
+        const standbySecs = Math.max(0, nowUnix - since);
+        const ttl = s.warm_spare_ttl_secs ?? 300;
+        const ttlTag =
+          ttl > 0 && standbySecs >= ttl
+            ? " [STANDBY TTL EXPIRED — TERMINATE]"
+            : " [WARM SPARE — READY TO REALLOCATE]";
+        idleAudit = `standby=${fmtDuration(standbySecs)}/ttl=${fmtDuration(ttl)}${ttlTag}`;
+      } else if (inst.state === "draining" && inst.reassign_to) {
+        idleAudit = `draining to switch -> ${inst.reassign_to}`;
+      } else if (inst.state === "ready") {
         const mq = mqByModel.get(inst.model_id);
         const vm = vmByModel.get(inst.model_id);
         const idleTarget = vm?.scaling.idle_timeout_secs ?? 0;
@@ -494,7 +536,10 @@ export function formatWorkloadBriefing(
     lines.push("  (no enabled virtual models / no cloud market quotes)");
   } else {
     const activeModelIds = new Set<string>();
-    for (const inst of snapshot.live_instances) activeModelIds.add(inst.model_id);
+    for (const inst of snapshot.live_instances) {
+      if (inst.model_id) activeModelIds.add(inst.model_id);
+      if (inst.reassign_to) activeModelIds.add(inst.reassign_to);
+    }
     for (const mq of snapshot.model_queues) {
       if (mq.queued_now > 0 || mq.in_flight > 0 || mq.windows.some((w) => w.arrived > 0)) {
         activeModelIds.add(mq.model_id);
