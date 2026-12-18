@@ -239,6 +239,9 @@ pub fn fingerprint(spec: &VirtualModelSpec) -> String {
         parts.push(serde_json::json!(spec.additional_models));
         parts.push(serde_json::json!(spec.lora_modules));
     }
+    if let Some(min_cuda) = spec.constraints.min_cuda_version.as_deref() {
+        parts.push(serde_json::json!(min_cuda));
+    }
     let digest = Sha256::digest(serde_json::Value::Array(parts).to_string().as_bytes());
     digest.iter().take(8).fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -275,6 +278,11 @@ fn validate_scaling(scaling: &ScalingPolicy) -> Result<(), String> {
         return Err(
             "the wait before a second machine must be between 1 minute and 2 hours, or 0 for never"
                 .to_string(),
+        );
+    }
+    if scaling.boot_hedge_after_secs != 0 && !(60..=3600).contains(&scaling.boot_hedge_after_secs) {
+        return Err(
+            "the boot hedge wait must be between 1 minute and 1 hour, or 0 for never".to_string(),
         );
     }
     if scaling
@@ -361,6 +369,13 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
         .is_some_and(|price| !price.is_finite() || price <= 0.0)
     {
         return Err("the price limit must be above zero".to_string());
+    }
+    if let Some(min_cuda) = need.min_cuda_version.as_deref()
+        && modelrelay_protocol::fleet_api::parse_cuda_version(min_cuda).is_none()
+    {
+        return Err(format!(
+            "`{min_cuda}` is not a valid minimum CUDA version (use e.g. `12.8` or `13.0`)"
+        ));
     }
     validate_scaling(&spec.scaling)?;
     Ok(())

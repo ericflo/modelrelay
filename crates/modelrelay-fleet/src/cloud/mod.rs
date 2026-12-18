@@ -71,15 +71,34 @@ pub struct Need {
     /// the model's server has found an older one too old (see
     /// [`crate::driver`]). Applied where the provider can filter by driver.
     pub min_driver_cuda: Option<u32>,
+    /// Optional explicit `"major.minor"` minimum CUDA version from model
+    /// constraints (such as `"12.8"`). Combined with `min_driver_cuda`.
+    pub min_cuda_version: Option<String>,
 }
 
 impl Need {
+    /// Combined `(major, minor)` CUDA driver floor from both explicit model
+    /// constraints and learned failure history.
+    #[must_use]
+    pub fn effective_min_cuda(&self) -> Option<(u32, u32)> {
+        let learned = self.min_driver_cuda.map(|major| (major, 0));
+        let explicit = self
+            .min_cuda_version
+            .as_deref()
+            .and_then(modelrelay_protocol::fleet_api::parse_cuda_version);
+        match (learned, explicit) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Clore and Lium advertise CUDA support in their inventory. An absent
     /// version or a zero placeholder gives no reason to exclude that machine.
     fn excludes_reported_cuda(&self, listing: &serde_json::Value, field: &str) -> bool {
-        self.min_driver_cuda.is_some_and(|min| {
+        self.effective_min_cuda().is_some_and(|(major, minor)| {
+            let floor = f64::from(major) + f64::from(minor) / 10.0;
             http::num(listing, field)
-                .is_some_and(|version| version >= 1.0 && version < f64::from(min))
+                .is_some_and(|version| version >= 1.0 && version + 1e-6 < floor)
         })
     }
 }

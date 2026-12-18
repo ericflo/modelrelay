@@ -512,6 +512,7 @@ mod tests {
             disk_gb: 40,
             max_hourly_usd: 5.0,
             min_driver_cuda: None,
+            min_cuda_version: None,
         }
     }
 
@@ -543,6 +544,7 @@ mod tests {
         let mut listing = executor(1, 1, &Value::Null);
         let required = Need {
             min_driver_cuda: Some(13),
+            min_cuda_version: None,
             ..need(1)
         };
         for (reported, fits) in [

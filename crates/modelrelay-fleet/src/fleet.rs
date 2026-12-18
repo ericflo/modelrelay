@@ -317,6 +317,8 @@ pub struct Report {
     pub generation: Option<u64>,
     /// CUDA driver major version observed on the machine.
     pub cuda_major: Option<u32>,
+    /// Full `"major.minor"` CUDA driver version observed on the machine.
+    pub cuda_version: Option<String>,
     /// Per-GPU VRAM in GB observed on the machine.
     pub vram_gb: Option<u32>,
     /// Number of GPUs observed on the machine.
@@ -1469,6 +1471,7 @@ impl Fleet {
                         disk_gb: target_model.spec.constraints.disk_gb,
                         max_hourly_usd: instance.hourly_usd.max(0.01),
                         min_driver_cuda: None,
+                        min_cuda_version: target_model.spec.constraints.min_cuda_version.clone(),
                     };
                     Some(ReimagePrep {
                         owner: instance.owner.clone(),
@@ -1965,6 +1968,7 @@ impl Fleet {
             disk_gb: spec.constraints.disk_gb,
             max_hourly_usd: cap,
             min_driver_cuda: driver,
+            min_cuda_version: spec.constraints.min_cuda_version.clone(),
         };
         let clouds = clouds
             .into_iter()
@@ -2171,6 +2175,7 @@ impl Fleet {
                 disk_gb: Some(need.disk_gb),
                 max_hours: None,
                 reported_cuda_major: None,
+                reported_cuda_version: None,
                 reported_vram_gb: None,
                 setup_hash: initial_setup_hash,
                 cached_sources: Vec::new(),
@@ -2687,6 +2692,7 @@ impl Fleet {
                 deadman_secs: self.config.deadman_secs,
                 gpu_count: model.spec.constraints.gpu_count,
                 min_vram_gb: model.spec.constraints.min_vram_gb,
+                min_cuda_version: model.spec.constraints.min_cuda_version.as_deref(),
             },
             cloud_id.is_some(),
         ))
@@ -2998,6 +3004,7 @@ impl Inner {
     /// Handles a call from an instance: its first contact moves it to
     /// booting, and a report updates what it says it is doing. Returns the
     /// directive the container supervisor should follow.
+    #[allow(clippy::too_many_lines)]
     fn call_home(
         &mut self,
         id: &str,
@@ -3049,6 +3056,13 @@ impl Inner {
                 && instance.reported_cuda_major != Some(cuda)
             {
                 instance.reported_cuda_major = Some(cuda);
+                changed = true;
+            }
+            if let Some(ref cuda_ver) = report.cuda_version
+                && modelrelay_protocol::fleet_api::parse_cuda_version(cuda_ver).is_some()
+                && instance.reported_cuda_version.as_deref() != Some(cuda_ver.as_str())
+            {
+                instance.reported_cuda_version = Some(cuda_ver.clone());
                 changed = true;
             }
             if let Some(vram) = report.vram_gb.filter(|&v| v > 0)

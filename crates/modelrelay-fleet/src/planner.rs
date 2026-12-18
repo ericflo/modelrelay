@@ -1698,36 +1698,58 @@ fn scale<'a>(
             }
         }
     } else if have == desired {
-        // A request waits, nothing serves, and the one instance on its way
-        // has not called home in the time a healthy host takes to pull the
-        // image. Waiting it out costs the caller its whole time limit, and
-        // its host is as likely as not to be the trouble. A second is
-        // rented on another host, and whichever serves first is kept.
+        // A request or warm lease waits, nothing serves, and the starting
+        // instance has stalled past the provisioning hedge window (no contact)
+        // or the opt-in post-contact `boot_hedge_after_secs` window (e.g. a
+        // slow weight download). A second is rented on another host, and
+        // whichever serves first is kept.
         let wait = spec.scaling.hedge_after_secs;
+        let boot_wait = spec.scaling.boot_hedge_after_secs;
+        let demand_waiting =
+            queued > 0 || world.leased_minimums.get(&key).copied().unwrap_or(0) > 0;
         let rented_for = |instance: &InstanceRecord| {
             instance
                 .assignment_started_at()
                 .map(|at| now.saturating_sub(at.max(world.started_at)))
         };
-        let stalled = capacity
-            .iter()
-            .filter(|instance| instance.state != InstanceState::Ready)
-            .all(|instance| {
-                instance.state == InstanceState::Provisioning
-                    && instance.contact_at.is_none()
-                    && rented_for(instance).is_some_and(|secs| secs >= wait)
-            });
+        let provisioning_stalled = wait > 0
+            && capacity
+                .iter()
+                .filter(|instance| instance.state != InstanceState::Ready)
+                .all(|instance| {
+                    instance.state == InstanceState::Provisioning
+                        && instance.contact_at.is_none()
+                        && rented_for(instance).is_some_and(|secs| secs >= wait)
+                });
+        let booting_stalled = boot_wait > 0
+            && capacity
+                .iter()
+                .filter(|instance| instance.state != InstanceState::Ready)
+                .all(|instance| {
+                    matches!(
+                        instance.state,
+                        InstanceState::Provisioning | InstanceState::Booting
+                    ) && rented_for(instance).is_some_and(|secs| secs >= boot_wait)
+                });
         let slowest = capacity
             .iter()
-            .filter(|instance| instance.state == InstanceState::Provisioning)
+            .filter(|instance| {
+                if booting_stalled {
+                    matches!(
+                        instance.state,
+                        InstanceState::Provisioning | InstanceState::Booting
+                    )
+                } else {
+                    instance.state == InstanceState::Provisioning
+                }
+            })
             .min_by_key(|instance| instance.assignment_started_at());
-        if wait > 0
+        if (provisioning_stalled || booting_stalled)
             && off.is_none()
             && ready == 0
             && incoming == 0
-            && queued > 0
+            && demand_waiting
             && racing == 0
-            && stalled
             && hard.is_none()
             && no_room(settings, per_instance, *usage, 0.0).is_none()
             && !pause
@@ -3679,6 +3701,44 @@ mod tests {
             )),
             "expired lease should allow normal idle wind-down: {:?}",
             unpinned_plan.actions
+        );
+    }
+
+    #[test]
+    fn boot_hedge_after_secs_races_slow_booting_downloads_and_warm_leases() {
+        let mut m = model("voice");
+        m.spec.scaling.hedge_after_secs = 90;
+        m.spec.scaling.boot_hedge_after_secs = 210;
+
+        // 1. Healthy boot (150s < 210s) does not hedge.
+        let mut healthy = pulling("slow-dl", &m, 150);
+        healthy.state = InstanceState::Booting;
+        healthy.contact_at = Some(NOW - 135);
+        healthy.last_report_at = Some(NOW);
+        let mut fixture = Fixture::new(vec![m.clone()]).queue("voice", 1);
+        fixture.instances = vec![healthy];
+        assert_eq!(hedges(&fixture.plan()), Vec::<Option<String>>::new());
+
+        // 2. Slow download past boot_hedge_after_secs (220s >= 210s) hedges!
+        let mut slow_dl = pulling("slow-dl", &m, 220);
+        slow_dl.state = InstanceState::Booting;
+        slow_dl.contact_at = Some(NOW - 205);
+        slow_dl.last_report_at = Some(NOW);
+        fixture.instances = vec![slow_dl.clone()];
+        assert_eq!(
+            hedges(&fixture.plan()),
+            vec![Some("slow-dl".to_string())],
+            "slow Booting download should trigger opt-in boot hedge"
+        );
+
+        // 3. Active warm lease (even with queued=0) also hedges slow Booting downloads.
+        let mut lease_fixture = Fixture::new(vec![m.clone()]);
+        lease_fixture.leased_minimums.insert(m.key(), 1);
+        lease_fixture.instances = vec![slow_dl];
+        assert_eq!(
+            hedges(&lease_fixture.plan()),
+            vec![Some("slow-dl".to_string())],
+            "active warm lease should also hedge slow Booting instance"
         );
     }
 }

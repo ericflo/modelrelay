@@ -48,6 +48,7 @@ async fn main() -> Result<(), String> {
         disk_gb: 80,
         max_hourly_usd: 4.0,
         min_driver_cuda: arg(4).and_then(|v| v.parse().ok()),
+        min_cuda_version: None,
     };
 
     match action.as_str() {

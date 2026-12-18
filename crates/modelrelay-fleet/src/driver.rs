@@ -18,6 +18,31 @@ use crate::state::InstanceRecord;
 /// supports, as CUDA numbers its versions.
 const TOO_OLD: &str = "driver on your system is too old (found version ";
 
+/// Native CUDA / GGML error lines indicating the host NVIDIA driver is too old
+/// or incompatible with the CUDA runtime / fatbin compression used by the binary.
+const NATIVE_DRIVER_ERRORS: [&str; 7] = [
+    "CUDA driver version is insufficient for CUDA runtime version",
+    "cudaErrorInsufficientDriver",
+    "cudaErrorCallRequiresNewerDriver",
+    "call requires newer driver",
+    "forward compatibility was attempted on non supported HW",
+    "the provided PTX was compiled with an unsupported toolchain",
+    "cudaErrorUnsupportedPtxVersion",
+];
+
+/// Returns the last log line showing a native CUDA / GGML driver-too-old error,
+/// if any.
+#[must_use]
+pub fn native_driver_error_line(text: &str) -> Option<&str> {
+    text.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        NATIVE_DRIVER_ERRORS
+            .iter()
+            .any(|needle| trimmed.contains(needle))
+            .then_some(trimmed)
+    })
+}
+
 /// The newest CUDA a machine's driver supports, where `text` holds a server
 /// saying that is too old. It is CUDA's own number for a version: 1000 times
 /// the major version plus 10 times the minor, so `12060` is CUDA 12.6.

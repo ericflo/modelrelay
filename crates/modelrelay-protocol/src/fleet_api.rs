@@ -281,6 +281,46 @@ pub struct ResourceConstraints {
     /// Clouds this model may rent from. Empty means every cloud with a key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clouds: Vec<CloudKind>,
+    /// Optional minimum CUDA driver version required by the model binary or
+    /// container (e.g. `"12.8"` or `"13.0"`). Passed to cloud placement filters
+    /// and verified on the rented host before downloading weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cuda_version: Option<String>,
+}
+
+/// Parses a `"major"` or `"major.minor"` CUDA driver version string (such as
+/// `"12"`, `"12.8"`, or `"13.0"`) into `(major, minor)`.
+#[must_use]
+pub fn parse_cuda_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (major_str, minor_str) = match trimmed.split_once('.') {
+        Some((maj, min)) => (maj, Some(min)),
+        None => (trimmed, None),
+    };
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major: u32 = major_str.parse().ok()?;
+    if !(10..=25).contains(&major) {
+        return None;
+    }
+    let minor = match minor_str {
+        None => 0,
+        Some(min) => {
+            if min.is_empty() || min.len() > 2 || !min.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let val: u32 = min.parse().ok()?;
+            if val > 9 {
+                return None;
+            }
+            val
+        }
+    };
+    Some((major, minor))
 }
 
 impl Default for ResourceConstraints {
@@ -294,6 +334,7 @@ impl Default for ResourceConstraints {
             disk_gb: default_disk_gb(),
             max_hourly_usd: None,
             clouds: Vec::new(),
+            min_cuda_version: None,
         }
     }
 }
@@ -350,6 +391,12 @@ pub struct ScalingPolicy {
     /// within this. Zero never rents a second.
     #[serde(default = "default_hedge_after_secs")]
     pub hedge_after_secs: u64,
+    /// Optional seconds an instance may stay in `Booting` (after calling home,
+    /// e.g. during a slow weight download) before a second host is raced while
+    /// demand or an active warm lease waits and nothing serves. Zero disables
+    /// post-contact boot hedging.
+    #[serde(default)]
+    pub boot_hedge_after_secs: u64,
 }
 
 impl Default for ScalingPolicy {
@@ -362,6 +409,7 @@ impl Default for ScalingPolicy {
             cold_start_timeout_secs: default_cold_start_timeout_secs(),
             boot_timeout_secs: default_boot_timeout_secs(),
             hedge_after_secs: default_hedge_after_secs(),
+            boot_hedge_after_secs: 0,
         }
     }
 }

@@ -54,6 +54,7 @@ fn need() -> Need {
         disk_gb: 80,
         max_hourly_usd: 1.0,
         min_driver_cuda: None,
+        min_cuda_version: None,
     }
 }
 
@@ -943,6 +944,7 @@ async fn runpod_separates_accounts_and_each_stock_requirement() {
             &first,
             Need {
                 min_driver_cuda: Some(13),
+            min_cuda_version: None,
                 ..need()
             },
             "Bearer one-1-4-16-13.0",
@@ -1004,6 +1006,7 @@ async fn runpod_ranks_stock_for_the_pod_it_will_create() {
             min_cpu_cores: 10,
             min_ram_gb: 65,
             min_driver_cuda: Some(13),
+            min_cuda_version: None,
             ..need()
         },
     };

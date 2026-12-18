@@ -1351,6 +1351,12 @@ async fn report_handler(
             "cloud_id" => report.cloud_id = value,
             "generation" => report.generation = value.trim().parse().ok(),
             "cuda_major" => report.cuda_major = value.trim().parse().ok(),
+            "cuda_version" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    report.cuda_version = Some(trimmed.to_string());
+                }
+            }
             "vram_gb" => report.vram_gb = value.trim().parse().ok(),
             "gpu_count" => report.gpu_count = value.trim().parse().ok(),
             _ => {}

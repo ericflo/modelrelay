@@ -447,6 +447,9 @@ pub struct InstanceRecord {
     /// CUDA driver major version observed by the bootstrap script on the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cuda_major: Option<u32>,
+    /// Full `"major.minor"` CUDA driver version observed on the host (e.g. `"12.8"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cuda_version: Option<String>,
     /// Per-GPU VRAM in GB observed by the bootstrap script on the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_vram_gb: Option<u32>,

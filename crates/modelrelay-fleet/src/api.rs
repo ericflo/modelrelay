@@ -1983,6 +1983,7 @@ impl Fleet {
             // These are constraints, not a model: no server has found a
             // driver too old for them.
             min_driver_cuda: None,
+            min_cuda_version: constraints.min_cuda_version.clone(),
         };
         let mut skipped = Vec::new();
         let mut asking = Vec::new();

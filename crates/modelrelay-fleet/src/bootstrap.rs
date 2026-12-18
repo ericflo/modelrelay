@@ -50,6 +50,9 @@ pub struct BootSpec<'a> {
     pub gpu_count: u32,
     /// Memory the model asks of each GPU, in GB. Zero checks nothing.
     pub min_vram_gb: u32,
+    /// Optional minimum `"major.minor"` CUDA version checked via `nvidia-smi`
+    /// before downloading weights (e.g. `"12.8"`).
+    pub min_cuda_version: Option<&'a str>,
 }
 
 /// Everything a warm-standby stage-2 script needs to know about one instance.
@@ -161,6 +164,7 @@ pub(crate) fn stage2_for_bootstrap(spec: &BootSpec<'_>, boot_reported: bool) -> 
             "CONCURRENCY" => out.push_str(&spec.plan.max_concurrency.to_string()),
             "GPU_COUNT" => out.push_str(&spec.gpu_count.to_string()),
             "MIN_VRAM_GB" => out.push_str(&spec.min_vram_gb.to_string()),
+            "MIN_CUDA_VERSION" => out.push_str(&quote(spec.min_cuda_version.unwrap_or(""))),
             "DEADMAN" => out.push_str(&spec.deadman_secs.to_string()),
             "LOG_TAIL" => out.push_str(&crate::diagnose::LOG_TAIL_CHARS.to_string()),
             "WORKER_URLS" => out.push_str(&worker_urls),
@@ -278,6 +282,7 @@ MR_DEADMAN_SECS=@@DEADMAN@@
 MR_LAST_OK=$(date +%s)
 MR_DENIED=0
 MR_REPORTED_CUDA_MAJOR=""
+MR_REPORTED_CUDA_VERSION=""
 MR_REPORTED_VRAM_GB=""
 MR_REPORTED_GPU_COUNT=""
 
@@ -331,9 +336,16 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     MR_REPORTED_GPU_COUNT="$mr_gpu_count"
     MR_REPORTED_VRAM_GB="$(((mr_gpu_least + 512) / 1024))"
   fi
-  mr_cuda=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\).*/\1/p' | head -n 1)
-  if [[ "$mr_cuda" =~ ^[0-9]+$ ]]; then
-    MR_REPORTED_CUDA_MAJOR="$mr_cuda"
+  mr_cuda_ver=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+  if [[ "$mr_cuda_ver" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    MR_REPORTED_CUDA_VERSION="$mr_cuda_ver"
+    MR_REPORTED_CUDA_MAJOR="${BASH_REMATCH[1]}"
+  else
+    mr_cuda=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [[ "$mr_cuda" =~ ^[0-9]+$ ]]; then
+      MR_REPORTED_CUDA_MAJOR="$mr_cuda"
+      MR_REPORTED_CUDA_VERSION="${mr_cuda}.0"
+    fi
   fi
 fi
 
@@ -346,6 +358,7 @@ while true; do
     --data-urlencode "generation=$MR_GENERATION"
   )
   [ -n "$MR_REPORTED_CUDA_MAJOR" ] && args+=(--data-urlencode "cuda_major=$MR_REPORTED_CUDA_MAJOR")
+  [ -n "$MR_REPORTED_CUDA_VERSION" ] && args+=(--data-urlencode "cuda_version=$MR_REPORTED_CUDA_VERSION")
   [ -n "$MR_REPORTED_VRAM_GB" ] && args+=(--data-urlencode "vram_gb=$MR_REPORTED_VRAM_GB")
   [ -n "$MR_REPORTED_GPU_COUNT" ] && args+=(--data-urlencode "gpu_count=$MR_REPORTED_GPU_COUNT")
   code=$(curl -sS -m 20 -o /tmp/mr-reply.txt -w '%{http_code}' -H "Authorization: Bearer $MR_TOKEN" \
@@ -387,6 +400,7 @@ MR_HEALTH_LENIENT=@@HEALTH_LENIENT@@
 MR_CONCURRENCY=@@CONCURRENCY@@
 MR_GPU_COUNT=@@GPU_COUNT@@
 MR_MIN_VRAM_GB=@@MIN_VRAM_GB@@
+MR_MIN_CUDA_VERSION=@@MIN_CUDA_VERSION@@
 MR_DEADMAN_SECS=@@DEADMAN@@
 MR_WORKER_URLS=(@@WORKER_URLS@@)
 MR_LAST_OK=$(date +%s)
@@ -394,6 +408,7 @@ MR_DENIED=0
 MR_SERVER_PID=""
 MR_WORKER_PID=""
 MR_REPORTED_CUDA_MAJOR=""
+MR_REPORTED_CUDA_VERSION=""
 MR_REPORTED_VRAM_GB=""
 MR_REPORTED_GPU_COUNT=""
 export MR_MODEL_ID MR_PORT
@@ -503,6 +518,7 @@ mr_report() {
     --data-urlencode "generation=$MR_GENERATION"
   )
   [ -n "$MR_REPORTED_CUDA_MAJOR" ] && args+=(--data-urlencode "cuda_major=$MR_REPORTED_CUDA_MAJOR")
+  [ -n "$MR_REPORTED_CUDA_VERSION" ] && args+=(--data-urlencode "cuda_version=$MR_REPORTED_CUDA_VERSION")
   [ -n "$MR_REPORTED_VRAM_GB" ] && args+=(--data-urlencode "vram_gb=$MR_REPORTED_VRAM_GB")
   [ -n "$MR_REPORTED_GPU_COUNT" ] && args+=(--data-urlencode "gpu_count=$MR_REPORTED_GPU_COUNT")
   if [ -n "$log" ] && [ -f "$log" ] && tail -c @@LOG_TAIL@@ "$log" > /tmp/mr-tail.txt 2>/dev/null; then
@@ -1344,9 +1360,39 @@ if command -v nvidia-smi >/dev/null 2>&1; then
       fi
     fi
   fi
-  mr_cuda=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\).*/\1/p' | head -n 1)
-  if [[ "$mr_cuda" =~ ^[0-9]+$ ]]; then
-    MR_REPORTED_CUDA_MAJOR="$mr_cuda"
+  mr_cuda_ver=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+  if [[ "$mr_cuda_ver" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    MR_REPORTED_CUDA_VERSION="$mr_cuda_ver"
+    MR_REPORTED_CUDA_MAJOR="${BASH_REMATCH[1]}"
+    mr_have_maj="${BASH_REMATCH[1]}"
+    mr_have_min="${BASH_REMATCH[2]}"
+  else
+    mr_cuda=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [[ "$mr_cuda" =~ ^[0-9]+$ ]]; then
+      MR_REPORTED_CUDA_MAJOR="$mr_cuda"
+      MR_REPORTED_CUDA_VERSION="${mr_cuda}.0"
+      mr_have_maj="$mr_cuda"
+      mr_have_min="0"
+    else
+      mr_have_maj=""
+      mr_have_min=""
+    fi
+  fi
+  if [ -n "${MR_MIN_CUDA_VERSION:-}" ] && [ -n "$mr_have_maj" ]; then
+    if [[ "$MR_MIN_CUDA_VERSION" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      mr_need_maj="${BASH_REMATCH[1]}"
+      mr_need_min="${BASH_REMATCH[2]}"
+    elif [[ "$MR_MIN_CUDA_VERSION" =~ ^([0-9]+)$ ]]; then
+      mr_need_maj="${BASH_REMATCH[1]}"
+      mr_need_min="0"
+    else
+      mr_need_maj=""
+      mr_need_min=""
+    fi
+    if [ -n "$mr_need_maj" ] &&
+       [ $((10#$mr_have_maj * 100 + 10#$mr_have_min)) -lt $((10#$mr_need_maj * 100 + 10#$mr_need_min)) ]; then
+      mr_die "this machine's NVIDIA driver supports CUDA $MR_REPORTED_CUDA_VERSION, but the model requires CUDA $MR_MIN_CUDA_VERSION"
+    fi
   fi
 fi
 
@@ -1563,6 +1609,7 @@ mod tests {
                 deadman_secs: 1800,
                 gpu_count: 1,
                 min_vram_gb: 24,
+                min_cuda_version: None,
             });
             assert_parses(&script);
             assert!(
@@ -1597,6 +1644,7 @@ mod tests {
             deadman_secs: 1800,
             gpu_count: 1,
             min_vram_gb: 24,
+            min_cuda_version: None,
         });
         assert!(script.contains("export NOTE='@@TOKEN@@'"));
         assert!(script.contains("MR_WORKER_TOKEN='mrj_worker_gen2'"));
@@ -1780,6 +1828,40 @@ mod tests {
     }
 
     #[test]
+    fn min_cuda_version_rejects_older_driver_before_downloading_weights() {
+        let start = STAGE2
+            .find("# The GPU: what the machine has")
+            .expect("the step that looks at the GPU");
+        let end = STAGE2
+            .find("# The worker: one already in the image")
+            .expect("the step after it");
+        let run = |need_cuda: &str, reported_cuda: &str| {
+            bash_prints(&format!(
+                "set -u\n\
+                 mr_die() {{ printf '%s' \"$1\"; exit 3; }}\n\
+                 mr_log() {{ :; }}\n\
+                 nvidia-smi() {{ if [ \"$#\" -gt 0 ]; then echo 24564; else echo '| NVIDIA-SMI 550.90 Driver Version: 550.90 CUDA Version: {reported_cuda} |'; fi; }}\n\
+                 MR_MIN_VRAM_GB=16\n\
+                 MR_GPU_COUNT=1\n\
+                 MR_MIN_CUDA_VERSION='{need_cuda}'\n\
+                 {}\n\
+                 printf 'went on'\n",
+                &STAGE2[start..end]
+            ))
+        };
+        assert_eq!(
+            run("12.8", "12.4"),
+            "this machine's NVIDIA driver supports CUDA 12.4, but the model requires CUDA 12.8"
+        );
+        assert_eq!(
+            run("12.8", "12.6"),
+            "this machine's NVIDIA driver supports CUDA 12.6, but the model requires CUDA 12.8"
+        );
+        assert_eq!(run("12.8", "12.8"), "went on");
+        assert_eq!(run("12.8", "13.0"), "went on");
+    }
+
+    #[test]
     fn stage1_tries_again_to_install_curl_when_the_first_try_fails() {
         let script = stage1("https://relay.example.com", "mrj_secret", "i-1");
         // An image with no curl, where the first install fails, as when the
@@ -1903,6 +1985,7 @@ exec() {{
             deadman_secs: 1800,
             gpu_count: 1,
             min_vram_gb: 24,
+            min_cuda_version: None,
         });
         assert_parses(&script);
         let written = script

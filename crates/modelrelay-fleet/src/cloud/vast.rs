@@ -436,10 +436,11 @@ fn query(need: &Need) -> Value {
     {
         map.insert("dph_total".to_string(), json!({"lte": need.max_hourly_usd}));
     }
-    if let Some(major) = need.min_driver_cuda
+    if let Some((major, minor)) = need.effective_min_cuda()
         && let Some(map) = query.as_object_mut()
     {
-        map.insert(DRIVER_CUDA.to_string(), json!({"gte": f64::from(major)}));
+        let floor = f64::from(major) + f64::from(minor) / 10.0;
+        map.insert(DRIVER_CUDA.to_string(), json!({"gte": floor}));
     }
     query
 }
@@ -453,10 +454,11 @@ fn offer_from(ask: &Value, need: &Need) -> Option<Offer> {
     }
     // Likewise the driver, where the model's server needs a newer one than
     // some hosts have.
-    if let Some(major) = need.min_driver_cuda
-        && num(ask, DRIVER_CUDA).is_some_and(|cuda| cuda < f64::from(major))
-    {
-        return None;
+    if let Some((major, minor)) = need.effective_min_cuda() {
+        let floor = f64::from(major) + f64::from(minor) / 10.0;
+        if num(ask, DRIVER_CUDA).is_some_and(|cuda| cuda + 1e-6 < floor) {
+            return None;
+        }
     }
     let hourly = num(ask, "dph_total").filter(|price| valid_price(*price))?;
     // `storage_cost` is dollars a GB a month. `dph_total` already counts the
@@ -729,6 +731,7 @@ mod tests {
             disk_gb: 80,
             max_hourly_usd: 2.0,
             min_driver_cuda: None,
+            min_cuda_version: None,
         }
     }
 
@@ -819,6 +822,7 @@ mod tests {
 
         let newer = Need {
             min_driver_cuda: Some(13),
+            min_cuda_version: None,
             ..need()
         };
         assert_eq!(query(&newer)["cuda_max_good"], json!({"gte": 13.0}));

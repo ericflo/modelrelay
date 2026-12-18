@@ -38,7 +38,9 @@ impl From<&Need> for GpuRequirements {
             count,
             min_ram_per_gpu: NonZeroU32::new(ram),
             min_vcpu_count_per_gpu: NonZeroU32::new(cores),
-            min_cuda_version: need.min_driver_cuda.map(|major| format!("{major}.0")),
+            min_cuda_version: need
+                .effective_min_cuda()
+                .map(|(major, minor)| format!("{major}.{minor}")),
         }
     }
 }
@@ -489,6 +491,7 @@ mod tests {
                 disk_gb: 80,
                 max_hourly_usd: 2.0,
                 min_driver_cuda: None,
+                min_cuda_version: None,
             },
         };
         let rental = client
@@ -504,5 +507,32 @@ mod tests {
         assert_eq!(body["entrypoint"], json!(["bash", "-c"]));
         assert_eq!(body["cmd"], json!([BOOT_COMMAND]));
         server.abort();
+    }
+
+    #[test]
+    fn gpu_requirements_preserves_minor_cuda_version() {
+        let need = Need {
+            gpu_count: 1,
+            min_vram_gb: 16,
+            min_cpu_cores: 4,
+            min_ram_gb: 16,
+            disk_gb: 25,
+            max_hourly_usd: 1.4,
+            min_driver_cuda: None,
+            min_cuda_version: Some("12.8".into()),
+        };
+        let req = GpuRequirements::from(&need);
+        assert_eq!(req.min_cuda_version.as_deref(), Some("12.8"));
+
+        let higher_floor = Need {
+            min_driver_cuda: Some(13),
+            ..need
+        };
+        assert_eq!(
+            GpuRequirements::from(&higher_floor)
+                .min_cuda_version
+                .as_deref(),
+            Some("13.0")
+        );
     }
 }

@@ -499,6 +499,7 @@ mod tests {
             disk_gb: 100,
             max_hourly_usd: 3.0,
             min_driver_cuda: None,
+            min_cuda_version: None,
         }
     }
 
@@ -533,6 +534,7 @@ mod tests {
         let mut listing = server();
         let required = Need {
             min_driver_cuda: Some(13),
+            min_cuda_version: None,
             ..need()
         };
         assert!(offer_from(&listing, &required).is_some());

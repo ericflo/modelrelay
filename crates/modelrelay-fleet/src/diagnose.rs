@@ -53,11 +53,13 @@ const GATED: [&str; 3] = [
 const NOT_FOUND: [&str; 2] = ["RepositoryNotFoundError", "Repository Not Found for url"];
 
 /// The model, or the context asked of it, not fitting in the GPU.
-const OUT_OF_MEMORY: [&str; 4] = [
+const OUT_OF_MEMORY: [&str; 6] = [
     "CUDA out of memory",
     "torch.OutOfMemoryError",
     "No available memory for the cache blocks",
     "larger than the maximum number of tokens that can be stored in KV cache",
+    "ggml_backend_cuda_buffer_type_alloc_buffer",
+    "cudaMalloc failed: out of memory",
 ];
 
 /// vLLM finding that a request as long as the model's whole context would
@@ -93,6 +95,7 @@ const LLAMA_REFUSALS: [&str; 3] = [
 /// Why a failed instance failed: `reported` is the reason it gave itself,
 /// `log` the end of its log, `spec` the model it was serving.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> Diagnosis {
     let has = |needles: &[&str]| needles.iter().any(|needle| log.contains(needle));
     let hold = |reason: &str| Diagnosis {
@@ -178,6 +181,16 @@ pub fn diagnose(spec: Option<&VirtualModelSpec>, reported: &str, log: &str) -> D
     if let Some(found) = driver::found_too_old(log) {
         return Diagnosis {
             reason: driver::too_old_reason(found),
+            hold: false,
+        };
+    }
+    if let Some(line) = driver::native_driver_error_line(log) {
+        return Diagnosis {
+            reason: format!(
+                "the machine's NVIDIA driver is too old or incompatible for the model's CUDA \
+                 runtime; its log says: {}",
+                shorten(line)
+            ),
             hold: false,
         };
     }
@@ -648,5 +661,25 @@ pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
         assert!(!found.hold);
         // With nothing in the log there is nothing to add.
         assert_eq!(diagnose(None, SERVER_EXITED, "").reason, SERVER_EXITED);
+    }
+
+    #[test]
+    fn native_ggml_cuda_driver_and_oom_errors_are_diagnosed() {
+        let driver_log = "ggml_cuda_init: found 1 CUDA devices\n\
+            CUDA error: cudaErrorCallRequiresNewerDriver: operation not supported on this driver\n\
+            RuntimeError: ACE-Step failed to produce a take\n";
+        let found = diagnose(Some(&spec("dockerfile", &[])), SERVER_EXITED, driver_log);
+        assert!(!found.hold, "driver mismatch should retry on another host");
+        assert!(
+            found.reason.contains("NVIDIA driver") && found.reason.contains("cudaErrorCallRequiresNewerDriver"),
+            "{}",
+            found.reason
+        );
+
+        let oom_log = "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 5300.00 MiB on device 0: cudaMalloc failed: out of memory\n\
+            RuntimeError: ACE-Step failed to produce a take\n";
+        let oom = diagnose(Some(&spec("dockerfile", &[])), SERVER_EXITED, oom_log);
+        assert!(oom.hold, "OOM should hold until VRAM constraint is raised");
+        assert!(oom.reason.contains("GPU's memory"), "{}", oom.reason);
     }
 }

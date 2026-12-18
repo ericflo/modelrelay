@@ -155,6 +155,51 @@ pub const fn persists_cache_across_reimage(cloud: CloudKind) -> bool {
     matches!(cloud, CloudKind::Runpod)
 }
 
+fn check_cuda_compat(
+    instance: &InstanceRecord,
+    target: &VirtualModelSpec,
+    min_driver_cuda: Option<u32>,
+) -> Result<(), &'static str> {
+    let required_cuda = match (
+        min_driver_cuda.map(|major| (major, 0)),
+        target
+            .constraints
+            .min_cuda_version
+            .as_deref()
+            .and_then(modelrelay_protocol::fleet_api::parse_cuda_version),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let Some((need_major, need_minor)) = required_cuda else {
+        return Ok(());
+    };
+    let reported = instance
+        .reported_cuda_version
+        .as_deref()
+        .and_then(modelrelay_protocol::fleet_api::parse_cuda_version);
+    match reported {
+        Some(have) if have < (need_major, need_minor) => {
+            Err("NVIDIA driver is too old for target model")
+        }
+        Some(_) => Ok(()),
+        None => match instance.reported_cuda_major {
+            Some(have_major) if have_major < need_major => {
+                Err("NVIDIA driver is too old for target model")
+            }
+            Some(have_major) if have_major == need_major && need_minor > 0 => {
+                Err("NVIDIA driver minor version is unverified for target model")
+            }
+            None if need_minor > 0
+                || instance.min_driver_cuda.is_none_or(|m| m < need_major) =>
+            {
+                Err("NVIDIA driver version is unverified for target model")
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Checks whether `instance` can be repurposed to serve `target`, returning the
 /// required [`ReuseMode`] or a human-readable reason why it cannot.
 ///
@@ -232,17 +277,7 @@ pub fn check_reuse(
     if instance.hourly_usd > price_cap {
         return Err("above the model's hourly price limit");
     }
-    if let Some(need_cuda) = min_driver_cuda {
-        match instance.reported_cuda_major {
-            Some(have_cuda) if have_cuda < need_cuda => {
-                return Err("NVIDIA driver is too old for target model");
-            }
-            None if instance.min_driver_cuda.is_none_or(|m| m < need_cuda) => {
-                return Err("NVIDIA driver version is unverified for target model");
-            }
-            _ => {}
-        }
-    }
+    check_cuda_compat(instance, target, min_driver_cuda)?;
     if remaining_rental_secs(instance, now).is_some_and(|rem| rem < MIN_REMAINING_RENTAL_SECS) {
         return Err("rental expires too soon");
     }

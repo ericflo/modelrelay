@@ -147,6 +147,7 @@ mod tests {
             disk_gb: 80,
             max_hourly_usd: 1.0,
             min_driver_cuda: None,
+            min_cuda_version: None,
         }
     }
 
