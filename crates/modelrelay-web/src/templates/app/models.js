@@ -124,8 +124,8 @@
       { label: 'First token', r: true }, { label: 'From cache', r: true }, { label: 'Requests', r: true }
     ], m.workers.map(function(w) {
       var rented = rentedBy[w.worker_id] || rentedBy['name:' + w.worker_name];
-      var sub = rented ? L.gpu(rented) + ' · ' + L.cloud(rented.cloud) + ' · ' + fmt.rate(rented.hourly_usd) : L.provider(w.provider);
-      if (w.native_model_id && w.native_model_id !== m.id) sub = (sub ? sub + ' · ' : '') + 'serves it as ' + w.native_model_id;
+      var sub = rented ? [L.gpu(rented), L.cloud(rented.cloud), rented.reported_cuda_version ? 'CUDA ' + rented.reported_cuda_version : '', fmt.rate(rented.hourly_usd)].filter(Boolean).join(' · ') : L.provider(w.provider);
+      if (w.native_model_id && w.native_model_id !== m.id && !m.loras.length && !m.aliases.length) sub = (sub ? sub + ' · ' : '') + 'serves it as ' + w.native_model_id;
       var state = w.is_draining ? L.status('warn', 'Draining')
         : (w.consecutive_errors || 0) >= 3 ? L.status('err', 'Failing', w.consecutive_errors + ' requests in a row have failed')
         : w.loaded_state === 'unloaded' ? L.status('off', 'Not loaded', 'The machine loads the model when a request arrives')
@@ -166,15 +166,79 @@
       var c = v.constraints || {}, s = v.scaling || {};
       var facts = el('dl', 'facts');
       var ask = (c.gpu_count || 1) + '× GPU with ' + (c.min_vram_gb || 0) + ' GB or more';
+      if (c.min_cuda_version) ask += ' · CUDA ' + c.min_cuda_version + '+';
       if (c.max_hourly_usd) ask += ' · at most ' + fmt.rate(c.max_hourly_usd);
       if ((c.clouds || []).length) ask += ' · ' + c.clouds.map(L.cloud).join(', ') + ' only';
       if ((c.gpu_models || []).length) ask += ' · ' + c.gpu_models.join(', ') + ' only';
+      var scaling = [
+        (s.min_instances || 0) + ' to ' + (s.max_instances || 1) + ' machines',
+        'given back after ' + fmt.duration(s.idle_timeout_secs) + ' idle'
+      ];
+      if (s.boot_hedge_after_secs > 0) scaling.push('boot hedge after ' + fmt.duration(s.boot_hedge_after_secs));
       facts.appendChild(fact('Served by', L.runtime(v.runtime) + (v.source ? ' · ' + v.source : '')));
       facts.appendChild(fact('Rents', ask));
-      facts.appendChild(fact('Scaling', (s.min_instances || 0) + ' to ' + (s.max_instances || 1) + ' machines · given back after ' + fmt.duration(s.idle_timeout_secs) + ' idle'));
+      facts.appendChild(fact('Scaling', scaling.join(' · ')));
       facts.appendChild(fact('Last request', st.last_request_at ? fmt.ago(st.last_request_at) : 'never'));
+      if (m.aliases.length) {
+        var aliasFact = fact('Additional model IDs', L.chips(m.aliases, 24));
+        aliasFact.className += ' wide';
+        facts.appendChild(aliasFact);
+      }
       facts.appendChild(policyFact(m, state));
       box.appendChild(facts);
+      if (m.loras.length) {
+        var extraLive = {};
+        (m.liveExtra || []).forEach(function(lm) {
+          var disp = ((lm && lm.workers) || []).reduce(function(t, w) { return t + (Number(w.total_dispatches) || 0); }, 0);
+          extraLive[lm.model_id] = disp;
+        });
+        var loraWrap = el('div');
+        loraWrap.appendChild(el('div', 'subhead', 'LoRA adapters (' + m.loras.length + ')'));
+        var loraBox = el('div', 'inset rows');
+        m.loras.forEach(function(pair) {
+          var name = pair[0], src = pair[1];
+          var r = el('div', 'row');
+          var rMain = el('div', 'row-main');
+          var rTitle = el('div', 'row-title');
+          rTitle.appendChild(el('span', 'mono', name));
+          if (extraLive[name] > 0) rTitle.appendChild(L.tag(compact(extraLive[name]) + ' reqs', ''));
+          rMain.appendChild(rTitle);
+          rMain.appendChild(el('div', 'row-sub mono', src));
+          r.appendChild(rMain);
+          var rSide = el('div', 'row-side');
+          rSide.appendChild(MR.button('Copy ID', 'btn btn-sm btn-ghost', function() { MR.copy(name, 'Copied ' + name); }));
+          r.appendChild(rSide);
+          loraBox.appendChild(r);
+        });
+        loraWrap.appendChild(loraBox);
+        box.appendChild(loraWrap);
+      }
+      if (m.leases.length) {
+        var leaseWrap = el('div');
+        leaseWrap.appendChild(el('div', 'subhead', 'Active warm leases'));
+        var leaseBox = el('div', 'inset rows');
+        m.leases.forEach(function(l) {
+          var lr = el('div', 'row');
+          var lMain = el('div', 'row-main');
+          var lTitle = el('div', 'row-title');
+          lTitle.appendChild(el('span', 'mono', l.lease_id));
+          lTitle.appendChild(L.tag('≥' + (l.min_instances || 1) + ' warm', 'ok'));
+          lTitle.appendChild(L.tag(fmt.duration(L.leaseRemaining(l)) + ' left', ''));
+          lMain.appendChild(lTitle);
+          var lSub = [
+            l.reason || '',
+            l.expires_at ? 'expires ' + fmt.clock(l.expires_at) : ''
+          ].filter(Boolean).join(' · ');
+          if (lSub) lMain.appendChild(el('div', 'row-sub', lSub));
+          lr.appendChild(lMain);
+          var lSide = el('div', 'row-side');
+          lSide.appendChild(MR.button('Release', 'btn btn-sm btn-quiet-danger', function() { L.releaseLease(l); }));
+          lr.appendChild(lSide);
+          leaseBox.appendChild(lr);
+        });
+        leaseWrap.appendChild(leaseBox);
+        box.appendChild(leaseWrap);
+      }
     } else {
       var only = el('dl', 'facts');
       only.appendChild(policyFact(m, state));
@@ -223,7 +287,13 @@
     // how it is doing follow on the next.
     var meta = el('div', 'mrow-meta phone-only');
     meta.appendChild(L.status(m.tone, m.state));
-    [m.kind ? L.tag(m.kind, m.virtual ? 'accent' : '') : null, m.virtual ? L.tag(L.runtime(m.virtual.runtime)) : null].forEach(function(tag) {
+    [
+      m.kind ? L.tag(m.kind, m.virtual ? 'accent' : '') : null,
+      m.virtual ? L.tag(L.runtime(m.virtual.runtime)) : null,
+      m.loras.length ? L.tag(fmt.plural(m.loras.length, 'LoRA'), 'cyan', m.loras.map(function(p) { return p[0]; }).join(', ')) : null,
+      m.aliases.length ? L.tag('+' + fmt.plural(m.aliases.length, 'alias', 'aliases'), '', m.aliases.join(', ')) : null,
+      m.leases.length ? L.tag('Warm lease', 'ok', m.leases.map(function(l) { return l.lease_id + ' · ' + fmt.duration(L.leaseRemaining(l)) + ' left'; }).join('\n')) : null
+    ].forEach(function(tag) {
       if (!tag) return;
       meta.appendChild(tag.cloneNode(true));
       tag.className += ' phone-hide';
@@ -368,9 +438,12 @@
     });
 
     if (wanted) {
-      var found = all.filter(function(m) { return m.id === wanted; })[0];
+      var found = all.filter(function(m) {
+        return m.id === wanted || m.aliases.indexOf(wanted) >= 0 || m.loras.some(function(p) { return p[0] === wanted; });
+      })[0];
       if (found) {
-        open[wanted] = true;
+        wanted = found.id;
+        open[found.id] = true;
         filter = 'all';
         query = '';
         search.value = '';
@@ -379,18 +452,24 @@
     var shown = all.filter(function(m) {
       if (filter === 'virtual' && !m.virtual) return false;
       if (filter === 'own' && m.virtual) return false;
-      return !query || m.id.toLowerCase().indexOf(query) >= 0;
+      if (!query) return true;
+      if (m.id.toLowerCase().indexOf(query) >= 0) return true;
+      if (m.aliases.some(function(a) { return a.toLowerCase().indexOf(query) >= 0; })) return true;
+      return m.loras.some(function(p) {
+        return p[0].toLowerCase().indexOf(query) >= 0 || p[1].toLowerCase().indexOf(query) >= 0;
+      });
     });
     Array.prototype.forEach.call(seg.children, function(b) { b.setAttribute('aria-pressed', b.__v === filter ? 'true' : 'false'); });
     var mixed = all.some(function(m) { return m.virtual; }) && all.some(function(m) { return !m.virtual; });
     seg.hidden = !mixed;
-    search.hidden = all.length < 8 && !query;
+    var totalServed = all.reduce(function(n, m) { return n + 1 + m.loras.length + m.aliases.length; }, 0);
+    search.hidden = totalServed < 8 && !query;
     list.count(all.length);
 
     var loaded = MR.loaded('routing') || MR.loaded('models');
-    var key = [shown.map(function(m) { return [m.id, m.tone, m.state, m.summary, !!open[m.id]]; }), filter, query, loaded,
+    var key = [shown.map(function(m) { return [m.id, m.tone, m.state, m.summary, m.loras.length, m.aliases.length, m.leases.length, !!open[m.id]]; }), filter, query, loaded,
       // What an open model shows changes more often than its line.
-      shown.filter(function(m) { return open[m.id]; }).map(function(m) { return [m.virtual, m.workers, L.liveInstances().length]; }),
+      shown.filter(function(m) { return open[m.id]; }).map(function(m) { return [m.virtual, m.workers, m.liveExtra, m.leases, L.liveInstances().length]; }),
       state && state.config, beat];
     L.draw(list.body, key, function() {
       if (!loaded) return L.skeleton();
@@ -432,5 +511,5 @@
     });
   }
 
-  MR.page('models', { needs: ['routing', 'models', 'stats', 'instances', 'settings'], render: render });
+  MR.page('models', { needs: ['routing', 'models', 'stats', 'instances', 'settings', 'leases'], render: render });
 })();

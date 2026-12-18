@@ -11,6 +11,7 @@
   var notice = el('div');
   var own = L.panel({ title: 'Your machines', sub: 'Connected with one of your API keys. They cost nothing here.' });
   var rented = L.panel({ title: 'Rented now', sub: 'GPUs rented for virtual models. Idle machines can linger briefly in warm standby or be repurposed across models as demand shifts.' });
+  var leasesPanel = L.panel({ title: 'Active warm leases', sub: 'Temporary holds that pre-warm virtual models and protect their rented GPUs from idle scale-down or reallocation.' });
   var history = L.panel({ title: 'Rental history' });
   var activity = L.panel({ title: 'Activity' });
   activity.node.id = 'activity';
@@ -37,7 +38,7 @@
     if (built) return;
     built = true;
     MR.clear(root);
-    [notice, own.node, rented.node, history.node, activity.node].forEach(function(n) { root.appendChild(n); });
+    [notice, own.node, rented.node, leasesPanel.node, history.node, activity.node].forEach(function(n) { root.appendChild(n); });
   }
 
   function more(label, onClick) {
@@ -88,16 +89,39 @@
       if (w && i.state === 'ready') state = [L.status(st.tone, st.text), L.load(Number(w.in_flight_count) || 0, Number(w.max_concurrent) || 0)];
       var modelSub = [
         i.model_id ? L.runtime(i.runtime) : (i.last_model_id ? 'last: ' + i.last_model_id : 'ready to reuse'),
+        i.model_id && L.leasesForModel(i.model_id).length ? 'warm lease' : '',
         i.repurposes ? 'reused ×' + i.repurposes : ''
       ].filter(Boolean).join(' · ');
       return [
         { main: i.model_id || 'Warm spare', sub: modelSub, mono: !!i.model_id },
-        i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region].filter(Boolean).join(' · ') } : el('span', 'muted', 'Not rented yet'),
+        i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region, i.reported_cuda_version ? 'CUDA ' + i.reported_cuda_version : ''].filter(Boolean).join(' · ') } : el('span', 'muted', 'Not rented yet'),
         state,
         L.upFor(i),
         i.hourly_usd ? fmt.rate(i.hourly_usd) : '—',
         L.folded(fmt.money(i.cost_usd), i.hourly_usd ? fmt.rate(i.hourly_usd) : ''),
         L.instanceMenu(i)
+      ];
+    }));
+  }
+
+  function leasesTable(list) {
+    return L.table([
+      { label: 'Lease', lead: true },
+      { label: 'Models', cls: 'clip bare' },
+      { label: 'Minimum', r: true },
+      { label: 'Expires', r: true },
+      { name: 'Actions' }
+    ], list.map(function(l) {
+      var canonical = l.models || [];
+      var requested = (l.requested_models || []).filter(function(id) { return canonical.indexOf(id) < 0; });
+      var modelsCell = [canonical.length ? L.chips(canonical, 6) : el('span', 'muted', 'none')];
+      if (requested.length) modelsCell.push(el('span', 'cell-sub', 'via ' + requested.join(', ')));
+      return [
+        { main: l.lease_id, sub: l.reason || '', mono: true },
+        modelsCell,
+        fmt.plural(l.min_instances || 1, 'machine'),
+        { main: fmt.duration(L.leaseRemaining(l)) + ' left', sub: fmt.clock(l.expires_at) },
+        MR.button('Release', 'btn btn-sm btn-quiet-danger', function() { L.releaseLease(l); })
       ];
     }));
   }
@@ -122,7 +146,7 @@
       ].filter(Boolean).join(' · ');
       return [
         { main: histModel, sub: histSub, mono: !!(i.model_id || i.last_model_id) },
-        i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region].filter(Boolean).join(' · ') } : el('span', 'muted', 'Never rented'),
+        i.gpu ? { main: L.gpu(i), sub: [L.cloud(i.cloud), i.region, i.reported_cuda_version ? 'CUDA ' + i.reported_cuda_version : ''].filter(Boolean).join(' · ') } : el('span', 'muted', 'Never rented'),
         ended,
         L.upFor(i),
         i.hourly_usd ? fmt.rate(i.hourly_usd) : '—',
@@ -142,6 +166,7 @@
     var mine = (workers || []).filter(function(w) { return !isRented(w); });
     var live = L.liveInstances();
     var ended = L.endedInstances();
+    var activeLeases = L.activeLeases();
     var events = MR.data('events');
     var beat = L.beat();
 
@@ -160,21 +185,27 @@
       return ownTable(mine, routing);
     });
 
-    rented.node.hidden = history.node.hidden = activity.node.hidden = noFleet;
+    rented.node.hidden = leasesPanel.node.hidden = history.node.hidden = activity.node.hidden = noFleet;
     if (noFleet) return;
     // Before anything has been rented there is no history to show, and a
     // panel that says so twice over is only in the way.
     var all = MR.data('instances') || [];
+    leasesPanel.node.hidden = !activeLeases.length;
     history.node.hidden = MR.loaded('instances') && !all.some(function(i) { return !L.isLive(i); });
     activity.node.hidden = MR.loaded('events') && !(MR.data('events') || []).length;
     // With no virtual model there is nothing that could be rented.
     rented.node.hidden = MR.loaded('instances') && MR.loaded('models') && !live.length && !L.virtualModels().length;
 
     rented.count(live.length);
-    L.draw(rented.body, [live, (workers || []).map(function(w) { return [w.worker_id, w.in_flight_count, w.max_concurrent]; }), MR.loaded('instances'), beat], function() {
+    L.draw(rented.body, [live, (workers || []).map(function(w) { return [w.worker_id, w.in_flight_count, w.max_concurrent]; }), activeLeases.map(function(l) { return [l.lease_id, l.models]; }), MR.loaded('instances'), beat], function() {
       if (!MR.loaded('instances')) return MR.failure('instances') ? L.empty(null, 'Could not load the rented machines just now.') : L.skeleton();
       if (!live.length) return L.empty(null, 'Nothing is rented right now, so nothing is being spent.');
       return rentedTable(live, workers);
+    });
+
+    leasesPanel.count(activeLeases.length);
+    L.draw(leasesPanel.body, [activeLeases, beat], function() {
+      return activeLeases.length ? leasesTable(activeLeases) : null;
     });
 
     var failed = ended.filter(function(i) { return i.failed; });
@@ -204,5 +235,5 @@
     });
   }
 
-  MR.page('machines', { needs: ['workers', 'routing', 'models', 'instances', 'events'], render: render });
+  MR.page('machines', { needs: ['workers', 'routing', 'models', 'instances', 'events', 'leases'], render: render });
 })();

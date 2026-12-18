@@ -627,9 +627,12 @@ mod tests {
             "health_path",
             "context_length",
             "metadata",
+            "additional_models",
+            "lora_modules",
             "enabled",
             "gpu_count",
             "min_vram_gb",
+            "min_cuda_version",
             "gpu_models",
             "min_cpu_cores",
             "min_ram_gb",
@@ -642,12 +645,46 @@ mod tests {
             "max_concurrency",
             "cold_start_timeout_secs",
             "hedge_after_secs",
+            "boot_hedge_after_secs",
         ] {
             assert!(form.contains(field), "the form does not set {field}");
         }
         // The server's own options go as they are typed, for the relay to
         // split: any option at all, not a list of known ones.
         assert!(form.contains("spec.args = args.value"));
+    }
+
+    #[test]
+    fn the_dashboard_surfaces_loras_aliases_cuda_boot_hedge_and_warm_leases() {
+        let core = include_str!("app/core.js");
+        let lib = include_str!("app/lib.js");
+        let models = include_str!("app/models.js");
+        let machines = include_str!("app/machines.js");
+        assert!(core.contains("/fleet/leases"));
+        for needle in [
+            "lora_modules",
+            "additional_models",
+            "leasesForModel",
+            "reported_cuda_version",
+        ] {
+            assert!(lib.contains(needle), "lib.js missing {needle}");
+        }
+        for needle in [
+            "LoRA adapters",
+            "Additional model IDs",
+            "min_cuda_version",
+            "boot_hedge_after_secs",
+            "Active warm leases",
+        ] {
+            assert!(models.contains(needle), "models.js missing {needle}");
+        }
+        for needle in [
+            "Active warm leases",
+            "releaseLease",
+            "reported_cuda_version",
+        ] {
+            assert!(machines.contains(needle), "machines.js missing {needle}");
+        }
     }
 
     #[test]

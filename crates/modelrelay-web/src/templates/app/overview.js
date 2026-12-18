@@ -242,11 +242,13 @@
       var burn = sp ? split(fmt.rate(sp.current_hourly_usd), '/') : ['—', ''];
       var standby = live.filter(function(i) { return i.state === 'standby'; }).length;
       var starting = live.filter(function(i) { return i.state !== 'ready' && i.state !== 'standby'; }).length;
+      var activeLeases = L.activeLeases();
       var rentSub = [fmt.plural(live.length, 'machine')];
       if (starting) rentSub.push(starting + ' starting');
       if (standby) rentSub.push(fmt.plural(standby, 'warm spare'));
+      if (activeLeases.length) rentSub.push(fmt.plural(activeLeases.length, 'warm lease'));
       tiles.push({ label: 'Renting now', value: burn[0], unit: burn[1], href: paths.spend,
-        sub: !sp ? '' : live.length ? rentSub.join(' · ') : 'nothing rented' });
+        sub: !sp ? '' : live.length ? rentSub.join(' · ') : (activeLeases.length ? fmt.plural(activeLeases.length, 'warm lease') + ' warming' : 'nothing rented') });
       var budget = settings ? Number(settings.daily_budget_usd) || 0 : 0;
       var today = sp ? Number(sp.today_usd) || 0 : 0;
       var share = budget > 0 ? (today / budget) * 100 : null;
@@ -258,7 +260,7 @@
 
     // ── Models ──
     models.count(all.length);
-    L.draw(models.body, [all.map(function(m) { return [m.id, m.tone, m.state, m.summary, m.kind]; }), MR.loaded('routing'), MR.loaded('models')], function() {
+    L.draw(models.body, [all.map(function(m) { return [m.id, m.tone, m.state, m.summary, m.kind, m.loras.length, m.leases.length]; }), MR.loaded('routing'), MR.loaded('models')], function() {
       if (!MR.loaded('routing') && !MR.loaded('models')) return L.skeleton();
       if (!all.length) {
         return L.empty('No models yet', 'A model appears here when a machine that serves it connects, or when you register a virtual model.',
@@ -271,6 +273,8 @@
         var title = el('div', 'row-title');
         title.appendChild(el('span', 'mono truncate', m.id));
         if (m.kind) title.appendChild(L.tag(m.kind, m.virtual ? 'accent' : ''));
+        if (m.loras.length) title.appendChild(L.tag(fmt.plural(m.loras.length, 'LoRA'), 'cyan'));
+        if (m.leases.length) title.appendChild(L.tag('Warm lease', 'ok'));
         main.appendChild(title);
         main.appendChild(el('div', 'row-sub truncate', m.summary));
         row.appendChild(main);
@@ -332,7 +336,7 @@
     });
 
     rented.count(live.length);
-    L.draw(rented.body, [live.map(function(i) { return [i.id, i.model_id, i.last_model_id, i.reassign_to, i.state, i.phase, i.detail, i.in_flight, i.hourly_usd, i.gpu, i.outdated, i.repurposes, i.standby_since]; }), MR.loaded('instances'), beat], function() {
+    L.draw(rented.body, [live.map(function(i) { return [i.id, i.model_id, i.last_model_id, i.reassign_to, i.state, i.phase, i.detail, i.in_flight, i.hourly_usd, i.gpu, i.reported_cuda_version, i.outdated, i.repurposes, i.standby_since]; }), L.activeLeases().map(function(l) { return [l.lease_id, l.models]; }), MR.loaded('instances'), beat], function() {
       if (!MR.loaded('instances')) return L.skeleton();
       if (!live.length) return L.empty(null, 'Nothing is rented right now, so nothing is being spent.');
       var rows = el('div', 'rows');
@@ -345,9 +349,10 @@
         var title = el('div', 'row-title');
         title.appendChild(el('span', (i.model_id ? 'mono ' : '') + 'truncate', i.model_id || 'Warm spare'));
         if (i.repurposes > 0) title.appendChild(L.tag('reused ×' + i.repurposes, ''));
+        if (i.model_id && L.leasesForModel(i.model_id).length) title.appendChild(L.tag('Warm lease', 'ok'));
         main.appendChild(title);
         main.appendChild(el('div', 'row-sub truncate', i.gpu
-          ? L.gpu(i) + ' · ' + L.cloud(i.cloud) + ' · ' + fmt.rate(i.hourly_usd) + ' · up ' + L.upFor(i)
+          ? [L.gpu(i), L.cloud(i.cloud), i.reported_cuda_version ? 'CUDA ' + i.reported_cuda_version : '', fmt.rate(i.hourly_usd), 'up ' + L.upFor(i)].filter(Boolean).join(' · ')
           : state.sub || 'Looking for a machine'));
         row.appendChild(main);
         var side = el('div', 'row-side');
@@ -367,7 +372,7 @@
   }
 
   MR.page('overview', {
-    needs: ['workers', 'stats', 'routing', 'models', 'instances', 'spend', 'settings', 'creds', 'events', 'agentStatus'],
+    needs: ['workers', 'stats', 'routing', 'models', 'instances', 'leases', 'spend', 'settings', 'creds', 'events', 'agentStatus'],
     render: render
   });
 })();

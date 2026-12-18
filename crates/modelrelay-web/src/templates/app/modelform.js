@@ -34,7 +34,7 @@
   var REPORTED = ['status', 'warnings', 'command', 'account_id', 'owner_scope', 'created_at', 'updated_at'];
   // What this form sets or leaves out. Anything else a stored model carries
   // is sent back as it was.
-  var MANAGED = ['dockerfile', 'image', 'context_length', 'port', 'health_path', 'metadata', 'args', 'files', 'env'];
+  var MANAGED = ['dockerfile', 'image', 'context_length', 'port', 'health_path', 'metadata', 'args', 'files', 'env', 'lora_modules', 'additional_models'];
 
   L.modelPath = function(id) {
     return '/virtual-models/' + String(id).split('/').map(encodeURIComponent).join('/');
@@ -112,6 +112,17 @@
     var docker = L.textarea(m.dockerfile, { rows: 6, placeholder: DOCKERFILE_EXAMPLE, id: 'vm-dockerfile' });
     var dockerField = L.field('Dockerfile', docker, 'The relay takes the image from FROM and replays ENV, WORKDIR, RUN, EXPOSE and the start command on the rented machine. Nothing is built, so COPY from a build context and multi-stage builds are not supported.');
     basics.appendChild(dockerField);
+    var loraLines = L.loraEntries(m).map(function(p) { return p[0] + '=' + p[1]; }).join('\n');
+    var extraList = L.extraModels(m).join('\n');
+    var multi = L.fold('LoRA adapters and additional model IDs', null, !!(loraLines || extraList), true);
+    basics.appendChild(multi.node);
+    var loras = L.textarea(loraLines, { rows: 3, placeholder: 'adapter-id=https://example.com/adapter.tar.gz\nother-adapter=org/repo', id: 'vm-loras' });
+    var lorasField = L.field('LoRA adapters', loras,
+      'vLLM only. One model_id=source on a line (an http(s) archive/directory URL or a Hugging Face repo). Each adapter is downloaded, loaded onto the same GPU, and routed under its own model ID.');
+    multi.body.appendChild(lorasField);
+    var aliases = L.textarea(extraList, { rows: 2, placeholder: 'alias-model-a\nalias-model-b', id: 'vm-additional-models' });
+    multi.body.appendChild(L.field('Additional model IDs', aliases,
+      'Optional extra model IDs served by this same instance, one per line or separated by commas. Requests for any listed ID wake and route to this model.'));
 
     // ── The machine ──
     var hw = section('Machine to rent', 'the cheapest that fits is taken');
@@ -122,16 +133,18 @@
     hwGrid.appendChild(L.field('GPUs', gpus));
     hwGrid.appendChild(L.field('Memory on each GPU', vram, 'At least this much VRAM.'));
     hwGrid.appendChild(L.field('Pay at most', price, 'Empty uses the account’s limit for one machine.'));
-    var hwMore = L.fold('CPU, memory, disk, GPU models, clouds', null,
-      (c.gpu_models || []).length || (c.clouds || []).length, true);
+    var hwMore = L.fold('CPU, memory, disk, CUDA, GPU models, clouds', null,
+      (c.gpu_models || []).length || (c.clouds || []).length || !!c.min_cuda_version, true);
     hw.appendChild(hwMore.node);
     var moreGrid = grid(hwMore.body);
     var cpu = L.input(or(c.min_cpu_cores, 4), { type: 'number', unit: 'cores', id: 'vm-cpu' });
     var ram = L.input(or(c.min_ram_gb, 16), { type: 'number', unit: 'GB', id: 'vm-ram' });
     var disk = L.input(or(c.disk_gb, 80), { type: 'number', min: 1, unit: 'GB', id: 'vm-disk' });
+    var minCuda = L.input(c.min_cuda_version, { mono: true, placeholder: 'Any — or 12.8', id: 'vm-min-cuda' });
     moreGrid.appendChild(L.field('CPU', cpu));
     moreGrid.appendChild(L.field('System memory', ram));
     moreGrid.appendChild(L.field('Disk', disk, 'Room for the weights and the image.'));
+    moreGrid.appendChild(L.field('Minimum CUDA', minCuda, 'Optional host driver floor such as 12.8 or 13.0. Older hosts are skipped before weights download.'));
     var gpuModels = L.input((c.gpu_models || []).join(', '), { placeholder: 'Any — or RTX 4090, A6000', id: 'vm-gpu-models' });
     hwMore.body.appendChild(L.field('Only these GPUs', gpuModels, 'Names separated by commas. Empty takes any GPU with enough memory.'));
     var cloudsField = el('div', 'field');
@@ -166,15 +179,18 @@
     scGrid.appendChild(L.field('Always keep', min, 'Above 0, that many stay rented with no requests.'));
     scGrid.appendChild(L.field('Rent at most', max));
     scGrid.appendChild(L.field('Give back after idle for', idle, 'How long a machine with nothing to do is kept.'));
-    var scMore = L.fold('Concurrency and cold starts', null, s.max_concurrency !== undefined && s.max_concurrency !== null, true);
+    var scMore = L.fold('Concurrency, cold starts, and boot hedging', null,
+      (s.max_concurrency !== undefined && s.max_concurrency !== null) || (s.boot_hedge_after_secs || 0) > 0, true);
     sc.appendChild(scMore.node);
     var scMoreGrid = grid(scMore.body);
     var conc = L.input(s.max_concurrency, { type: 'number', min: 1, placeholder: 'Default for the server', id: 'vm-conc' });
     var cold = L.duration(or(s.cold_start_timeout_secs, 900), 'vm-cold');
     var hedge = L.duration(or(s.hedge_after_secs, 420), 'vm-hedge');
+    var bootHedge = L.duration(or(s.boot_hedge_after_secs, 0), 'vm-boot-hedge');
     scMoreGrid.appendChild(L.field('Requests at once on a machine', conc, 'Past this, another machine is rented.'));
     scMoreGrid.appendChild(L.field('A request waits for a start for', cold, 'Then it fails rather than wait longer.'));
     scMoreGrid.appendChild(L.field('Rent a second machine after', hedge, 'If the first has not called home by then, a second is rented on another host and the first to serve is kept. 0 never rents a second.'));
+    scMoreGrid.appendChild(L.field('Race a second machine if boot takes', bootHedge, 'After a machine calls home, if downloading or loading takes longer than this (60s–1h), a second host is raced and the first ready wins. 0 disables boot hedging.'));
 
     // ── Server options ──
     var hasOptions = (m.args || []).length || Object.keys(m.env || {}).length || Object.keys(m.files || {}).length;
@@ -268,6 +284,7 @@
       sourceHelp.textContent = SOURCE_HELP[runtime] || '';
       source.placeholder = SOURCE_HINT[runtime] || '';
       dockerField.hidden = runtime !== 'dockerfile';
+      lorasField.hidden = runtime !== 'vllm';
       args.placeholder = o.example;
       MR.clear(argsHelp);
       if (o.url) {
@@ -313,6 +330,18 @@
       });
       var cap = L.num(price);
       if (cap === null) delete out.max_hourly_usd; else out.max_hourly_usd = cap;
+      var cuda = minCuda.value.trim();
+      if (cuda) {
+        var cm = /^(\d+)(?:\.(\d{1,2}))?$/.exec(cuda);
+        var maj = cm ? Number(cm[1]) : 0;
+        var minVer = cm && cm[2] !== undefined ? Number(cm[2]) : 0;
+        if (!cm || maj < 10 || maj > 25 || minVer > 9) {
+          throw fault(minCuda, '“' + cuda + '” is not a valid minimum CUDA version (use e.g. 12.8 or 13.0).');
+        }
+        out.min_cuda_version = cuda;
+      } else {
+        delete out.min_cuda_version;
+      }
       Object.keys(out).forEach(function(k) { if (out[k] === null) delete out[k]; });
       return out;
     }
@@ -337,13 +366,42 @@
       spec.constraints = readConstraints();
       spec.scaling = Object.assign({}, s, {
         min_instances: L.num(min), max_instances: L.num(max), idle_timeout_secs: idle.__secs(),
-        cold_start_timeout_secs: cold.__secs(), hedge_after_secs: hedge.__secs()
+        cold_start_timeout_secs: cold.__secs(), hedge_after_secs: hedge.__secs(),
+        boot_hedge_after_secs: bootHedge.__secs()
       });
       var each = L.num(conc);
       if (each === null) delete spec.scaling.max_concurrency; else spec.scaling.max_concurrency = each;
       Object.keys(spec.scaling).forEach(function(k) { if (spec.scaling[k] === null) delete spec.scaling[k]; });
+      if (spec.scaling.boot_hedge_after_secs && (spec.scaling.boot_hedge_after_secs < 60 || spec.scaling.boot_hedge_after_secs > 3600)) {
+        throw fault(bootHedge, 'Boot hedge must be 0 (off) or between 60 seconds and 1 hour.');
+      }
       if (spec.enabled === undefined) spec.enabled = true;
       if (runtime === 'dockerfile') spec.dockerfile = docker.value;
+      var extras = [];
+      aliases.value.split(/[\n,]+/).forEach(function(raw) {
+        var item = raw.trim();
+        if (!item) return;
+        if (extras.indexOf(item) >= 0) throw fault(aliases, 'Additional model ID “' + item + '” is listed twice.');
+        extras.push(item);
+      });
+      if (extras.length) spec.additional_models = extras;
+      if (runtime === 'vllm') {
+        var loraMap = {};
+        loras.value.split('\n').forEach(function(line) {
+          line = line.trim();
+          if (!line) return;
+          var at = line.indexOf('=');
+          if (at < 1) throw fault(loras, '“' + line + '” is not model_id=source.');
+          var name = line.slice(0, at).trim();
+          var src = line.slice(at + 1).trim();
+          if (!name || !src) throw fault(loras, '“' + line + '” needs both a model ID and a source.');
+          if (Object.prototype.hasOwnProperty.call(loraMap, name)) {
+            throw fault(loras, 'Two LoRA adapters are named ' + name + '.');
+          }
+          loraMap[name] = src;
+        });
+        if (Object.keys(loraMap).length) spec.lora_modules = loraMap;
+      }
       if (image.value.trim()) spec.image = image.value.trim();
       var context = L.num(ctx);
       if (context !== null) spec.context_length = context;
@@ -384,7 +442,8 @@
 
     function previewOffers() {
       MR.clear(offers);
-      var want = readConstraints();
+      var want;
+      try { want = readConstraints(); } catch (e) { dlg.error(e.message, e.field); return; }
       var wrong = wrongNumber([gpus, vram, cpu, ram, disk, price]);
       if (wrong) { dlg.error(wrong.message, wrong.field); return; }
       dlg.error('');

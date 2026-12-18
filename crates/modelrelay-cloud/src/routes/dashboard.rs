@@ -907,11 +907,12 @@ const FLEET_QUERY_KEYS: [&str; 8] = [
 /// The parts of the relay's fleet API an account reaches through the
 /// dashboard, by the path's first segments. What moves things between
 /// accounts (`fleet/transfer`) is the relay operator's alone.
-const FLEET_PATHS: [&str; 13] = [
+const FLEET_PATHS: [&str; 14] = [
     "virtual-models",
     "fleet/credentials",
     "fleet/settings",
     "fleet/instances",
+    "fleet/leases",
     "fleet/events",
     "fleet/spend",
     "fleet/offers",
@@ -1224,6 +1225,8 @@ mod tests {
             "fleet/instances/abc/drain",
             "fleet/instances/abc/reallocate",
             "fleet/instances/abc/standby",
+            "fleet/leases",
+            "fleet/leases/session-1",
             "fleet/events",
             "fleet/spend",
             "fleet/offers",

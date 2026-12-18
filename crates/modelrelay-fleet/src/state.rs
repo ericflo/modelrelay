@@ -712,6 +712,10 @@ impl InstanceRecord {
             gpu: self.gpu.clone(),
             gpu_count: self.gpu_count,
             vram_gb: self.vram_gb,
+            reported_cuda_version: self
+                .reported_cuda_version
+                .clone()
+                .or_else(|| self.reported_cuda_major.map(|major| format!("{major}.x"))),
             region: self.region.clone(),
             hourly_usd: self.hourly_usd,
             fixed_usd: self.fixed_usd,

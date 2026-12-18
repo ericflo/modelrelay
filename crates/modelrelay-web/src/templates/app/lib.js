@@ -383,6 +383,40 @@
     var got = MR.data('models');
     return (got && got.data) || [];
   };
+  L.loraEntries = function(v) {
+    var map = (v && v.lora_modules) || {};
+    return Object.keys(map).sort().map(function(name) { return [name, map[name]]; });
+  };
+  L.extraModels = function(v) {
+    return (v && Array.isArray(v.additional_models)) ? v.additional_models.slice() : [];
+  };
+  L.activeLeases = function() {
+    return (MR.data('leases') || []).slice().sort(function(a, b) {
+      return (a.expires_at || 0) - (b.expires_at || 0) || String(a.lease_id || '').localeCompare(String(b.lease_id || ''));
+    });
+  };
+  L.leaseRemaining = function(l) {
+    return Math.max(0, Number(l && l.remaining_secs) || 0);
+  };
+  L.leasesForModel = function(modelId) {
+    if (!modelId) return [];
+    return L.activeLeases().filter(function(l) {
+      return (l.models || []).indexOf(modelId) >= 0 || (l.requested_models || []).indexOf(modelId) >= 0;
+    });
+  };
+  L.releaseLease = function(lease) {
+    var target = (lease.models || lease.requested_models || []).join(', ') || lease.lease_id;
+    return MR.confirm({
+      title: 'Release warm lease?',
+      body: 'Release lease “' + lease.lease_id + '” holding ' + target + ' warm. Its rented machines will return to normal idle scale-down once idle.',
+      confirm: 'Release lease', danger: true
+    }).then(function(sure) {
+      if (!sure) return false;
+      return L.act(function() {
+        return MR.fleet('DELETE', '/fleet/leases/' + encodeURIComponent(lease.lease_id));
+      }, 'Released warm lease ' + lease.lease_id + '.', ['leases', 'models', 'instances', 'events']);
+    });
+  };
 
   // ── Everything a key can call ──
   // The models the account's machines serve and its virtual models, as one
@@ -392,28 +426,79 @@
     blocked: ['err', 'Blocked'], disabled: ['off', 'Off']
   };
   var MODEL_RANK = { blocked: 0, starting: 1, ready: 2, cold: 4, disabled: 5 };
+  function mergeLiveWorkers(primary, extras) {
+    var byId = {}, order = [];
+    function ingest(w) {
+      var id = w.worker_id || w.worker_name;
+      var cur = byId[id];
+      var disp = Number(w.total_dispatches) || 0;
+      var ttft = Number(w.ewma_ttft_ms) || 0;
+      if (!cur) {
+        cur = Object.assign({}, w);
+        cur.__ttftSum = ttft > 0 ? ttft * (disp || 1) : 0;
+        cur.__ttftWeight = ttft > 0 ? (disp || 1) : 0;
+        byId[id] = cur;
+        order.push(cur);
+        return;
+      }
+      cur.in_flight = Math.max(Number(cur.in_flight) || 0, Number(w.in_flight) || 0);
+      cur.max_concurrent = Math.max(Number(cur.max_concurrent) || 0, Number(w.max_concurrent) || 0);
+      cur.is_draining = cur.is_draining && w.is_draining;
+      cur.context_window = Math.max(Number(cur.context_window) || 0, Number(w.context_window) || 0);
+      cur.consecutive_errors = Math.max(Number(cur.consecutive_errors) || 0, Number(w.consecutive_errors) || 0);
+      cur.total_dispatches = (Number(cur.total_dispatches) || 0) + disp;
+      cur.cached_prompt_tokens_total = (Number(cur.cached_prompt_tokens_total) || 0) + (Number(w.cached_prompt_tokens_total) || 0);
+      cur.prompt_tokens_total = (Number(cur.prompt_tokens_total) || 0) + (Number(w.prompt_tokens_total) || 0);
+      if (ttft > 0) {
+        cur.__ttftSum += ttft * (disp || 1);
+        cur.__ttftWeight += (disp || 1);
+        cur.ewma_ttft_ms = cur.__ttftSum / cur.__ttftWeight;
+      }
+    }
+    ((primary && primary.workers) || []).forEach(ingest);
+    (extras || []).forEach(function(lm) { ((lm && lm.workers) || []).forEach(ingest); });
+    return order.map(function(cur) {
+      delete cur.__ttftSum;
+      delete cur.__ttftWeight;
+      return cur;
+    });
+  }
   L.allModels = function() {
     var routing = MR.data('routing');
     var stats = MR.data('stats');
     var depth = (stats && stats.queue_depth) || {};
-    var byId = {}, list = [];
+    var byId = {}, aliasOf = {}, list = [];
     L.virtualModels().forEach(function(v) {
-      byId[v.model_id] = { id: v.model_id, virtual: v, live: null };
-      list.push(byId[v.model_id]);
+      var loras = L.loraEntries(v);
+      var aliases = L.extraModels(v);
+      var leases = L.leasesForModel(v.model_id);
+      var entry = { id: v.model_id, virtual: v, live: null, loras: loras, aliases: aliases, leases: leases, liveExtra: [] };
+      byId[v.model_id] = entry;
+      aliases.forEach(function(a) { aliasOf[a] = entry; });
+      loras.forEach(function(pair) { aliasOf[pair[0]] = entry; });
+      list.push(entry);
     });
     ((routing && routing.live_models) || []).forEach(function(lm) {
       var m = byId[lm.model_id];
       if (m) { m.live = lm; return; }
-      m = byId[lm.model_id] = { id: lm.model_id, virtual: null, live: lm };
+      var parent = aliasOf[lm.model_id];
+      if (parent) {
+        parent.liveExtra.push(lm);
+        return;
+      }
+      m = byId[lm.model_id] = { id: lm.model_id, virtual: null, live: lm, loras: [], aliases: [], leases: [], liveExtra: [] };
       list.push(m);
     });
     list.forEach(function(m) {
-      var ws = (m.live && m.live.workers) || [];
+      var ws = m.liveExtra.length ? mergeLiveWorkers(m.live, m.liveExtra) : ((m.live && m.live.workers) || []);
       var up = ws.filter(function(w) { return !w.is_draining; });
       m.workers = ws;
       m.inFlight = ws.reduce(function(t, w) { return t + (Number(w.in_flight) || 0); }, 0);
       m.cap = up.reduce(function(t, w) { return t + (Number(w.max_concurrent) || 0); }, 0);
-      m.queued = Number(depth[m.id]) || 0;
+      var q = Number(depth[m.id]) || 0;
+      m.aliases.forEach(function(a) { q += Number(depth[a]) || 0; });
+      m.loras.forEach(function(pair) { q += Number(depth[pair[0]]) || 0; });
+      m.queued = q;
       var load = m.inFlight ? m.inFlight + ' of ' + m.cap + ' slots in use' : 'idle';
       if (m.virtual) {
         var st = m.virtual.status || {};
@@ -431,6 +516,10 @@
           if (st.instances_ready) parts.push(st.instances_ready + ' rented');
           if (st.instances_starting) parts.push(st.instances_starting + ' starting');
           if (st.state === 'ready') parts.push(st.in_flight_requests ? fmt.plural(st.in_flight_requests, 'request') + ' in flight' : 'idle');
+        }
+        if (m.leases.length && st.state !== 'blocked' && st.state !== 'disabled') {
+          var maxLeft = m.leases.reduce(function(best, l) { return Math.max(best, L.leaseRemaining(l)); }, 0);
+          parts.push((m.leases.length === 1 ? 'warm lease' : fmt.plural(m.leases.length, 'warm lease')) + ' (' + fmt.duration(maxLeft) + ' left)');
         }
         if (m.queued && st.state !== 'blocked') parts.push(m.queued + (st.waiting_for_slot ? ' waiting for a rental slot' : ' waiting'));
         m.summary = parts.join(' · ');
@@ -565,14 +654,18 @@
     if (st.sub) top.appendChild(el('span', 'muted', st.sub));
     body.appendChild(top);
     var dl = el('dl', 'kv');
+    var leases = i.model_id ? L.leasesForModel(i.model_id) : [];
     [
       ['Model', i.model_id || (i.last_model_id ? 'Warm spare (last: ' + i.last_model_id + ')' : 'Warm spare')],
       ['Switching to', i.reassign_to],
+      ['Warm lease', leases.length ? leases.map(function(l) { return l.lease_id + ' (' + fmt.duration(L.leaseRemaining(l)) + ' left)'; }).join(', ') : null],
       ['Served by', i.model_id ? L.runtime(i.runtime) : null],
       ['Image', i.image],
       ['Reused', i.repurposes ? fmt.plural(i.repurposes, 'time') : null],
       ['Cached weights', i.cached_models && i.cached_models.length ? i.cached_models.join(', ') : null],
-      ['Machine', i.gpu ? L.gpu(i) : null], ['Cloud', i.cloud ? L.cloud(i.cloud) : null], ['Region', i.region],
+      ['Machine', i.gpu ? L.gpu(i) : null],
+      ['CUDA', i.reported_cuda_version],
+      ['Cloud', i.cloud ? L.cloud(i.cloud) : null], ['Region', i.region],
       ['Price', i.hourly_usd ? fmt.rate(i.hourly_usd) + (i.fixed_usd ? ' + ' + fmt.money(i.fixed_usd) + ' per rental' : '') : null],
       ['Cost so far', fmt.money(i.cost_usd)],
       ['Asked for', fmt.clock(i.created_at)], ['Rented', i.rented_at ? fmt.clock(i.rented_at) : null],
@@ -640,7 +733,7 @@
     var text = (ev.kind || '') + ' ' + (ev.message || '');
     if (/fail|refus|reject|never |timed out|blocked|error/i.test(text)) return 'err';
     if (/reclaim|budget|limit|waiting/i.test(text)) return 'warn';
-    if (/serving|ready|accepted/i.test(text)) return 'ok';
+    if (/serving|ready|accepted|warm_lease_created/i.test(text)) return 'ok';
     return '';
   }
   L.events = function(events, limit) {
@@ -818,7 +911,7 @@
   MR.on('spend', function(sp) {
     count('spend', sp && sp.current_hourly_usd > 0 ? fmt.rate(sp.current_hourly_usd) : '');
   });
-  MR.on(['models', 'routing'], function() {
+  MR.on(['models', 'routing', 'leases'], function() {
     var n = L.allModels().length;
     count('models', n ? String(n) : '');
   });

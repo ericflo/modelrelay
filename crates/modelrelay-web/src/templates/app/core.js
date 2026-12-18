@@ -150,6 +150,9 @@
   source('instances', 5000, function() {
     return fleet('GET', '/fleet/instances?include_ended=true&limit=300').then(function(d) { return (d && d.data) || []; });
   });
+  source('leases', 5000, function() {
+    return fleet('GET', '/fleet/leases').then(function(d) { return (d && d.data) || []; });
+  });
   source('spend', 15000, function() { return fleet('GET', '/fleet/spend'); });
   source('events', 10000, function() {
     return fleet('GET', '/fleet/events?limit=120').then(function(d) { return (d && d.data) || []; });

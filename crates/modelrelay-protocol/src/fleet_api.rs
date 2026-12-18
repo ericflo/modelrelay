@@ -1050,6 +1050,9 @@ pub struct InstanceView {
     /// Memory of each GPU, in GB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_gb: Option<u32>,
+    /// CUDA driver version reported by the cloud listing or host probe, when known (e.g. `"12.8"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cuda_version: Option<String>,
     /// Where the machine is, as the cloud says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
