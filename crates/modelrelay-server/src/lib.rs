@@ -1065,12 +1065,32 @@ impl ProxyServerCore {
     pub fn register_managed_worker(
         &mut self,
         provider: impl Into<String>,
-        mut register: RegisterMessage,
+        register: RegisterMessage,
         owner_key_id: String,
         instance_id: &str,
         model: &str,
     ) -> RegisteredWorker {
-        register.models = vec![model.to_string()];
+        self.register_managed_worker_models(
+            provider,
+            register,
+            owner_key_id,
+            instance_id,
+            vec![model.to_string()],
+        )
+    }
+
+    /// Register a worker started by the fleet on instance `instance_id` for a
+    /// fixed set of authorized model IDs (primary model plus any configured
+    /// aliases or `LoRA` modules).
+    pub fn register_managed_worker_models(
+        &mut self,
+        provider: impl Into<String>,
+        mut register: RegisterMessage,
+        owner_key_id: String,
+        instance_id: &str,
+        models: Vec<String>,
+    ) -> RegisteredWorker {
+        register.models = models;
         // Mark it before anything is dispatched to it; registration itself
         // drains the queue.
         let provider = provider.into();

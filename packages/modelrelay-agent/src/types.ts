@@ -150,6 +150,8 @@ export interface VirtualModelSpec {
   health_path?: string;
   context_length?: number;
   metadata?: Record<string, unknown>;
+  additional_models?: string[];
+  lora_modules?: Record<string, string>;
   constraints: ResourceConstraints;
   scaling: ScalingPolicy;
   enabled: boolean;
@@ -507,6 +509,21 @@ export interface RoutingStateResponse {
   telemetry: RoutingTelemetryDto;
 }
 
+export interface WarmLeaseView {
+  lease_id: string;
+  account_id: string;
+  requested_models?: string[];
+  models: string[];
+  unresolved_models?: string[];
+  min_instances: number;
+  ttl_secs: number;
+  created_at: number;
+  updated_at: number;
+  expires_at: number;
+  remaining_secs: number;
+  reason?: string;
+}
+
 export interface WorkloadSnapshot {
   account_id: string;
   timestamp_unix: number;
@@ -527,6 +544,7 @@ export interface WorkloadSnapshot {
   host_cooldowns: HostCooldownView[];
   cloud_strikes: CloudStrikeView[];
   model_notes: ModelNoteView[];
+  warm_leases?: WarmLeaseView[];
   routing: RoutingStateResponse;
 }
 

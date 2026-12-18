@@ -29,17 +29,20 @@ pub enum RecordKind {
     Instance,
     /// A line of the fleet's history.
     Event,
+    /// A TTL-bounded client warm lease holding models warm.
+    Lease,
 }
 
 impl RecordKind {
     /// Every kind.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Meta,
         Self::Model,
         Self::Credential,
         Self::Settings,
         Self::Instance,
         Self::Event,
+        Self::Lease,
     ];
 
     /// The name the kind is stored under.
@@ -52,6 +55,7 @@ impl RecordKind {
             Self::Settings => "settings",
             Self::Instance => "instance",
             Self::Event => "event",
+            Self::Lease => "lease",
         }
     }
 

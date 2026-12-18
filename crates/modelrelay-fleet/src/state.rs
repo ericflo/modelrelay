@@ -3,7 +3,7 @@
 use modelrelay_protocol::admin_api::stored_account;
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetEventView, FleetSettings, InstanceState,
-    InstanceView, RuntimeKind, VirtualModelSpec,
+    InstanceView, RuntimeKind, VirtualModelSpec, WarmLeaseView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -768,6 +768,61 @@ impl EventRecord {
             instance_id: self.instance_id.clone(),
             cloud: self.cloud,
             message: self.message.clone(),
+        }
+    }
+}
+
+/// A stored TTL-bounded warm lease holding one or more virtual models warm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmLeaseRecord {
+    /// Unique lease identifier within `owner`.
+    pub lease_id: String,
+    /// Owning account ID.
+    #[serde(
+        default = "stored_account::unnamed",
+        deserialize_with = "stored_account::deserialize"
+    )]
+    pub owner: Scope,
+    /// Deduplicated model IDs originally requested by the caller.
+    #[serde(default)]
+    pub requested_models: Vec<String>,
+    /// Canonical owning virtual model IDs held warm by this lease.
+    pub models: Vec<String>,
+    /// Requested model IDs that did not resolve to an enabled virtual model.
+    #[serde(default)]
+    pub unresolved_models: Vec<String>,
+    /// Minimum warm instances requested per model.
+    pub min_instances: u32,
+    /// TTL in seconds requested at last upsert/renewal.
+    pub ttl_secs: u64,
+    /// Unix seconds when first created.
+    pub created_at: u64,
+    /// Unix seconds when last created/renewed.
+    pub updated_at: u64,
+    /// Unix seconds when this lease expires.
+    pub expires_at: u64,
+    /// Optional caller-supplied label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl WarmLeaseRecord {
+    /// The lease as shown by the API at time `now`.
+    #[must_use]
+    pub fn view(&self, now: u64) -> WarmLeaseView {
+        WarmLeaseView {
+            lease_id: self.lease_id.clone(),
+            account_id: self.owner.clone(),
+            requested_models: self.requested_models.clone(),
+            models: self.models.clone(),
+            unresolved_models: self.unresolved_models.clone(),
+            min_instances: self.min_instances,
+            ttl_secs: self.ttl_secs,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            expires_at: self.expires_at,
+            remaining_secs: self.expires_at.saturating_sub(now),
+            reason: self.reason.clone(),
         }
     }
 }

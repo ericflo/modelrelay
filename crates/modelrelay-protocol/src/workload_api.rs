@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::admin_api::RoutingStateResponse;
 use crate::fleet_api::{
     AgenticOrchestratorConfig, CloudKind, CredentialView, FleetEventView, FleetHealth,
-    FleetSettings, InstanceView, OrchestratorMode, SpendSummary, VirtualModelView,
+    FleetSettings, InstanceView, OrchestratorMode, SpendSummary, VirtualModelView, WarmLeaseView,
 };
 
 /// Rolling distribution summary for a metric (queue depth, wait time, etc.).
@@ -354,6 +354,9 @@ pub struct WorkloadSnapshot {
     pub cloud_strikes: Vec<CloudStrikeView>,
     /// Per-model backoffs, holds, and driver floors.
     pub model_notes: Vec<ModelNoteView>,
+    /// Active TTL-bounded client warm leases pinning models warm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_leases: Vec<WarmLeaseView>,
     /// Smart routing configuration, live groups, and prefix-cache telemetry.
     pub routing: RoutingStateResponse,
 }

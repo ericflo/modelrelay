@@ -30,6 +30,10 @@ pub struct BootSpec<'a> {
     pub instance_id: &'a str,
     /// The virtual model the worker will serve.
     pub model_id: &'a str,
+    /// All model IDs the worker will serve (including `model_id`, any
+    /// `additional_models`, and any `lora_modules` keys). When empty, defaults
+    /// to `[model_id]`.
+    pub served_models: &'a [String],
     /// Monotonically increasing assignment generation (starts at 1).
     pub generation: u64,
     /// Optional safe directory key isolating URL/file downloads on shared disk.
@@ -139,6 +143,14 @@ pub(crate) fn stage2_for_bootstrap(spec: &BootSpec<'_>, boot_reported: bool) -> 
             "WORKER_TOKEN" => out.push_str(&quote(spec.worker_token.unwrap_or(spec.token))),
             "INSTANCE" => out.push_str(&quote(spec.instance_id)),
             "MODEL_ID" => out.push_str(&quote(spec.model_id)),
+            "SERVED_MODELS" => {
+                let joined = if spec.served_models.is_empty() {
+                    spec.model_id.to_string()
+                } else {
+                    spec.served_models.join(",")
+                };
+                out.push_str(&quote(&joined));
+            }
             "GENERATION" => out.push_str(&spec.generation.max(1).to_string()),
             "SOURCE_KEY" => out.push_str(&quote(spec.source_cache_key.unwrap_or(""))),
             "CLOUD_ID" => out.push_str(CLOUD_ID),
@@ -366,6 +378,7 @@ MR_TOKEN=@@TOKEN@@
 MR_WORKER_TOKEN=@@WORKER_TOKEN@@
 MR_INSTANCE=@@INSTANCE@@
 MR_MODEL_ID=@@MODEL_ID@@
+MR_SERVED_MODELS=@@SERVED_MODELS@@
 MR_GENERATION=@@GENERATION@@
 MR_SOURCE_KEY=@@SOURCE_KEY@@
 MR_PORT=@@PORT@@
@@ -1244,6 +1257,19 @@ mr_download_model() {
   fi
 }
 
+# Downloads a LoRA adapter directory or archive into an isolated cache directory
+# and sets MR_LORA_PATH without disturbing MR_MODEL_PATH or MR_SOURCE_KEY.
+mr_download_lora() {
+  local url="$1" key="$2" saved_key="${MR_SOURCE_KEY:-}" saved_path="${MR_MODEL_PATH:-}"
+  MR_SOURCE_KEY="lora-$key"
+  MR_MODEL_PATH=""
+  mr_download_model "$url"
+  mr_require_model_dir
+  MR_LORA_PATH="$MR_MODEL_PATH"
+  MR_SOURCE_KEY="$saved_key"
+  MR_MODEL_PATH="$saved_path"
+}
+
 # For runtimes that load a model directory. With "gguf", one GGUF file will do too.
 mr_require_model_dir() {
   [ -d "$MR_MODEL_PATH" ] && return 0
@@ -1408,7 +1434,7 @@ done
 mr_start_worker() {
   local worker_token="${MR_WORKER_TOKEN:-$MR_TOKEN}"
   PROXY_URL="$MR_RELAY" MODELRELAY_API_KEY="$worker_token" WORKER_SECRET="$worker_token" \
-    WORKER_NAME="$MR_INSTANCE" MODELS="$MR_MODEL_ID,*" \
+    WORKER_NAME="$MR_INSTANCE" MODELS="${MR_SERVED_MODELS:-$MR_MODEL_ID},*" \
     BACKEND_URL="http://127.0.0.1:$MR_PORT" MAX_CONCURRENCY="$MR_CONCURRENCY" \
     "$MR_WORKER" >> "$MR_DATA/worker.log" 2>&1 &
   MR_WORKER_PID=$!
@@ -1521,12 +1547,14 @@ mod tests {
                 "https://relay.example.com/v1/fleet/worker".to_string(),
                 "https://example.com/modelrelay-worker-linux-amd64".to_string(),
             ];
+            let served = spec.served_models();
             let script = stage2(&BootSpec {
                 relay_url: "https://relay.example.com",
                 token: "mrj_secret",
                 worker_token: None,
                 instance_id: "i-1",
                 model_id: &spec.model_id,
+                served_models: &served,
                 generation: 1,
                 source_cache_key: None,
                 plan: &plan,
@@ -1560,6 +1588,7 @@ mod tests {
             worker_token: Some("mrj_worker_gen2"),
             instance_id: "i-1",
             model_id: "acme/chat",
+            served_models: &[],
             generation: 2,
             source_cache_key: Some("abc123"),
             plan: &plan,
@@ -1865,6 +1894,7 @@ exec() {{
             worker_token: None,
             instance_id: "i-1",
             model_id: "acme/chat",
+            served_models: &[],
             generation: 1,
             source_cache_key: None,
             plan: &plan,

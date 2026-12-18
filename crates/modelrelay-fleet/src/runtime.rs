@@ -18,6 +18,8 @@ use crate::source::{ModelSource, parse_source};
 
 /// The most files a model may carry.
 const MAX_FILES: usize = 16;
+/// The most additional model aliases or `LoRA` modules a single virtual model may serve.
+const MAX_EXTRA_MODELS: usize = 32;
 /// The most a model's files may come to together. They travel in the boot
 /// script of every machine rented for it.
 const MAX_FILES_BYTES: usize = 512 * 1024;
@@ -218,21 +220,34 @@ pub fn configured_context(spec: &VirtualModelSpec) -> Option<u32> {
 /// replaced.
 #[must_use]
 pub fn fingerprint(spec: &VirtualModelSpec) -> String {
-    let parts = serde_json::json!([
-        spec.runtime,
-        spec.source.trim(),
-        spec.dockerfile,
-        spec.image,
-        spec.args,
-        spec.env,
-        spec.files,
-        spec.port,
-        spec.health_path,
-        spec.context_length,
-        spec.constraints.gpu_count,
-        spec.scaling.max_concurrency,
-    ]);
-    let digest = Sha256::digest(parts.to_string().as_bytes());
+    let mut parts = vec![
+        serde_json::json!(spec.runtime),
+        serde_json::json!(spec.source.trim()),
+        serde_json::json!(spec.dockerfile),
+        serde_json::json!(spec.image),
+        serde_json::json!(spec.args),
+        serde_json::json!(spec.env),
+        serde_json::json!(spec.files),
+        serde_json::json!(spec.port),
+        serde_json::json!(spec.health_path),
+        serde_json::json!(spec.context_length),
+        serde_json::json!(spec.constraints.gpu_count),
+        serde_json::json!(spec.scaling.max_concurrency),
+    ];
+    // Preserve exact historical hashes for single-model specs without aliases or LoRAs.
+    if !spec.additional_models.is_empty() || !spec.lora_modules.is_empty() {
+        parts.push(serde_json::json!(spec.additional_models));
+        parts.push(serde_json::json!(spec.lora_modules));
+    }
+    let digest = Sha256::digest(serde_json::Value::Array(parts).to_string().as_bytes());
+    digest.iter().take(8).fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+fn short_hash(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
     digest.iter().take(8).fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
@@ -308,6 +323,7 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
         return Err("arguments must not contain a NUL byte".to_string());
     }
     validate_files(spec)?;
+    validate_extra_models(spec)?;
     if spec.port == Some(0) {
         return Err("the port must be between 1 and 65535".to_string());
     }
@@ -403,6 +419,68 @@ fn validate_files(spec: &VirtualModelSpec) -> Result<(), String> {
             "the model's files come to more than {} KiB together",
             MAX_FILES_BYTES / 1024
         ));
+    }
+    Ok(())
+}
+
+/// Checks `additional_models` and `lora_modules`.
+fn validate_extra_models(spec: &VirtualModelSpec) -> Result<(), String> {
+    if spec.additional_models.len() > MAX_EXTRA_MODELS {
+        return Err(format!(
+            "a virtual model may declare at most {MAX_EXTRA_MODELS} additional models"
+        ));
+    }
+    if spec.lora_modules.len() > MAX_EXTRA_MODELS {
+        return Err(format!(
+            "a virtual model may declare at most {MAX_EXTRA_MODELS} LoRA modules"
+        ));
+    }
+    if !spec.lora_modules.is_empty() && spec.runtime != RuntimeKind::Vllm {
+        return Err("`lora_modules` is only supported for the vLLM runtime".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(spec.model_id.as_str());
+    for raw in &spec.additional_models {
+        let id = raw.trim();
+        validate_model_id(id)?;
+        if !seen.insert(id) {
+            return Err(format!(
+                "additional model `{id}` duplicates another model ID in this virtual model"
+            ));
+        }
+    }
+    for (raw_name, raw_source) in &spec.lora_modules {
+        let name = raw_name.trim();
+        validate_model_id(name)?;
+        if name == spec.model_id {
+            return Err(format!(
+                "LoRA module `{name}` cannot reuse the base `model_id`; give the base model its own `model_id`"
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(format!(
+                "LoRA module `{name}` duplicates another model ID in this virtual model"
+            ));
+        }
+        match parse_source(raw_source)? {
+            ModelSource::Url(_)
+            | ModelSource::HuggingFace {
+                file: None,
+                quant: None,
+                revision: None,
+                ..
+            } => {}
+            ModelSource::None => {
+                return Err(format!(
+                    "LoRA module `{name}` needs a source URL or Hugging Face repo"
+                ));
+            }
+            ModelSource::HuggingFace { .. } => {
+                return Err(format!(
+                    "LoRA module `{name}` must be a URL or plain Hugging Face repo (`org/repo`)"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -512,9 +590,35 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
         other => {
             plan.prepare = download(spec, other);
             plan.prepare.push_str("mr_require_model_dir gguf\n");
-            "\"$MR_MODEL_PATH\"".to_string()
+            if spec.lora_modules.is_empty() {
+                "\"$MR_MODEL_PATH\"".to_string()
+            } else {
+                plan.prepare.push_str("MR_BASE_MODEL_PATH=\"$MR_MODEL_PATH\"\n");
+                "\"$MR_BASE_MODEL_PATH\"".to_string()
+            }
         }
     };
+    let mut lora_args = Vec::with_capacity(spec.lora_modules.len());
+    for (idx, (name, raw_src)) in spec.lora_modules.iter().enumerate() {
+        let name = name.trim();
+        match parse_source(raw_src)? {
+            ModelSource::Url(url) => {
+                let key = short_hash(url.trim());
+                let _ = writeln!(
+                    plan.prepare,
+                    "mr_download_lora {} {}",
+                    quote(&url),
+                    quote(&key)
+                );
+                let _ = writeln!(plan.prepare, "MR_LORA_{idx}=\"$MR_LORA_PATH\"");
+                lora_args.push(format!("{}=\"$MR_LORA_{idx}\"", quote(name)));
+            }
+            ModelSource::HuggingFace { repo, .. } => {
+                lora_args.push(quote(&format!("{name}={repo}")));
+            }
+            ModelSource::None => unreachable!("validated in validate_extra_models"),
+        }
+    }
     let port = plan.port.to_string();
     let command = &mut plan.command;
     *command = format!("vllm serve {model}");
@@ -546,6 +650,20 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
             &["--tensor-parallel-size", "-tp"],
             &spec.constraints.gpu_count.to_string(),
         );
+    }
+    if !lora_args.is_empty() {
+        if !owner_sets(spec, &["--enable-lora"]) {
+            command.push_str(" --enable-lora");
+        }
+        relay_flag(
+            command,
+            spec,
+            &["--max-loras"],
+            &lora_args.len().to_string(),
+        );
+        if !owner_sets(spec, &["--lora-modules"]) {
+            let _ = write!(command, " --lora-modules {}", lora_args.join(" "));
+        }
     }
     Ok(plan)
 }
@@ -1452,5 +1570,77 @@ mod tests {
         );
         let nul = with_args(RuntimeKind::Vllm, "org/model", &["a\0b"]);
         assert!(plan(&nul).expect_err("refused").contains("NUL"));
+    }
+
+    #[test]
+    fn vllm_lora_modules_and_additional_models_plan_and_validate() {
+        let mut base_only = spec(RuntimeKind::Vllm, "thinkingmachines/Inkling-2-Mini");
+        base_only.model_id = "aex-studio-inkling".to_string();
+        let fp_base = fingerprint(&base_only);
+
+        let mut bundle = base_only.clone();
+        bundle.lora_modules = BTreeMap::from([
+            (
+                "aex-director-v3".to_string(),
+                "https://cdn.example.com/loras/director/".to_string(),
+            ),
+            (
+                "aex-scene-craft-v5".to_string(),
+                "org/scene-craft-lora".to_string(),
+            ),
+        ]);
+        bundle.additional_models = vec!["aex-base-alias".to_string()];
+
+        assert_ne!(fingerprint(&bundle), fp_base);
+        assert_eq!(
+            bundle.served_models(),
+            vec![
+                "aex-studio-inkling",
+                "aex-base-alias",
+                "aex-director-v3",
+                "aex-scene-craft-v5",
+            ]
+        );
+
+        let planned = plan(&bundle).expect("bundle plan");
+        assert!(
+            planned
+                .prepare
+                .contains("mr_download_lora 'https://cdn.example.com/loras/director/'"),
+            "{}",
+            planned.prepare
+        );
+        assert!(planned.prepare.contains("MR_LORA_0=\"$MR_LORA_PATH\""));
+        assert!(planned.command.contains("--enable-lora"), "{}", planned.command);
+        assert!(planned.command.contains("--max-loras 2"), "{}", planned.command);
+        assert!(
+            planned
+                .command
+                .contains("--lora-modules 'aex-director-v3'=\"$MR_LORA_0\" 'aex-scene-craft-v5=org/scene-craft-lora'"),
+            "{}",
+            planned.command
+        );
+
+        // Non-vLLM runtime rejects lora_modules.
+        let mut bad_rt = spec(RuntimeKind::Sglang, "org/model");
+        bad_rt
+            .lora_modules
+            .insert("lora-a".to_string(), "org/lora".to_string());
+        assert!(
+            plan(&bad_rt)
+                .expect_err("refused")
+                .contains("only supported for the vLLM runtime")
+        );
+
+        // LoRA name colliding with base model_id is rejected.
+        let mut clash = base_only.clone();
+        clash
+            .lora_modules
+            .insert("aex-studio-inkling".to_string(), "org/lora".to_string());
+        assert!(
+            plan(&clash)
+                .expect_err("refused")
+                .contains("cannot reuse the base")
+        );
     }
 }

@@ -10,7 +10,7 @@ use modelrelay_protocol::fleet_api::{
     InstanceState, InstanceView, InstancesResponse, LaunchInstanceRequest, OfferView,
     OffersResponse, OrchestratorMode, ReallocateInstanceRequest, ResourceConstraints, SkippedCloud,
     SpendSummary, VirtualModelSpec, VirtualModelState, VirtualModelStatus, VirtualModelView,
-    VirtualModelsResponse,
+    VirtualModelsResponse, WarmLeaseRequest, WarmLeaseView, WarmLeasesResponse,
 };
 use modelrelay_protocol::workload_api::{
     AgenticAccountEntry, CloudStrikeView, HostCooldownView, ModelNoteView,
@@ -22,14 +22,24 @@ use crate::fleet::{Fleet, Inner, LaunchOptions, RETIRED_PREFIX, Write, event_key
 use crate::hosts;
 use crate::reuse;
 use crate::runtime;
+use crate::secrets::random_hex;
 use crate::spend::{spent_today, summarize};
 use crate::state::{
-    CredentialRecord, DrainTarget, EventRecord, InstanceRecord, ModelRecord, Scope, scoped_key,
+    CredentialRecord, DrainTarget, EventRecord, InstanceRecord, ModelRecord, Scope,
+    WarmLeaseRecord, scoped_key,
 };
 use crate::store::RecordKind;
 
 /// Most virtual models one account may register.
 const MAX_MODELS_PER_SCOPE: usize = 500;
+/// Most active warm leases one account may hold simultaneously.
+const MAX_LEASES_PER_SCOPE: usize = 64;
+/// Shortest allowed warm lease TTL, in seconds.
+const MIN_WARM_LEASE_TTL_SECS: u64 = 30;
+/// Longest allowed warm lease TTL, in seconds (1 hour; callers renew while active).
+const MAX_WARM_LEASE_TTL_SECS: u64 = 3600;
+/// Maximum `min_instances` one warm lease may request per model.
+const MAX_WARM_LEASE_MIN_INSTANCES: u32 = 8;
 /// Offers shown in a preview.
 const MAX_PREVIEW_OFFERS: usize = 30;
 
@@ -390,6 +400,16 @@ impl Fleet {
     ) -> Result<VirtualModelView, ApiError> {
         spec.model_id = spec.model_id.trim().to_string();
         spec.source = spec.source.trim().to_string();
+        spec.additional_models = spec
+            .additional_models
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .collect();
+        spec.lora_modules = spec
+            .lora_modules
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
         runtime::plan(&spec).map_err(ApiError::BadRequest)?;
         let now = self.now();
         let halt = self.halt();
@@ -402,6 +422,22 @@ impl Fleet {
                         "a virtual model named {} already exists",
                         spec.model_id
                     )));
+                }
+                let candidate_served = spec.served_models();
+                for (other_key, other) in &inner.models {
+                    if other_key.0 != *owner || *other_key == key {
+                        continue;
+                    }
+                    let other_served = other.spec.served_models();
+                    if let Some(clash) = candidate_served
+                        .iter()
+                        .find(|id| other_served.iter().any(|o| o == *id))
+                    {
+                        return Err(ApiError::Conflict(format!(
+                            "model ID `{clash}` is already served by virtual model `{}`",
+                            other.spec.model_id
+                        )));
+                    }
                 }
                 let mine = inner
                     .models
@@ -515,6 +551,19 @@ impl Fleet {
                     ));
                     inner.notes.remove(key);
                     inner.outlooks.remove(key);
+                }
+                let lease_keys = inner
+                    .leases
+                    .keys()
+                    .filter(|(holder, _)| holder == owner)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for lease_key in lease_keys {
+                    inner.leases.remove(&lease_key);
+                    inner.pending.push(Write::Delete(
+                        RecordKind::Lease,
+                        scoped_key(&lease_key.0, &lease_key.1),
+                    ));
                 }
                 inner.pending.push(Write::Put(
                     RecordKind::Meta,
@@ -1085,12 +1134,15 @@ impl Fleet {
             return Err(ApiError::Conflict(reason.to_string()));
         }
         let now = self.now();
-        let key = (owner.clone(), model_id.clone());
         let offer_id = clean(req.offer_id);
         let reason_text = clean(req.reason);
 
-        let decision = {
+        let (key, decision) = {
             let inner = self.state.lock().await;
+            let key = inner.resolve_model_key(owner, &model_id).ok_or_else(|| {
+                ApiError::NotFound(format!("there is no virtual model named {model_id}"))
+            })?;
+            let model_id = key.1.clone();
             let model = inner.models.get(&key).ok_or_else(|| {
                 ApiError::NotFound(format!("there is no virtual model named {model_id}"))
             })?;
@@ -1206,7 +1258,7 @@ impl Fleet {
             };
 
             if let Some((instance_id, mode)) = reusable_spare {
-                LaunchDecision::ReuseSpare { instance_id, mode }
+                (key, LaunchDecision::ReuseSpare { instance_id, mode })
             } else {
                 let live_active = inner
                     .live()
@@ -1246,11 +1298,12 @@ impl Fleet {
                         "no hourly spending headroom remains for another instance".to_string(),
                     ));
                 }
-                LaunchDecision::RentFresh {
+                let decision = LaunchDecision::RentFresh {
                     price_cap: cap,
                     hedge_for: req.hedge_for,
                     replaces: req.replaces,
-                }
+                };
+                (key, decision)
             }
         };
 
@@ -1374,7 +1427,14 @@ impl Fleet {
                         ));
                     }
                 }
-                let key = (owner.clone(), target_model_id.clone());
+                let key = inner
+                    .resolve_model_key(&owner, &target_model_id)
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!(
+                            "there is no virtual model named {target_model_id}"
+                        ))
+                    })?;
+                let target_model_id = key.1.clone();
                 let model = inner.models.get(&key).cloned().ok_or_else(|| {
                     ApiError::NotFound(format!(
                         "there is no virtual model named {target_model_id}"
@@ -1998,5 +2058,234 @@ impl Fleet {
                 .collect(),
             skipped,
         }
+    }
+
+    /// Lists active (non-expired) warm leases in `scopes`.
+    pub async fn list_warm_leases(&self, scopes: &Scopes) -> WarmLeasesResponse {
+        let now = self.now();
+        let data = self
+            .with(|inner| {
+                inner.prune_expired_leases(now);
+                inner
+                    .leases
+                    .values()
+                    .filter(|lease| scopes.covers(&lease.owner) && lease.expires_at > now)
+                    .map(|lease| lease.view(now))
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        WarmLeasesResponse { data }
+    }
+
+    /// Active warm leases for one account (used in workload snapshots).
+    pub async fn warm_leases_for(&self, owner: &Scope) -> Vec<WarmLeaseView> {
+        self.list_warm_leases(&Scopes::One(owner.clone()))
+            .await
+            .data
+    }
+
+    /// Creates or renews a TTL-bounded warm lease for `owner`.
+    ///
+    /// Returns `(lease_view, cold_models)` where `cold_models` lists canonical
+    /// enabled virtual model IDs covered by the lease that currently have fewer
+    /// ready+starting instances than the leased floor (so callers such as the
+    /// agentic workload hub can wake the orchestrator immediately).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] when the request fails validation, or
+    /// [`ApiError::Conflict`] when the account holds too many active leases.
+    #[allow(clippy::too_many_lines)]
+    pub async fn upsert_warm_lease(
+        &self,
+        owner: &Scope,
+        req: WarmLeaseRequest,
+    ) -> Result<(WarmLeaseView, Vec<String>), ApiError> {
+        if !(MIN_WARM_LEASE_TTL_SECS..=MAX_WARM_LEASE_TTL_SECS).contains(&req.ttl_secs) {
+            return Err(ApiError::BadRequest(format!(
+                "ttl_secs must be between {MIN_WARM_LEASE_TTL_SECS} and {MAX_WARM_LEASE_TTL_SECS}"
+            )));
+        }
+        if !(1..=MAX_WARM_LEASE_MIN_INSTANCES).contains(&req.min_instances) {
+            return Err(ApiError::BadRequest(format!(
+                "min_instances must be between 1 and {MAX_WARM_LEASE_MIN_INSTANCES}"
+            )));
+        }
+        let mut requested_models = Vec::new();
+        for raw in req.models {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !requested_models.iter().any(|m| m == trimmed) {
+                requested_models.push(trimmed.to_string());
+            }
+        }
+        if requested_models.is_empty() {
+            return Err(ApiError::BadRequest(
+                "models must include at least one model ID".to_string(),
+            ));
+        }
+        if requested_models.len() > 64 {
+            return Err(ApiError::BadRequest(
+                "a warm lease may name at most 64 models".to_string(),
+            ));
+        }
+        let lease_id = match clean(req.lease_id) {
+            Some(id) => {
+                let ok = id.len() <= 128
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c));
+                if !ok {
+                    return Err(ApiError::BadRequest(
+                        "lease_id may use letters, digits, and - _ . : / (max 128 chars)"
+                            .to_string(),
+                    ));
+                }
+                id
+            }
+            None => format!("wl_{}", random_hex(8)),
+        };
+        let reason = clean(req.reason).map(|text| {
+            if text.len() > 240 {
+                text.chars().take(240).collect()
+            } else {
+                text
+            }
+        });
+        let now = self.now();
+        let (view, cold_models) = self
+            .with(|inner| {
+                inner.prune_expired_leases(now);
+                let key = (owner.clone(), lease_id.clone());
+                let existing = inner.leases.get(&key).cloned();
+                if existing.is_none() {
+                    let active_for_owner = inner
+                        .leases
+                        .keys()
+                        .filter(|(scope, _)| scope == owner)
+                        .count();
+                    if active_for_owner >= MAX_LEASES_PER_SCOPE {
+                        return Err(ApiError::Conflict(format!(
+                            "an account may hold at most {MAX_LEASES_PER_SCOPE} active warm leases"
+                        )));
+                    }
+                }
+                let mut resolved_models = Vec::new();
+                let mut unresolved_models = Vec::new();
+                for req_model in &requested_models {
+                    if let Some(model_key) = inner.resolve_model_key(owner, req_model)
+                        && inner
+                            .models
+                            .get(&model_key)
+                            .is_some_and(|model| model.spec.enabled)
+                    {
+                        if !resolved_models.iter().any(|m| m == &model_key.1) {
+                            resolved_models.push(model_key.1);
+                        }
+                    } else {
+                        unresolved_models.push(req_model.clone());
+                    }
+                }
+                let record = WarmLeaseRecord {
+                    lease_id: lease_id.clone(),
+                    owner: owner.clone(),
+                    requested_models,
+                    models: resolved_models.clone(),
+                    unresolved_models,
+                    min_instances: req.min_instances,
+                    ttl_secs: req.ttl_secs,
+                    created_at: existing.as_ref().map_or(now, |prev| prev.created_at),
+                    updated_at: now,
+                    expires_at: now.saturating_add(req.ttl_secs),
+                    reason,
+                };
+                let view = record.view(now);
+                inner.leases.insert(key.clone(), record);
+                inner.save_lease(&key);
+                if existing.is_none() {
+                    inner.event(
+                        now,
+                        owner,
+                        "lease_created",
+                        resolved_models.first().map(String::as_str),
+                        None,
+                        format!(
+                            "warm lease {} created for {}s (models: {})",
+                            lease_id,
+                            req.ttl_secs,
+                            if resolved_models.is_empty() {
+                                "none".to_string()
+                            } else {
+                                resolved_models.join(", ")
+                            }
+                        ),
+                    );
+                }
+                let mut cold_models = Vec::new();
+                for canonical_id in &resolved_models {
+                    let model_key = (owner.clone(), canonical_id.clone());
+                    let Some(model) = inner.models.get(&model_key) else {
+                        continue;
+                    };
+                    let target = req.min_instances.min(model.spec.scaling.max_instances);
+                    let current = inner
+                        .live()
+                        .filter(|inst| {
+                            inst.owner == *owner
+                                && ((inst.model_id == *canonical_id && inst.state.is_capacity())
+                                    || (inst.state == InstanceState::Draining
+                                        && inst.reassign_target() == Some(canonical_id.as_str())))
+                        })
+                        .count();
+                    if u32::try_from(current).unwrap_or(u32::MAX) < target {
+                        cold_models.push(canonical_id.clone());
+                    }
+                }
+                Ok((view, cold_models))
+            })
+            .await?;
+        self.wake();
+        Ok((view, cold_models))
+    }
+
+    /// Releases an active warm lease early.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when no such lease exists for `owner`.
+    pub async fn delete_warm_lease(&self, owner: &Scope, lease_id: &str) -> Result<(), ApiError> {
+        let lease_id = lease_id.trim();
+        let now = self.now();
+        self.with(|inner| {
+            let key = (owner.clone(), lease_id.to_string());
+            let Some(removed) = inner.leases.remove(&key) else {
+                return Err(ApiError::NotFound(format!(
+                    "there is no warm lease named {lease_id}"
+                )));
+            };
+            inner.pending.push(Write::Delete(
+                RecordKind::Lease,
+                scoped_key(owner, lease_id),
+            ));
+            inner.event(
+                now,
+                owner,
+                "lease_released",
+                removed.models.first().map(String::as_str),
+                None,
+                format!(
+                    "warm lease {} released (models: {})",
+                    lease_id,
+                    if removed.models.is_empty() {
+                        "none".to_string()
+                    } else {
+                        removed.models.join(", ")
+                    }
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+        self.wake();
+        Ok(())
     }
 }

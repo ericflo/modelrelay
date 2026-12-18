@@ -97,6 +97,20 @@ pub struct World<'a> {
     /// Learned minimum CUDA driver major version per model, when a server has
     /// previously hit an older driver.
     pub driver_floors: &'a HashMap<ModelKey, u32>,
+    /// Effective minimum warm instances pinned by active client warm leases.
+    pub leased_minimums: &'a HashMap<ModelKey, u32>,
+}
+
+/// Effective warm floor for `model`: max of its configured `min_instances` and
+/// any active client warm lease floor, capped at `max_instances`.
+fn effective_min_instances(world: &World<'_>, model: &ModelRecord) -> u32 {
+    let leased = world.leased_minimums.get(&model.key()).copied().unwrap_or(0);
+    model
+        .spec
+        .scaling
+        .min_instances
+        .max(leased)
+        .min(model.spec.scaling.max_instances)
 }
 
 /// One thing to do.
@@ -264,9 +278,9 @@ pub fn plan(world: &World<'_>) -> Plan {
     let mut reserved: HashMap<&Scope, u64> = HashMap::new();
     for model in world.models.iter().filter(|m| m.spec.enabled) {
         *enabled_models_by_scope.entry(&model.owner).or_default() += 1;
-        if model.spec.scaling.min_instances > 0 {
-            *reserved.entry(&model.owner).or_default() +=
-                u64::from(model.spec.scaling.min_instances);
+        let floor = effective_min_instances(world, model);
+        if floor > 0 {
+            *reserved.entry(&model.owner).or_default() += u64::from(floor);
         }
     }
 
@@ -322,7 +336,7 @@ pub fn plan(world: &World<'_>) -> Plan {
             .get(&model.owner)
             .copied()
             .unwrap_or(0)
-            .saturating_sub(u64::from(model.spec.scaling.min_instances));
+            .saturating_sub(u64::from(effective_min_instances(world, model)));
         let ctx = ScaleContext {
             settled: &settled,
             claimed: &mut claimed,
@@ -482,10 +496,10 @@ fn compute_reallocation_state<'a>(
                 .max_concurrency
                 .unwrap_or_else(|| default_concurrency(model.spec.runtime))
                 .max(1);
-            let raw_desired = demand.div_ceil(concurrency).clamp(
-                model.spec.scaling.min_instances,
-                model.spec.scaling.max_instances,
-            );
+            let effective_min = effective_min_instances(world, model);
+            let raw_desired = demand
+                .div_ceil(concurrency)
+                .clamp(effective_min, model.spec.scaling.max_instances);
             raw_sum += u64::from(raw_desired);
 
             let ready_instances: Vec<&InstanceRecord> = cap
@@ -502,6 +516,7 @@ fn compute_reallocation_state<'a>(
                 .idle_timeout_secs
                 .min(UNCONSTRAINED_IDLE_REALLOC_SECS);
             let idle_long_enough = demand == 0
+                && effective_min == 0
                 && note
                     .and_then(|n| n.surplus_since)
                     .is_some_and(|since| world.now.saturating_sub(since) >= idle_threshold);
@@ -512,7 +527,7 @@ fn compute_reallocation_state<'a>(
                 demand,
                 concurrency,
                 raw_desired,
-                min_instances: model.spec.scaling.min_instances,
+                min_instances: effective_min,
                 have_total,
                 ready_instances,
                 idle_long_enough,
@@ -1115,12 +1130,13 @@ fn scale<'a>(
     } else {
         None
     };
+    let effective_min = effective_min_instances(world, model);
     let raw_desired = if off.is_some() {
         0
     } else {
         demand
             .div_ceil(concurrency)
-            .clamp(spec.scaling.min_instances, spec.scaling.max_instances)
+            .clamp(effective_min, spec.scaling.max_instances)
     };
     let desired = raw_desired;
     // When oversubscribed across multiple models with reuse enabled, cap new
@@ -1946,6 +1962,7 @@ mod tests {
         clouds: HashMap<Scope, Vec<CloudKind>>,
         spent: HashMap<Scope, f64>,
         driver_floors: HashMap<ModelKey, u32>,
+        leased_minimums: HashMap<ModelKey, u32>,
         halt: Option<&'static str>,
     }
 
@@ -1978,6 +1995,7 @@ mod tests {
                 clouds: &self.clouds,
                 spent_today: &self.spent,
                 driver_floors: &self.driver_floors,
+                leased_minimums: &self.leased_minimums,
             })
         }
     }
@@ -2633,6 +2651,7 @@ mod tests {
         let clouds = HashMap::from([(acct(), vec![CloudKind::Runpod])]);
         let spent = HashMap::new();
         let driver_floors = HashMap::new();
+        let leased_minimums = HashMap::new();
         let plan = plan(&World {
             now: NOW,
             started_at: NOW - 30,
@@ -2646,6 +2665,7 @@ mod tests {
             clouds: &clouds,
             spent_today: &spent,
             driver_floors: &driver_floors,
+            leased_minimums: &leased_minimums,
         });
         assert!(plan.actions.is_empty(), "{:?}", plan.actions);
     }
@@ -3597,5 +3617,68 @@ mod tests {
                 ..
             }] if instance_id == "i1" && model_id == "a"
         ));
+    }
+
+    #[test]
+    fn warm_lease_prewarms_cold_models_and_blocks_idle_eviction_and_donor_stealing() {
+        let a = model("a");
+        let b = model("b");
+
+        // 1. Cold leased models launch immediately with zero queued requests.
+        let mut cold_fixture = Fixture::new(vec![a.clone(), b.clone()]);
+        cold_fixture.leased_minimums.insert(a.key(), 1);
+        cold_fixture.leased_minimums.insert(b.key(), 1);
+        let cold_plan = cold_fixture.plan();
+        assert_eq!(
+            launches(&cold_plan),
+            2,
+            "both leased cold models should pre-warm in parallel: {:?}",
+            cold_plan.actions
+        );
+
+        // 2. A ready leased model past idle_timeout_secs AND past
+        // UNCONSTRAINED_IDLE_REALLOC_SECS is neither drained nor stolen as a donor.
+        let mut pinned_fixture = Fixture::new(vec![a.clone(), b.clone()]).queue("b", 1);
+        pinned_fixture.leased_minimums.insert(a.key(), 1);
+        pinned_fixture.instances = vec![reusable_instance("a-pinned", &a, InstanceState::Ready)];
+        pinned_fixture.notes.insert(
+            a.key(),
+            ModelNote {
+                surplus_since: Some(NOW - 3600),
+                ..ModelNote::default()
+            },
+        );
+        let pinned_plan = pinned_fixture.plan();
+        assert!(
+            !pinned_plan.actions.iter().any(|act| matches!(
+                act,
+                Action::Drain { instance_id, .. }
+                    | Action::DrainForReuse { instance_id, .. }
+                    | Action::End { instance_id, .. }
+                    if instance_id == "a-pinned"
+            )),
+            "warm-leased instance must not be drained or stolen as a donor: {:?}",
+            pinned_plan.actions
+        );
+        assert_eq!(
+            launches(&pinned_plan),
+            1,
+            "waiting model b should rent its own GPU instead of stealing pinned a: {:?}",
+            pinned_plan.actions
+        );
+
+        // 3. Once the lease expires, idle scale-down resumes normally.
+        pinned_fixture.leased_minimums.clear();
+        pinned_fixture.queued.clear();
+        let unpinned_plan = pinned_fixture.plan();
+        assert!(
+            unpinned_plan.actions.iter().any(|act| matches!(
+                act,
+                Action::Drain { instance_id, .. } | Action::DrainForReuse { instance_id, .. }
+                    if instance_id == "a-pinned"
+            )),
+            "expired lease should allow normal idle wind-down: {:?}",
+            unpinned_plan.actions
+        );
     }
 }

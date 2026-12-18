@@ -39,7 +39,7 @@ use modelrelay_fleet::{
 use modelrelay_protocol::fleet_api::{
     ClearModelHoldRequest, CredentialInput, CredentialProvider, FleetSettings,
     FleetTransferRequest, InstanceActionRequest, InstanceState, LaunchInstanceRequest,
-    ReallocateInstanceRequest, ResourceConstraints, VirtualModelSpec,
+    ReallocateInstanceRequest, ResourceConstraints, VirtualModelSpec, WarmLeaseRequest,
 };
 use modelrelay_protocol::workload_api::{
     AgentCompactRequest, AgentStatusReport, AgentTriggerRequest, AgenticAccountsResponse,
@@ -246,6 +246,14 @@ fn management(prefix: &str) -> Router<FleetState> {
         .route(
             &at("/fleet/models/clear-hold"),
             post(clear_model_hold_handler),
+        )
+        .route(
+            &at("/fleet/leases"),
+            get(list_leases_handler).post(upsert_lease_handler),
+        )
+        .route(
+            &at("/fleet/leases/{lease_id}"),
+            put(put_lease_handler).delete(delete_lease_handler),
         )
         .route(&at("/fleet/events"), get(events_handler))
         .route(&at("/fleet/spend"), get(spend_handler))
@@ -854,6 +862,93 @@ async fn clear_model_hold_handler(
     }
 }
 
+async fn list_leases_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+) -> Response {
+    match state.listing(&headers, &query).await {
+        Ok(scopes) => Json(state.fleet.list_warm_leases(&scopes).await).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn upsert_lease_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<WarmLeaseRequest>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.upsert_warm_lease(&access.owner, body).await {
+        Ok((view, cold_models)) => {
+            if !cold_models.is_empty() {
+                let hub = state.http.core.lock().await.workload_hub();
+                hub.emit_manual_trigger(
+                    access.owner,
+                    format!(
+                        "warm lease '{}' requested pre-warm for cold model(s): {}",
+                        view.lease_id,
+                        cold_models.join(", ")
+                    ),
+                );
+            }
+            Json(view).into_response()
+        }
+        Err(error) => api_error(error),
+    }
+}
+
+async fn put_lease_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(lease_id): Path<String>,
+    Json(mut body): Json<WarmLeaseRequest>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    body.lease_id = Some(lease_id);
+    match state.fleet.upsert_warm_lease(&access.owner, body).await {
+        Ok((view, cold_models)) => {
+            if !cold_models.is_empty() {
+                let hub = state.http.core.lock().await.workload_hub();
+                hub.emit_manual_trigger(
+                    access.owner,
+                    format!(
+                        "warm lease '{}' requested pre-warm for cold model(s): {}",
+                        view.lease_id,
+                        cold_models.join(", ")
+                    ),
+                );
+            }
+            Json(view).into_response()
+        }
+        Err(error) => api_error(error),
+    }
+}
+
+async fn delete_lease_handler(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    Query(query): Query<ScopeQuery>,
+    Path(lease_id): Path<String>,
+) -> Response {
+    let access = match state.access(&headers, &query).await {
+        Ok(access) => access,
+        Err(response) => return *response,
+    };
+    match state.fleet.delete_warm_lease(&access.owner, &lease_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => api_error(error),
+    }
+}
+
 async fn workload_snapshot_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -884,6 +979,7 @@ async fn workload_snapshot_handler(
     let host_cooldowns = state.fleet.host_cooldowns(&access.owner).await;
     let cloud_strikes = state.fleet.cloud_strikes(&access.owner).await;
     let model_notes = state.fleet.model_notes(&access.owner).await;
+    let warm_leases = state.fleet.warm_leases_for(&access.owner).await;
 
     let snapshot = WorkloadSnapshot {
         account_id: access.owner,
@@ -905,6 +1001,7 @@ async fn workload_snapshot_handler(
         host_cooldowns,
         cloud_strikes,
         model_notes,
+        warm_leases,
         routing: core_snapshot.routing,
     };
     Json(snapshot).into_response()

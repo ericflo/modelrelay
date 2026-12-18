@@ -219,11 +219,11 @@ struct WorkerOwner {
     joined_key_id: Option<String>,
 }
 
-/// What a fleet worker is bound to: its instance and that instance's model.
+/// What a fleet worker is bound to: its instance and authorized model IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedWorker {
     instance_id: String,
-    model: String,
+    models: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -359,7 +359,11 @@ async fn authenticate_connection(
                 joined_key_id: None,
                 managed: Some(ManagedWorker {
                     instance_id: grant.instance_id,
-                    model: grant.model_id,
+                    models: if grant.served_models.is_empty() {
+                        vec![grant.model_id]
+                    } else {
+                        grant.served_models
+                    },
                 }),
             };
         }
@@ -759,12 +763,12 @@ async fn register_authenticated_worker(
     let (registered, first_request) = {
         let mut core = state.core.lock().await;
         let registered = match managed {
-            Some(managed) => core.register_managed_worker(
+            Some(managed) => core.register_managed_worker_models(
                 provider,
                 register,
                 owner.account_id,
                 &managed.instance_id,
-                &managed.model,
+                managed.models,
             ),
             None => core.register_worker_for_owner(provider, register, owner.account_id),
         };

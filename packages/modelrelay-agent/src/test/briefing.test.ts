@@ -715,4 +715,86 @@ describe("formatWorkloadBriefing", () => {
     );
     assert.match(text, /inst-spare-expired \[standby\].*\[STANDBY TTL EXPIRED — TERMINATE\]/);
   });
+
+  it("shows multi-LoRA served models, aggregates LoRA traffic for idle audits, and honors active warm leases", () => {
+    const snap = sampleSnapshot();
+    const now = snap.timestamp_unix;
+    const baseVm = snap.virtual_models[0]!;
+    const baseInst = snap.live_instances[0]!;
+    const baseQueue = snap.model_queues[0]!;
+
+    // Multi-LoRA Inkling bundle with a live GPU that has traffic on a LoRA member
+    // AND an active warm lease pinning it warm.
+    snap.virtual_models = [
+      {
+        ...baseVm,
+        model_id: "aex-studio-inkling",
+        lora_modules: {
+          "aex-director-v3": "https://cdn.example.com/director/",
+          "aex-scene-craft-v5": "https://cdn.example.com/scene/",
+        },
+        scaling: { ...baseVm.scaling, idle_timeout_secs: 300 },
+      },
+      {
+        ...baseVm,
+        model_id: "aex-music-acestep",
+        status: {
+          ...baseVm.status,
+          state: "cold",
+          instances_ready: 0,
+          instances_starting: 0,
+          queued_requests: 0,
+          in_flight_requests: 0,
+        },
+      },
+    ];
+    snap.live_instances = [
+      {
+        ...baseInst,
+        id: "inst-inkling-1",
+        model_id: "aex-studio-inkling",
+        in_flight: 0,
+        ready_at: now - 2400,
+      },
+    ];
+    snap.model_queues = [
+      {
+        ...baseQueue,
+        model_id: "aex-director-v3",
+        queued_now: 0,
+        in_flight: 0,
+        last_request_at: now - 45,
+      },
+    ];
+    snap.warm_leases = [
+      {
+        lease_id: "aex-session-9",
+        account_id: snap.account_id,
+        models: ["aex-studio-inkling", "aex-music-acestep"],
+        min_instances: 1,
+        ttl_secs: 900,
+        created_at: now - 60,
+        updated_at: now - 60,
+        expires_at: now + 840,
+        remaining_secs: 840,
+        reason: "film production s-9",
+      },
+    ];
+
+    const text = formatWorkloadBriefing(snap, sampleMarket(), {
+      kind: "poll",
+      intervalSecs: 150,
+      scheduledAtMs: now * 1000,
+    });
+
+    assert.match(text, /aex-studio-inkling.*serves=\[aex-director-v3,aex-scene-craft-v5\]/);
+    assert.match(text, /aex-music-acestep \[cold\].*\[ACTIVE WARM LEASE \(min=1, 14m left\) — PRE-WARM NOW\]/);
+    assert.match(text, /Active Client Warm Leases/);
+    assert.match(text, /lease=aex-session-9 \| models=\[aex-studio-inkling, aex-music-acestep\]/);
+    assert.match(
+      text,
+      /inst-inkling-1 \[ready\].*idle=45s\/target=5m.*\[PINNED BY WARM LEASE \(14m left\) — DO NOT DRAIN\/REALLOCATE\]/,
+    );
+    assert.doesNotMatch(text, /WIND DOWN/);
+  });
 });

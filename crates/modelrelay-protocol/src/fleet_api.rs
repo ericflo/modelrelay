@@ -426,6 +426,19 @@ pub struct VirtualModelSpec {
     /// else. Changing them restarts nothing.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// Additional model IDs served by the same instance alongside `model_id`
+    /// (for multi-model containers or model aliases). Demand for any listed
+    /// model wakes, routes to, and keeps warm the same virtual model's
+    /// instances.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_models: Vec<String>,
+    /// Named `LoRA` adapters (`model_id -> source`) loaded on the same vLLM
+    /// instance via `--enable-lora --lora-modules`. Each source may be an
+    /// `http(s)` directory/archive URL or a Hugging Face repo path. Every
+    /// adapter key is automatically advertised and routed as a served model ID
+    /// alongside `model_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lora_modules: BTreeMap<String, String>,
     /// What a machine must have.
     #[serde(default)]
     pub constraints: ResourceConstraints,
@@ -435,6 +448,30 @@ pub struct VirtualModelSpec {
     /// A disabled model keeps its registration but rents nothing.
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl VirtualModelSpec {
+    /// Every model ID this virtual model's instances serve: its primary
+    /// `model_id`, any `additional_models`, and any `lora_modules` keys,
+    /// deduplicated in stable order with `model_id` first.
+    #[must_use]
+    pub fn served_models(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(1 + self.additional_models.len() + self.lora_modules.len());
+        out.push(self.model_id.clone());
+        for id in &self.additional_models {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        for id in self.lora_modules.keys() {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// What the fleet is doing for a virtual model right now.
@@ -1181,6 +1218,79 @@ pub struct OffersResponse {
     pub data: Vec<OfferView>,
     /// Clouds that contributed nothing.
     pub skipped: Vec<SkippedCloud>,
+}
+
+const fn default_warm_lease_ttl_secs() -> u64 {
+    900
+}
+
+const fn default_warm_lease_min_instances() -> u32 {
+    1
+}
+
+/// Request body to create or renew a TTL-bounded warm lease (`POST /v1/fleet/leases`).
+///
+/// A warm lease pre-warms every listed virtual model in parallel and protects
+/// their instances from idle eviction and idle donor reallocation until the
+/// lease is explicitly released (`DELETE /v1/fleet/leases/{lease_id}`) or its
+/// TTL expires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmLeaseRequest {
+    /// Optional caller-chosen lease ID for idempotent creation and renewal.
+    /// Omit to let the relay generate one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// Virtual model IDs (primary IDs or served aliases/`LoRA` names) to hold warm.
+    pub models: Vec<String>,
+    /// Seconds from now until the lease expires (30..=3600, default 900).
+    #[serde(default = "default_warm_lease_ttl_secs")]
+    pub ttl_secs: u64,
+    /// Minimum warm instances to hold per resolved virtual model (1..=8, default 1).
+    #[serde(default = "default_warm_lease_min_instances")]
+    pub min_instances: u32,
+    /// Optional human-readable label (e.g. session ID or job name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Active TTL-bounded warm lease held by an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmLeaseView {
+    /// Unique lease identifier within the account.
+    pub lease_id: String,
+    /// Owning account ID.
+    pub account_id: String,
+    /// Deduplicated model IDs originally requested by the caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_models: Vec<String>,
+    /// Canonical owning virtual model IDs held warm by this lease.
+    pub models: Vec<String>,
+    /// Requested model IDs that did not match an enabled virtual model (e.g.
+    /// self-hosted or external models).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_models: Vec<String>,
+    /// Minimum warm instances held per virtual model (capped by each model's `max_instances`).
+    pub min_instances: u32,
+    /// Requested TTL in seconds.
+    pub ttl_secs: u64,
+    /// Unix seconds when the lease was first created.
+    pub created_at: u64,
+    /// Unix seconds when the lease was last created or renewed.
+    pub updated_at: u64,
+    /// Unix seconds when the lease automatically expires if not renewed.
+    pub expires_at: u64,
+    /// Seconds remaining until expiry at response time.
+    pub remaining_secs: u64,
+    /// Optional caller-supplied label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response body listing active warm leases for an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmLeasesResponse {
+    /// Active (non-expired) warm leases.
+    pub data: Vec<WarmLeaseView>,
 }
 
 #[cfg(test)]

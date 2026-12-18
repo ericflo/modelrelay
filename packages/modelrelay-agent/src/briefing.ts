@@ -221,25 +221,63 @@ export function formatWorkloadBriefing(
     }
   }
 
-  // Track enabled virtual models and active/starting instance counts for cold-demand cues.
-  const enabledVirtualModels = new Set(
-    snapshot.virtual_models.filter((v) => v.enabled).map((v) => v.model_id),
-  );
+  // Track enabled virtual models (including aliases & LoRA modules), active
+  // warm leases, and active/starting instance counts for cold-demand cues.
+  const ownerByServedModel = new Map<string, string>();
+  const servedModelsByOwner = new Map<string, string[]>();
+  const enabledVirtualModels = new Set<string>();
+  for (const vm of snapshot.virtual_models) {
+    const served: string[] = [vm.model_id];
+    for (const alias of vm.additional_models ?? []) {
+      if (alias && !served.includes(alias)) served.push(alias);
+    }
+    for (const lora of Object.keys(vm.lora_modules ?? {})) {
+      if (lora && !served.includes(lora)) served.push(lora);
+    }
+    servedModelsByOwner.set(vm.model_id, served);
+    for (const id of served) {
+      ownerByServedModel.set(id, vm.model_id);
+      if (vm.enabled) enabledVirtualModels.add(id);
+    }
+  }
+  const activeLeases = (snapshot.warm_leases ?? []).filter((l) => l.remaining_secs > 0);
+  const leaseInfoByOwner = new Map<
+    string,
+    { minInstances: number; maxRemainingSecs: number; reasons: string[] }
+  >();
+  for (const lease of activeLeases) {
+    for (const modelId of lease.models) {
+      const ownerId = ownerByServedModel.get(modelId) ?? modelId;
+      const cur = leaseInfoByOwner.get(ownerId) ?? {
+        minInstances: 0,
+        maxRemainingSecs: 0,
+        reasons: [],
+      };
+      cur.minInstances = Math.max(cur.minInstances, lease.min_instances);
+      cur.maxRemainingSecs = Math.max(cur.maxRemainingSecs, lease.remaining_secs);
+      if (lease.reason && !cur.reasons.includes(lease.reason)) {
+        cur.reasons.push(lease.reason);
+      }
+      leaseInfoByOwner.set(ownerId, cur);
+    }
+  }
   const liveOrStartingByModel = new Map<string, number>();
   let standbyCount = 0;
   for (const inst of snapshot.live_instances) {
     if (inst.state === "standby") {
       standbyCount += 1;
     } else if (inst.state === "draining" && inst.reassign_to) {
+      const ownerId = ownerByServedModel.get(inst.reassign_to) ?? inst.reassign_to;
       liveOrStartingByModel.set(
-        inst.reassign_to,
-        (liveOrStartingByModel.get(inst.reassign_to) ?? 0) + 1,
+        ownerId,
+        (liveOrStartingByModel.get(ownerId) ?? 0) + 1,
       );
     } else if (
       inst.model_id &&
       (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting")
     ) {
-      liveOrStartingByModel.set(inst.model_id, (liveOrStartingByModel.get(inst.model_id) ?? 0) + 1);
+      const ownerId = ownerByServedModel.get(inst.model_id) ?? inst.model_id;
+      liveOrStartingByModel.set(ownerId, (liveOrStartingByModel.get(ownerId) ?? 0) + 1);
     }
   }
   const standbyCue = standbyCount > 0 ? " [REUSABLE WARM SPARE AVAILABLE]" : "";
@@ -252,6 +290,8 @@ export function formatWorkloadBriefing(
       `Received ${trigger.events.length} request(s) that could not fit immediately on any rented/routed machine:`,
     );
     for (const ev of trigger.events.slice(0, 15)) {
+      const ownerId = ownerByServedModel.get(ev.model_id) ?? ev.model_id;
+      const viaOwner = ownerId !== ev.model_id ? ` (served by virtual model ${ownerId})` : "";
       const kindTag = ev.is_virtual_model
         ? "virtual"
         : ev.is_unified_pool
@@ -260,11 +300,11 @@ export function formatWorkloadBriefing(
       const coldCue =
         ev.is_virtual_model &&
         enabledVirtualModels.has(ev.model_id) &&
-        (liveOrStartingByModel.get(ev.model_id) ?? 0) === 0
+        (liveOrStartingByModel.get(ownerId) ?? 0) === 0
           ? ` [COLD WITH QUEUED DEMAND — LAUNCH NOW]${standbyCue}`
           : "";
       lines.push(
-        `  - model=${ev.model_id} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}${coldCue}`,
+        `  - model=${ev.model_id}${viaOwner} [${kindTag}] reason=${ev.kind} req=${ev.request_id} | model_queue=${ev.queue_depth_for_model}, account_queue=${ev.total_account_queue_depth} | ready_workers=${ev.ready_workers_for_model}, slots=${ev.busy_slots_for_model}/${ev.total_slots_for_model}${ev.queue_timeout_secs ? `, queue_timeout=${ev.queue_timeout_secs}s` : ""}${coldCue}`,
       );
     }
     if (trigger.events.length > 15) {
@@ -368,11 +408,12 @@ export function formatWorkloadBriefing(
         mq.oldest_wait_ms !== undefined
           ? ` | oldest_wait=${fmtDuration(mq.oldest_wait_ms / 1000)}`
           : "";
+      const ownerId = ownerByServedModel.get(mq.model_id) ?? mq.model_id;
       const coldQueuedCue =
         mq.queued_now > 0 &&
         mq.ready_workers === 0 &&
         enabledVirtualModels.has(mq.model_id) &&
-        (liveOrStartingByModel.get(mq.model_id) ?? 0) === 0
+        (liveOrStartingByModel.get(ownerId) ?? 0) === 0
           ? ` [COLD WITH QUEUED DEMAND — LAUNCH NOW]${standbyCue}`
           : "";
       lines.push(
@@ -430,8 +471,28 @@ export function formatWorkloadBriefing(
       const fromMatch = vm.dockerfile?.match(/^\s*FROM\s+(\S+)/im);
       const imageSpec = vm.image ?? fromMatch?.[1];
       const imageBit = imageSpec ? ` image=${imageSpec}` : "";
+      const served = servedModelsByOwner.get(vm.model_id) ?? [vm.model_id];
+      const servesBit = served.length > 1 ? ` serves=[${served.slice(1).join(",")}]` : "";
+      const leaseInfo = leaseInfoByOwner.get(vm.model_id);
+      const liveOrStarting = liveOrStartingByModel.get(vm.model_id) ?? 0;
+      const leaseFloor = leaseInfo ? Math.min(leaseInfo.minInstances, vm.scaling.max_instances) : 0;
+      const leaseCue =
+        vm.enabled && leaseInfo
+          ? liveOrStarting < leaseFloor
+            ? ` [ACTIVE WARM LEASE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left) — PRE-WARM NOW]${standbyCue}`
+            : ` [WARM LEASE ACTIVE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left)]`
+          : "";
       lines.push(
-        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}`,
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}`,
+      );
+    }
+  }
+  if (activeLeases.length > 0) {
+    lines.push("  Active Client Warm Leases (keep these models warm; do not drain or reallocate):");
+    for (const lease of activeLeases) {
+      const why = lease.reason ? ` reason="${truncateText(lease.reason, 100)}"` : "";
+      lines.push(
+        `  - lease=${lease.lease_id} | models=[${lease.models.join(", ")}] | min=${lease.min_instances} | remaining=${fmtDuration(lease.remaining_secs)}${why}`,
       );
     }
   }
@@ -494,29 +555,47 @@ export function formatWorkloadBriefing(
       } else if (inst.state === "draining" && inst.reassign_to) {
         idleAudit = `draining to switch -> ${inst.reassign_to}`;
       } else if (inst.state === "ready") {
-        const mq = mqByModel.get(inst.model_id);
         const vm = vmByModel.get(inst.model_id);
+        const servedIds = servedModelsByOwner.get(inst.model_id) ?? [inst.model_id];
+        const memberQueues = servedIds
+          .map((id) => mqByModel.get(id))
+          .filter((mq): mq is NonNullable<typeof mq> => Boolean(mq));
         const idleTarget = vm?.scaling.idle_timeout_secs ?? 0;
-        const lastActivity = mq?.last_request_at ?? inst.ready_at ?? inst.created_at;
+        let lastActivity = inst.ready_at ?? inst.created_at;
+        let arr15m = 0;
+        let arr1h = 0;
+        let queuedNow = 0;
+        for (const mq of memberQueues) {
+          if (mq.last_request_at && mq.last_request_at > lastActivity) {
+            lastActivity = mq.last_request_at;
+          }
+          arr15m += mq.windows.find((w) => w.window_secs === 900)?.arrived ?? 0;
+          arr1h += mq.windows.find((w) => w.window_secs === 3600)?.arrived ?? 0;
+          queuedNow += mq.queued_now ?? 0;
+        }
         const idleSecs = Math.max(0, nowUnix - lastActivity);
-        const arr15m = mq?.windows.find((w) => w.window_secs === 900)?.arrived ?? 0;
-        const arr1h = mq?.windows.find((w) => w.window_secs === 3600)?.arrived ?? 0;
-        const queuedNow = mq?.queued_now ?? 0;
         const liveCopies = liveCountByModel.get(inst.model_id) ?? 1;
+        const leaseInfo = leaseInfoByOwner.get(inst.model_id);
+        const leaseFloor = leaseInfo
+          ? Math.min(leaseInfo.minInstances, vm?.scaling.max_instances ?? leaseInfo.minInstances)
+          : 0;
         const base = `idle=${fmtDuration(idleSecs)}${idleTarget > 0 ? `/target=${fmtDuration(idleTarget)}` : ""} (15m_arr=${arr15m}, 1h_arr=${arr1h})`;
-        if (inst.in_flight === 0 && queuedNow === 0) {
-          if (liveCopies > 1 && idleTarget > 0 && idleSecs >= idleTarget) {
+        if (leaseInfo && liveCopies <= leaseFloor) {
+          idleAudit = `${base} [PINNED BY WARM LEASE (${fmtDuration(leaseInfo.maxRemainingSecs)} left) — DO NOT DRAIN/REALLOCATE]`;
+        } else if (inst.in_flight === 0 && queuedNow === 0) {
+          if (liveCopies > Math.max(1, leaseFloor) && idleTarget > 0 && idleSecs >= idleTarget) {
             idleAudit = `${base} [EXCESS SPARE: ${liveCopies} live boxes idle past target — scale down]`;
-          } else if (idleSecs >= 3600 && arr1h === 0) {
+          } else if (!leaseInfo && idleSecs >= 3600 && arr1h === 0) {
             idleAudit = `${base} [DORMANT >=1h, 0 req/1h — WIND DOWN]`;
           } else if (
+            !leaseInfo &&
             idleTarget > 0 &&
             arr15m === 0 &&
             (idleSecs >= Math.max(idleTarget * 2, 900) || idleSecs >= 1800)
           ) {
             const mult = (idleSecs / idleTarget).toFixed(1);
             idleAudit = `${base} [IDLE ${mult}x OVER TARGET, 0 req/15m — WIND DOWN]`;
-          } else if (idleTarget > 0 && idleSecs >= idleTarget) {
+          } else if (!leaseInfo && idleTarget > 0 && idleSecs >= idleTarget) {
             idleAudit = `${base} [past idle target]`;
           } else {
             idleAudit = base;
@@ -543,10 +622,19 @@ export function formatWorkloadBriefing(
     for (const mq of snapshot.model_queues) {
       if (mq.queued_now > 0 || mq.in_flight > 0 || mq.windows.some((w) => w.arrived > 0)) {
         activeModelIds.add(mq.model_id);
+        const ownerId = ownerByServedModel.get(mq.model_id);
+        if (ownerId) activeModelIds.add(ownerId);
       }
     }
+    for (const ownerId of leaseInfoByOwner.keys()) {
+      activeModelIds.add(ownerId);
+    }
     if (trigger.kind === "on_demand") {
-      for (const ev of trigger.events) activeModelIds.add(ev.model_id);
+      for (const ev of trigger.events) {
+        activeModelIds.add(ev.model_id);
+        const ownerId = ownerByServedModel.get(ev.model_id);
+        if (ownerId) activeModelIds.add(ownerId);
+      }
     }
 
     for (const m of market) {

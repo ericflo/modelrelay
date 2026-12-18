@@ -36,7 +36,8 @@ use crate::secrets::{SecretBox, random_hex, sha256_hex};
 use crate::spend::spent_today;
 use crate::state::{
     AssignmentSpan, CredentialRecord, DrainTarget, EventRecord, ImageRequest, InstanceRecord,
-    ModelKey, ModelNote, ModelRecord, RemoteView, Scope, SettingsRecord, WorkerLoad, scoped_key,
+    ModelKey, ModelNote, ModelRecord, RemoteView, Scope, SettingsRecord, WarmLeaseRecord,
+    WorkerLoad, scoped_key,
 };
 use crate::store::{FleetStore, RecordKind, StoreError, StoredRecord};
 
@@ -270,8 +271,11 @@ pub struct WorkerGrant {
     pub instance_id: String,
     /// The scope it serves.
     pub owner: Scope,
-    /// The one model it may serve.
+    /// The primary virtual model ID.
     pub model_id: String,
+    /// Every model ID this instance is authorized to serve (always starts with
+    /// `model_id`, followed by any `additional_models` and `lora_modules` keys).
+    pub served_models: Vec<String>,
 }
 
 /// What the relay tells an instance in reply to a progress report.
@@ -337,6 +341,7 @@ pub(crate) struct Inner {
     pub(crate) credentials: BTreeMap<(Scope, CredentialProvider), CredentialRecord>,
     pub(crate) settings: HashMap<Scope, FleetSettings>,
     pub(crate) instances: BTreeMap<String, InstanceRecord>,
+    pub(crate) leases: BTreeMap<(Scope, String), WarmLeaseRecord>,
     pub(crate) tokens: HashMap<String, String>,
     pub(crate) worker_tokens: HashMap<String, String>,
     pub(crate) events: VecDeque<EventRecord>,
@@ -414,6 +419,16 @@ impl Inner {
                 let event = serde_json::from_value::<EventRecord>(record.value).ok()?;
                 self.events.push_back(event);
             }
+            RecordKind::Lease => {
+                let lease = serde_json::from_value::<WarmLeaseRecord>(record.value).ok()?;
+                let key = (lease.owner.clone(), lease.lease_id.clone());
+                let misplaced = record.key != scoped_key(&key.0, &key.1);
+                if misplaced {
+                    self.save_lease_record(&lease);
+                }
+                self.leases.insert(key, lease);
+                return misplaced.then_some((RecordKind::Lease, record.key));
+            }
         }
         None
     }
@@ -468,6 +483,74 @@ impl Inner {
             self.pending
                 .push(Write::Put(RecordKind::Instance, id.to_string(), value));
         }
+    }
+
+    pub(crate) fn save_lease(&mut self, key: &(Scope, String)) {
+        if let Some(record) = self.leases.get(key).cloned() {
+            self.save_lease_record(&record);
+        }
+    }
+
+    fn save_lease_record(&mut self, record: &WarmLeaseRecord) {
+        if let Ok(value) = serde_json::to_value(record) {
+            self.pending.push(Write::Put(
+                RecordKind::Lease,
+                scoped_key(&record.owner, &record.lease_id),
+                value,
+            ));
+        }
+    }
+
+    /// Removes expired warm leases from memory and queues their deletion from
+    /// the backing store.
+    pub(crate) fn prune_expired_leases(&mut self, now: u64) {
+        let expired: Vec<(Scope, String)> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| lease.expires_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(lease) = self.leases.remove(&key) {
+                self.pending.push(Write::Delete(
+                    RecordKind::Lease,
+                    scoped_key(&key.0, &key.1),
+                ));
+                self.event(
+                    now,
+                    &lease.owner,
+                    "lease_expired",
+                    lease.models.first().map(String::as_str),
+                    None,
+                    format!(
+                        "warm lease {} expired (models: {})",
+                        lease.lease_id,
+                        lease.models.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Effective per-model minimum warm instance counts from active leases.
+    pub(crate) fn active_leased_minimums(&self, now: u64) -> HashMap<ModelKey, u32> {
+        let mut out: HashMap<ModelKey, u32> = HashMap::new();
+        for lease in self.leases.values() {
+            if lease.expires_at <= now {
+                continue;
+            }
+            for model_id in &lease.models {
+                let key = (lease.owner.clone(), model_id.clone());
+                if let Some(model) = self.models.get(&key)
+                    && model.spec.enabled
+                {
+                    let floor = lease.min_instances.min(model.spec.scaling.max_instances);
+                    let entry = out.entry(key).or_insert(0);
+                    *entry = (*entry).max(floor);
+                }
+            }
+        }
+        out
     }
 
     /// Adds a line of history.
@@ -637,6 +720,27 @@ impl Inner {
         );
     }
 
+    /// Resolves a primary model ID or any served alias / `LoRA` model ID in
+    /// `owner` to the canonical `(owner, primary_model_id)` key.
+    pub(crate) fn resolve_model_key(&self, owner: &Scope, model_id: &str) -> Option<ModelKey> {
+        let direct = (owner.clone(), model_id.to_string());
+        if self.models.contains_key(&direct) {
+            return Some(direct);
+        }
+        self.models
+            .iter()
+            .find(|((scope, _), record)| {
+                scope == owner
+                    && (record
+                        .spec
+                        .additional_models
+                        .iter()
+                        .any(|alias| alias == model_id)
+                        || record.spec.lora_modules.contains_key(model_id))
+            })
+            .map(|(key, _)| key.clone())
+    }
+
     fn routes(&self, halt: Option<&str>) -> Vec<Route> {
         let mut starting = BTreeSet::new();
         for instance in self.live() {
@@ -648,34 +752,37 @@ impl Inner {
                 starting.insert((instance.owner.clone(), target_model.to_string()));
             }
         }
-        self.models
-            .values()
-            .map(|model| {
-                let key = model.key();
-                let block = self
-                    .outlooks
-                    .get(&key)
-                    .and_then(|outlook| outlook.block.clone())
-                    .or_else(|| {
-                        (!model.spec.enabled).then(|| "this virtual model is disabled".to_string())
-                    })
-                    .or_else(|| {
-                        // Until the first plan covers a new model, only what
-                        // is known for certain blocks it.
-                        halt.filter(|_| !self.outlooks.contains_key(&key))
-                            .map(str::to_string)
-                    });
-                Route {
+        let mut routes = Vec::with_capacity(self.models.len());
+        for model in self.models.values() {
+            let key = model.key();
+            let block = self
+                .outlooks
+                .get(&key)
+                .and_then(|outlook| outlook.block.clone())
+                .or_else(|| {
+                    (!model.spec.enabled).then(|| "this virtual model is disabled".to_string())
+                })
+                .or_else(|| {
+                    // Until the first plan covers a new model, only what
+                    // is known for certain blocks it.
+                    halt.filter(|_| !self.outlooks.contains_key(&key))
+                        .map(str::to_string)
+                });
+            let listing = model.listing();
+            let is_starting = starting.contains(&key);
+            for served_id in model.spec.served_models() {
+                routes.push(Route {
                     owner: model.owner.clone(),
-                    model_id: model.spec.model_id.clone(),
+                    model_id: served_id,
                     queue_timeout_secs: model.spec.scaling.cold_start_timeout_secs,
-                    block,
+                    block: block.clone(),
                     listed: model.spec.enabled,
-                    starting: starting.contains(&key),
-                    listing: model.listing(),
-                }
-            })
-            .collect()
+                    starting: is_starting,
+                    listing: listing.clone(),
+                });
+            }
+        }
+        routes
     }
 }
 
@@ -1004,10 +1111,12 @@ impl Fleet {
         let halt = self.halt();
         let (actions, strays) = self
             .with(|inner| {
+                inner.prune_expired_leases(now);
                 inner.absorb_relay(&view, now);
                 let strays = inner.absorb_listings(listings, now);
                 let models = inner.models.values().cloned().collect::<Vec<_>>();
                 let instances = inner.live().cloned().collect::<Vec<_>>();
+                let leased_minimums = inner.active_leased_minimums(now);
                 let mut clouds: HashMap<Scope, Vec<CloudKind>> = HashMap::new();
                 let mut spent: HashMap<Scope, f64> = HashMap::new();
                 let mut driver_floors: HashMap<ModelKey, u32> = HashMap::new();
@@ -1052,6 +1161,7 @@ impl Fleet {
                     clouds: &clouds,
                     spent_today: &spent,
                     driver_floors: &driver_floors,
+                    leased_minimums: &leased_minimums,
                 });
                 inner.outlooks.clear();
                 for outlook in plan.outlooks {
@@ -2159,7 +2269,9 @@ impl Fleet {
                     .as_ref()
                     .is_some_and(StartupHistory::has_deadline_history)
             {
-                self.relay.remaining_wait(&key).await.map(|d| d.as_secs())
+                self.remaining_wait_for_spec(&key.0, spec)
+                    .await
+                    .map(|d| d.as_secs())
             } else {
                 None
             };
@@ -2334,8 +2446,7 @@ impl Fleet {
                         OPTIONAL_QUOTE_WAIT
                     };
                     let wait = self
-                        .relay
-                        .remaining_wait(&key)
+                        .remaining_wait_for_spec(&key.0, spec)
                         .await
                         .map_or(OPTIONAL_QUOTE_WAIT, |left| {
                             left.saturating_sub(reserve).min(OPTIONAL_QUOTE_WAIT)
@@ -2559,6 +2670,7 @@ impl Fleet {
             .as_deref()
             .and_then(|sealed| self.secrets.open(sealed).ok());
         let source_cache_key = reuse::url_cache_dir_key(&model.spec);
+        let served_models = model.spec.served_models();
         Some(bootstrap::stage2_for_bootstrap(
             &BootSpec {
                 relay_url: public_url,
@@ -2566,6 +2678,7 @@ impl Fleet {
                 worker_token: worker_token.as_deref(),
                 instance_id: &instance.id,
                 model_id: &instance.model_id,
+                served_models: &served_models,
                 generation: instance.generation,
                 source_cache_key: source_cache_key.as_deref(),
                 plan: &plan,
@@ -2636,15 +2749,33 @@ impl Fleet {
             instance.state,
             InstanceState::Provisioning | InstanceState::Booting | InstanceState::Ready
         );
-        let wanted = inner
+        let model = inner
             .models
             .get(&instance.model_key())
-            .is_some_and(|model| model.spec.enabled);
-        (serving && wanted).then(|| WorkerGrant {
+            .filter(|model| model.spec.enabled)?;
+        let served_models = model.spec.served_models();
+        serving.then(|| WorkerGrant {
             instance_id: instance.id.clone(),
             owner: instance.owner.clone(),
             model_id: instance.model_id.clone(),
+            served_models,
         })
+    }
+
+    /// Earliest unexpired queue deadline across every model ID served by `spec`.
+    async fn remaining_wait_for_spec(
+        &self,
+        owner: &Scope,
+        spec: &modelrelay_protocol::fleet_api::VirtualModelSpec,
+    ) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for served_id in spec.served_models() {
+            let key = (owner.clone(), served_id);
+            if let Some(wait) = self.relay.remaining_wait(&key).await {
+                earliest = Some(earliest.map_or(wait, |prev| prev.min(wait)));
+            }
+        }
+        earliest
     }
 }
 
@@ -2675,7 +2806,18 @@ impl Inner {
 
     /// Merges what the relay sees into the instance records.
     fn absorb_relay(&mut self, view: &RelayView, now: u64) {
-        self.queued.clone_from(&view.queued);
+        let mut aggregated: HashMap<ModelKey, u32> = HashMap::with_capacity(view.queued.len());
+        for ((owner, model_id), waiting) in &view.queued {
+            if *waiting == 0 {
+                continue;
+            }
+            let target = self
+                .resolve_model_key(owner, model_id)
+                .unwrap_or_else(|| (owner.clone(), model_id.clone()));
+            let entry = aggregated.entry(target).or_insert(0);
+            *entry = entry.saturating_add(*waiting);
+        }
+        self.queued = aggregated;
         let mut said = Vec::new();
         for instance in self.instances.values_mut() {
             if instance.state == InstanceState::Terminated {
@@ -2712,7 +2854,7 @@ impl Inner {
         for key in learned {
             self.save_model(&key);
         }
-        for (key, waiting) in &view.queued {
+        for (key, waiting) in &self.queued {
             if *waiting > 0 && self.models.contains_key(key) {
                 self.notes.entry(key.clone()).or_default().last_request_at = Some(now);
             }

@@ -5319,3 +5319,138 @@ async fn a_relay_without_durable_state_registers_models_and_rents_nothing() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(runpod.launches().len(), 0);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multi_lora_virtual_model_serves_all_adapters_from_one_gpu_and_supports_warm_leases() {
+    let relay = Relay::start().await;
+    let runpod = relay.runpod().await;
+    runpod.set_offers(vec![runpod.offer("h100-1", "H100", 80, 2.5)]);
+
+    // Register one vLLM virtual model with two LoRA adapters.
+    let (status, registered) = relay
+        .call(
+            reqwest::Method::PUT,
+            "/v1/virtual-models/aex-studio-inkling",
+            Some(&relay.key),
+            Some(json!({
+                "type": "vllm",
+                "source": "thinkingmachines/Inkling-2-Mini",
+                "lora_modules": {
+                    "aex-director-v3": "org/director-lora",
+                    "aex-scene-craft-v5": "org/scene-craft-lora"
+                },
+                "constraints": { "min_vram_gb": 80 },
+                "scaling": { "min_instances": 0, "max_instances": 1 }
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{registered}");
+
+    // Another virtual model cannot hijack an adapter ID already served by the bundle.
+    let (status, conflict) = relay
+        .call(
+            reqwest::Method::PUT,
+            "/v1/virtual-models/aex-director-v3",
+            Some(&relay.key),
+            Some(json!({
+                "type": "vllm",
+                "source": "org/other"
+            })),
+        )
+        .await;
+    assert_eq!(status, 409, "{conflict}");
+
+    // GET /v1/models lists the base + every LoRA adapter as cold virtual models.
+    let listed = relay.model_ids("/v1/models", &relay.key).await;
+    assert!(listed.iter().any(|id| id == "aex-studio-inkling"), "{listed:?}");
+    assert!(listed.iter().any(|id| id == "aex-director-v3"), "{listed:?}");
+    assert!(listed.iter().any(|id| id == "aex-scene-craft-v5"), "{listed:?}");
+
+    // A Warm Lease referencing a LoRA adapter resolves to the owning virtual model
+    // and pre-warms ONE GPU immediately without any inference request queued.
+    let (status, lease) = relay
+        .call(
+            reqwest::Method::POST,
+            "/v1/fleet/leases",
+            Some(&relay.key),
+            Some(json!({
+                "lease_id": "aex-session-test",
+                "models": ["aex-director-v3", "aex-scene-craft-v5", "nonexistent-external"],
+                "ttl_secs": 600,
+                "reason": "test film production"
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{lease}");
+    assert_eq!(lease["lease_id"], "aex-session-test");
+    assert_eq!(lease["models"], json!(["aex-studio-inkling"]));
+    assert_eq!(lease["unresolved_models"], json!(["nonexistent-external"]));
+
+    let (status, leases) = relay
+        .call(reqwest::Method::GET, "/v1/fleet/leases", Some(&relay.key), None)
+        .await;
+    assert_eq!(status, 200, "{leases}");
+    assert_eq!(leases["data"].as_array().map(Vec::len), Some(1));
+
+    // Workload snapshot exposes the active warm lease for the agentic manager.
+    let (status, snap) = relay
+        .call(
+            reqwest::Method::GET,
+            "/v1/workload/snapshot",
+            Some(&relay.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{snap}");
+    assert_eq!(snap["warm_leases"].as_array().map(Vec::len), Some(1));
+
+    // Wait for the pre-warm launch driven purely by the warm lease.
+    let (_instance_id, token) = first_launch(&runpod).await;
+    assert_eq!(runpod.launches().len(), 1);
+
+    let backend = spawn_backend().await;
+    let daemon = tokio::spawn(worker(&relay, backend, &token, &["*"]).run());
+
+    // Both LoRA adapters are immediately served by the single managed worker.
+    for target_model in ["aex-director-v3", "aex-scene-craft-v5"] {
+        let resp = timeout(
+            Duration::from_secs(30),
+            relay
+                .http
+                .post(relay.url("/v1/chat/completions"))
+                .bearer_auth(&relay.key)
+                .json(&json!({
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send(),
+        )
+        .await
+        .expect("served by shared worker")
+        .expect("http ok");
+        assert_eq!(resp.status().as_u16(), 200, "model={target_model}");
+    }
+    assert_eq!(
+        runpod.launches().len(),
+        1,
+        "requests to multiple LoRAs must reuse the single shared GPU"
+    );
+
+    // Releasing the lease succeeds and removes it from active leases.
+    let (status, _) = relay
+        .call(
+            reqwest::Method::DELETE,
+            "/v1/fleet/leases/aex-session-test",
+            Some(&relay.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (_, after) = relay
+        .call(reqwest::Method::GET, "/v1/fleet/leases", Some(&relay.key), None)
+        .await;
+    assert_eq!(after["data"].as_array().map(Vec::len), Some(0));
+
+    daemon.abort();
+}
