@@ -104,7 +104,11 @@ pub struct World<'a> {
 /// Effective warm floor for `model`: max of its configured `min_instances` and
 /// any active client warm lease floor, capped at `max_instances`.
 fn effective_min_instances(world: &World<'_>, model: &ModelRecord) -> u32 {
-    let leased = world.leased_minimums.get(&model.key()).copied().unwrap_or(0);
+    let leased = world
+        .leased_minimums
+        .get(&model.key())
+        .copied()
+        .unwrap_or(0);
     model
         .spec
         .scaling

@@ -944,7 +944,7 @@ async fn runpod_separates_accounts_and_each_stock_requirement() {
             &first,
             Need {
                 min_driver_cuda: Some(13),
-            min_cuda_version: None,
+                min_cuda_version: None,
                 ..need()
             },
             "Bearer one-1-4-16-13.0",

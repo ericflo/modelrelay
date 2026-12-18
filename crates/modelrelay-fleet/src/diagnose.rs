@@ -671,7 +671,8 @@ pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
         let found = diagnose(Some(&spec("dockerfile", &[])), SERVER_EXITED, driver_log);
         assert!(!found.hold, "driver mismatch should retry on another host");
         assert!(
-            found.reason.contains("NVIDIA driver") && found.reason.contains("cudaErrorCallRequiresNewerDriver"),
+            found.reason.contains("NVIDIA driver")
+                && found.reason.contains("cudaErrorCallRequiresNewerDriver"),
             "{}",
             found.reason
         );

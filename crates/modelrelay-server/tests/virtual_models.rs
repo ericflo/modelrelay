@@ -5363,9 +5363,18 @@ async fn multi_lora_virtual_model_serves_all_adapters_from_one_gpu_and_supports_
 
     // GET /v1/models lists the base + every LoRA adapter as cold virtual models.
     let listed = relay.model_ids("/v1/models", &relay.key).await;
-    assert!(listed.iter().any(|id| id == "aex-studio-inkling"), "{listed:?}");
-    assert!(listed.iter().any(|id| id == "aex-director-v3"), "{listed:?}");
-    assert!(listed.iter().any(|id| id == "aex-scene-craft-v5"), "{listed:?}");
+    assert!(
+        listed.iter().any(|id| id == "aex-studio-inkling"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().any(|id| id == "aex-director-v3"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().any(|id| id == "aex-scene-craft-v5"),
+        "{listed:?}"
+    );
 
     // A Warm Lease referencing a LoRA adapter resolves to the owning virtual model
     // and pre-warms ONE GPU immediately without any inference request queued.
@@ -5388,7 +5397,12 @@ async fn multi_lora_virtual_model_serves_all_adapters_from_one_gpu_and_supports_
     assert_eq!(lease["unresolved_models"], json!(["nonexistent-external"]));
 
     let (status, leases) = relay
-        .call(reqwest::Method::GET, "/v1/fleet/leases", Some(&relay.key), None)
+        .call(
+            reqwest::Method::GET,
+            "/v1/fleet/leases",
+            Some(&relay.key),
+            None,
+        )
         .await;
     assert_eq!(status, 200, "{leases}");
     assert_eq!(leases["data"].as_array().map(Vec::len), Some(1));
@@ -5448,7 +5462,12 @@ async fn multi_lora_virtual_model_serves_all_adapters_from_one_gpu_and_supports_
         .await;
     assert_eq!(status, 204);
     let (_, after) = relay
-        .call(reqwest::Method::GET, "/v1/fleet/leases", Some(&relay.key), None)
+        .call(
+            reqwest::Method::GET,
+            "/v1/fleet/leases",
+            Some(&relay.key),
+            None,
+        )
         .await;
     assert_eq!(after["data"].as_array().map(Vec::len), Some(0));
 

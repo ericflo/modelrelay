@@ -514,10 +514,8 @@ impl Inner {
             .collect();
         for key in expired {
             if let Some(lease) = self.leases.remove(&key) {
-                self.pending.push(Write::Delete(
-                    RecordKind::Lease,
-                    scoped_key(&key.0, &key.1),
-                ));
+                self.pending
+                    .push(Write::Delete(RecordKind::Lease, scoped_key(&key.0, &key.1)));
                 self.event(
                     now,
                     &lease.owner,

@@ -504,7 +504,8 @@ impl VirtualModelSpec {
     /// deduplicated in stable order with `model_id` first.
     #[must_use]
     pub fn served_models(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(1 + self.additional_models.len() + self.lora_modules.len());
+        let mut out =
+            Vec::with_capacity(1 + self.additional_models.len() + self.lora_modules.len());
         out.push(self.model_id.clone());
         for id in &self.additional_models {
             let trimmed = id.trim();

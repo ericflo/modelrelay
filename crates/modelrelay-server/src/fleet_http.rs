@@ -943,7 +943,11 @@ async fn delete_lease_handler(
         Ok(access) => access,
         Err(response) => return *response,
     };
-    match state.fleet.delete_warm_lease(&access.owner, &lease_id).await {
+    match state
+        .fleet
+        .delete_warm_lease(&access.owner, &lease_id)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => api_error(error),
     }

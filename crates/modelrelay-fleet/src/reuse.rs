@@ -190,9 +190,7 @@ fn check_cuda_compat(
             Some(have_major) if have_major == need_major && need_minor > 0 => {
                 Err("NVIDIA driver minor version is unverified for target model")
             }
-            None if need_minor > 0
-                || instance.min_driver_cuda.is_none_or(|m| m < need_major) =>
-            {
+            None if need_minor > 0 || instance.min_driver_cuda.is_none_or(|m| m < need_major) => {
                 Err("NVIDIA driver version is unverified for target model")
             }
             _ => Ok(()),

@@ -608,7 +608,8 @@ fn vllm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, St
             if spec.lora_modules.is_empty() {
                 "\"$MR_MODEL_PATH\"".to_string()
             } else {
-                plan.prepare.push_str("MR_BASE_MODEL_PATH=\"$MR_MODEL_PATH\"\n");
+                plan.prepare
+                    .push_str("MR_BASE_MODEL_PATH=\"$MR_MODEL_PATH\"\n");
                 "\"$MR_BASE_MODEL_PATH\"".to_string()
             }
         }
@@ -1626,8 +1627,16 @@ mod tests {
             planned.prepare
         );
         assert!(planned.prepare.contains("MR_LORA_0=\"$MR_LORA_PATH\""));
-        assert!(planned.command.contains("--enable-lora"), "{}", planned.command);
-        assert!(planned.command.contains("--max-loras 2"), "{}", planned.command);
+        assert!(
+            planned.command.contains("--enable-lora"),
+            "{}",
+            planned.command
+        );
+        assert!(
+            planned.command.contains("--max-loras 2"),
+            "{}",
+            planned.command
+        );
         assert!(
             planned
                 .command
