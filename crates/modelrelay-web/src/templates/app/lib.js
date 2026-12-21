@@ -516,6 +516,10 @@
           if (st.instances_ready) parts.push(st.instances_ready + ' rented');
           if (st.instances_starting) parts.push(st.instances_starting + ' starting');
           if (st.state === 'ready') parts.push(st.in_flight_requests ? fmt.plural(st.in_flight_requests, 'request') + ' in flight' : 'idle');
+          if (st.scale_down && !m.queued) {
+            if (st.scale_down.eligible) parts.push(st.scale_down.eligible + ' eligible for scale-down');
+            else if (st.scale_down.next_at) parts.push('scale-down possible at ' + fmt.clock(st.scale_down.next_at));
+          }
         }
         if (m.leases.length && st.state !== 'blocked' && st.state !== 'disabled') {
           var maxLeft = m.leases.reduce(function(best, l) { return Math.max(best, L.leaseRemaining(l)); }, 0);

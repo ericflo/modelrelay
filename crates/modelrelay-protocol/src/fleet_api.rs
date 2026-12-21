@@ -544,6 +544,19 @@ pub enum VirtualModelState {
     Disabled,
 }
 
+/// Advice for the agent about surplus ready replicas. The last replica has
+/// its own idle policy and is never included here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaleDownStatus {
+    /// Ready instances to retain at the current demand and warm minimum.
+    pub keep_ready: u32,
+    /// Extra instances above that target for at least the idle timeout.
+    pub eligible: u32,
+    /// Unix seconds when another extra instance qualifies if demand stays low.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<u64>,
+}
+
 /// Live status of a virtual model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualModelStatus {
@@ -560,6 +573,9 @@ pub struct VirtualModelStatus {
     pub waiting_for_slot: bool,
     /// Requests being served by this model's instances.
     pub in_flight_requests: u32,
+    /// Sustained spare capacity observed by the fleet in agentic mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_down: Option<ScaleDownStatus>,
     /// Why the last launch failed, if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,

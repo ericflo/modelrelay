@@ -172,7 +172,7 @@
       if ((c.gpu_models || []).length) ask += ' · ' + c.gpu_models.join(', ') + ' only';
       var scaling = [
         (s.min_instances || 0) + ' to ' + (s.max_instances || 1) + ' machines',
-        'given back after ' + fmt.duration(s.idle_timeout_secs) + ' idle'
+        fmt.duration(s.idle_timeout_secs) + ' idle timeout'
       ];
       if (s.max_concurrency) scaling.push('limit of ' + s.max_concurrency + ' requests per machine');
       if (s.scale_up_at_concurrency && s.max_instances > 1) scaling.push('scale up at ' + s.scale_up_at_concurrency + ' per machine');
@@ -180,6 +180,15 @@
       facts.appendChild(fact('Served by', L.runtime(v.runtime) + (v.source ? ' · ' + v.source : '')));
       facts.appendChild(fact('Rents', ask));
       facts.appendChild(fact('Scaling', scaling.join(' · ')));
+      if (st.scale_down && !m.queued) {
+        var down = st.scale_down;
+        var keep = Math.max(down.keep_ready, st.instances_ready - down.eligible);
+        var review = down.eligible
+          ? 'The agent can release ' + fmt.plural(down.eligible, 'machine') + ' and keep ' + keep + ' ready.'
+          : 'The agent is waiting for the idle timeout.';
+        if (down.next_at) review += ' If demand stays low, ' + (down.eligible ? 'another' : 'one') + ' qualifies at ' + fmt.clock(down.next_at) + '.';
+        facts.appendChild(fact('Scale-down', review));
+      }
       facts.appendChild(fact('Last request', st.last_request_at ? fmt.ago(st.last_request_at) : 'never'));
       if (m.aliases.length) {
         var aliasFact = fact('Additional model IDs', L.chips(m.aliases, 24));

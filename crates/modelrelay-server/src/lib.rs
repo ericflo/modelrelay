@@ -197,6 +197,7 @@ impl ProxyServerCore {
             if !worker.visible_to_owner(account) {
                 continue;
             }
+            let in_flight = worker.workload_in_flight();
             let mut consecutive_errors = 0_u32;
             for model in &worker.models {
                 if let Some(metrics) = self.routing_state.worker_metrics_snapshot(worker_id, model)
@@ -211,9 +212,9 @@ impl ProxyServerCore {
                     slots.1 = slots
                         .1
                         .saturating_add(u32::try_from(worker.max_concurrent).unwrap_or(u32::MAX));
-                    slots.2 = slots.2.saturating_add(
-                        u32::try_from(worker.in_flight_requests.len()).unwrap_or(u32::MAX),
-                    );
+                    slots.2 = slots
+                        .2
+                        .saturating_add(u32::try_from(in_flight).unwrap_or(u32::MAX));
                 }
                 if model != "*" {
                     let ctx = worker
@@ -248,7 +249,7 @@ impl ProxyServerCore {
                 worker_name: worker.worker_name.clone(),
                 provider: worker.provider.clone(),
                 models: worker.models.clone(),
-                in_flight: worker.in_flight_requests.len(),
+                in_flight,
                 max_concurrent: worker.max_concurrent,
                 is_draining: worker.is_draining,
                 managed_instance_id: worker.managed_instance.clone(),
@@ -301,7 +302,7 @@ impl ProxyServerCore {
                     slots = slots
                         .saturating_add(u32::try_from(worker.max_concurrent).unwrap_or(u32::MAX));
                     busy = busy.saturating_add(
-                        u32::try_from(worker.in_flight_requests.len()).unwrap_or(u32::MAX),
+                        u32::try_from(worker.workload_in_flight()).unwrap_or(u32::MAX),
                     );
                 }
             }
@@ -492,7 +493,7 @@ impl ProxyServerCore {
             if matches {
                 ready += 1;
                 total_slots += worker.max_concurrent;
-                busy_slots += worker.in_flight_requests.len();
+                busy_slots += worker.workload_in_flight();
             }
         }
         (
@@ -941,7 +942,7 @@ impl ProxyServerCore {
             {
                 ready += 1;
                 slots += w.max_concurrent;
-                busy += w.in_flight_requests.len();
+                busy += w.workload_in_flight();
             }
         }
         let (model_q, acct_q) = self
@@ -1053,7 +1054,7 @@ impl ProxyServerCore {
                 Some(ManagedWorkerInfo {
                     instance_id: worker.managed_instance.clone()?,
                     worker_id: worker_id.clone(),
-                    in_flight_count: worker.in_flight_requests.len(),
+                    in_flight_count: worker.workload_in_flight(),
                     is_draining: worker.is_draining,
                     listing: worker
                         .models
@@ -1329,6 +1330,7 @@ impl ProxyServerCore {
                 max_ws_message_bytes: worker_max_ws_message_bytes,
                 reported_load: current_load,
                 in_flight_requests: Vec::new(),
+                in_flight_probes: 0,
                 is_draining: false,
                 graceful_shutdown_deadline: None,
                 managed_instance: self.pending_managed_instance.clone(),
@@ -1825,32 +1827,31 @@ impl ProxyServerCore {
         request_id: &str,
         record_completed: bool,
     ) -> Option<DispatchAssignment> {
-        let should_disconnect_after_finish = {
-            let worker = self.workers.get_mut(worker_id)?;
-            let position = worker
-                .in_flight_requests
-                .iter()
-                .position(|active_request_id| active_request_id == request_id)?;
-            worker.in_flight_requests.remove(position);
-            worker.reported_load = worker.reported_load.saturating_sub(1);
-            worker.is_draining && worker.in_flight_requests.is_empty()
-        };
+        let worker = self.workers.get_mut(worker_id)?;
+        let position = worker
+            .in_flight_requests
+            .iter()
+            .position(|active_request_id| active_request_id == request_id)?;
+        worker.in_flight_requests.remove(position);
+        worker.reported_load = worker.reported_load.saturating_sub(1);
         if let Some(ActiveRequestState::InFlight { request, .. }) =
             self.active_requests.remove(request_id)
-            && record_completed
-            && !request.is_internal_probe
         {
-            self.workload_telemetry.record_outcome(
-                request.owner_key_id.as_str(),
-                &request.model,
-                workload_telemetry::OutcomeKind::Completed,
-                None,
-                workload_telemetry::now_unix_ms(),
-            );
+            if request.is_internal_probe {
+                worker.in_flight_probes -= 1;
+            } else if record_completed {
+                self.workload_telemetry.record_outcome(
+                    request.owner_key_id.as_str(),
+                    &request.model,
+                    workload_telemetry::OutcomeKind::Completed,
+                    None,
+                    workload_telemetry::now_unix_ms(),
+                );
+            }
         }
         self.pending_http_response_senders.remove(request_id);
 
-        if should_disconnect_after_finish {
+        if worker.is_draining && worker.in_flight_requests.is_empty() {
             tracing::info!(worker_id = %worker_id, "draining worker finished last request");
             self.graceful_shutdown_disconnect_reasons.insert(
                 worker_id.to_string(),
@@ -2431,6 +2432,7 @@ impl ProxyServerCore {
         // Transparently fail over to a healthy alternate worker when a worker
         // fails with `backend_error` before streaming any bytes to the client.
         if code == "backend_error"
+            && !request.is_internal_probe
             && !has_emitted_chunk
             && cancellation.is_none()
             && request.requeue_count == 0
@@ -3057,6 +3059,14 @@ impl ProxyServerCore {
         let mut requeued_requests = Vec::new();
 
         for (request_id, mut request, cancellation, has_emitted_chunk) in in_flight_records {
+            // Only the original worker can answer its own metadata probe.
+            // Requeueing it would create demand after the last worker left.
+            if request.is_internal_probe {
+                let reason = RequestFailureReason::NoWorkersAvailable;
+                self.fail_pending_http_response(&request_id, reason);
+                failed_requests.push(RequestFailure { request_id, reason });
+                continue;
+            }
             if cancellation.is_some() {
                 self.fail_pending_http_response(
                     &request_id,
@@ -4190,6 +4200,9 @@ impl ProxyServerCore {
 
         let (worker_name, target_model) = if let Some(worker) = self.workers.get_mut(worker_id) {
             worker.in_flight_requests.push(request.request_id.clone());
+            if request.is_internal_probe {
+                worker.in_flight_probes += 1;
+            }
             worker.reported_load = worker.reported_load.saturating_add(1);
             let resolved = resolve_worker_native_model(
                 worker,
@@ -4810,6 +4823,8 @@ struct WorkerState {
     max_ws_message_bytes: usize,
     reported_load: usize,
     in_flight_requests: Vec<String>,
+    /// Subset of in-flight requests sent by the relay to learn worker metadata.
+    in_flight_probes: usize,
     is_draining: bool,
     graceful_shutdown_deadline: Option<Instant>,
     /// The fleet instance this worker runs on, when the fleet started it.
@@ -4819,6 +4834,12 @@ struct WorkerState {
 }
 
 impl WorkerState {
+    /// Probes occupy routing slots but do not create demand for a GPU. Keep
+    /// threshold checks constant-time per worker on the dispatch path.
+    fn workload_in_flight(&self) -> usize {
+        self.in_flight_requests.len() - self.in_flight_probes
+    }
+
     fn selection_load(&self) -> usize {
         self.reported_load.max(self.in_flight_requests.len())
     }
@@ -5054,6 +5075,64 @@ mod tests {
             model_metadata: ModelMetadataMap::new(),
             max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }
+    }
+
+    #[test]
+    fn metadata_probes_use_worker_slots_without_creating_scaling_demand() {
+        use crate::testing::ACCOUNT;
+        use modelrelay_protocol::workload_api::WorkloadStreamEvent;
+
+        let mut core = ProxyServerCore::new();
+        let id = core
+            .register_managed_worker(
+                "local",
+                register_message("gpu", &["m"], 3, None),
+                ACCOUNT.into(),
+                "instance",
+                "m",
+            )
+            .worker_id;
+        core.register_worker_notifier(&id, std::sync::Arc::default());
+        core.scale_up_thresholds
+            .insert(ACCOUNT.into(), [("m".into(), 2)].into());
+        let mut events = core.workload_hub().subscribe();
+        let probe = core.submit_worker_models_probe(&id).expect("probe");
+        assert_eq!(core.managed_workers()[0].in_flight_count, 0);
+        let snapshot = core.workload_core_snapshot("local", ACCOUNT);
+        assert_eq!(snapshot.workers[0].in_flight, 0);
+        assert_eq!(snapshot.model_queues[0].in_flight, 0);
+        assert_eq!(snapshot.model_catalog[0].in_flight, 0);
+        assert_eq!(core.model_capacity_summary(ACCOUNT, "m").4, 0);
+
+        for count in 1..=2 {
+            assert!(matches!(
+                core.submit_request("local", "m"),
+                SubmissionOutcome::Dispatched(_)
+            ));
+            assert_eq!(core.managed_workers()[0].in_flight_count, count);
+            if count == 1 {
+                assert!(events.try_recv().is_err());
+            }
+        }
+        let WorkloadStreamEvent::Demand(event) = events.try_recv().unwrap() else {
+            panic!("expected a demand event")
+        };
+        assert_eq!(event.busy_slots_for_model, 2);
+        assert!(!core.worker_has_capacity(&id));
+
+        core.finish_request(&id, &probe.request_id);
+        assert!(core.worker_has_capacity(&id));
+        assert_eq!(core.managed_workers()[0].in_flight_count, 2);
+        let probe = core
+            .submit_worker_models_probe_path(&id, "/models")
+            .unwrap();
+        let disconnected = core.disconnect_worker(&id).unwrap();
+        assert_eq!(disconnected.requeued_request_ids.len(), 2);
+        assert!(
+            !disconnected
+                .requeued_request_ids
+                .contains(&probe.request_id)
+        );
     }
 
     #[test]

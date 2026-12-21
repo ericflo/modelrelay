@@ -842,6 +842,9 @@ pub struct ModelNote {
     pub last_request_at: Option<u64>,
     /// Unix seconds since which it has had more instances than it needs.
     pub surplus_since: Option<u64>,
+    /// In agentic mode, when each ready replica count above the target
+    /// became surplus. Index n tracks the capacity provided by replica n + 1.
+    pub ready_surplus_since: Vec<Option<u64>>,
     /// Launches in a row that failed.
     pub failures: u32,
     /// Unix seconds before which no new launch is tried.

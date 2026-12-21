@@ -63,6 +63,22 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
 5. **Self-hosted brain (virtual, real, or grouped)**: Pick any model in your account — a self-hosted local worker model, a cloud-backed virtual model, or a `UnifiedPool` grouped model combining both. Every request the agent sends carries `X-ModelRelay-Internal-Agent: 1` so the agent's own inference never triggers recursive demand events.
    - **Self-bootstrap safeguard**: When `auto_bootstrap_agent_model` is enabled (the default) and the agent's own selected model is a cold virtual model with zero running instances, the relay automatically launches one instance so the agent can wake up without deadlocking.
 
+## Scale-down after a burst
+
+On each fleet observation the relay compares ready capacity with the target
+for current demand, including the configured and leased minimums. Each extra
+replica gets its own `idle_timeout_secs` timer. Traffic on the remaining
+capacity can continue. A queue clears the timers, and a rebound in demand
+clears the timers for the replicas it needs. Timers restart on relay restart.
+
+While there is spare capacity, the model's `status.scale_down` in
+`GET /v1/virtual-models` and `GET /v1/workload/snapshot` reports the ready
+target (`keep_ready`), how many replicas have completed their timers
+(`eligible`), and the next expiry in Unix seconds (`next_at`, when pending).
+Section 5 of the briefing recommends how many replicas the agent can release.
+The agent checks current demand and operator policy and can drain busy workers
+gracefully. The last replica follows the separate idle rules in Section 7.
+
 ## Safety guardrails (always enforced in Rust)
 
 Switching an account to `orchestrator_mode: "agentic"` replaces only the deterministic scaling, hedging, and idle-drain rules. The Rust relay (`modelrelay-fleet`) continues to enforce unconditionally:

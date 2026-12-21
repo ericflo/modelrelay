@@ -527,10 +527,15 @@ describe("formatWorkloadBriefing", () => {
     const baseVm = snap.virtual_models[0]!;
     const baseQueue = snap.model_queues[0]!;
     const baseInst = snap.live_instances[0]!;
+    baseVm.status = {
+      state: "ready", instances_ready: 2, instances_starting: 0, queued_requests: 0,
+      in_flight_requests: 0, last_request_at: now - 1_200,
+    };
     // Dormant image model: idle 5 hours, 0 traffic in 1h, 120s idle target
     snap.virtual_models.push({
       ...baseVm,
       model_id: "acme/dormant-img",
+      status: { ...baseVm.status, instances_ready: 1, last_request_at: now - 18_000 },
       scaling: { ...baseVm.scaling, idle_timeout_secs: 120 },
     });
     snap.model_queues.push({
@@ -618,6 +623,56 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /Policy Hygiene Notice: Pruned 12 stale hold-forever policy notes\./);
     assert.match(text, /inst-qwen-1.*\[EXCESS SPARE: 2 live boxes idle past target — scale down\]/);
     assert.match(text, /inst-img-1.*\[DORMANT >=1h, 0 req\/1h — WIND DOWN\]/);
+  });
+
+  it("distinguishes sustained spare capacity from model silence and protects the remaining replicas", () => {
+    const snap = sampleSnapshot();
+    const vm = snap.virtual_models[0]!;
+    const now = snap.timestamp_unix;
+    vm.additional_models = ["chat"];
+    vm.scaling.scale_up_at_concurrency = 3;
+    vm.status.instances_ready = 2;
+    vm.status.queued_requests = 0;
+    vm.status.in_flight_requests = 2;
+    vm.status.scale_down = { keep_ready: 1, eligible: 0, next_at: now + 30 };
+    const mq = snap.model_queues[0]!;
+    mq.queued_now = 0;
+    mq.ready_workers = 2;
+    mq.in_flight = 2;
+    snap.model_queues.push({ ...mq, model_id: "chat", last_request_at: now });
+    snap.live_instances[0]!.in_flight = 1;
+    snap.live_instances.push({ ...snap.live_instances[0]!, id: "inst-live-2", worker_id: "w-2" });
+    snap.workers[0]!.in_flight = 1;
+    snap.workers.push({ ...snap.workers[0]!, worker_id: "w-2", managed_instance_id: "inst-live-2" });
+    snap.warm_leases = [{
+      lease_id: "session", account_id: snap.account_id, models: ["chat"], min_instances: 1,
+      ttl_secs: 900, created_at: now, updated_at: now, expires_at: now + 900, remaining_secs: 900,
+    }];
+    const render = () => formatWorkloadBriefing(snap, [], {
+      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+    });
+    assert.match(render(), /next surplus check in 30s/);
+    assert.doesNotMatch(render(), /SCALE DOWN/);
+
+    vm.status.scale_down = { keep_ready: 1, eligible: 1 };
+    assert.match(render(), /WARM LEASE ACTIVE.*\[SCALE DOWN 1 of 2 ready.*keep at least 1.*graceful drain/);
+    // The snapshot can be newer than the last fleet tick. An alias queue,
+    // a demand rebound or a raised floor must invalidate the recommendation.
+    snap.model_queues[1]!.queued_now = 1;
+    assert.doesNotMatch(render(), /SCALE DOWN/);
+    snap.model_queues[1]!.queued_now = 0;
+    snap.model_queues[1]!.in_flight = 3;
+    assert.doesNotMatch(render(), /SCALE DOWN/);
+    snap.model_queues[1]!.in_flight = 2;
+    snap.live_instances[1]!.state = "draining";
+    assert.doesNotMatch(render(), /SCALE DOWN/);
+    snap.live_instances[1]!.state = "ready";
+    snap.warm_leases[0]!.min_instances = 2;
+    assert.doesNotMatch(render(), /SCALE DOWN/);
+    snap.warm_leases = [];
+    vm.scaling.min_instances = 2;
+    assert.doesNotMatch(render(), /SCALE DOWN|WIND DOWN/);
+    assert.match(render(), /PINNED BY MIN_INSTANCES/);
   });
 
   it("identifies stale hold-forever policy notes while preserving factual notes and clamping length", () => {
@@ -759,6 +814,7 @@ describe("formatWorkloadBriefing", () => {
       {
         ...baseVm,
         model_id: "aex-studio-inkling",
+        status: { ...baseVm.status, queued_requests: 0, in_flight_requests: 0, last_request_at: now - 60 },
         lora_modules: {
           "aex-director-v3": "https://cdn.example.com/director/",
           "aex-scene-craft-v5": "https://cdn.example.com/scene/",

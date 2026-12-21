@@ -1187,6 +1187,8 @@ impl Fleet {
                 for outlook in plan.outlooks {
                     let note = inner.notes.entry(outlook.key.clone()).or_default();
                     note.surplus_since = outlook.surplus_since;
+                    note.ready_surplus_since
+                        .clone_from(&outlook.ready_surplus_since);
                     inner.outlooks.insert(outlook.key.clone(), outlook);
                 }
                 inner.notes.retain(|key, _| inner.models.contains_key(key));

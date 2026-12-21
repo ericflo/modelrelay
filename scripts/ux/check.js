@@ -205,6 +205,8 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
     await p.locator('.mrow', { hasText: 'acme/qwen3-coder' }).locator('.mrow-toggle').click();
     const open = p.locator('.mrow.is-open');
     ok('models: an open model lists its machines', (await open.locator('.dtable tbody tr').count()) === 2 && (await open.locator('.fact').count()) >= 5);
+    ok('models: scale-down shows how many machines can be released while traffic continues',
+      (await open.textContent()).includes('1 eligible for scale-down') && (await open.textContent()).includes('release 1 machine and keep 1 ready'));
     const firstMachine = await open.locator('.dtable tbody tr').first().textContent();
     ok('models: a rented machine says what it is', /RTX A6000.*RunPod/.test(firstMachine), firstMachine);
     await p.waitForTimeout(5600);

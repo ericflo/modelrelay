@@ -151,6 +151,7 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
             queued_requests: 0,
             waiting_for_slot: false,
             in_flight_requests: 0,
+            scale_down: None,
             last_error: halt.map(str::to_string),
             last_request_at: None,
         },
@@ -175,6 +176,10 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
         {
             starting += 1;
         }
+    }
+    if ready != status.instances_ready {
+        // A launch or drain since the last observation invalidates its advice.
+        status.scale_down = None;
     }
     status.instances_ready = ready;
     status.instances_starting = starting;

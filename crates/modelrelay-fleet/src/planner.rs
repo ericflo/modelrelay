@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use modelrelay_protocol::fleet_api::{
-    CloudKind, FleetSettings, InstanceState, OrchestratorMode, VirtualModelState,
+    CloudKind, FleetSettings, InstanceState, OrchestratorMode, ScaleDownStatus, VirtualModelState,
     VirtualModelStatus,
 };
 
@@ -129,6 +129,40 @@ fn desired_instances(model: &ModelRecord, demand: u32, minimum: u32) -> u32 {
     needed.clamp(minimum, scaling.max_instances)
 }
 
+/// Track how long each additional ready replica has been unnecessary. For
+/// example, if demand falls from three replicas to two and then to one, the
+/// second replica must still get its own full timeout. Traffic that fits on
+/// the first replica can move between workers without resetting either timer.
+fn observe_ready_surplus(
+    previous: &[Option<u64>],
+    ready: u32,
+    keep_ready: u32,
+    now: u64,
+    timeout: u64,
+) -> (Vec<Option<u64>>, ScaleDownStatus) {
+    let mut since = vec![None; ready as usize];
+    let mut eligible = 0;
+    let mut next_at = None;
+    for (index, slot) in since.iter_mut().enumerate().skip(keep_ready as usize) {
+        let start = previous.get(index).copied().flatten().unwrap_or(now);
+        *slot = Some(start);
+        let due = start.saturating_add(timeout);
+        if due <= now {
+            eligible += 1;
+        } else {
+            next_at = Some(next_at.unwrap_or(due).min(due));
+        }
+    }
+    (
+        since,
+        ScaleDownStatus {
+            keep_ready,
+            eligible,
+            next_at,
+        },
+    )
+}
+
 /// One thing to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -221,6 +255,8 @@ pub struct Outlook {
     pub status: VirtualModelStatus,
     /// Since when it has had more instances than it needs.
     pub surplus_since: Option<u64>,
+    /// Per-replica surplus timers for the agent's next observation.
+    pub ready_surplus_since: Vec<Option<u64>>,
     /// Why requests for it should be refused at once rather than queued.
     pub block: Option<String>,
 }
@@ -1087,7 +1123,8 @@ fn scale<'a>(
     let now = world.now;
     let key = model.key();
     let spec = &model.spec;
-    let note = world.notes.get(&key).cloned().unwrap_or_default();
+    let default_note = ModelNote::default();
+    let note = world.notes.get(&key).unwrap_or(&default_note);
     let default_settings = FleetSettings::default();
     let settings = world
         .settings
@@ -1314,8 +1351,25 @@ fn scale<'a>(
     let mut block = off.map(str::to_string);
     let mut waiting_for_slot = false;
     let mut surplus_since = None;
+    let mut ready_surplus_since = Vec::new();
+    let mut scale_down = None;
     let agentic = settings.orchestrator_mode == OrchestratorMode::Agentic;
     if agentic {
+        // Only connected replicas of the current configuration can cover
+        // demand. A boot or an incoming reassignment cannot yet take over.
+        // The agent considers the last replica separately on model-wide idle.
+        let keep_ready = desired.max(1);
+        if off.is_none() && queued == 0 && current_ready > keep_ready {
+            let (since, advice) = observe_ready_surplus(
+                &note.ready_surplus_since,
+                current_ready,
+                keep_ready,
+                now,
+                spec.scaling.idle_timeout_secs,
+            );
+            ready_surplus_since = since;
+            scale_down = Some(advice);
+        }
         // In agentic mode, the external `pi-durable` orchestrator decides when
         // to spin up, hedge, or spin down instances. The relay still enforces
         // hard kill switches (`off`) and optionally bootstraps the agent's own
@@ -1901,11 +1955,13 @@ fn scale<'a>(
             queued_requests: queued,
             waiting_for_slot,
             in_flight_requests: in_flight,
+            scale_down,
             last_error: block.clone().or_else(|| note.last_error.clone()),
             last_request_at: note.last_request_at,
         },
         key,
         surplus_since,
+        ready_surplus_since,
         block,
     }
 }
@@ -3294,6 +3350,67 @@ mod tests {
             &fixture.plan().actions[0],
             Action::End { failed: true, .. }
         ));
+    }
+
+    #[test]
+    fn agent_tracks_spare_capacity_through_light_traffic_and_staged_scale_down() {
+        let mut m = model("chat");
+        m.spec.scaling.max_instances = 3;
+        m.spec.scaling.scale_up_at_concurrency = Some(6);
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        fixture
+            .settings
+            .entry(acct())
+            .or_default()
+            .orchestrator_mode = OrchestratorMode::Agentic;
+        fixture.leased_minimums.insert(m.key(), 1);
+        fixture.instances = ["a", "b", "c"]
+            .map(|id| instance(id, &m, InstanceState::Ready))
+            .into();
+        // The third copy has been spare for ten minutes. The second was
+        // needed right up to this tick, even though demand has now fallen.
+        fixture
+            .notes
+            .entry(m.key())
+            .or_default()
+            .ready_surplus_since = vec![None, None, Some(NOW - 600)];
+        fixture.instances[0].worker = Some(worker(4));
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(
+            plan.outlooks[0].status.scale_down,
+            Some(ScaleDownStatus {
+                keep_ready: 1,
+                eligible: 1,
+                next_at: Some(NOW + 600),
+            })
+        );
+
+        // Six requests or a higher lease floor require the second copy.
+        fixture.instances[0].worker = Some(worker(6));
+        let plan = fixture.plan();
+        let advice = plan.outlooks[0].status.scale_down.as_ref().unwrap();
+        assert_eq!(
+            (advice.keep_ready, advice.eligible, advice.next_at),
+            (2, 1, None)
+        );
+        fixture.instances[0].worker = Some(worker(1));
+        fixture.leased_minimums.insert(m.key(), 2);
+        assert_eq!(
+            fixture.plan().outlooks[0].status.scale_down.as_ref(),
+            Some(advice)
+        );
+
+        // A boot cannot stand in for a ready machine. A queue or a return
+        // to peak load clears the accumulated time.
+        fixture.instances[2] = instance("c", &m, InstanceState::Booting);
+        assert!(fixture.plan().outlooks[0].status.scale_down.is_none());
+        fixture.instances[2] = instance("c", &m, InstanceState::Ready);
+        fixture.queued.insert(m.key(), 1);
+        assert_eq!(fixture.plan().outlooks[0].ready_surplus_since, vec![]);
+        fixture.queued.clear();
+        fixture.instances[0].worker = Some(worker(12));
+        assert_eq!(fixture.plan().outlooks[0].ready_surplus_since, vec![]);
     }
 
     #[test]

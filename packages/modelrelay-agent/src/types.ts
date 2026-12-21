@@ -166,6 +166,11 @@ export interface VirtualModelStatus {
   queued_requests: number;
   waiting_for_slot?: boolean;
   in_flight_requests: number;
+  scale_down?: {
+    keep_ready: number;
+    eligible: number;
+    next_at?: number;
+  };
   last_error?: string;
   last_request_at?: number;
 }

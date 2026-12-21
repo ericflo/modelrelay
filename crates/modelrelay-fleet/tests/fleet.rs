@@ -3140,6 +3140,76 @@ async fn a_new_vllm_model_uses_stored_image_timings_and_records_its_own_image() 
 }
 
 #[tokio::test]
+async fn agent_sees_a_spare_after_a_full_timeout_below_the_concurrency_threshold() {
+    use modelrelay_protocol::fleet_api::OrchestratorMode;
+
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![
+        cloud.offer("a", "RTX 4090", 24, 0.45),
+        cloud.offer("b", "RTX 4090", 24, 0.45),
+    ]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                orchestrator_mode: OrchestratorMode::Agentic,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut chat = spec("chat");
+    chat.additional_models.push("alias".into());
+    chat.scaling.max_instances = 2;
+    chat.scaling.scale_up_at_concurrency = Some(3);
+    h.fleet.put_model(&home(), chat, true).await.unwrap();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let request = serde_json::from_value(serde_json::json!({"model_id":"chat"})).unwrap();
+        let instance = h.fleet.launch_manual(&home(), request).await.unwrap();
+        h.fleet.bootstrap(&token_of(&cloud, i)).await.unwrap();
+        h.relay.connect(&instance.id, 1);
+        ids.push(instance.id);
+    }
+    h.fleet.tick().await; // Both ready.
+    h.fleet.tick().await;
+    let status = async || h.fleet.get_model(&home(), "chat").await.unwrap().status;
+    assert_eq!(
+        status().await.scale_down.unwrap().next_at,
+        Some(START + 600)
+    );
+
+    h.advance(599);
+    h.relay.queue("alias", 1);
+    h.fleet.tick().await;
+    assert!(status().await.scale_down.is_none());
+    h.relay.queue("alias", 0);
+    h.fleet.tick().await;
+    h.advance(599);
+    h.relay.connect(&ids[0], 0);
+    h.relay.connect(&ids[1], 2);
+    h.fleet.tick().await;
+    assert_eq!(status().await.scale_down.unwrap().eligible, 0);
+    h.advance(1);
+    h.fleet.tick().await;
+    let observed = status().await;
+    assert_eq!(
+        observed.instances_ready, 2,
+        "the agent chooses when to drain"
+    );
+    assert_eq!(observed.scale_down.unwrap().eligible, 1);
+    h.fleet
+        .drain_instance(&Scopes::One(home()), &ids[0], None)
+        .await
+        .unwrap();
+    assert!(
+        status().await.scale_down.is_none(),
+        "immediately forget stale advice"
+    );
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() {
     use modelrelay_protocol::fleet_api::{

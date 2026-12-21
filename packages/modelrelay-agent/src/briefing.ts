@@ -8,7 +8,9 @@ import type {
   DistributionStats,
   InstanceView,
   MarketOfferSnapshot,
+  ModelQueueSnapshot,
   TriggerContext,
+  VirtualModelView,
   WindowedQueueStats,
   WorkloadSnapshot,
 } from "./types.js";
@@ -101,6 +103,33 @@ function formatWindowLine(w: WindowedQueueStats): string {
 function truncateText(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+/** Give one recommendation per model. The same in-flight slots appear under
+ * every served ID, so summing across aliases would overstate demand. */
+function scaleDownCue(
+  vm: VirtualModelView,
+  queues: ModelQueueSnapshot[],
+  leaseFloor: number,
+  now: number,
+): string {
+  const { scale_down: advice, instances_ready: ready } = vm.status;
+  if (!advice || !vm.enabled || vm.status.queued_requests || queues.some((q) => q.queued_now)) {
+    return "";
+  }
+  // A queue snapshot or renewed lease may be newer than the last fleet tick.
+  const busy = Math.max(vm.status.in_flight_requests, ...queues.map((q) => q.in_flight));
+  const floor = Math.max(1, vm.scaling.min_instances, leaseFloor);
+  if (floor >= ready || queues.some((q) => q.ready_workers < ready)) return "";
+  const keep = Math.max(floor, advice.keep_ready, ready - advice.eligible);
+  const threshold = vm.scaling.scale_up_at_concurrency;
+  if (threshold ? busy >= threshold * keep : busy > vm.status.in_flight_requests) return "";
+
+  const next = advice.next_at === undefined
+    ? ""
+    : ` next surplus check in ${fmtDuration(Math.max(0, advice.next_at - now))}`;
+  if (keep >= ready) return next;
+  return ` [SCALE DOWN ${ready - keep} of ${ready} ready — surplus for at least ${fmtDuration(vm.scaling.idle_timeout_secs)}, keep at least ${keep}, prefer idle then least busy, graceful drain]${next}`;
 }
 
 function formatInstanceLine(
@@ -227,6 +256,10 @@ export function formatWorkloadBriefing(
   // warm leases, and active/starting instance counts for cold-demand cues.
   const ownerByServedModel = new Map<string, string>();
   const servedModelsByOwner = new Map<string, string[]>();
+  const mqByModel = new Map(snapshot.model_queues.map((m) => [m.model_id, m]));
+  const queuesFor = (owner: string) => (servedModelsByOwner.get(owner) ?? [owner])
+    .map((id) => mqByModel.get(id))
+    .filter((mq): mq is ModelQueueSnapshot => Boolean(mq));
   const enabledVirtualModels = new Set<string>();
   for (const vm of snapshot.virtual_models) {
     const served: string[] = [vm.model_id];
@@ -263,6 +296,7 @@ export function formatWorkloadBriefing(
       leaseInfoByOwner.set(ownerId, cur);
     }
   }
+  const readyByModel = new Map<string, number>();
   const liveOrStartingByModel = new Map<string, number>();
   let standbyCount = 0;
   for (const inst of snapshot.live_instances) {
@@ -280,6 +314,9 @@ export function formatWorkloadBriefing(
     ) {
       const ownerId = ownerByServedModel.get(inst.model_id) ?? inst.model_id;
       liveOrStartingByModel.set(ownerId, (liveOrStartingByModel.get(ownerId) ?? 0) + 1);
+      if (inst.state === "ready" && inst.worker_id) {
+        readyByModel.set(ownerId, (readyByModel.get(ownerId) ?? 0) + 1);
+      }
     }
   }
   const standbyCue = standbyCount > 0 ? " [REUSABLE WARM SPARE AVAILABLE]" : "";
@@ -484,13 +521,16 @@ export function formatWorkloadBriefing(
             ? ` [ACTIVE WARM LEASE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left) — PRE-WARM NOW]${standbyCue}`
             : ` [WARM LEASE ACTIVE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left)]`
           : "";
+      const downCue = vm.status.scale_down && readyByModel.get(vm.model_id) === vm.status.instances_ready
+        ? scaleDownCue(vm, queuesFor(vm.model_id), leaseFloor, nowUnix)
+        : "";
       lines.push(
-        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"}${scaleUpBit})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}`,
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"}${scaleUpBit})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}${downCue}`,
       );
     }
   }
   if (activeLeases.length > 0) {
-    lines.push("  Active Client Warm Leases (keep these models warm; do not drain or reallocate):");
+    lines.push("  Active Client Warm Leases (protect the minimum per model, surplus replicas may scale down)");
     for (const lease of activeLeases) {
       const why = lease.reason ? ` reason="${truncateText(lease.reason, 100)}"` : "";
       lines.push(
@@ -532,17 +572,7 @@ export function formatWorkloadBriefing(
   if (snapshot.live_instances.length === 0) {
     lines.push("  (no live rented instances)");
   } else {
-    const mqByModel = new Map(snapshot.model_queues.map((m) => [m.model_id, m]));
     const vmByModel = new Map(snapshot.virtual_models.map((v) => [v.model_id, v]));
-    const liveCountByModel = new Map<string, number>();
-    for (const inst of snapshot.live_instances) {
-      if (
-        inst.model_id &&
-        (inst.state === "ready" || inst.state === "provisioning" || inst.state === "booting")
-      ) {
-        liveCountByModel.set(inst.model_id, (liveCountByModel.get(inst.model_id) ?? 0) + 1);
-      }
-    }
     for (const inst of snapshot.live_instances) {
       let idleAudit: string | undefined;
       if (inst.state === "standby") {
@@ -558,50 +588,51 @@ export function formatWorkloadBriefing(
         idleAudit = `draining to switch -> ${inst.reassign_to}`;
       } else if (inst.state === "ready") {
         const vm = vmByModel.get(inst.model_id);
-        const servedIds = servedModelsByOwner.get(inst.model_id) ?? [inst.model_id];
-        const memberQueues = servedIds
-          .map((id) => mqByModel.get(id))
-          .filter((mq): mq is NonNullable<typeof mq> => Boolean(mq));
+        const memberQueues = queuesFor(inst.model_id);
         const idleTarget = vm?.scaling.idle_timeout_secs ?? 0;
-        let lastActivity = inst.ready_at ?? inst.created_at;
+        let lastActivity = Math.max(inst.ready_at ?? inst.created_at, vm?.status.last_request_at ?? 0);
         let arr15m = 0;
         let arr1h = 0;
-        let queuedNow = 0;
+        let active = inst.in_flight > 0 || (vm?.status.in_flight_requests ?? 0) > 0 ||
+          (vm?.status.queued_requests ?? 0) > 0;
         for (const mq of memberQueues) {
           if (mq.last_request_at && mq.last_request_at > lastActivity) {
             lastActivity = mq.last_request_at;
           }
           arr15m += mq.windows.find((w) => w.window_secs === 900)?.arrived ?? 0;
           arr1h += mq.windows.find((w) => w.window_secs === 3600)?.arrived ?? 0;
-          queuedNow += mq.queued_now ?? 0;
+          active ||= mq.queued_now > 0 || mq.in_flight > 0;
         }
-        const idleSecs = Math.max(0, nowUnix - lastActivity);
-        const liveCopies = liveCountByModel.get(inst.model_id) ?? 1;
+        const idleSecs = active ? 0 : Math.max(0, nowUnix - lastActivity);
+        const readyCopies = readyByModel.get(inst.model_id) ?? 0;
+        const minimum = vm?.scaling.min_instances ?? 0;
         const leaseInfo = leaseInfoByOwner.get(inst.model_id);
         const leaseFloor = leaseInfo
           ? Math.min(leaseInfo.minInstances, vm?.scaling.max_instances ?? leaseInfo.minInstances)
           : 0;
-        const base = `idle=${fmtDuration(idleSecs)}${idleTarget > 0 ? `/target=${fmtDuration(idleTarget)}` : ""} (15m_arr=${arr15m}, 1h_arr=${arr1h})`;
-        if (leaseInfo && liveCopies <= leaseFloor) {
+        const base = `model_idle=${fmtDuration(idleSecs)}${idleTarget > 0 ? `/target=${fmtDuration(idleTarget)}` : ""} (15m_arr=${arr15m}, 1h_arr=${arr1h})`;
+        if (leaseInfo && readyCopies <= leaseFloor) {
           idleAudit = `${base} [PINNED BY WARM LEASE (${fmtDuration(leaseInfo.maxRemainingSecs)} left) — DO NOT DRAIN/REALLOCATE]`;
-        } else if (inst.in_flight === 0 && queuedNow === 0) {
-          if (liveCopies > Math.max(1, leaseFloor) && idleTarget > 0 && idleSecs >= idleTarget) {
-            idleAudit = `${base} [EXCESS SPARE: ${liveCopies} live boxes idle past target — scale down]`;
-          } else if (!leaseInfo && idleSecs >= 3600 && arr1h === 0) {
-            idleAudit = `${base} [DORMANT >=1h, 0 req/1h — WIND DOWN]`;
-          } else if (
-            !leaseInfo &&
-            idleTarget > 0 &&
-            arr15m === 0 &&
-            (idleSecs >= Math.max(idleTarget * 2, 900) || idleSecs >= 1800)
-          ) {
-            const mult = (idleSecs / idleTarget).toFixed(1);
-            idleAudit = `${base} [IDLE ${mult}x OVER TARGET, 0 req/15m — WIND DOWN]`;
-          } else if (!leaseInfo && idleTarget > 0 && idleSecs >= idleTarget) {
-            idleAudit = `${base} [past idle target]`;
-          } else {
-            idleAudit = base;
-          }
+        } else if (minimum > 0 && readyCopies <= minimum) {
+          idleAudit = `${base} [PINNED BY MIN_INSTANCES — DO NOT DRAIN/REALLOCATE]`;
+        } else if (vm?.status.scale_down || active) {
+          // Only the sustained surplus in Section 5 can justify a trim
+          // while the model is serving traffic.
+          idleAudit = base;
+        } else if (readyCopies > Math.max(1, minimum, leaseFloor) && idleTarget > 0 && idleSecs >= idleTarget) {
+          idleAudit = `${base} [EXCESS SPARE: ${readyCopies} live boxes idle past target — scale down]`;
+        } else if (!leaseInfo && idleSecs >= 3600 && arr1h === 0) {
+          idleAudit = `${base} [DORMANT >=1h, 0 req/1h — WIND DOWN]`;
+        } else if (
+          !leaseInfo &&
+          idleTarget > 0 &&
+          arr15m === 0 &&
+          (idleSecs >= Math.max(idleTarget * 2, 900) || idleSecs >= 1800)
+        ) {
+          const mult = (idleSecs / idleTarget).toFixed(1);
+          idleAudit = `${base} [IDLE ${mult}x OVER TARGET, 0 req/15m — WIND DOWN]`;
+        } else if (!leaseInfo && idleTarget > 0 && idleSecs >= idleTarget) {
+          idleAudit = `${base} [past idle target]`;
         } else {
           idleAudit = base;
         }

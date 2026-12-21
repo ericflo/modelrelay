@@ -534,7 +534,23 @@ idle timeout. Starting earlier can increase rental costs, and account limits
 still apply. Changing just the threshold leaves running workers in place.
 
 With the [agentic workload manager](agentic-workload-manager.md), crossing the
-threshold signals the agent to review capacity. The agent decides what to rent.
+threshold signals the agent to review capacity. The agent decides what to rent
+and when to return it.
+
+### Check scale-down after a burst
+
+In agentic mode, open **Models** and expand the model. With two ready machines
+and the policy above, demand below 12 concurrent requests with an empty queue
+starts the second machine's idle timer. Requests can still run on both machines.
+If demand stays below 12 for the full timeout, the dashboard shows one machine
+eligible for scale-down. The agent reviews this on its next turn. Internal
+metadata probes do not count as demand.
+
+The fleet keeps enough ready machines for the higher of `min_instances` and
+the active warm lease minimum. Returning the last machine requires the model
+to go quiet and both minimums to reach zero. A machine parked in warm standby
+still incurs rental charges until the fleet reuses or ends it. Check **Machines**
+for active leases, standby machines and rental history.
 
 ## What a request sees
 
