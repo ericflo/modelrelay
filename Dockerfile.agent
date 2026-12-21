@@ -17,6 +17,8 @@ RUN npm run typecheck && npm test && rm -rf dist/test && npm prune --omit=dev
 FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS runtime
 
 RUN apt-get update && apt-get upgrade -y \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge '1:4.17.5-0+deb13u1' \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 -r modelrelay \
     && useradd -u 10001 -g 10001 -r -s /usr/sbin/nologin modelrelay
