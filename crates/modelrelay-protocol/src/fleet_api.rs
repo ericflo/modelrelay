@@ -371,11 +371,15 @@ pub struct ScalingPolicy {
     /// Seconds of spare capacity before the spare instances are ended.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
-    /// Requests one instance serves at a time. It is the managed worker's
-    /// concurrency and the unit the fleet scales by. Unset uses the runtime's
-    /// default.
+    /// Hard limit on requests one instance serves at a time. Unset uses the
+    /// runtime's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
+    /// Start another instance when queued and in-flight requests reach this
+    /// many per instance, counting instances already starting. Unset waits
+    /// until demand exceeds the hard limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_up_at_concurrency: Option<u32>,
     /// Seconds a request may wait in the queue for an instance to boot.
     /// Zero keeps the relay's ordinary queue timeout.
     #[serde(default = "default_cold_start_timeout_secs")]
@@ -406,6 +410,7 @@ impl Default for ScalingPolicy {
             max_instances: default_max_instances(),
             idle_timeout_secs: default_idle_timeout_secs(),
             max_concurrency: None,
+            scale_up_at_concurrency: None,
             cold_start_timeout_secs: default_cold_start_timeout_secs(),
             boot_timeout_secs: default_boot_timeout_secs(),
             hedge_after_secs: default_hedge_after_secs(),
@@ -1360,6 +1365,13 @@ mod tests {
         assert_eq!(spec.constraints.min_vram_gb, 24);
         assert_eq!(spec.scaling.max_instances, 1);
         assert_eq!(spec.scaling.min_instances, 0);
+        assert_eq!(spec.scaling.scale_up_at_concurrency, None);
+        assert!(
+            serde_json::to_value(&spec.scaling)
+                .unwrap()
+                .get("scale_up_at_concurrency")
+                .is_none()
+        );
         assert!(spec.enabled);
     }
 

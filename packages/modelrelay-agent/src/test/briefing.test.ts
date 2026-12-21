@@ -437,6 +437,36 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /## 9\. Recent Rental & Expiry History/);
   });
 
+  it("reports early scaling at three of four slots with no waiting request", () => {
+    const snapshot = sampleSnapshot();
+    const model = snapshot.virtual_models[0]!;
+    model.scaling.scale_up_at_concurrency = 3;
+    model.status.queued_requests = 0;
+    model.status.in_flight_requests = 3;
+    const text = formatWorkloadBriefing(snapshot, sampleMarket(), {
+      kind: "on_demand",
+      events: [{
+        seq: 13,
+        at: snapshot.timestamp_unix,
+        at_ms: snapshot.timestamp_ms,
+        account_id: snapshot.account_id,
+        model_id: model.model_id,
+        request_id: "req-3",
+        kind: "scale_up_threshold",
+        is_virtual_model: true,
+        is_unified_pool: false,
+        queue_depth_for_model: 0,
+        total_account_queue_depth: 0,
+        ready_workers_for_model: 1,
+        total_slots_for_model: 4,
+        busy_slots_for_model: 3,
+      }],
+    });
+    assert.match(text, /ON-DEMAND SCALE-UP/);
+    assert.match(text, /reason=scale_up_threshold.*model_queue=0.*slots=3\/4/);
+    assert.match(text, /conc=4, scale_up_at_concurrency=3/);
+  });
+
   it("anchors operator policy and durable memory append-only and collapses dormant models", () => {
     const snap = sampleSnapshot();
     snap.model_queues.push({

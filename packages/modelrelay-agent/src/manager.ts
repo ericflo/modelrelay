@@ -4,8 +4,8 @@
  * Maintains one append-only durable conversation in PostgreSQL (`PostgresStorage`,
  * compacted automatically or on request, never reset). Wakes on:
  *   1. Periodic polling cadence (default every 2 minutes 30 seconds = 150s)
- *   2. Real-time SSE `Demand` events whenever an incoming request cannot fit on any
- *      rented or routed worker (cold virtual model, slots full, no compatible workers, etc.)
+ *   2. Real-time SSE `Demand` events for scale-up thresholds and requests
+ *      that cannot fit on a rented or routed worker.
  *   3. Manual trigger / compaction / settings-change events over SSE or HTTP control API.
  */
 
@@ -140,7 +140,7 @@ export interface AgenticWorkloadManagerOptions {
   onDemandCooldownSecsOverride?: number;
   /** Optional operator instructions override/addendum. */
   instructionsOverride?: string;
-  /** Coalesce window for rapid bursts of on-demand unfitted requests in ms (default 400ms). */
+  /** Coalesce window for bursts of demand events in ms (default 400ms). */
   burstCoalesceMs?: number;
   /** Heartbeat posting cadence in ms (default 30_000ms). */
   heartbeatIntervalMs?: number;
@@ -854,7 +854,7 @@ export class AgenticWorkloadManager {
 
       const triggerSummary =
         trigger.kind === "on_demand"
-          ? `Unfitted request(s) for ${[...new Set(trigger.events.map((e) => e.model_id))].join(", ")} (${trigger.events[0]?.kind ?? "demand"})`
+          ? `Demand for ${[...new Set(trigger.events.map((e) => e.model_id))].join(", ")} (${trigger.events[0]?.kind ?? "demand"})`
           : trigger.kind === "manual"
             ? trigger.reason
             : `Periodic ${this.activePollIntervalSecs}s check`;

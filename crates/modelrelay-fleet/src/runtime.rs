@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use modelrelay_protocol::fleet_api::{RuntimeKind, ScalingPolicy, VirtualModelSpec};
+use modelrelay_protocol::fleet_api::{RuntimeKind, VirtualModelSpec};
 use modelrelay_protocol::words::quote_word;
 use sha2::{Digest, Sha256};
 
@@ -43,6 +43,12 @@ pub const fn default_concurrency(runtime: RuntimeKind) -> u32 {
         RuntimeKind::Vllm | RuntimeKind::Sglang => 16,
         RuntimeKind::LlamaCpp | RuntimeKind::Dockerfile => 4,
     }
+}
+
+pub(crate) fn max_concurrency(spec: &VirtualModelSpec) -> u32 {
+    spec.scaling
+        .max_concurrency
+        .unwrap_or_else(|| default_concurrency(spec.runtime))
 }
 
 /// How to serve one virtual model on a rented machine.
@@ -130,9 +136,6 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         plan.health_path.clone_from(path);
         plan.health_lenient = false;
     }
-    if let Some(limit) = spec.scaling.max_concurrency {
-        plan.max_concurrency = limit;
-    }
     Ok(plan)
 }
 
@@ -207,10 +210,7 @@ pub fn configured_context(spec: &VirtualModelSpec) -> Option<u32> {
     // llama.cpp shares the figure it is given among its slots.
     let slots = match owner_value(spec, &["--parallel", "-np"]) {
         Some(slots) => slots.parse::<u32>().ok().filter(|slots| *slots > 0)?,
-        None => spec
-            .scaling
-            .max_concurrency
-            .unwrap_or_else(|| default_concurrency(spec.runtime)),
+        None => max_concurrency(spec),
     };
     Some(given / slots.max(1)).filter(|tokens| *tokens > 0)
 }
@@ -258,7 +258,8 @@ fn short_hash(value: &str) -> String {
 }
 
 /// Whether a model's scaling settings are ones the fleet can keep to.
-fn validate_scaling(scaling: &ScalingPolicy) -> Result<(), String> {
+fn validate_scaling(spec: &VirtualModelSpec) -> Result<(), String> {
+    let scaling = &spec.scaling;
     if !(1..=64).contains(&scaling.max_instances) {
         return Err("the most instances must be between 1 and 64".to_string());
     }
@@ -285,11 +286,17 @@ fn validate_scaling(scaling: &ScalingPolicy) -> Result<(), String> {
             "the boot hedge wait must be between 1 minute and 1 hour, or 0 for never".to_string(),
         );
     }
-    if scaling
-        .max_concurrency
-        .is_some_and(|limit| !(1..=4096).contains(&limit))
-    {
+    let limit = max_concurrency(spec);
+    if !(1..=4096).contains(&limit) {
         return Err("the concurrency must be between 1 and 4096".to_string());
+    }
+    if scaling
+        .scale_up_at_concurrency
+        .is_some_and(|threshold| !(1..=limit).contains(&threshold))
+    {
+        return Err(format!(
+            "scale_up_at_concurrency must be between 1 and {limit} (max_concurrency)"
+        ));
     }
     Ok(())
 }
@@ -377,7 +384,7 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
             "`{min_cuda}` is not a valid minimum CUDA version (use e.g. `12.8` or `13.0`)"
         ));
     }
-    validate_scaling(&spec.scaling)?;
+    validate_scaling(spec)?;
     Ok(())
 }
 
@@ -531,7 +538,7 @@ fn empty_plan(spec: &VirtualModelSpec, image: &str, port: u16) -> RuntimePlan {
         port: spec.port.unwrap_or(port),
         health_path: "/health".to_string(),
         health_lenient: false,
-        max_concurrency: default_concurrency(spec.runtime),
+        max_concurrency: max_concurrency(spec),
         env: BTreeMap::new(),
         files: BTreeMap::new(),
         warnings: Vec::new(),
@@ -851,7 +858,7 @@ fn sglang(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, 
 
 fn llama_cpp(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
     let mut plan = empty_plan(spec, LLAMA_CPP_IMAGE, 8080);
-    let slots = spec.scaling.max_concurrency.unwrap_or(plan.max_concurrency);
+    let slots = plan.max_concurrency;
     let model = match source {
         ModelSource::None => {
             return Err(
@@ -1252,6 +1259,27 @@ mod tests {
         assert!(plan(&bad).is_err());
 
         assert!(plan(&spec(RuntimeKind::Vllm, "org/model:Q4")).is_err());
+    }
+
+    #[test]
+    fn scale_up_threshold_respects_the_worker_limit_without_changing_it() {
+        let mut m = spec(RuntimeKind::Vllm, "org/model");
+        for threshold in [0, 17] {
+            m.scaling.scale_up_at_concurrency = Some(threshold);
+            assert!(plan(&m).unwrap_err().contains("scale_up_at_concurrency"));
+        }
+        m.scaling.scale_up_at_concurrency = Some(16);
+        assert_eq!(plan(&m).unwrap().max_concurrency, 16);
+
+        m.scaling.max_concurrency = Some(4);
+        assert!(plan(&m).is_err());
+        m.scaling.scale_up_at_concurrency = Some(3);
+        let configured = plan(&m).unwrap();
+        assert_eq!(configured.max_concurrency, 4);
+        let print = fingerprint(&m);
+        m.scaling.scale_up_at_concurrency = None;
+        assert_eq!(plan(&m).unwrap(), configured);
+        assert_eq!(fingerprint(&m), print);
     }
 
     #[test]

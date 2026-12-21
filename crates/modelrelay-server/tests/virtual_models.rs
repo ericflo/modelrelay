@@ -2727,6 +2727,109 @@ where
 }
 
 #[tokio::test]
+async fn early_scale_up_wakes_the_fleet_while_the_worker_still_has_room() {
+    use futures_util::FutureExt;
+    use modelrelay_protocol::workload_api::{DemandEventKind, WorkloadStreamEvent};
+    use modelrelay_server::{SubmissionOutcome, testing::OneAccount};
+
+    // Drive the fleet by hand so a periodic tick cannot hide a missed wake.
+    let core = Arc::new(Mutex::new(ProxyServerCore::new()));
+    let clouds = MockConnector::new();
+    let cloud = clouds.cloud(CloudKind::Runpod);
+    cloud.set_offers(vec![
+        cloud.offer("a", "RTX 4090", 24, 0.5),
+        cloud.offer("b", "RTX 4090", 24, 0.5),
+    ]);
+    let fleet = Fleet::open(
+        FleetConfig {
+            public_url: Some("https://relay.example.com".to_string()),
+            ..FleetConfig::default()
+        },
+        Arc::new(MemoryFleetStore::new()),
+        Arc::new(clouds),
+        SecretBox::new(Some("test passphrase")),
+        Arc::new(CoreRelay::new(Arc::clone(&core))),
+    )
+    .await
+    .unwrap();
+    let owner = ACCOUNT.to_owned();
+    fleet
+        .put_credential(
+            &owner,
+            CloudKind::Runpod.into(),
+            serde_json::from_value(json!({"api_key": "rpa_0123456789abcdef"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(json!({
+        "model_id": "chat", "runtime": "vllm", "source": "org/model",
+        "additional_models": ["alias"],
+        "scaling": {"min_instances": 1, "max_instances": 3,
+            "max_concurrency": 4, "scale_up_at_concurrency": 3}
+    }))
+    .unwrap();
+    fleet.put_model(&owner, spec, true).await.unwrap();
+    fleet.tick().await;
+    let (id, token) = first_launch(&cloud).await;
+    let bootstrap = fleet.bootstrap(&token).await.unwrap();
+    assert!(bootstrap.contains("MR_CONCURRENCY=4"));
+    core.lock().await.register_managed_worker_models(
+        "local",
+        serde_json::from_value(json!({
+            "worker_name": "first", "models": ["chat"], "max_concurrent": 4
+        }))
+        .unwrap(),
+        owner,
+        &id,
+        vec!["chat".into(), "alias".into()],
+    );
+    fleet.tick().await;
+    let wake = fleet.waker();
+    let _ = wake.notified().now_or_never();
+    {
+        let mut core = core.lock().await;
+        core.set_demand_notifier(wake.clone());
+        let mut events = core.workload_hub().subscribe();
+        for model in ["chat", "alias", "alias"] {
+            assert!(wake.notified().now_or_never().is_none());
+            assert!(matches!(
+                core.submit_request("local", model),
+                SubmissionOutcome::Dispatched(_)
+            ));
+        }
+        assert!(wake.notified().now_or_never().is_some());
+        assert!(core.on_demand_queue_depths().is_empty());
+        let WorkloadStreamEvent::Demand(event) = events.try_recv().unwrap() else {
+            panic!("expected a demand event");
+        };
+        assert_eq!(event.kind, DemandEventKind::ScaleUpThreshold);
+        assert_eq!(event.model_id, "chat");
+        assert_eq!(
+            (event.busy_slots_for_model, event.total_slots_for_model),
+            (3, 4)
+        );
+        assert!(events.try_recv().is_err());
+    }
+    fleet.tick().await;
+    assert_eq!(cloud.launches().len(), 2);
+
+    // The fourth request still fits while the new instance boots.
+    {
+        let mut core = core.lock().await;
+        assert!(matches!(
+            core.submit_request("local", "chat"),
+            SubmissionOutcome::Dispatched(_)
+        ));
+        assert!(matches!(
+            core.submit_request("local", "chat"),
+            SubmissionOutcome::Queued(_)
+        ));
+    }
+    fleet.tick().await;
+    assert_eq!(cloud.launches().len(), 2);
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_request_for_a_cold_virtual_model_boots_an_instance_and_is_answered() {
     let relay = Relay::start().await;

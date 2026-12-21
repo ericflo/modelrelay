@@ -1,6 +1,6 @@
 /**
  * Formats the comprehensive system state briefing sent as the user message
- * on every periodic poll (every 2m 30s) and every on-demand unfitted-request wake.
+ * on every periodic poll (every 2m 30s) and every on-demand wake.
  */
 
 import type { OrchestratorNote } from "./extension.js";
@@ -151,7 +151,7 @@ function formatInstanceLine(
 
 /**
  * Render the complete briefing message for a single orchestration turn.
- * Both periodic polls (every 2m 30s) and immediate on-demand unfitted-request
+ * Both periodic polls (every 2m 30s) and immediate on-demand
  * wakes use this exact comprehensive structure.
  */
 export function formatWorkloadBriefing(
@@ -169,8 +169,10 @@ export function formatWorkloadBriefing(
   // 1. Trigger + Time Header
   if (trigger.kind === "on_demand") {
     const models = [...new Set(trigger.events.map((e) => e.model_id))];
+    const reason = trigger.events.some((e) => e.kind === "scale_up_threshold")
+      ? "SCALE-UP" : "UNFIT REQUEST";
     lines.push(
-      `=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND UNFIT REQUEST: ${models.join(", ")}] ===`,
+      `=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND ${reason}: ${models.join(", ")}] ===`,
     );
   } else if (trigger.kind === "manual") {
     lines.push(`=== MODELRELAY WORKLOAD BRIEFING [MANUAL TRIGGER: ${trigger.reason}] ===`);
@@ -285,10 +287,7 @@ export function formatWorkloadBriefing(
   // Trigger specifics for on-demand wakes
   if (trigger.kind === "on_demand") {
     lines.push("");
-    lines.push("## 1. Triggering Unfitted Request(s) — Immediate Action Opportunity");
-    lines.push(
-      `Received ${trigger.events.length} request(s) that could not fit immediately on any rented/routed machine:`,
-    );
+    lines.push(`## 1. Demand events (${trigger.events.length})`);
     for (const ev of trigger.events.slice(0, 15)) {
       const ownerId = ownerByServedModel.get(ev.model_id) ?? ev.model_id;
       const viaOwner = ownerId !== ev.model_id ? ` (served by virtual model ${ownerId})` : "";
@@ -298,6 +297,7 @@ export function formatWorkloadBriefing(
           ? `grouped(${(ev.pool_member_models ?? []).join(",")})`
           : "real";
       const coldCue =
+        ev.kind !== "scale_up_threshold" &&
         ev.is_virtual_model &&
         enabledVirtualModels.has(ev.model_id) &&
         (liveOrStartingByModel.get(ownerId) ?? 0) === 0
@@ -308,7 +308,7 @@ export function formatWorkloadBriefing(
       );
     }
     if (trigger.events.length > 15) {
-      lines.push(`  ... (${trigger.events.length - 15} more unfitted request events coalesced)`);
+      lines.push(`  ... (${trigger.events.length - 15} more demand events coalesced)`);
     }
   } else if (trigger.kind === "manual") {
     lines.push("");
@@ -473,6 +473,8 @@ export function formatWorkloadBriefing(
       const imageBit = imageSpec ? ` image=${imageSpec}` : "";
       const served = servedModelsByOwner.get(vm.model_id) ?? [vm.model_id];
       const servesBit = served.length > 1 ? ` serves=[${served.slice(1).join(",")}]` : "";
+      const scaleUp = vm.scaling.scale_up_at_concurrency;
+      const scaleUpBit = scaleUp ? `, scale_up_at_concurrency=${scaleUp}` : "";
       const leaseInfo = leaseInfoByOwner.get(vm.model_id);
       const liveOrStarting = liveOrStartingByModel.get(vm.model_id) ?? 0;
       const leaseFloor = leaseInfo ? Math.min(leaseInfo.minInstances, vm.scaling.max_instances) : 0;
@@ -483,7 +485,7 @@ export function formatWorkloadBriefing(
             : ` [WARM LEASE ACTIVE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left)]`
           : "";
       lines.push(
-        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}`,
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"}${scaleUpBit})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}`,
       );
     }
   }

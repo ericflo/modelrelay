@@ -94,10 +94,12 @@ pub struct ModelQueueSnapshot {
     pub windows: Vec<WindowedQueueStats>,
 }
 
-/// Why an incoming inference request could not be dispatched immediately.
+/// Why an incoming inference request signalled demand for capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DemandEventKind {
+    /// A dispatched request reached the virtual model's early scale-up threshold.
+    ScaleUpThreshold,
     /// Request targets a registered virtual model with no ready worker.
     ColdVirtualModel,
     /// Compatible workers exist, but every slot is currently busy or draining.
@@ -110,22 +112,22 @@ pub enum DemandEventKind {
     ContextTooLarge,
 }
 
-/// Real-time notification emitted when a request cannot fit on any rented/routed machine.
+/// Real-time notification of a scale-up threshold or a request that could not fit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemandEvent {
     /// Monotonic event sequence number within this relay process.
     pub seq: u64,
-    /// Unix seconds when the unfitted request arrived.
+    /// Unix seconds when the request arrived.
     pub at: u64,
-    /// Unix milliseconds when the unfitted request arrived.
+    /// Unix milliseconds when the request arrived.
     pub at_ms: u64,
     /// Owning account ID.
     pub account_id: String,
-    /// Requested model ID.
+    /// Requested model ID, or the primary virtual model ID for a scale-up threshold.
     pub model_id: String,
     /// Relay request ID.
     pub request_id: String,
-    /// Classification of why the request could not fit immediately.
+    /// What triggered this event.
     pub kind: DemandEventKind,
     /// Whether `model_id` is a registered virtual model.
     pub is_virtual_model: bool,
@@ -153,7 +155,7 @@ pub struct DemandEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkloadStreamEvent {
-    /// An incoming request could not fit on any rented or routed worker.
+    /// An incoming request signalled demand for capacity.
     Demand(DemandEvent),
     /// An operator or dashboard manually requested an immediate agent check.
     ManualTrigger {

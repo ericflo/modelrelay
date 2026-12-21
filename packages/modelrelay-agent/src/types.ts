@@ -24,6 +24,7 @@ export type InstanceState =
   | "terminated";
 
 export type DemandEventKind =
+  | "scale_up_threshold"
   | "cold_virtual_model"
   | "slots_full"
   | "no_compatible_workers"
@@ -132,6 +133,7 @@ export interface ScalingPolicy {
   max_instances: number;
   idle_timeout_secs: number;
   max_concurrency?: number;
+  scale_up_at_concurrency?: number;
   cold_start_timeout_secs: number;
   boot_timeout_secs: number;
   hedge_after_secs: number;

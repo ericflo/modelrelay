@@ -15,7 +15,7 @@ use modelrelay_protocol::fleet_api::{
 use crate::cloud::RentalState;
 use crate::diagnose::diagnose;
 use crate::reuse::{self, ReuseMode};
-use crate::runtime::{self, default_concurrency, fingerprint};
+use crate::runtime::{self, fingerprint};
 use crate::state::{DrainTarget, InstanceRecord, ModelKey, ModelNote, ModelRecord, Scope};
 
 pub(crate) const NO_FIRST_CONTACT: &str =
@@ -115,6 +115,18 @@ fn effective_min_instances(world: &World<'_>, model: &ModelRecord) -> u32 {
         .min_instances
         .max(leased)
         .min(model.spec.scaling.max_instances)
+}
+
+/// Use the same target for launches, idle capacity and fair-share allocation.
+/// A configured threshold of 3 asks for the second instance at 3 requests,
+/// the third at 6, and so on. Zero demand only keeps the warm floor.
+fn desired_instances(model: &ModelRecord, demand: u32, minimum: u32) -> u32 {
+    let scaling = &model.spec.scaling;
+    let needed = match scaling.scale_up_at_concurrency {
+        Some(threshold) if demand > 0 => (demand / threshold.max(1)).saturating_add(1),
+        _ => demand.div_ceil(runtime::max_concurrency(&model.spec).max(1)),
+    };
+    needed.clamp(minimum, scaling.max_instances)
 }
 
 /// One thing to do.
@@ -493,17 +505,12 @@ fn compute_reallocation_state<'a>(
                 .map(|w| w.in_flight)
                 .sum();
             let queued = world.queued.get(&key).copied().unwrap_or(0);
-            let demand = queued + load;
-            let concurrency = model
-                .spec
-                .scaling
-                .max_concurrency
-                .unwrap_or_else(|| default_concurrency(model.spec.runtime))
-                .max(1);
+            let demand = queued.saturating_add(load);
+            // Weight contention by actual request capacity, even when a
+            // model asks for extra headroom.
+            let concurrency = runtime::max_concurrency(&model.spec).max(1);
             let effective_min = effective_min_instances(world, model);
-            let raw_desired = demand
-                .div_ceil(concurrency)
-                .clamp(effective_min, model.spec.scaling.max_instances);
+            let raw_desired = desired_instances(model, demand, effective_min);
             raw_sum += u64::from(raw_desired);
 
             let ready_instances: Vec<&InstanceRecord> = cap
@@ -1119,12 +1126,7 @@ fn scale<'a>(
         .map(|worker| worker.in_flight)
         .sum::<u32>();
     let queued = world.queued.get(&key).copied().unwrap_or(0);
-    let demand = queued + load;
-    let concurrency = spec
-        .scaling
-        .max_concurrency
-        .unwrap_or_else(|| default_concurrency(spec.runtime))
-        .max(1);
+    let demand = queued.saturating_add(load);
     // Switched off, by the model's own switch or the account's: nothing new
     // is rented, requests are refused, and what runs is wound down at once.
     let off = if !spec.enabled {
@@ -1135,21 +1137,14 @@ fn scale<'a>(
         None
     };
     let effective_min = effective_min_instances(world, model);
-    let raw_desired = if off.is_some() {
+    let desired = if off.is_some() {
         0
     } else {
-        demand
-            .div_ceil(concurrency)
-            .clamp(effective_min, spec.scaling.max_instances)
+        desired_instances(model, demand, effective_min)
     };
-    let desired = raw_desired;
     // When oversubscribed across multiple models with reuse enabled, cap new
     // acquisitions to this model's fair-share allocation target.
-    let alloc_target = if off.is_some() {
-        0
-    } else {
-        fair_target.map_or(raw_desired, |t| t.min(raw_desired))
-    };
+    let alloc_target = fair_target.map_or(desired, |t| t.min(desired));
     let incoming = incoming_reassignments.get(&key).copied().unwrap_or(0);
     let mut added_starting = 0_u32;
 
@@ -2080,6 +2075,71 @@ mod tests {
             .instances
             .push(instance("b", &m, InstanceState::Booting));
         assert_eq!(launches(&fixture.plan()), 0, "max_instances is 2");
+    }
+
+    #[test]
+    fn early_scaling_counts_busy_and_starting_instances_across_fair_share_targets() {
+        let mut m = model("m");
+        m.spec.scaling.max_instances = 3;
+        m.spec.scaling.max_concurrency = Some(4);
+        m.spec.scaling.scale_up_at_concurrency = Some(3);
+        // A second registered model makes the fleet compute fair-share targets.
+        let mut fixture = Fixture::new(vec![m.clone(), model("other")]);
+        assert_eq!(launches(&fixture.plan()), 0);
+        let mut first = instance("a", &m, InstanceState::Ready);
+        first.worker = Some(worker(2));
+        fixture.instances.push(first);
+        assert_eq!(launches(&fixture.plan()), 0);
+
+        fixture.instances[0].worker = Some(worker(3));
+        assert_eq!(launches(&fixture.plan()), 1, "no queue needed");
+        fixture
+            .instances
+            .push(instance("b", &m, InstanceState::Booting));
+        let plan = fixture.plan();
+        assert_eq!(plan.actions, Vec::<Action>::new());
+        assert_eq!(plan.outlooks[0].surplus_since, None);
+
+        fixture.instances[0].worker = Some(worker(4));
+        fixture.instances[1] = instance("b", &m, InstanceState::Ready);
+        fixture.instances[1].worker = Some(worker(1));
+        assert_eq!(launches(&fixture.plan()), 0, "5 total is below 2 × 3");
+        fixture.instances[1].worker = Some(worker(2));
+        assert_eq!(launches(&fixture.plan()), 1, "6 total starts the third");
+        fixture
+            .instances
+            .push(instance("c", &m, InstanceState::Booting));
+        fixture = fixture.queue("m", 3);
+        assert_eq!(launches(&fixture.plan()), 0, "max_instances is 3");
+    }
+
+    #[test]
+    fn scale_up_threshold_is_opt_in_and_uses_queued_plus_active_demand() {
+        let mut m = model("m");
+        m.spec.scaling.max_instances = 2;
+        let mut fixture = Fixture::new(vec![m.clone()]);
+        let mut first = instance("a", &m, InstanceState::Ready);
+        first.worker = Some(worker(16));
+        fixture.instances.push(first);
+        assert_eq!(launches(&fixture.plan()), 0, "default waits for overflow");
+        fixture = fixture.queue("m", 1);
+        assert_eq!(launches(&fixture.plan()), 1);
+
+        fixture.models[0].spec.scaling.scale_up_at_concurrency = Some(12);
+        fixture.instances[0].worker = Some(worker(11));
+        let plan = fixture.plan();
+        assert!(matches!(
+            plan.actions.as_slice(),
+            [Action::Launch { replaces: None, .. }]
+        ));
+        fixture.settings.insert(
+            acct(),
+            FleetSettings {
+                max_instances: 1,
+                ..FleetSettings::default()
+            },
+        );
+        assert_eq!(launches(&fixture.plan()), 0, "account limit still applies");
     }
 
     #[test]

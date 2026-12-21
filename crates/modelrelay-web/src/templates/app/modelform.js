@@ -179,15 +179,38 @@
     scGrid.appendChild(L.field('Always keep', min, 'Above 0, that many stay rented with no requests.'));
     scGrid.appendChild(L.field('Rent at most', max));
     scGrid.appendChild(L.field('Give back after idle for', idle, 'How long a machine with nothing to do is kept.'));
-    var scMore = L.fold('Concurrency, cold starts, and boot hedging', null,
-      (s.max_concurrency !== undefined && s.max_concurrency !== null) || (s.boot_hedge_after_secs || 0) > 0, true);
+    var scMore = L.fold('Concurrency, early scaling, cold starts, and boot hedging', null,
+      s.max_concurrency || s.scale_up_at_concurrency || (s.boot_hedge_after_secs || 0) > 0, true);
     sc.appendChild(scMore.node);
+    var limits = grid(scMore.body);
+    var conc = L.input(s.max_concurrency, { type: 'number', min: 1, id: 'vm-conc' });
+    var scaleUp = L.input(s.scale_up_at_concurrency, { type: 'number', min: 1, placeholder: 'Wait for overflow', id: 'vm-scale-up' });
+    var scaleHelp = el('div', 'field-help');
+    limits.appendChild(L.field('Requests at once per machine', conc, 'Each machine can serve up to this many requests, even while another starts.'));
+    limits.appendChild(L.field('Start another machine at', scaleUp, scaleHelp));
+    function defaultConcurrency() {
+      return runtime === 'vllm' || runtime === 'sglang' ? 16 : 4;
+    }
+    function syncScaling() {
+      var limit = or(L.num(conc), defaultConcurrency());
+      var at = L.num(scaleUp);
+      var floor = Math.max(1, L.num(min));
+      conc.placeholder = defaultConcurrency() + ' (server default)';
+      scaleUp.max = String(limit);
+      var hint = 'Leave blank to wait until demand exceeds capacity.';
+      if (L.num(max) <= floor) {
+        hint = 'Set “Rent at most” above ' + floor + ' to scale up.';
+      } else if (Number.isInteger(at) && at > 0 && at <= limit) {
+        hint = 'Machine ' + (floor + 1) + ' starts at ' + (floor * at) + ' total' +
+          (L.num(max) > floor + 1 ? ', machine ' + (floor + 2) + ' at ' + ((floor + 1) * at) : '') + '.';
+      }
+      scaleHelp.textContent = 'Average requests per machine, including queued requests. ' + hint;
+    }
+    [conc, scaleUp, min, max].forEach(function(input) { input.addEventListener('input', syncScaling); });
     var scMoreGrid = grid(scMore.body);
-    var conc = L.input(s.max_concurrency, { type: 'number', min: 1, placeholder: 'Default for the server', id: 'vm-conc' });
     var cold = L.duration(or(s.cold_start_timeout_secs, 900), 'vm-cold');
     var hedge = L.duration(or(s.hedge_after_secs, 420), 'vm-hedge');
     var bootHedge = L.duration(or(s.boot_hedge_after_secs, 0), 'vm-boot-hedge');
-    scMoreGrid.appendChild(L.field('Requests at once on a machine', conc, 'Past this, another machine is rented.'));
     scMoreGrid.appendChild(L.field('A request waits for a start for', cold, 'Then it fails rather than wait longer.'));
     scMoreGrid.appendChild(L.field('Rent a second machine after', hedge, 'If the first has not called home by then, a second is rented on another host and the first to serve is kept. 0 never rents a second.'));
     scMoreGrid.appendChild(L.field('Race a second machine if boot takes', bootHedge, 'After a machine calls home, if downloading or loading takes longer than this (60s–1h), a second host is raced and the first ready wins. 0 disables boot hedging.'));
@@ -276,6 +299,7 @@
     adv.body.appendChild(L.field('Fields in the model list', meta, 'A JSON object added to this model’s entry in /v1/models, for what its server cannot say for itself: that it reasons, that it takes images. Clients such as Pi set themselves up from the list. Changing these restarts nothing.'));
 
     function syncRuntime() {
+      syncScaling();
       var o = OPTIONS[runtime] || OPTIONS.dockerfile;
       Array.prototype.forEach.call(seg.children, function(b) { b.setAttribute('aria-pressed', b.__v === runtime ? 'true' : 'false'); });
       servedHelp.textContent = runtime === 'dockerfile'
@@ -370,7 +394,16 @@
         boot_hedge_after_secs: bootHedge.__secs()
       });
       var each = L.num(conc);
+      if (each !== null && (!Number.isInteger(each) || each < 1 || each > 4096)) {
+        throw fault(conc, 'Requests at once per machine must be a whole number from 1 to 4096.');
+      }
       if (each === null) delete spec.scaling.max_concurrency; else spec.scaling.max_concurrency = each;
+      var threshold = L.num(scaleUp);
+      var limit = or(each, defaultConcurrency());
+      if (threshold !== null && (!Number.isInteger(threshold) || threshold < 1 || threshold > limit)) {
+        throw fault(scaleUp, 'Start another machine at a whole number of requests from 1 to ' + limit + '.');
+      }
+      if (threshold === null) delete spec.scaling.scale_up_at_concurrency; else spec.scaling.scale_up_at_concurrency = threshold;
       Object.keys(spec.scaling).forEach(function(k) { if (spec.scaling[k] === null) delete spec.scaling[k]; });
       if (spec.scaling.boot_hedge_after_secs && (spec.scaling.boot_hedge_after_secs < 60 || spec.scaling.boot_hedge_after_secs > 3600)) {
         throw fault(bootHedge, 'Boot hedge must be 0 (off) or between 60 seconds and 1 hour.');

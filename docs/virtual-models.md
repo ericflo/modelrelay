@@ -503,11 +503,38 @@ the fleet can try new stock and still give a previously listed fallback a turn.
 |---|---|---|
 | `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
 | `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits. |
-| `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Requests one machine is sent at once. One more machine is wanted for each multiple of this. |
+| `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Hard limit on simultaneous requests per machine. |
+| `scale_up_at_concurrency` | Unset | Start another machine when queued and in-flight requests reach this average per machine. Accepts a whole number from 1 through `max_concurrency`. Leave it unset to wait until demand exceeds capacity. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
 | `cold_start_timeout_secs` | 900 | How long a request waits for a machine to boot. |
 | `boot_timeout_secs` | 2400 | How long a machine may take to boot before it is ended as failed. |
 | `hedge_after_secs` | 420 | How long a machine may go without calling home before a second is rented beside it, while a request waits. `0` never rents a second. |
+
+### Start the next machine early
+
+In the model's **Scaling** section, raise **Rent at most** above 1 and set
+**Start another machine at** under **Concurrency, early scaling, cold starts, and boot hedging**.
+For example, this policy lets a machine serve 16 requests while the next one
+starts at 12.
+
+```json
+{
+  "scaling": {
+    "max_instances": 3,
+    "max_concurrency": 16,
+    "scale_up_at_concurrency": 12
+  }
+}
+```
+
+The second machine starts at 12 total requests and the third at 24. The fleet
+counts requests across the model, its aliases and its LoRA adapters. A machine
+already starting counts toward the target. Spare machines follow the usual
+idle timeout. Starting earlier can increase rental costs, and account limits
+still apply. Changing just the threshold leaves running workers in place.
+
+With the [agentic workload manager](agentic-workload-manager.md), crossing the
+threshold signals the agent to review capacity. The agent decides what to rent.
 
 ## What a request sees
 

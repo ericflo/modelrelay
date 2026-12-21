@@ -572,7 +572,7 @@
       var emptyMsg = (hist.filter !== 'all' || (hist.q || '').trim())
         ? 'No orchestration turns match the current filter.'
         : connected
-          ? 'No completed turns yet. Click "Run check now" or wait for the next periodic poll or unfitted request.'
+          ? 'No completed turns yet. Click "Run check now" or wait for the next periodic poll or demand event.'
           : hostedOnline
             ? (isAgentic
                 ? 'Hosted orchestrator is waking up your session — turns will appear here shortly.'
@@ -844,7 +844,7 @@
     pollBox.appendChild(pollInput);
     pollBox.appendChild(el('span', null, 'sec'));
     pollField.appendChild(pollBox);
-    pollField.appendChild(el('div', 'field-help', 'Default 150s (2m 30s). Unfitted requests also wake the agent immediately.'));
+    pollField.appendChild(el('div', 'field-help', 'Default 150s (2m 30s). Reaching a scale-up threshold or receiving a request that cannot fit also wakes the agent.'));
     tuningGrid.appendChild(pollField);
 
     var cdField = el('div', 'field');
@@ -861,7 +861,7 @@
     cdBox.appendChild(cdInput);
     cdBox.appendChild(el('span', null, 'sec'));
     cdField.appendChild(cdBox);
-    cdField.appendChild(el('div', 'field-help', 'Coalesces repeated unfitted-request wakes per model.'));
+    cdField.appendChild(el('div', 'field-help', 'Groups repeated demand events for each model.'));
     tuningGrid.appendChild(cdField);
 
     agenticFields.appendChild(tuningGrid);

@@ -474,7 +474,7 @@ impl WorkloadHub {
         self.sender.subscribe()
     }
 
-    /// Broadcast an unfitted-request demand event.
+    /// Broadcast a demand event.
     pub fn emit_demand(&self, mut event: DemandEvent) {
         event.seq = self.next_seq();
         let _ = self.sender.send(WorkloadStreamEvent::Demand(event));

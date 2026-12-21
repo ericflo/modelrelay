@@ -86,6 +86,9 @@ pub struct ProxyServerCore {
     graceful_shutdown_disconnect_reasons: HashMap<String, GracefulShutdownDisconnectReason>,
     max_ws_message_bytes: Option<usize>,
     on_demand_models: HashMap<(String, String), OnDemandModel>,
+    /// Only models that can scale early, keyed by account then primary ID.
+    /// Threshold changes don't affect queue admission or deadlines.
+    scale_up_thresholds: HashMap<String, HashMap<String, u32>>,
     demand_notifier: Option<Arc<Notify>>,
     /// Set only for the duration of [`Self::register_managed_worker`].
     pending_managed_instance: Option<String>,
@@ -441,12 +444,16 @@ impl ProxyServerCore {
     }
 
     fn count_account_queue_depths(&self, account: &str, model: &str) -> (u32, u32) {
+        self.queue_depths_for_models(account, |id| id == model)
+    }
+
+    fn queue_depths_for_models(&self, account: &str, matches: impl Fn(&str) -> bool) -> (u32, u32) {
         let mut model_depth = 0_u32;
         let mut account_depth = 0_u32;
         for req in self.provider_queues.values().flatten() {
             if req.owner_key_id == account {
                 account_depth = account_depth.saturating_add(1);
-                if req.model == model {
+                if matches(&req.model) {
                     model_depth = model_depth.saturating_add(1);
                 }
             }
@@ -892,10 +899,79 @@ impl ProxyServerCore {
             .collect()
     }
 
-    /// Attach a [`Notify`] handle rung whenever a request starts waiting in
-    /// the queue for an on-demand model.
+    /// Wake the fleet on queued demand or an early scale-up threshold.
     pub fn set_demand_notifier(&mut self, notify: Arc<Notify>) {
         self.demand_notifier = Some(notify);
+    }
+
+    /// An immediate dispatch can cross a model's scale-up threshold without
+    /// touching the queue. The fleet still makes the actual scaling decision.
+    fn notify_scale_up(
+        &self,
+        worker_id: &str,
+        request: &RequestRecord,
+        now_ms: u64,
+        is_internal_agent: bool,
+    ) {
+        let owner = &request.owner_key_id;
+        let Some(thresholds) = self.scale_up_thresholds.get(owner) else {
+            return;
+        };
+        let Some(worker) = self
+            .workers
+            .get(worker_id)
+            .filter(|w| w.managed_instance.is_some())
+        else {
+            return;
+        };
+        // Managed workers list the primary ID first. It covers traffic for
+        // every alias and LoRA, including requests routed through a pool.
+        let Some(primary) = worker.models.first() else {
+            return;
+        };
+        let Some(&threshold) = thresholds.get(primary) else {
+            return;
+        };
+        let (mut ready, mut slots, mut busy) = (0, 0, 0);
+        for w in self.workers.values() {
+            if w.managed_instance.is_some()
+                && !w.is_draining
+                && w.visible_to_owner(owner)
+                && w.models.first() == Some(primary)
+            {
+                ready += 1;
+                slots += w.max_concurrent;
+                busy += w.in_flight_requests.len();
+            }
+        }
+        let (model_q, acct_q) = self
+            .queue_depths_for_models(owner, |id| worker.models.iter().any(|served| served == id));
+        if busy + model_q as usize != threshold as usize {
+            return;
+        }
+        if let Some(notify) = &self.demand_notifier {
+            notify.notify_one();
+        }
+        if !is_internal_agent {
+            self.workload_hub.emit_demand(DemandEvent {
+                seq: 0,
+                at: now_ms / 1000,
+                at_ms: now_ms,
+                account_id: owner.clone(),
+                model_id: primary.clone(),
+                request_id: request.request_id.clone(),
+                kind: DemandEventKind::ScaleUpThreshold,
+                is_virtual_model: true,
+                is_unified_pool: false,
+                pool_member_models: Vec::new(),
+                queue_depth_for_model: model_q as usize,
+                total_account_queue_depth: acct_q as usize,
+                ready_workers_for_model: ready,
+                total_slots_for_model: slots,
+                busy_slots_for_model: busy,
+                queue_timeout_secs: None,
+            });
+        }
     }
 
     /// The on-demand model a request from `owner_key_id` for `model` falls
@@ -1548,6 +1624,7 @@ impl ProxyServerCore {
                 "request dispatched"
             );
             self.assign_to_worker_with_decision(&worker_id, request.clone(), Some(decision), now);
+            self.notify_scale_up(&worker_id, &request, now_ms, is_internal_agent);
             return SubmissionOutcome::Dispatched(DispatchAssignment {
                 request_id: request.request_id,
                 worker_id,
@@ -4977,6 +5054,62 @@ mod tests {
             model_metadata: ModelMetadataMap::new(),
             max_ws_message_bytes: Some(super::DEFAULT_MAX_WS_MESSAGE_BYTES),
         }
+    }
+
+    #[test]
+    fn scale_up_signals_count_only_this_accounts_managed_load_and_skip_agent_feedback() {
+        use crate::testing::ACCOUNT;
+        use modelrelay_protocol::workload_api::{DemandEventKind, WorkloadStreamEvent};
+
+        let mut core = ProxyServerCore::new();
+        core.scale_up_thresholds
+            .insert(ACCOUNT.into(), [("m".into(), 3)].into());
+        let mut events = core.workload_hub().subscribe();
+        for (id, owner) in [("other", "another-account"), ("a", ACCOUNT), ("b", ACCOUNT)] {
+            core.register_managed_worker(
+                "local",
+                register_message(id, &["m"], 2, None),
+                owner.into(),
+                id,
+                "m",
+            );
+        }
+        let submit = |core: &mut ProxyServerCore, owner: &str, headers| {
+            let SubmissionOutcome::Dispatched(assignment) = core
+                .submit_transport_request_for_owner(
+                    "local",
+                    "m",
+                    "/",
+                    "POST",
+                    false,
+                    "",
+                    headers,
+                    None,
+                    owner.to_string(),
+                )
+            else {
+                panic!("expected immediate dispatch")
+            };
+            assignment
+        };
+        submit(&mut core, "another-account", HeaderMap::new());
+        submit(&mut core, ACCOUNT, HeaderMap::new());
+        submit(&mut core, ACCOUNT, HeaderMap::new());
+        let agent = submit(
+            &mut core,
+            ACCOUNT,
+            [(super::INTERNAL_AGENT_HEADER.into(), "1".into())].into(),
+        );
+        assert!(events.try_recv().is_err());
+        core.finish_request(&agent.worker_id, &agent.request_id);
+        submit(&mut core, ACCOUNT, HeaderMap::new());
+        let WorkloadStreamEvent::Demand(event) = events.try_recv().unwrap() else {
+            panic!("expected demand");
+        };
+        assert_eq!(event.kind, DemandEventKind::ScaleUpThreshold);
+        assert_eq!(event.account_id, ACCOUNT);
+        assert_eq!(event.ready_workers_for_model, 2);
+        assert_eq!(event.busy_slots_for_model, 3);
     }
 
     #[test]

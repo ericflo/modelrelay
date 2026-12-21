@@ -643,6 +643,7 @@ mod tests {
             "max_instances",
             "idle_timeout_secs",
             "max_concurrency",
+            "scale_up_at_concurrency",
             "cold_start_timeout_secs",
             "hedge_after_secs",
             "boot_hedge_after_secs",

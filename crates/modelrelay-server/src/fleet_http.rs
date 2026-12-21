@@ -16,6 +16,7 @@
 //! names the account it acts for with `?account_id=`: the secret acts for
 //! no account of its own.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,9 +107,16 @@ impl Relay for CoreRelay {
     }
 
     async fn publish(&self, routes: Vec<Route>) {
+        let mut thresholds = HashMap::<String, HashMap<String, u32>>::new();
         let models = routes
             .into_iter()
             .map(|route| {
+                if let Some(at) = route.wake_at_demand {
+                    thresholds
+                        .entry(route.owner.clone())
+                        .or_default()
+                        .insert(route.model_id.clone(), at);
+                }
                 (
                     (route.owner, route.model_id),
                     OnDemandModel {
@@ -125,8 +133,10 @@ impl Relay for CoreRelay {
                 )
             })
             .collect();
+        let mut core = self.core.lock().await;
+        core.scale_up_thresholds = thresholds;
         // Requests the change refuses have already been answered.
-        let _ = self.core.lock().await.set_on_demand_models(models);
+        let _ = core.set_on_demand_models(models);
     }
 
     async fn drain(&self, instance_id: &str, timeout: Duration) {

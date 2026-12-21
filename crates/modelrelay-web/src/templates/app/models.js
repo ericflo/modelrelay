@@ -174,6 +174,8 @@
         (s.min_instances || 0) + ' to ' + (s.max_instances || 1) + ' machines',
         'given back after ' + fmt.duration(s.idle_timeout_secs) + ' idle'
       ];
+      if (s.max_concurrency) scaling.push('limit of ' + s.max_concurrency + ' requests per machine');
+      if (s.scale_up_at_concurrency && s.max_instances > 1) scaling.push('scale up at ' + s.scale_up_at_concurrency + ' per machine');
       if (s.boot_hedge_after_secs > 0) scaling.push('boot hedge after ' + fmt.duration(s.boot_hedge_after_secs));
       facts.appendChild(fact('Served by', L.runtime(v.runtime) + (v.source ? ' · ' + v.source : '')));
       facts.appendChild(fact('Rents', ask));

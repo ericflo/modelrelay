@@ -219,6 +219,9 @@ pub struct Route {
     pub model_id: String,
     /// How long a request may wait in the queue for an instance to boot.
     pub queue_timeout_secs: u64,
+    /// Total demand that should wake the fleet on dispatch. Only the primary
+    /// route carries the threshold shared by all IDs the model serves.
+    pub wake_at_demand: Option<u32>,
     /// When set, refuse requests at once with this reason unless a worker
     /// is already serving the model.
     pub block: Option<String>,
@@ -742,15 +745,22 @@ impl Inner {
     }
 
     fn routes(&self, halt: Option<&str>) -> Vec<Route> {
-        let mut starting = BTreeSet::new();
+        // Count capacity on the way as well as serving, so the relay only
+        // wakes us at the next threshold while a new machine boots.
+        let mut capacity = HashMap::<ModelKey, (u32, bool)>::new();
         for instance in self.live() {
-            if instance.state.is_capacity() && instance.state != InstanceState::Ready {
-                starting.insert(instance.model_key());
+            let key = if instance.state.is_capacity() {
+                instance.model_key()
             } else if instance.state == InstanceState::Draining
                 && let Some(target_model) = instance.reassign_target()
             {
-                starting.insert((instance.owner.clone(), target_model.to_string()));
-            }
+                (instance.owner.clone(), target_model.to_string())
+            } else {
+                continue;
+            };
+            let (count, starting) = capacity.entry(key).or_default();
+            *count += 1;
+            *starting |= instance.state != InstanceState::Ready;
         }
         let mut routes = Vec::with_capacity(self.models.len());
         for model in self.models.values() {
@@ -769,10 +779,20 @@ impl Inner {
                         .map(str::to_string)
                 });
             let listing = model.listing();
-            let is_starting = starting.contains(&key);
+            let (count, is_starting) = capacity.get(&key).copied().unwrap_or_default();
+            let scaling = &model.spec.scaling;
+            let wake_at_demand = scaling
+                .scale_up_at_concurrency
+                .filter(|_| {
+                    model.spec.enabled
+                        && (1..scaling.max_instances).contains(&count)
+                        && self.settings.get(&model.owner).is_none_or(|s| s.enabled)
+                })
+                .map(|at| count.saturating_mul(at));
             for served_id in model.spec.served_models() {
                 routes.push(Route {
                     owner: model.owner.clone(),
+                    wake_at_demand: wake_at_demand.filter(|_| served_id == model.spec.model_id),
                     model_id: served_id,
                     queue_timeout_secs: model.spec.scaling.cold_start_timeout_secs,
                     block: block.clone(),
@@ -969,7 +989,7 @@ impl Fleet {
     }
 
     /// A handle that makes the loop tick now instead of at its next interval.
-    /// The relay rings it when a request starts waiting on a virtual model.
+    /// The relay rings it when a request queues or reaches a scale-up threshold.
     #[must_use]
     pub fn waker(&self) -> Arc<Notify> {
         Arc::clone(&self.waker)

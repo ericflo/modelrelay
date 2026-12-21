@@ -18,7 +18,7 @@ import {
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, bool, int, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, nullable, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { MarketCache } from "./market-cache.js";
 import type { RelayClient } from "./relay-client.js";
 import type {
@@ -131,9 +131,10 @@ const SYSTEM_ROLE_PROMPT = `You are the ModelRelay Agentic Workload Manager — 
 
 You run in an everlasting append-only durable session (periodically compacted). Every user message is a structured system briefing triggered either:
 1. On a periodic cadence (default every 2m 30s), OR
-2. Immediately on demand when an incoming request cannot fit on any rented or routed machine (cold virtual model, all slots busy, no compatible worker, queue full, or context too large).
+2. Immediately on demand when a request reaches a virtual model's scale-up threshold or cannot fit on any rented or routed machine.
 
 ### How to exercise strong operational judgment
+- For an enabled model with positive demand and \`scale_up_at_concurrency\` set, start another instance when queued plus in-flight requests reach the threshold times the number of ready and starting instances. Respect model and account limits. A \`scale_up_threshold\` event means the request was dispatched and the queue may still be empty. Check current demand and any boots already underway before launching.
 - **Read the distributions, not just instantaneous spikes:** Compare the 2.5m, 15m, and 60m rolling windows (min/avg/max/stdev/p50/p95 queue depths, wait times, arrival RPM, and completion rates).
   - Rising RPM + growing p95 wait time + saturated slots means a sustained wave is building — scale up proactively before timeouts hit.
   - High arrival count 15m ago dropping sharply to ~0 rpm over the last 2.5m with 0 queued and 0 in-flight means a wave is finished — wind down cloud GPUs decisively!
@@ -625,6 +626,9 @@ export function createOrchestratorExtension(
       max_instances: opt(int({ minimum: 1, description: "Maximum concurrent instances for this model." })),
       idle_timeout_secs: opt(int({ minimum: 0, description: "Idle timeout hint in seconds." })),
       max_concurrency: opt(int({ minimum: 1, description: "Max concurrent requests per instance." })),
+      scale_up_at_concurrency: opt(nullable(int({ minimum: 1, maximum: 4096 }), {
+        description: "Start another instance at this many requests per instance, up to max_concurrency. Set null to wait for overflow.",
+      })),
       boot_timeout_secs: opt(int({ minimum: 60, description: "Boot timeout in seconds." })),
     }),
     replay: "unsafe",
@@ -646,6 +650,8 @@ export function createOrchestratorExtension(
             ? { context_length: current.context_length }
             : {}),
           ...(current.metadata ? { metadata: current.metadata } : {}),
+          ...(current.additional_models ? { additional_models: current.additional_models } : {}),
+          ...(current.lora_modules ? { lora_modules: current.lora_modules } : {}),
           enabled: args.enabled ?? current.enabled,
           constraints: {
             ...current.constraints,
@@ -661,6 +667,9 @@ export function createOrchestratorExtension(
               ? { idle_timeout_secs: args.idle_timeout_secs }
               : {}),
             ...(args.max_concurrency !== undefined ? { max_concurrency: args.max_concurrency } : {}),
+            ...(args.scale_up_at_concurrency !== undefined
+              ? { scale_up_at_concurrency: args.scale_up_at_concurrency ?? undefined }
+              : {}),
             ...(args.boot_timeout_secs !== undefined
               ? { boot_timeout_secs: args.boot_timeout_secs }
               : {}),

@@ -821,7 +821,10 @@ fn parse_briefing_trigger(briefing: &str) -> (String, String) {
         && let Some(end) = first_line[start + 1..].rfind(']')
     {
         let tag = &first_line[start + 1..start + 1 + end];
-        if let Some(rest) = tag.strip_prefix("ON-DEMAND UNFIT REQUEST:") {
+        if let Some(rest) = tag
+            .strip_prefix("ON-DEMAND UNFIT REQUEST:")
+            .or_else(|| tag.strip_prefix("ON-DEMAND SCALE-UP:"))
+        {
             return (
                 "on_demand".to_string(),
                 format!("On-demand: {}", rest.trim()),

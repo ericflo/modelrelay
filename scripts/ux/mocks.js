@@ -16,7 +16,7 @@ const models = [
     model_id: 'acme/qwen3-coder', runtime: 'vllm', source: 'Qwen/Qwen3-Coder-30B-A3B-Instruct',
     args: ['--enable-auto-tool-choice', '--tool-call-parser', 'hermes'],
     constraints: { gpu_count: 1, min_vram_gb: 48, min_cpu_cores: 8, min_ram_gb: 32, disk_gb: 120, max_hourly_usd: 1.2 },
-    scaling: { min_instances: 0, max_instances: 3, idle_timeout_secs: 900, cold_start_timeout_secs: 900, boot_timeout_secs: 2400, hedge_after_secs: 420 },
+    scaling: { min_instances: 0, max_instances: 3, max_concurrency: 8, scale_up_at_concurrency: 6, idle_timeout_secs: 900, cold_start_timeout_secs: 900, boot_timeout_secs: 2400, hedge_after_secs: 420 },
     status: { state: 'ready', instances_ready: 2, instances_starting: 0, queued_requests: 0, in_flight_requests: 5, last_request_at: now - 4 },
     command: 'vllm serve Qwen/Qwen3-Coder-30B-A3B-Instruct --served-model-name acme/qwen3-coder --port 8000 --enable-auto-tool-choice --tool-call-parser hermes',
   }),
