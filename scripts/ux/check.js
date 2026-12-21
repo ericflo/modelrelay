@@ -236,9 +236,11 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
     await p.click('summary:has-text("CPU, memory, disk")');
     await p.locator('.pick', { hasText: 'Vast.ai' }).click();
     await p.fill('#vm-gpu-models', 'RTX 4090, A6000');
+    await p.fill('#vm-regions', 'US, CA');
     await p.click('text=See what this would rent');
     await p.waitForSelector('.model-form .offers .row');
     const offer = calls.find((c) => c.path === '/fleet/offers');
+    ok('form: the preview uses the region list', offer && offer.body.regions.join() === 'US,CA');
     ok('form: the preview asks with what is typed', offer && offer.body.min_vram_gb === 16 && offer.body.max_hourly_usd === 0.5 && offer.body.clouds.join() === 'vast' && offer.body.gpu_models.join() === 'RTX 4090,A6000', JSON.stringify(offer && offer.body));
     ok('form: the preview lists machines and what was left out', (await p.locator('.model-form .offers .row').count()) === 4 && (await p.locator('.model-form', { hasText: 'Lium was left out' }).count()) === 1);
     await p.click('summary:has-text("Server options")');
@@ -258,6 +260,7 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
     await p.waitForSelector('.dlg', { state: 'detached' });
     const made = calls.find((c) => c.method === 'POST' && c.path === '/virtual-models');
     const b = made && made.body;
+    ok('form: saves the same region list as the preview', b && b.constraints.regions.join() === 'US,CA');
     ok('form: registers with every field as typed', b && b.model_id === 'acme/new-chat' && b.runtime === 'llama_cpp' && b.source.endsWith(':Q4_K_M')
       && b.args === "--jinja\n--chat-template-file /tmp/mr-files/t.jinja --alias 'my model'" && b.env.FOO === 'a=b' && b.env.HF_HUB_OFFLINE === '1'
       && b.files['t.jinja'] === '{{ messages }}' && b.metadata.reasoning === true && b.context_length === 32768 && b.enabled === true, JSON.stringify(b));

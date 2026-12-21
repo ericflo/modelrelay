@@ -228,6 +228,9 @@ pub fn check_reuse(
     if !target.constraints.clouds.is_empty() && !target.constraints.clouds.contains(&cloud) {
         return Err("cloud is not allowed by target model");
     }
+    if !target.constraints.allows_region(instance.region.as_deref()) {
+        return Err("region is not allowed by target model");
+    }
     if instance.gpu_count != target.constraints.gpu_count {
         return Err("wrong number of GPUs");
     }
@@ -506,6 +509,27 @@ mod tests {
                 3000
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn reuse_respects_the_target_region_even_with_matching_hardware() {
+        let mut target = spec("chat", RuntimeKind::Vllm, "org/chat");
+        target.constraints.regions = vec!["US".to_string()];
+        let plan = plan(&target).unwrap();
+        let settings = FleetSettings::default();
+        let mut spare = standby_instance("vast", CloudKind::Vast, "RTX 4090", 24, 0.4);
+        for region in [None, Some("CA"), Some("US-WEST")] {
+            spare.region = region.map(str::to_string);
+            assert_eq!(
+                check_reuse(&spare, &target, &plan, &settings, None, true, 3000),
+                Err("region is not allowed by target model")
+            );
+        }
+        spare.region = Some("US".into());
+        assert_eq!(
+            check_reuse(&spare, &target, &plan, &settings, None, true, 3000),
+            Ok(ReuseMode::InPlace)
         );
     }
 

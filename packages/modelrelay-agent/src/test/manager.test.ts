@@ -47,6 +47,7 @@ class MockRelayServer {
   daemonHeartbeats = 0;
   chatRequests: ChatRequestLog[] = [];
   chatScript: MockTurnScript[] = [];
+  offerCount = 1;
 
   constructor(defaultSettings?: Partial<FleetSettings>) {
     this.settingsByAccount.set("acct-test", {
@@ -407,20 +408,18 @@ class MockRelayServer {
       (path === "/v1/fleet/offers" || path === "/admin/fleet/offers")
     ) {
       sendJson(200, {
-        data: [
-          {
-            offer_id: "rp-4090-1",
-            cloud: "runpod",
-            gpu: "RTX 4090",
-            gpu_count: 1,
-            vram_gb: 24,
-            hourly_usd: 0.59,
-            fixed_usd: 0,
-            region: "US-TX",
-            trust: "secure",
-            availability: "high",
-          },
-        ],
+        data: Array.from({ length: this.offerCount }, (_, i) => ({
+          offer_id: `rp-4090-${i + 1}`,
+          cloud: "runpod",
+          gpu: "RTX 4090",
+          gpu_count: 1,
+          vram_gb: 24,
+          hourly_usd: 0.59,
+          fixed_usd: 0,
+          region: i + 1 === this.offerCount ? "US-TX" : "CA",
+          trust: "secure",
+          availability: "high",
+        })),
         skipped: [],
       });
       return;
@@ -940,6 +939,32 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     });
     await waitFor(() => !multi.getActiveAccountIds().includes("acct-beta"));
     assert.deepEqual(multi.getActiveAccountIds(), ["acct-test"]);
+  });
+
+  it("returns the entire bounded offer preview when a regional match ranks after 15", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    relay.offerCount = 30;
+    relays.push(relay);
+    await relay.start();
+    relay.chatScript.push(
+      { toolCalls: [{ id: "offers", name: "search_cloud_offers", arguments: { cloud: "runpod" } }] },
+      { text: "Checked regional offers." },
+    );
+    const manager = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl, apiKey: "mr_live_integration",
+      pgPool: pgliteAdapter(db, { ownsDb: false }), pgNamespace: "acct-test",
+      pollOnStart: false, controlPort: 0, logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(manager);
+    await manager.start();
+    const turn = await manager.runTurn({ kind: "manual", reason: "inspect quotes" });
+    assert.equal(turn?.tool_calls[0]?.ok, true);
+    const result = relay.chatRequests[1]?.body.messages.find((m) => m.role === "tool");
+    assert.ok(result);
+    assert.match(JSON.stringify(result.content), /rp-4090-30/);
+    assert.equal(relay.launchedRequests.length, 0);
   });
 
   it("supports park_instance_standby and reallocate_instance tools end to end", async () => {

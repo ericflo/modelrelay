@@ -126,6 +126,8 @@ export interface ResourceConstraints {
   disk_gb: number;
   max_hourly_usd?: number;
   clouds?: CloudKind[];
+  regions?: string[];
+  min_cuda_version?: string;
 }
 
 export interface ScalingPolicy {

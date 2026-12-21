@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatWorkloadBriefing } from "../briefing.js";
+import { constraintProfileKey } from "../market-cache.js";
 import { clampNoteText, isStaleHoldPolicyNote, MAX_NOTE_TEXT_CHARS } from "../extension.js";
 import type { MarketOfferSnapshot, WorkloadSnapshot } from "../types.js";
 
@@ -383,6 +384,23 @@ function sampleMarket(): MarketOfferSnapshot[] {
 }
 
 describe("formatWorkloadBriefing", () => {
+  it("separates regional market quotes and shows the placement limits", () => {
+    const snap = sampleSnapshot();
+    const market = sampleMarket();
+    const constraints = market[0]!.constraints;
+    const us = { ...constraints, regions: ["US"] };
+    assert.notEqual(constraintProfileKey(us), constraintProfileKey(constraints));
+    assert.notEqual(constraintProfileKey(us), constraintProfileKey({ ...us, regions: ["CA"] }));
+    assert.notEqual(constraintProfileKey(us), constraintProfileKey({ ...us, min_cuda_version: "12.8" }));
+    assert.equal(constraintProfileKey(us), constraintProfileKey({ ...us, regions: [" us "] }));
+    market[0]!.constraints = us;
+    snap.virtual_models[0]!.constraints = us;
+    const text = formatWorkloadBriefing(snap, market, {
+      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+    });
+    assert.equal(text.match(/regions=\[US\]/g)?.length, 2);
+  });
+
   it("formats periodic 2.5m poll with full distribution stats, market freshness, and rental history", () => {
     const text = formatWorkloadBriefing(sampleSnapshot(), sampleMarket(), {
       kind: "poll",

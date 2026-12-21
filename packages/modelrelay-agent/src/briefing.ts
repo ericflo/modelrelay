@@ -500,6 +500,7 @@ export function formatWorkloadBriefing(
           ? fmtUsd(vm.constraints.max_hourly_usd)
           : fmtUsd(s.max_instance_hourly_usd);
       const noteBits: string[] = [];
+      if (vm.constraints.regions?.length) noteBits.push(`regions=[${vm.constraints.regions.join(",")}]`);
       if (note?.hold) noteBits.push(`HOLD="${note.hold}"`);
       if (note?.failures) noteBits.push(`failures=${note.failures}`);
       if (note?.min_driver_cuda) noteBits.push(`min_cuda=${note.min_driver_cuda}`);
@@ -676,12 +677,13 @@ export function formatWorkloadBriefing(
         m.constraints.gpu_models && m.constraints.gpu_models.length > 0
           ? ` gpus=[${m.constraints.gpu_models.join(",")}]`
           : "";
+      const regionFilter = m.constraints.regions?.length ? `, regions=[${m.constraints.regions.join(",")}]` : "";
       const cloudsFilter =
         m.constraints.clouds && m.constraints.clouds.length > 0
           ? `, clouds=[${m.constraints.clouds.join(",")}]`
           : "";
       lines.push(
-        `  * For [${m.model_ids.join(", ")}] (${m.constraints.gpu_count}x>=${m.constraints.min_vram_gb}GB${gpuFilter}, disk=${m.constraints.disk_gb}GB${cloudsFilter}) — ${ageLabel}:`,
+        `  * For [${m.model_ids.join(", ")}] (${m.constraints.gpu_count}x>=${m.constraints.min_vram_gb}GB${gpuFilter}, disk=${m.constraints.disk_gb}GB${cloudsFilter}${regionFilter}) — ${ageLabel}:`,
       );
       if (m.error) {
         lines.push(`      warning: ${m.error}`);

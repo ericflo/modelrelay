@@ -377,6 +377,9 @@ fn validate_fields(spec: &VirtualModelSpec) -> Result<(), String> {
     {
         return Err("the price limit must be above zero".to_string());
     }
+    if need.regions.iter().any(|region| region.trim().is_empty()) {
+        return Err("region names must not be blank".to_string());
+    }
     if let Some(min_cuda) = need.min_cuda_version.as_deref()
         && modelrelay_protocol::fleet_api::parse_cuda_version(min_cuda).is_none()
     {

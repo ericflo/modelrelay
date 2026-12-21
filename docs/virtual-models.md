@@ -308,6 +308,13 @@ serves on as it was started until its replacement serves (see
 | `disk_gb` | 80 | Disk. Model weights are downloaded onto it. |
 | `max_hourly_usd` | account limit | The most this model's machine may cost per hour. |
 | `clouds` | any | Only these clouds, such as `["runpod", "vast"]`. |
+| `regions` | any | Only these provider region labels, such as `["US", "CA"]`. The match is exact and ignores case. Missing regions are excluded when this list is set. |
+
+The relay checks regions before limiting the offer preview. The same limits
+apply to rentals, warm standby reuse and reallocation. Use the labels shown
+by each cloud. For example, `US` and `US-TX` are distinct labels. A change
+to the region or GPU list applies to future placements and leaves existing
+workers running.
 
 Models configured with `min_vram_gb` of 16 or less can use the RTX 2000 Ada
 and RTX 2000E Ada workstation cards across providers. Both have 16 GB of VRAM.

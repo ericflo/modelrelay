@@ -101,7 +101,7 @@ Switching an account to `orchestrator_mode: "agentic"` replaces only the determi
 - `get_routing_state` — Inspect smart routing config, unified pools, worker TTFT, and KV cache metrics
 
 ### Orchestration actions (`replay: "unsafe"`)
-- `spin_up_instance` — Rent a GPU for a virtual model (on demand or pre-emptively) with optional `cloud`, `gpu_models`, `max_hourly_usd`, `offer_id`, `hedge_for`, `replaces`, and audit `reason`
+- `spin_up_instance` — Rent a GPU for a virtual model with optional `cloud`, `gpu_models`, `max_hourly_usd`, `offer_id`, `hedge_for`, `replaces`, and audit `reason`. Launch filters can narrow the saved GPU list and price cap. Supplying an offer ID selects only that offer. If it disappears or the cloud refuses it, refresh quotes and choose an eligible offer. Omit the ID to let the fleet retry other offers within the model's constraints.
 - `drain_instance` — Gracefully stop routing new work to an instance, finish in-flight requests, and terminate once idle
 - `terminate_instance` — Immediately terminate an instance (ideal for stuck boots, beaten hedges, or idle machines with 0 in-flight requests)
 - `update_virtual_model` — Adjust virtual model constraints, scaling parameters, or `enabled` state

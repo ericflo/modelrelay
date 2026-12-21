@@ -426,6 +426,85 @@ async fn a_cold_launch_takes_the_smallest_fitting_card_among_identical_quotes() 
 }
 
 #[tokio::test]
+async fn region_and_gpu_limits_apply_before_preview_and_during_manual_rental() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    let mut model = spec("chat");
+    model.constraints.regions = vec!["US".into()];
+    model.constraints.gpu_models = vec!["RTX PRO 6000".into(), "RTX 6000".into()];
+    model.constraints.max_hourly_usd = Some(0.60);
+    let mut offers = Vec::new();
+    for n in 0..35 {
+        let mut outside = vast.offer(&format!("other-{n}"), "RTX PRO 6000 WS", 96, 0.20);
+        outside.region = Some("CA".into());
+        offers.push(outside);
+    }
+    let mut unknown = vast.offer("unknown", "RTX PRO 6000 WS", 96, 0.25);
+    unknown.region = None;
+    offers.push(unknown);
+    for (id, gpu, price) in [
+        ("premium", "H200", 0.35),
+        ("fit", "RTX PRO 6000 WS", 0.50),
+        ("costly", "RTX PRO 6000 WS", 0.65),
+    ] {
+        let mut offer = vast.offer(id, gpu, 96, price);
+        offer.region = Some("us".into());
+        offers.push(offer);
+    }
+    vast.set_offers(offers);
+    let preview = h.fleet.offers(&home(), &model.constraints).await;
+    assert_eq!(preview.data.len(), 1);
+    assert_eq!(preview.data[0].offer_id.as_deref(), Some("fit"));
+    h.fleet.put_model(&home(), model, true).await.unwrap();
+    let launch = |gpu: &str, id: Option<&str>| {
+        serde_json::from_value(serde_json::json!({
+            "model_id": "chat", "gpu_models": [gpu], "offer_id": id,
+            "cloud": "vast", "max_hourly_usd": 2.0
+        }))
+        .unwrap()
+    };
+    for (gpu, id) in [
+        ("H200", None),
+        ("RTX", None),
+        ("RTX PRO 6000", Some("other-0")),
+        ("RTX PRO 6000", Some("costly")),
+        ("RTX PRO 6000", Some("gone")),
+    ] {
+        assert!(
+            h.fleet
+                .launch_manual(&home(), launch(gpu, id))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(vast.launches().len(), 0);
+    h.fleet
+        .launch_manual(&home(), launch("RTX PRO 6000 WS", None))
+        .await
+        .unwrap();
+    assert_eq!(vast.launches()[0].0.id, "fit");
+}
+
+#[tokio::test]
+async fn a_refused_explicit_quote_never_rents_a_different_machine() {
+    let h = Harness::new().await;
+    let vast = h.key(CloudKind::Vast).await;
+    vast.set_offers(vec![
+        vast.offer("selected", "RTX 4090", 24, 0.45),
+        vast.offer("cheap", "RTX 4090", 24, 0.35),
+    ]);
+    h.model("chat").await;
+    vast.push_rent(MockRent::Fail(CloudError::NoRoom("taken".into())));
+    let request = serde_json::from_value(serde_json::json!({
+        "cloud": "vast", "model_id": "chat", "offer_id": "selected"
+    }))
+    .unwrap();
+    assert!(h.fleet.launch_manual(&home(), request).await.is_err());
+    assert_eq!(vast.launches().len(), 1);
+    assert_eq!(vast.launches()[0].0.id, "selected");
+}
+
+#[tokio::test]
 async fn the_best_offer_across_clouds_wins_and_taken_offers_are_skipped() {
     let h = Harness::new().await;
     let runpod = h.key(CloudKind::Runpod).await;

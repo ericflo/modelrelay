@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState, InstanceView,
+    ResourceConstraints,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
@@ -865,7 +866,7 @@ impl Fleet {
         owner: &Scope,
         offers: Vec<Offer>,
         need: &Need,
-        gpu_models: &[String],
+        constraints: &ResourceConstraints,
         beside: Option<&str>,
         workload: Option<&hosts::PoolWorkload<'_>>,
     ) -> Vec<Offer> {
@@ -887,8 +888,9 @@ impl Fleet {
             (hosts, inner.stock_cooldowns.get(owner).cloned())
         };
         avoid.extend(beside.map(str::to_owned));
-        rank(offers, need, gpu_models, &|offer| {
-            (!avoid.is_empty() && avoid.contains(&offer.cooldown_key()))
+        rank(offers, need, &constraints.gpu_models, &|offer| {
+            !constraints.allows_region(offer.region.as_deref())
+                || (!avoid.is_empty() && avoid.contains(&offer.cooldown_key()))
                 || misses
                     .as_ref()
                     .and_then(|keys| keys.get(&offer.stock_key(need)))
@@ -1964,9 +1966,10 @@ impl Fleet {
                 return Err(reason);
             }
         };
-        let gpu_models = override_gpu_models
-            .filter(|models| !models.is_empty())
-            .unwrap_or_else(|| spec.constraints.gpu_models.clone());
+        let mut constraints = spec.constraints.clone();
+        if let Some(gpus) = override_gpu_models.filter(|models| !models.is_empty()) {
+            constraints.gpu_models = gpus;
+        }
         let fingerprint = fingerprint(spec);
         let driver = {
             let inner = self.state.lock().await;
@@ -2005,7 +2008,7 @@ impl Fleet {
         // Ask every cloud at once.
         let owner = &key.0;
         let need_ref = &need;
-        let gpu_models_ref = &gpu_models;
+        let gpu_models_ref = &constraints.gpu_models;
         let profile = StartupProfile {
             fingerprint: &fingerprint,
             runtime: spec.runtime,
@@ -2031,7 +2034,7 @@ impl Fleet {
                 owner,
                 offers,
                 need_ref,
-                gpu_models_ref,
+                &constraints,
                 beside_host.as_deref(),
                 Some(&workload),
             )
@@ -2094,17 +2097,17 @@ impl Fleet {
             }
             // A cloud set aside for this model is tried only after the others.
             ranked.sort_by_key(|offer| aside.contains(&offer.cloud));
-            // If an explicit offer_id was requested (e.g. by the agentic orchestrator),
-            // place it first while keeping remaining ranked offers as fallbacks.
-            if let Some(target_id) = preferred_offer_ref
-                && let Some(pos) = ranked.iter().position(|offer| offer.id == target_id)
-            {
-                let picked = ranked.remove(pos);
-                ranked.insert(0, picked);
-            }
             VecDeque::from(ranked)
         };
         let mut ranked = prioritize(rank(offers).await);
+        // An explicit selection must never silently switch to another quote.
+        // In particular a different host can be in a different country.
+        if let Some(id) = preferred_offer_ref {
+            ranked.retain(|offer| offer.id == id);
+            if ranked.len() != 1 {
+                return Err("selected offer is unavailable or ambiguous, refresh offers and select a specific cloud and offer".to_string());
+            }
+        }
         if ranked.is_empty() {
             let searched = clouds
                 .iter()
@@ -2435,7 +2438,7 @@ impl Fleet {
                             .or_default()
                             .insert(rejected, rented_at + OFFER_COOLDOWN_SECS);
                     }
-                    if attempt == RENT_ATTEMPTS || clients.is_empty() {
+                    if explicit_offer_pin || attempt == RENT_ATTEMPTS || clients.is_empty() {
                         break;
                     }
                     let exhausted = ranked.is_empty();

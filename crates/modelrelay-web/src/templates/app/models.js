@@ -170,6 +170,7 @@
       if (c.max_hourly_usd) ask += ' · at most ' + fmt.rate(c.max_hourly_usd);
       if ((c.clouds || []).length) ask += ' · ' + c.clouds.map(L.cloud).join(', ') + ' only';
       if ((c.gpu_models || []).length) ask += ' · ' + c.gpu_models.join(', ') + ' only';
+      if ((c.regions || []).length) ask += ' · regions ' + c.regions.join(', ');
       var scaling = [
         (s.min_instances || 0) + ' to ' + (s.max_instances || 1) + ' machines',
         fmt.duration(s.idle_timeout_secs) + ' idle timeout'

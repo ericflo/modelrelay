@@ -133,8 +133,8 @@
     hwGrid.appendChild(L.field('GPUs', gpus));
     hwGrid.appendChild(L.field('Memory on each GPU', vram, 'At least this much VRAM.'));
     hwGrid.appendChild(L.field('Pay at most', price, 'Empty uses the account’s limit for one machine.'));
-    var hwMore = L.fold('CPU, memory, disk, CUDA, GPU models, clouds', null,
-      (c.gpu_models || []).length || (c.clouds || []).length || !!c.min_cuda_version, true);
+    var hwMore = L.fold('CPU, memory, disk, CUDA, GPU models, regions, clouds', null,
+      (c.gpu_models || []).length || (c.clouds || []).length || (c.regions || []).length || !!c.min_cuda_version, true);
     hw.appendChild(hwMore.node);
     var moreGrid = grid(hwMore.body);
     var cpu = L.input(or(c.min_cpu_cores, 4), { type: 'number', unit: 'cores', id: 'vm-cpu' });
@@ -147,6 +147,8 @@
     moreGrid.appendChild(L.field('Minimum CUDA', minCuda, 'Optional host driver floor such as 12.8 or 13.0. Older hosts are skipped before weights download.'));
     var gpuModels = L.input((c.gpu_models || []).join(', '), { placeholder: 'Any — or RTX 4090, A6000', id: 'vm-gpu-models' });
     hwMore.body.appendChild(L.field('Only these GPUs', gpuModels, 'Names separated by commas. Empty takes any GPU with enough memory.'));
+    var regions = L.input((c.regions || []).join(', '), { placeholder: 'Any region', id: 'vm-regions' });
+    hwMore.body.appendChild(L.field('Only these regions', regions, 'Exact cloud region labels separated by commas, such as US, CA. A region filter excludes machines with unknown locations.'));
     var cloudsField = el('div', 'field');
     cloudsField.appendChild(el('div', 'field-label', 'Only these clouds'));
     var picks = el('div', 'picks');
@@ -350,6 +352,7 @@
       var out = Object.assign({}, c, {
         gpu_count: L.num(gpus), min_vram_gb: L.num(vram), min_cpu_cores: L.num(cpu), min_ram_gb: L.num(ram), disk_gb: L.num(disk),
         gpu_models: gpuModels.value.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
+        regions: regions.value.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
         clouds: cloudBoxes.filter(function(b) { return b.checked; }).map(function(b) { return b.value; })
       });
       var cap = L.num(price);

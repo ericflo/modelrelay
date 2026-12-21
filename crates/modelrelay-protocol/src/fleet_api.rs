@@ -281,6 +281,10 @@ pub struct ResourceConstraints {
     /// Clouds this model may rent from. Empty means every cloud with a key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clouds: Vec<CloudKind>,
+    /// Only accept these provider-reported regions (case-insensitive exact
+    /// labels). An empty list imposes no additional placement restriction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<String>,
     /// Optional minimum CUDA driver version required by the model binary or
     /// container (e.g. `"12.8"` or `"13.0"`). Passed to cloud placement filters
     /// and verified on the rented host before downloading weights.
@@ -323,6 +327,21 @@ pub fn parse_cuda_version(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+impl ResourceConstraints {
+    /// Unknown locations cannot satisfy an explicit region requirement.
+    #[must_use]
+    pub fn allows_region(&self, region: Option<&str>) -> bool {
+        self.regions.is_empty()
+            || region.is_some_and(|reported| {
+                !reported.trim().is_empty()
+                    && self
+                        .regions
+                        .iter()
+                        .any(|allowed| allowed.trim().eq_ignore_ascii_case(reported.trim()))
+            })
+    }
+}
+
 impl Default for ResourceConstraints {
     fn default() -> Self {
         Self {
@@ -334,6 +353,7 @@ impl Default for ResourceConstraints {
             disk_gb: default_disk_gb(),
             max_hourly_usd: None,
             clouds: Vec::new(),
+            regions: Vec::new(),
             min_cuda_version: None,
         }
     }
@@ -884,14 +904,13 @@ pub struct LaunchInstanceRequest {
     /// and have an enabled credential).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudKind>,
-    /// Optional GPU model allow-list override for this launch (e.g. `["RTX 4090"]`).
+    /// Optional narrower GPU allow-list for this launch (e.g. `["RTX 4090"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_models: Option<Vec<String>>,
-    /// Optional hourly price ceiling for this launch; always clamped by the
-    /// account's per-instance and total hourly spending limits.
+    /// Optional hourly price ceiling, bounded by model and account limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hourly_usd: Option<f64>,
-    /// Optional exact offer identifier from a recent offers preview to prefer first.
+    /// Only rent this exact offer. A stale or refused offer requires a new selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer_id: Option<String>,
     /// Human-readable reason logged in the fleet event history.

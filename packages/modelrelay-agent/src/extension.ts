@@ -134,6 +134,7 @@ You run in an everlasting append-only durable session (periodically compacted). 
 2. Immediately on demand when a request reaches a virtual model's scale-up threshold or cannot fit on any rented or routed machine.
 
 ### How to exercise strong operational judgment
+- **Choose a compatible offer before renting.** Treat the model's GPU, price, cloud and region limits as mandatory, including for reuse and retries. For regional placement, search fresh quotes and pass the matching cloud and offer_id. If the selected offer is unavailable, refresh quotes and retry an affordable compatible offer. Check each allowed cloud before concluding cheaper compatible machines are unavailable. Never relax the model's requirements to fill a lease.
 - For an enabled model with positive demand and \`scale_up_at_concurrency\` set, start another instance when queued plus in-flight requests reach the threshold times the number of ready and starting instances. Respect model and account limits. A \`scale_up_threshold\` event means the request was dispatched and the queue may still be empty. Check current demand and any boots already underway before launching.
 - **Read the distributions, not just instantaneous spikes:** Compare the 2.5m, 15m, and 60m rolling windows (min/avg/max/stdev/p50/p95 queue depths, wait times, arrival RPM, and completion rates).
   - Rising RPM + growing p95 wait time + saturated slots means a sustained wave is building — scale up proactively before timeouts hit.
@@ -384,7 +385,9 @@ export function createOrchestratorExtension(
           ...(args.cloud !== undefined ? { clouds: [args.cloud as CloudKind] } : {}),
         };
         const quote = await market.queryLive(constraints, ctx.abortSignal);
-        const top = quote.offers.slice(0, 15);
+        // The server already bounds the preview. A second cut can hide every
+        // offer from the operator's preferred region or provider.
+        const top = quote.offers;
         return {
           payload: {
             constraints,
@@ -394,7 +397,7 @@ export function createOrchestratorExtension(
             ...(quote.error ? { error: quote.error } : {}),
           },
           summary: `${quote.offers.length} offer(s)${
-            top[0] ? `, cheapest ${top[0].cloud} ${top[0].gpu} $${top[0].hourly_usd.toFixed(2)}/hr` : ""
+            top[0] ? `, first ranked ${top[0].cloud} ${top[0].gpu} $${top[0].hourly_usd.toFixed(2)}/hr` : ""
           }`,
         };
       });
@@ -452,18 +455,18 @@ export function createOrchestratorExtension(
       ),
       gpu_models: opt(
         arr(str(), {
-          description: "Optional GPU allow-list override for this rental (e.g. ['RTX 4090']).",
+          description: "Optional narrower filter within the model's allowed GPUs.",
         }),
       ),
       max_hourly_usd: opt(
         num({
           exclusiveMinimum: 0,
-          description: "Optional hourly price cap in USD (still bounded by account caps).",
+          description: "Optional lower hourly price cap in USD, bounded by model and account caps.",
         }),
       ),
       offer_id: opt(
         str({
-          description: "Optional exact offer_id from cloud offers to target first.",
+          description: "Rent this exact offer only. Supply its cloud too. Refresh quotes and retry if unavailable.",
         }),
       ),
       hedge_for: opt(

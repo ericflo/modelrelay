@@ -46,6 +46,8 @@ export function constraintProfileKey(constraints: ResourceConstraints): string {
     d: constraints.disk_gb,
     h: constraints.max_hourly_usd ?? null,
     cl: clouds,
+    regions: (constraints.regions ?? []).map((r) => r.trim().toUpperCase()).sort(),
+    cuda: constraints.min_cuda_version ?? null,
   });
 }
 

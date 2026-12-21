@@ -1189,6 +1189,19 @@ impl Fleet {
                     )));
                 }
             }
+            // A launch may narrow the model's substring filters, never replace
+            // them with an unrelated card, including when claiming standby.
+            let allowed = &model.spec.constraints.gpu_models;
+            if !allowed.is_empty()
+                && let Some(gpus) = &req.gpu_models
+                && gpus
+                    .iter()
+                    .any(|gpu| crate::cloud::rank::gpu_name_reason(gpu, allowed).is_some())
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "requested GPUs must match the GPU allow-list for {model_id}"
+                )));
+            }
             if let Some(ref target) = req.hedge_for
                 && !inner.instances.get(target).is_some_and(|i| {
                     i.owner == *owner && i.model_id == model_id && i.state.is_live()
@@ -1295,9 +1308,7 @@ impl Fleet {
                     .unwrap_or(settings.max_instance_hourly_usd)
                     .min(settings.max_instance_hourly_usd);
                 let requested_cap = req.max_hourly_usd.unwrap_or(per_instance);
-                let cap = requested_cap
-                    .min(settings.max_instance_hourly_usd)
-                    .min(remaining_hourly);
+                let cap = requested_cap.min(per_instance).min(remaining_hourly);
                 if cap < 0.01 {
                     return Err(ApiError::Conflict(
                         "no hourly spending headroom remains for another instance".to_string(),
@@ -2014,7 +2025,7 @@ impl Fleet {
         }
         let need_ref = &need;
         let rank = |offers| {
-            self.rank_offers(owner, offers, need_ref, &constraints.gpu_models, None, None)
+            self.rank_offers(owner, offers, need_ref, constraints, None, None)
                 .boxed()
         };
         let answers = join_all(asking.into_iter().map(|cloud| async move {
