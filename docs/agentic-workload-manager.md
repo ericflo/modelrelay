@@ -49,7 +49,7 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
    - Exact current UTC time, day of week, unix epoch, and relay uptime
    - Trigger details (scheduled `2m 30s` poll vs. specific unfitted request(s), model ID, failure/queue reason, queue depth, remaining timeout)
    - Fleet guardrails, current hourly burn, daily/7d/30d spend, and cloud credential balances
-   - System-wide and per-model rolling distributions (`current`, `min`, `avg`, `max`, `stdev`, `p50`, `p95`) of **queue depth** and **wait time** across `2.5m (150s)`, `15m (900s)`, and `60m (3600s)` windows, plus arrival RPM and completion/timeout/error counts
+   - System-wide and per-model **queue depth**, with **queue wait times** reported separately for each model ID across `2.5m (150s)`, `15m (900s)`, and `60m (3600s)` windows, plus arrival RPM and completion/timeout/error counts
    - Connected self-hosted & fleet-managed workers (slots, EWMA TTFT, warm prefixes, errors)
    - Virtual models, real models, unified pools, and live rented GPU instances (state, phase, boot time, hourly rate, accrued cost)
    - Recently refreshed **cloud costs & availability** per hardware constraint profile (with quote freshness age and exact `offer_id`s)
@@ -58,10 +58,26 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
 3. **Two trigger paths**:
    - **Periodic polling** every **2 minutes 30 seconds (`150s`)** by default (configurable `15s`–`3600s`).
    - **Immediate on-demand trigger** via SSE (`GET /admin/workload/events?scope=all` in hosted multi-account mode or `GET /v1/workload/events` in single-account mode) whenever an incoming inference request cannot fit on any rented or routed machine (`cold_virtual_model`, `slots_full`, `no_compatible_workers`, `queue_full`, or `context_too_large`), with short burst coalescing and per-model cooldown (`15s` default).
-   - A virtual model with [early scaling](virtual-models.md#start-the-next-machine-early) also sends a `scale_up_threshold` event when a dispatched request reaches its configured threshold. The agent can start the next machine while the queue is still empty. The same coalescing and cooldown apply.
+   - A virtual model with [early scaling](virtual-models.md#start-the-next-machine-early) and no sustain period also sends a `scale_up_threshold` event when a dispatched request reaches its configured threshold. The agent can start the next machine while the queue is still empty. The same coalescing and cooldown apply.
 4. **Live dynamic toggling from the dashboard**: Accounts can toggle between **Deterministic (built-in)** and **Agentic (pi-durable)**, change their chosen brain model, adjust poll/cooldown intervals, or edit operator instructions live on `/dashboard/orchestrator` without restarting any pods or losing session history. Switching back to deterministic immediately hibernates the account's active orchestrator loop while preserving its PostgreSQL session intact for whenever Agentic mode is turned back on.
 5. **Self-hosted brain (virtual, real, or grouped)**: Pick any model in your account — a self-hosted local worker model, a cloud-backed virtual model, or a `UnifiedPool` grouped model combining both. Every request the agent sends carries `X-ModelRelay-Internal-Agent: 1` so the agent's own inference never triggers recursive demand events.
    - **Self-bootstrap safeguard**: When `auto_bootstrap_agent_model` is enabled (the default) and the agent's own selected model is a cold virtual model with zero running instances, the relay automatically launches one instance so the agent can wake up without deadlocking.
+
+## Sustained scale-up
+
+Set `scaling.scale_up_sustain_secs` on a virtual model to require a full
+observation period before adding each replica. The default is zero.
+The relay wakes the agent once when demand qualifies, even if no new
+requests arrive. A brief spike cannot authorize extra capacity. The relay
+checks the agent's launch and reallocation requests against the same
+observation, including reservations made since the last fleet tick.
+Manual API calls can opt into that check with `"autoscale": true`.
+Cold starts, minimums and recovery of stalled starts remain separate.
+
+Section 5 shows the last 150 seconds of p95 queue waits by served ID.
+Use the model, its aliases and its adapters to assess queue pressure.
+They share in-flight slots. Each has its own queue wait distribution.
+A missing latency sample means the wait is unknown.
 
 ## Scale-down after a burst
 

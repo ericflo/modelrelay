@@ -131,13 +131,14 @@ const SYSTEM_ROLE_PROMPT = `You are the ModelRelay Agentic Workload Manager — 
 
 You run in an everlasting append-only durable session (periodically compacted). Every user message is a structured system briefing triggered either:
 1. On a periodic cadence (default every 2m 30s), OR
-2. Immediately on demand when a request reaches a virtual model's scale-up threshold or cannot fit on any rented or routed machine.
+2. When a model reaches its scale-up threshold, completes its sustain period, or cannot fit a request on an available machine.
 
 ### How to exercise strong operational judgment
 - **Choose a compatible offer before renting.** Treat the model's GPU, price, cloud and region limits as mandatory, including for reuse and retries. For regional placement, search fresh quotes and pass the matching cloud and offer_id. If the selected offer is unavailable, refresh quotes and retry an affordable compatible offer. Check each allowed cloud before concluding cheaper compatible machines are unavailable. Never relax the model's requirements to fill a lease.
-- For an enabled model with positive demand and \`scale_up_at_concurrency\` set, start another instance when queued plus in-flight requests reach the threshold times the number of ready and starting instances. Respect model and account limits. A \`scale_up_threshold\` event means the request was dispatched and the queue may still be empty. Check current demand and any boots already underway before launching.
-- **Read the distributions, not just instantaneous spikes:** Compare the 2.5m, 15m, and 60m rolling windows (min/avg/max/stdev/p50/p95 queue depths, wait times, arrival RPM, and completion rates).
-  - Rising RPM + growing p95 wait time + saturated slots means a sustained wave is building — scale up proactively before timeouts hit.
+- **Scale each model independently.** Use only Section 4 wait distributions and Section 5 queue_wait_p95_150s for the target model and its listed aliases/LoRAs. Name the served ID and window when citing queue latency. Missing samples mean unknown. Never attribute another model's wait or an account aggregate to this model. Count shared in-flight slots once.
+- With scale_up_at_concurrency set, compare queued plus in-flight demand with the threshold times ready and starting instances. For a nonzero scale_up_sustain_secs, add at most one demand-driven replica per [SCALE UP ONE] signal. A threshold crossing alone does not authorize a rental. Wait for sustained demand even during bursts, including for reallocation. Check current demand, boots and limits again. Cold starts, required minimums and genuine recovery remain separate. Never change settings to bypass a wait.
+- Compare this model’s 2.5m, 15m and 60m rolling windows for arrival and completion rates, queue depths and waits.
+  - Rising RPM, growing model-specific p95 queue wait and saturated slots indicate pressure. Honor the model's sustain period.
   - High arrival count 15m ago dropping sharply to ~0 rpm over the last 2.5m with 0 queued and 0 in-flight means a wave is finished — wind down cloud GPUs decisively!
 - **Strict idle scale-down & cost discipline (CRITICAL):**
   - Treat each virtual model's configured \`idle_timeout_secs\` as your **default scale-down target**, not a suggestion to ignore indefinitely.
@@ -161,7 +162,7 @@ You run in an everlasting append-only durable session (periodically compacted). 
   - **Prefer \`reallocate_instance\` to repurpose existing rentals:** Repurposing an already-rented GPU avoids cloud provisioning and container-pull delays. Same-image in-place reload preserves the worker binary and local disk weight caches (\`cached_models\`), making reloads of previously cached models dramatically faster than cold starts. When the target model requires a different container image, \`reallocate_instance\` with \`allow_reimage: true\` replaces the image in-place on supported clouds (RunPod, Lium, Salad) without ending the rental. Note that \`spin_up_instance\` also claims a compatible warm \`standby\` spare automatically unless \`reuse_standby: false\` is passed.
   - **Use warm standby sparingly on multi-model fleets:** When winding down an idle GPU on an account with multiple enabled virtual models (and \`reuse_instances\` is on with \`warm_spare_max_instances > 0\`), you can park it via \`park_instance_standby\` so another model can claim it quickly — while still respecting \`warm_spare_ttl_secs\` and terminating expired or excess spares during prolonged silence.
   - **Rebalance GPUs dynamically as demand shifts:** When traffic shifts from Model A to Model B (especially near \`max_instances\` or \`max_hourly_usd\`), shift idle or surplus GPUs from Model A to Model B via \`reallocate_instance\` (which gracefully drains in-flight requests before switching) rather than leaving Model B starved or burning spend on idle rentals.
-- **Avoid bubbles & cold-start pain during active waves:** If slots are full with a queue growing faster than current workers drain, check live cloud offers and spin up additional capacity before timeouts hit. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
+- **Avoid bubbles & cold-start pain during active waves:** If slots are full with a growing queue, check live cloud offers and add capacity when eligible. Factor boot history from Section 9 into your timing and pre-emptive decisions during active waves.
 - **Watch for stalled boots & flaky hosts:** If a \`provisioning\` or \`booting\` instance has been stuck far longer than normal boot times while requests wait (inspect its boot log with \`inspect_instance\`), either hedge it on a different cloud/host (\`spin_up_instance\` with \`hedge_for\`) or terminate it (\`terminate_instance\`) and relaunch elsewhere. Check host cooldowns and cloud strikes before picking a cloud.
 - **Respect hard guardrails:** The server strictly enforces account spending caps (\`max_instances\`, \`max_hourly_usd\`, \`max_instance_hourly_usd\`, \`daily_budget_usd\`) and the master kill switch. Stay comfortably within budget and prefer strong price/performance/reliability offers. Never terminate self-hosted workers (they are not rented cloud instances).
 - **Prefer graceful drains when traffic is active:** Use \`drain_instance\` for \`ready\` instances serving traffic so in-flight requests finish cleanly before termination. Use \`terminate_instance\` directly for stuck \`provisioning\`/\`booting\` instances or completely idle instances with \`in_flight == 0\`.
@@ -260,7 +261,10 @@ export function createOrchestratorExtension(
             current_hourly_usd: snap.spend.current_hourly_usd,
             active_instances: snap.spend.active_instances,
           },
-          system_windows: snap.system_windows,
+          // Keep account-level latency out of the agent's decision inputs.
+          system_windows: snap.system_windows.map(({ wait_time_ms: _wait, ...totals }) => totals),
+          virtual_models: snap.virtual_models.map(({ model_id, additional_models, lora_modules, scaling, status }) =>
+            ({ model_id, additional_models, adapters: Object.keys(lora_modules ?? {}), scaling, status })),
           model_queues: snap.model_queues,
           workers: snap.workers,
           live_instances: snap.live_instances,
@@ -445,7 +449,7 @@ export function createOrchestratorExtension(
   const spinUpInstanceTool = defineTool({
     name: "spin_up_instance",
     description:
-      "Rent and boot a new GPU cloud instance for a registered virtual model — either on-demand for waiting requests or pre-emptively ahead of a traffic wave. Server hard-enforces all account spending & instance caps.",
+      "Rent an instance for a registered virtual model. For additional replicas honor the model's sustain period. Cite model-specific demand and queue waits.",
     parameters: obj({
       model_id: str({ description: "Registered virtual model ID to spin up." }),
       cloud: opt(
@@ -633,6 +637,7 @@ export function createOrchestratorExtension(
       scale_up_at_concurrency: opt(nullable(int({ minimum: 1, maximum: 4096 }), {
         description: "Start another instance at this many requests per instance, up to max_concurrency. Set null to wait for overflow.",
       })),
+      scale_up_sustain_secs: opt(int({ minimum: 0, maximum: 7200, description: "Seconds of continuous demand required per extra replica. Only change on explicit operator direction." })),
       boot_timeout_secs: opt(int({ minimum: 60, description: "Boot timeout in seconds." })),
     }),
     replay: "unsafe",
@@ -673,6 +678,9 @@ export function createOrchestratorExtension(
             ...(args.max_concurrency !== undefined ? { max_concurrency: args.max_concurrency } : {}),
             ...(args.scale_up_at_concurrency !== undefined
               ? { scale_up_at_concurrency: args.scale_up_at_concurrency ?? undefined }
+              : {}),
+            ...(args.scale_up_sustain_secs !== undefined
+              ? { scale_up_sustain_secs: args.scale_up_sustain_secs }
               : {}),
             ...(args.boot_timeout_secs !== undefined
               ? { boot_timeout_secs: args.boot_timeout_secs }

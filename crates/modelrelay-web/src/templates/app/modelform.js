@@ -182,14 +182,16 @@
     scGrid.appendChild(L.field('Rent at most', max));
     scGrid.appendChild(L.field('Give back after idle for', idle, 'How long a machine with nothing to do is kept.'));
     var scMore = L.fold('Concurrency, early scaling, cold starts, and boot hedging', null,
-      s.max_concurrency || s.scale_up_at_concurrency || (s.boot_hedge_after_secs || 0) > 0, true);
+      s.max_concurrency || s.scale_up_at_concurrency || s.scale_up_sustain_secs || (s.boot_hedge_after_secs || 0) > 0, true);
     sc.appendChild(scMore.node);
     var limits = grid(scMore.body);
     var conc = L.input(s.max_concurrency, { type: 'number', min: 1, id: 'vm-conc' });
     var scaleUp = L.input(s.scale_up_at_concurrency, { type: 'number', min: 1, placeholder: 'Wait for overflow', id: 'vm-scale-up' });
+    var sustain = L.input(s.scale_up_sustain_secs, { type: 'number', min: 0, max: 7200, placeholder: '0', id: 'vm-sustain' });
     var scaleHelp = el('div', 'field-help');
     limits.appendChild(L.field('Requests at once per machine', conc, 'Each machine can serve up to this many requests, even while another starts.'));
     limits.appendChild(L.field('Start another machine at', scaleUp, scaleHelp));
+    limits.appendChild(L.field('Sustain demand for (seconds)', sustain, 'Demand must stay high this long before each extra machine starts. A dip resets the timer. Leave blank for immediate scaling.'));
     function defaultConcurrency() {
       return runtime === 'vllm' || runtime === 'sglang' ? 16 : 4;
     }
@@ -203,7 +205,7 @@
       if (L.num(max) <= floor) {
         hint = 'Set “Rent at most” above ' + floor + ' to scale up.';
       } else if (Number.isInteger(at) && at > 0 && at <= limit) {
-        hint = 'Machine ' + (floor + 1) + ' starts at ' + (floor * at) + ' total' +
+        hint = 'Machine ' + (floor + 1) + ' needs ' + (floor * at) + ' total' +
           (L.num(max) > floor + 1 ? ', machine ' + (floor + 2) + ' at ' + ((floor + 1) * at) : '') + '.';
       }
       scaleHelp.textContent = 'Average requests per machine, including queued requests. ' + hint;
@@ -407,6 +409,11 @@
         throw fault(scaleUp, 'Start another machine at a whole number of requests from 1 to ' + limit + '.');
       }
       if (threshold === null) delete spec.scaling.scale_up_at_concurrency; else spec.scaling.scale_up_at_concurrency = threshold;
+      var seconds = L.num(sustain);
+      if (seconds !== null && (!Number.isInteger(seconds) || seconds < 0 || seconds > 7200)) {
+        throw fault(sustain, 'Enter a whole number of seconds from 0 to 7200.');
+      }
+      if (seconds) spec.scaling.scale_up_sustain_secs = seconds; else delete spec.scaling.scale_up_sustain_secs;
       Object.keys(spec.scaling).forEach(function(k) { if (spec.scaling[k] === null) delete spec.scaling[k]; });
       if (spec.scaling.boot_hedge_after_secs && (spec.scaling.boot_hedge_after_secs < 60 || spec.scaling.boot_hedge_after_secs > 3600)) {
         throw fault(bootHedge, 'Boot hedge must be 0 (off) or between 60 seconds and 1 hour.');

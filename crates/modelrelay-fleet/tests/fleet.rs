@@ -23,6 +23,7 @@ const START: u64 = 1_800_000_000;
 struct TestRelay {
     view: Mutex<RelayView>,
     observations: AtomicU64,
+    scale_ups: AtomicU64,
     remaining_wait: Mutex<Option<Duration>>,
     routes: Mutex<Vec<Route>>,
     drained: Mutex<Vec<String>>,
@@ -78,6 +79,10 @@ impl TestRelay {
 
 #[async_trait]
 impl Relay for TestRelay {
+    async fn scale_up_ready(&self, _key: modelrelay_fleet::ModelKey) {
+        self.scale_ups.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn remaining_wait(&self, _key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
         *self.remaining_wait.lock().unwrap()
     }
@@ -3219,6 +3224,140 @@ async fn a_new_vllm_model_uses_stored_image_timings_and_records_its_own_image() 
 }
 
 #[tokio::test]
+async fn agent_needs_a_fresh_sustained_window_for_each_extra_replica() {
+    use modelrelay_protocol::fleet_api::OrchestratorMode;
+
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![
+        cloud.offer("a", "RTX 4090", 24, 0.45),
+        cloud.offer("b", "RTX 4090", 24, 0.45),
+    ]);
+    h.fleet
+        .put_settings(
+            &home(),
+            FleetSettings {
+                orchestrator_mode: OrchestratorMode::Agentic,
+                ..FleetSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut chat = spec("chat");
+    chat.additional_models.push("alias".into());
+    chat.scaling.max_instances = 3;
+    chat.scaling.max_concurrency = Some(16);
+    chat.scaling.scale_up_at_concurrency = Some(12);
+    chat.scaling.scale_up_sustain_secs = 60;
+    h.fleet.put_model(&home(), chat, true).await.unwrap();
+    let launch = async || {
+        let request = serde_json::from_value(serde_json::json!({
+            "model_id":"alias","autoscale":true
+        }))
+        .unwrap();
+        h.fleet.launch_manual(&home(), request).await
+    };
+    let status = async || {
+        h.fleet
+            .get_model(&home(), "chat")
+            .await
+            .unwrap()
+            .status
+            .scale_up
+    };
+    let first = launch().await.unwrap();
+    h.fleet.bootstrap(&token_of(&cloud, 0)).await.unwrap();
+    h.relay.connect(&first.id, 11);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(h.relay.route("chat").wake_at_demand, None);
+    assert_eq!(status().await.unwrap().eligible_at, None);
+    h.relay.queue("alias", 1);
+    h.fleet.tick().await;
+    let observed = status().await.unwrap();
+    assert_eq!((observed.demand, observed.required_demand), (12, 12));
+    assert_eq!(observed.eligible_at, Some(START + 60));
+    h.advance(59);
+    h.fleet.tick().await;
+    assert!(matches!(launch().await, Err(ApiError::Conflict(_))));
+    assert_eq!(cloud.launches().len(), 1);
+    h.relay.queue("alias", 0);
+    h.fleet.tick().await;
+    h.advance(1);
+    h.relay.connect(&first.id, 12);
+    h.fleet.tick().await;
+    assert_eq!(status().await.unwrap().eligible_at, Some(START + 120));
+    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 0);
+
+    h.advance(60);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert!(status().await.unwrap().eligible);
+    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.launches().len(), 1, "the agent decides");
+    // Demand fell after the agent received its briefing, before the next tick.
+    h.relay.connect(&first.id, 11);
+    assert!(
+        matches!(launch().await, Err(ApiError::Conflict(reason)) if reason.contains("fell below"))
+    );
+    assert_eq!(cloud.launches().len(), 1);
+    h.fleet.tick().await;
+    h.relay.queue("alias", 1);
+    h.fleet.tick().await;
+    h.advance(60);
+    h.fleet.tick().await;
+    launch().await.unwrap();
+    assert!(
+        status().await.is_none(),
+        "reservation invalidates prior advice"
+    );
+    assert!(matches!(launch().await, Err(ApiError::Conflict(_))));
+    h.relay.queue("alias", 12);
+    h.fleet.tick().await;
+    assert_eq!(
+        status().await.unwrap().eligible_at,
+        None,
+        "11 active plus 12 queued is below 24"
+    );
+    h.relay.queue("alias", 13);
+    h.fleet.tick().await;
+    let next = status().await.unwrap();
+    assert_eq!(
+        (next.required_demand, next.eligible_at),
+        (24, Some(START + 240))
+    );
+    assert!(!next.eligible);
+    assert_eq!(cloud.launches().len(), 2);
+}
+
+#[tokio::test]
+async fn sustained_demand_applies_to_overflow_and_preserves_immediate_minimums() {
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![
+        cloud.offer("a", "RTX 4090", 24, 0.45),
+        cloud.offer("b", "RTX 4090", 24, 0.45),
+    ]);
+    let mut chat = spec("chat");
+    chat.scaling.min_instances = 1;
+    chat.scaling.max_instances = 3;
+    chat.scaling.max_concurrency = Some(4);
+    chat.scaling.scale_up_sustain_secs = 60;
+    h.fleet.put_model(&home(), chat, true).await.unwrap();
+    h.fleet.tick().await;
+    assert_eq!(cloud.launches().len(), 1);
+    h.relay.queue("chat", 5);
+    h.fleet.tick().await;
+    h.advance(59);
+    h.fleet.tick().await;
+    assert_eq!(cloud.launches().len(), 1);
+    h.advance(1);
+    h.fleet.tick().await;
+    assert_eq!(cloud.launches().len(), 2);
+    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn agent_sees_a_spare_after_a_full_timeout_below_the_concurrency_threshold() {
     use modelrelay_protocol::fleet_api::OrchestratorMode;
 
@@ -3336,6 +3475,7 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
         .launch_manual(
             &home(),
             LaunchInstanceRequest {
+                autoscale: false,
                 model_id: "acme/chat".to_string(),
                 cloud: Some(CloudKind::Runpod),
                 gpu_models: None,
@@ -3360,6 +3500,7 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
         .launch_manual(
             &home(),
             LaunchInstanceRequest {
+                autoscale: false,
                 model_id: "acme/chat".to_string(),
                 cloud: None,
                 gpu_models: None,
@@ -3852,6 +3993,7 @@ async fn manual_standby_reallocate_and_launch_reuse_standby_api() {
         .launch_manual(
             &home(),
             LaunchInstanceRequest {
+                autoscale: false,
                 model_id: "acme/a".to_string(),
                 cloud: None,
                 gpu_models: None,
@@ -3885,6 +4027,7 @@ async fn manual_standby_reallocate_and_launch_reuse_standby_api() {
         .launch_manual(
             &home(),
             LaunchInstanceRequest {
+                autoscale: false,
                 model_id: "acme/b".to_string(),
                 cloud: None,
                 gpu_models: None,
@@ -3913,6 +4056,7 @@ async fn manual_standby_reallocate_and_launch_reuse_standby_api() {
             &Scopes::One(home()),
             &inst.id,
             ReallocateInstanceRequest {
+                autoscale: false,
                 model_id: "acme/a".to_string(),
                 allow_reimage: true,
                 reason: Some("shift back".to_string()),
@@ -3948,6 +4092,7 @@ async fn manual_standby_reallocate_and_launch_reuse_standby_api() {
         .launch_manual(
             &home(),
             LaunchInstanceRequest {
+                autoscale: false,
                 model_id: "acme/b".to_string(),
                 cloud: None,
                 gpu_models: None,

@@ -18,14 +18,14 @@ use modelrelay_protocol::workload_api::{
 
 use crate::cloud::{Need, caps_of};
 use crate::driver;
-use crate::fleet::{Fleet, Inner, LaunchOptions, RETIRED_PREFIX, Write, event_key};
+use crate::fleet::{Fleet, Inner, LaunchOptions, RETIRED_PREFIX, RelayView, Write, event_key};
 use crate::hosts;
 use crate::reuse;
 use crate::runtime;
 use crate::secrets::random_hex;
 use crate::spend::{spent_today, summarize};
 use crate::state::{
-    CredentialRecord, DrainTarget, EventRecord, InstanceRecord, ModelRecord, Scope,
+    CredentialRecord, DrainTarget, EventRecord, InstanceRecord, ModelKey, ModelRecord, Scope,
     WarmLeaseRecord, scoped_key,
 };
 use crate::store::RecordKind;
@@ -136,6 +136,91 @@ fn clean(text: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+impl Inner {
+    /// One successful observation authorizes at most one additional replica.
+    /// Count reservations and incoming reassignments even between fleet ticks.
+    pub(crate) fn check_scale_up(
+        &self,
+        key: &ModelKey,
+        now: u64,
+        hedge_for: Option<&str>,
+        replaces: Option<&str>,
+        fresh: Option<&RelayView>,
+    ) -> Result<(), String> {
+        let model = self
+            .models
+            .get(key)
+            .ok_or_else(|| format!("unknown model {}", key.1))?;
+        let scaling = &model.spec.scaling;
+        if scaling.scale_up_sustain_secs == 0 {
+            return Ok(());
+        }
+        let mut have = 0;
+        let mut busy = 0_u32;
+        let mut racing_boot = false;
+        for i in self.live().filter(|i| i.owner == key.0) {
+            if i.model_id == key.1 && i.state.is_capacity() {
+                have += 1;
+                if let Some(worker) = fresh.and_then(|view| view.workers.get(&i.id))
+                    && !worker.draining
+                {
+                    busy = busy.saturating_add(worker.in_flight);
+                }
+                if replaces == Some(&i.id) && i.fingerprint != runtime::fingerprint(&model.spec) {
+                    return Ok(());
+                }
+                if hedge_for == Some(&i.id) {
+                    let wait = match i.state {
+                        InstanceState::Provisioning => scaling.hedge_after_secs,
+                        InstanceState::Booting => scaling.boot_hedge_after_secs,
+                        _ => 0,
+                    };
+                    racing_boot = wait > 0
+                        && i.assignment_started_at()
+                            .is_some_and(|start| now.saturating_sub(start) >= wait);
+                }
+            } else if i.state == InstanceState::Draining && i.reassign_target() == Some(&key.1) {
+                have += 1;
+            }
+        }
+        let leased = self
+            .active_leased_minimums(now)
+            .get(key)
+            .copied()
+            .unwrap_or(0);
+        if have < scaling.min_instances.max(leased).max(1) || (have == 1 && racing_boot) {
+            return Ok(());
+        }
+        let observed = self.outlooks.get(key).map(|outlook| &outlook.status);
+        if have < scaling.max_instances
+            && let Some(s) = observed
+            && s.instances_ready + s.instances_starting == have
+            && let Some(up) = s.scale_up.filter(|up| up.eligible)
+        {
+            if let Some(view) = fresh {
+                let queued = model
+                    .spec
+                    .served_models()
+                    .into_iter()
+                    .filter_map(|id| view.queued.get(&(key.0.clone(), id)))
+                    .copied()
+                    .fold(0_u32, u32::saturating_add);
+                if queued.saturating_add(busy) < up.required_demand {
+                    return Err(format!(
+                        "demand for {} fell below the scale-up threshold",
+                        key.1
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        Err(format!(
+            "{} is not eligible for another replica. Check the model's current scale_up status and wait for sustained demand.",
+            key.1
+        ))
+    }
+}
+
 fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> VirtualModelView {
     let status = inner.outlooks.get(&record.key()).map_or_else(
         || VirtualModelStatus {
@@ -151,6 +236,7 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
             queued_requests: 0,
             waiting_for_slot: false,
             in_flight_requests: 0,
+            scale_up: None,
             scale_down: None,
             last_error: halt.map(str::to_string),
             last_request_at: None,
@@ -176,6 +262,9 @@ fn model_view(inner: &Inner, record: &ModelRecord, halt: Option<&str>) -> Virtua
         {
             starting += 1;
         }
+    }
+    if ready != status.instances_ready || starting != status.instances_starting {
+        status.scale_up = None;
     }
     if ready != status.instances_ready {
         // A launch or drain since the last observation invalidates its advice.
@@ -1221,6 +1310,17 @@ impl Fleet {
                 )));
             }
 
+            if req.autoscale {
+                inner
+                    .check_scale_up(
+                        &key,
+                        now,
+                        req.hedge_for.as_deref(),
+                        req.replaces.as_deref(),
+                        None,
+                    )
+                    .map_err(ApiError::Conflict)?;
+            }
             // When allowed, claim a compatible warm Standby spare before
             // renting a new GPU (uses no extra slot or hourly budget).
             let reusable_spare = if req.reuse_standby
@@ -1328,7 +1428,7 @@ impl Fleet {
                 let why = reason_text.unwrap_or_else(|| {
                     format!("claimed warm standby instance ({})", mode.as_str())
                 });
-                self.repurpose(&instance_id, key, mode, &why)
+                self.repurpose(&instance_id, key, mode, &why, req.autoscale)
                     .await
                     .map_err(ApiError::Conflict)?
             }
@@ -1340,6 +1440,7 @@ impl Fleet {
                 .launch_with_options(
                     key,
                     LaunchOptions {
+                        autoscale: req.autoscale,
                         price_cap,
                         hedge_for,
                         replaces,
@@ -1404,6 +1505,11 @@ impl Fleet {
             .unwrap_or("reallocated by operator")
             .to_string();
 
+        let fresh = if req.autoscale {
+            Some(self.relay.observe().await)
+        } else {
+            None
+        };
         let step = self
             .with(|inner| {
                 let Some(instance) = inner
@@ -1461,6 +1567,9 @@ impl Fleet {
                         "virtual model {target_model_id} is disabled"
                     )));
                 }
+                if req.autoscale {
+                    inner.check_scale_up(&key, now, None, None, fresh.as_ref()).map_err(ApiError::Conflict)?;
+                }
                 let target_plan = runtime::plan(&model.spec).map_err(ApiError::BadRequest)?;
                 let fp = runtime::fingerprint(&model.spec);
                 let driver_floor = driver::floor(inner.instances.values().filter(|i| {
@@ -1511,7 +1620,7 @@ impl Fleet {
 
         let view = match step {
             ReallocStep::RepurposeNow { key, mode } => self
-                .repurpose(instance_id, key, mode, &why)
+                .repurpose(instance_id, key, mode, &why, req.autoscale)
                 .await
                 .map_err(ApiError::Conflict)?,
             ReallocStep::DrainFirst { needs_relay_drain } => {

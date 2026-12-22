@@ -269,6 +269,9 @@ fn validate_scaling(spec: &VirtualModelSpec) -> Result<(), String> {
     if !(30..=604_800).contains(&scaling.idle_timeout_secs) {
         return Err("the idle timeout must be between 30 seconds and 7 days".to_string());
     }
+    if scaling.scale_up_sustain_secs > 7200 {
+        return Err("scale_up_sustain_secs must be between 0 and 7200 seconds".to_string());
+    }
     if !(10..=7200).contains(&scaling.cold_start_timeout_secs) {
         return Err("the cold start timeout must be between 10 seconds and 2 hours".to_string());
     }

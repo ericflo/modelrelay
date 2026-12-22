@@ -3,7 +3,7 @@
 use modelrelay_protocol::admin_api::stored_account;
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetEventView, FleetSettings, InstanceState,
-    InstanceView, RuntimeKind, VirtualModelSpec, WarmLeaseView,
+    InstanceView, RuntimeKind, ScaleUpStatus, VirtualModelSpec, WarmLeaseView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -838,6 +838,8 @@ impl WarmLeaseRecord {
 /// restart it starts fresh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelNote {
+    /// Last tick's observation of demand for one more replica.
+    pub scale_up: Option<ScaleUpStatus>,
     /// Unix seconds when a request last waited on or ran on the model.
     pub last_request_at: Option<u64>,
     /// Unix seconds since which it has had more instances than it needs.

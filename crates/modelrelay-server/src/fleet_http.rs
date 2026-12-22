@@ -73,6 +73,13 @@ impl CoreRelay {
 
 #[async_trait]
 impl Relay for CoreRelay {
+    async fn scale_up_ready(&self, (owner, model_id): modelrelay_fleet::ModelKey) {
+        self.core.lock().await.workload_hub().emit_manual_trigger(
+            owner,
+            format!("Sustained demand for {model_id}. Check current scale-up eligibility and this model's queues."),
+        );
+    }
+
     async fn remaining_wait(&self, key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
         self.core
             .lock()
@@ -723,12 +730,15 @@ async fn launch_instance_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
-    Json(body): Json<LaunchInstanceRequest>,
+    Json(mut body): Json<LaunchInstanceRequest>,
 ) -> Response {
     let access = match state.access(&headers, &query).await {
         Ok(access) => access,
         Err(response) => return *response,
     };
+    body.autoscale |= headers
+        .get(crate::INTERNAL_AGENT_HEADER)
+        .is_some_and(|v| v == "1");
     match state.fleet.launch_manual(&access.owner, body).await {
         Ok(instance) => (StatusCode::CREATED, Json(instance)).into_response(),
         Err(error) => api_error(error),
@@ -780,12 +790,15 @@ async fn reallocate_instance_handler(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
     Path(instance_id): Path<String>,
-    Json(body): Json<ReallocateInstanceRequest>,
+    Json(mut body): Json<ReallocateInstanceRequest>,
 ) -> Response {
     let scopes = match state.listing(&headers, &query).await {
         Ok(scopes) => scopes,
         Err(response) => return *response,
     };
+    body.autoscale |= headers
+        .get(crate::INTERNAL_AGENT_HEADER)
+        .is_some_and(|v| v == "1");
     match state
         .fleet
         .reallocate_instance(&scopes, &instance_id, body)

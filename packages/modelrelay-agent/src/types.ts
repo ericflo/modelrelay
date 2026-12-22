@@ -136,6 +136,7 @@ export interface ScalingPolicy {
   idle_timeout_secs: number;
   max_concurrency?: number;
   scale_up_at_concurrency?: number;
+  scale_up_sustain_secs?: number;
   cold_start_timeout_secs: number;
   boot_timeout_secs: number;
   hedge_after_secs: number;
@@ -168,6 +169,12 @@ export interface VirtualModelStatus {
   queued_requests: number;
   waiting_for_slot?: boolean;
   in_flight_requests: number;
+  scale_up?: {
+    demand: number;
+    required_demand: number;
+    eligible_at?: number;
+    eligible: boolean;
+  };
   scale_down?: {
     keep_ready: number;
     eligible: number;

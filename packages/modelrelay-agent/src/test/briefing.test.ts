@@ -411,7 +411,7 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /PERIODIC POLL \(2m30s\)/);
     assert.match(text, /Current Time: 2025-10-09T/);
     assert.match(text, /min=0\.00 avg=1\.40 max=5\.00 stdev=1\.25 p50=1\.00 p95=4\.00/);
-    assert.match(text, /wait_time:\s+cur=4200ms min=120ms avg=1850ms max=6400ms stdev=1410ms/);
+    assert.match(text, /wait\(cur=4200ms min=120ms avg=1850ms max=6400ms stdev=1410ms/);
     assert.match(text, /refreshed 30s ago/);
     assert.match(text, /offer_id=vast-offer-42/);
     assert.match(text, /inst-old-9 \[terminated\]/);
@@ -453,6 +453,52 @@ describe("formatWorkloadBriefing", () => {
     assert.match(text, /## 3\. System-Wide Queue Depth/);
     assert.match(text, /## 8\. Cloud Costs & Availability/);
     assert.match(text, /## 9\. Recent Rental & Expiry History/);
+  });
+
+  it("separates one model's queue latency from unrelated delays and honors the fleet timer", () => {
+    const snap = sampleSnapshot();
+    const vm = snap.virtual_models[0]!;
+    const primary = snap.model_queues[0]!;
+    const render = () => formatWorkloadBriefing(snap, sampleMarket(), {
+      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+    });
+    vm.scaling.scale_up_at_concurrency = 3;
+    vm.scaling.scale_up_sustain_secs = 60;
+    vm.status.instances_ready = 1;
+    vm.status.instances_starting = 0;
+    vm.status.queued_requests = 0;
+    vm.status.in_flight_requests = 3;
+    vm.lora_modules = { scenes: "org/adapter" };
+    vm.additional_models = ["alias"];
+    primary.in_flight = 3;
+    primary.queued_now = 0;
+    primary.windows[0]!.wait_time_ms = { count: 0 };
+    const scenes = structuredClone(primary);
+    scenes.model_id = "scenes";
+    scenes.windows[0]!.wait_time_ms = { count: 22, p95: 0 };
+    const alias = structuredClone(primary);
+    alias.model_id = "alias";
+    alias.windows[0]!.wait_time_ms = { count: 2, p95: 85 };
+    const other = structuredClone(primary);
+    other.model_id = "unrelated";
+    other.windows[0]!.wait_time_ms = { count: 6, p95: 40932 };
+    snap.model_queues.push(other, alias, scenes);
+    snap.system_windows[0]!.wait_time_ms = { count: 30, p95: 33750 };
+    vm.status.scale_up = { demand: 3, required_demand: 3, eligible_at: snap.timestamp_unix + 30, eligible: false };
+    const text = render();
+    assert.doesNotMatch(text, /33750ms/);
+    assert.match(text, /40932ms/);
+    assert.match(text, /queue_wait_p95_150s\[alias=85ms, scenes=0ms\] \[WAIT .*demand=3\/3, recheck in 30s/);
+    assert.doesNotMatch(text, /SCALE UP ONE/);
+    vm.status.scale_up.eligible = true;
+    vm.status.scale_up.eligible_at = snap.timestamp_unix;
+    assert.match(render(), /SCALE UP ONE .*demand=3\/3 sustained for 1m/);
+    for (const q of [primary, alias, scenes]) q.in_flight = 1;
+    assert.match(render(), /WAIT .*demand fell/);
+    assert.doesNotMatch(render(), /SCALE UP ONE/);
+    alias.windows = [];
+    scenes.windows = [];
+    assert.match(render(), /queue_wait_p95_150s\[no samples\]/);
   });
 
   it("reports early scaling at three of four slots with no waiting request", () => {

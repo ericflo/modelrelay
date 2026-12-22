@@ -8,8 +8,8 @@
 use std::collections::{HashMap, HashSet};
 
 use modelrelay_protocol::fleet_api::{
-    CloudKind, FleetSettings, InstanceState, OrchestratorMode, ScaleDownStatus, VirtualModelState,
-    VirtualModelStatus,
+    CloudKind, FleetSettings, InstanceState, OrchestratorMode, ScaleDownStatus, ScaleUpStatus,
+    VirtualModelState, VirtualModelStatus,
 };
 
 use crate::cloud::RentalState;
@@ -127,6 +127,52 @@ fn desired_instances(model: &ModelRecord, demand: u32, minimum: u32) -> u32 {
         _ => demand.div_ceil(runtime::max_concurrency(&model.spec).max(1)),
     };
     needed.clamp(minimum, scaling.max_instances)
+}
+
+/// Apply the same observation window to fair-share allocation, reuse and
+/// fresh rentals. A dip or a change in the number of machines starts a new
+/// window. Even a very large burst can qualify only one extra replica at once.
+fn scale_target(
+    world: &World<'_>,
+    model: &ModelRecord,
+    demand: u32,
+    minimum: u32,
+    have: u32,
+) -> (u32, Option<ScaleUpStatus>) {
+    let desired = desired_instances(model, demand, minimum);
+    let scaling = &model.spec.scaling;
+    let window = scaling.scale_up_sustain_secs;
+    if window == 0 || have >= scaling.max_instances {
+        return (desired, None);
+    }
+    if have < minimum.max(1) {
+        return (desired.min(minimum.max(1)), None);
+    }
+    let required_demand = scaling.scale_up_at_concurrency.map_or_else(
+        || {
+            runtime::max_concurrency(&model.spec)
+                .saturating_mul(have)
+                .saturating_add(1)
+        },
+        |threshold| threshold.saturating_mul(have),
+    );
+    let eligible_at = (demand >= required_demand).then(|| {
+        world
+            .notes
+            .get(&model.key())
+            .and_then(|note| note.scale_up)
+            .filter(|last| last.required_demand == required_demand)
+            .and_then(|last| last.eligible_at)
+            .unwrap_or_else(|| world.now.saturating_add(u64::from(window)))
+    });
+    let eligible = eligible_at.is_some_and(|due| world.now >= due);
+    let status = ScaleUpStatus {
+        demand,
+        required_demand,
+        eligible_at,
+        eligible,
+    };
+    (desired.min(have + u32::from(eligible)), Some(status))
 }
 
 /// Track how long each additional ready replica has been unnecessary. For
@@ -546,7 +592,9 @@ fn compute_reallocation_state<'a>(
             // model asks for extra headroom.
             let concurrency = runtime::max_concurrency(&model.spec).max(1);
             let effective_min = effective_min_instances(world, model);
-            let raw_desired = desired_instances(model, demand, effective_min);
+            let have_total = u32::try_from(cap.len()).unwrap_or(u32::MAX)
+                + incoming.get(&key).copied().unwrap_or(0);
+            let (raw_desired, _) = scale_target(world, model, demand, effective_min, have_total);
             raw_sum += u64::from(raw_desired);
 
             let ready_instances: Vec<&InstanceRecord> = cap
@@ -554,8 +602,6 @@ fn compute_reallocation_state<'a>(
                 .copied()
                 .filter(|i| i.state == InstanceState::Ready && i.worker.is_some())
                 .collect();
-            let have_total = u32::try_from(cap.len()).unwrap_or(u32::MAX)
-                + incoming.get(&key).copied().unwrap_or(0);
             let note = world.notes.get(&key);
             let idle_threshold = model
                 .spec
@@ -1174,15 +1220,22 @@ fn scale<'a>(
         None
     };
     let effective_min = effective_min_instances(world, model);
-    let desired = if off.is_some() {
-        0
+    let incoming = incoming_reassignments.get(&key).copied().unwrap_or(0);
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let (desired, scale_up) = if off.is_some() {
+        (0, None)
     } else {
-        desired_instances(model, demand, effective_min)
+        scale_target(
+            world,
+            model,
+            demand,
+            effective_min,
+            count(capacity.len()) + incoming,
+        )
     };
     // When oversubscribed across multiple models with reuse enabled, cap new
     // acquisitions to this model's fair-share allocation target.
     let alloc_target = fair_target.map_or(desired, |t| t.min(desired));
-    let incoming = incoming_reassignments.get(&key).copied().unwrap_or(0);
     let mut added_starting = 0_u32;
 
     // Two instances rented for the one place, the second because the first
@@ -1232,8 +1285,6 @@ fn scale<'a>(
         .constraints
         .max_hourly_usd
         .unwrap_or(settings.max_instance_hourly_usd);
-    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-
     // An instance that serves a configuration the model no longer has
     // serves on until one with the current configuration does. Ending it at
     // the change would leave the model with nothing for a whole start, and
@@ -1955,6 +2006,7 @@ fn scale<'a>(
             queued_requests: queued,
             waiting_for_slot,
             in_flight_requests: in_flight,
+            scale_up,
             scale_down,
             last_error: block.clone().or_else(|| note.last_error.clone()),
             last_request_at: note.last_request_at,

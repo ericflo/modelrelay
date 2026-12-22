@@ -512,6 +512,7 @@ the fleet can try new stock and still give a previously listed fallback a turn.
 | `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits. |
 | `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Hard limit on simultaneous requests per machine. |
 | `scale_up_at_concurrency` | Unset | Start another machine when queued and in-flight requests reach this average per machine. Accepts a whole number from 1 through `max_concurrency`. Leave it unset to wait until demand exceeds capacity. |
+| `scale_up_sustain_secs` | 0 | Seconds of continuous demand required for each additional replica (0–7200). Zero starts immediately. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
 | `cold_start_timeout_secs` | 900 | How long a request waits for a machine to boot. |
 | `boot_timeout_secs` | 2400 | How long a machine may take to boot before it is ended as failed. |
@@ -529,20 +530,29 @@ starts at 12.
   "scaling": {
     "max_instances": 3,
     "max_concurrency": 16,
-    "scale_up_at_concurrency": 12
+    "scale_up_at_concurrency": 12,
+    "scale_up_sustain_secs": 60
   }
 }
 ```
 
-The second machine starts at 12 total requests and the third at 24. The fleet
-counts requests across the model, its aliases and its LoRA adapters. A machine
-already starting counts toward the target. Spare machines follow the usual
-idle timeout. Starting earlier can increase rental costs, and account limits
-still apply. Changing just the threshold leaves running workers in place.
+In this example the second machine qualifies after a minute at 12 or more
+concurrent requests. The third needs a new minute at 24 or more. Each fleet
+observation counts the model's queued and active requests across all aliases
+and LoRA adapters. A dip below the threshold or a change in capacity resets
+the timer. A machine already starting counts toward capacity.
+
+Use **Sustain demand for (seconds)** to set this window. Without an early
+threshold, the timer measures demand above the combined concurrency limit.
+The first machine and the configured or leased minimum start immediately.
+The existing idle timeout still applies to spare machines. Changing either
+scale-up setting leaves running workers in place.
 
 With the [agentic workload manager](agentic-workload-manager.md), crossing the
-threshold signals the agent to review capacity. The agent decides what to rent
-and when to return it.
+threshold signals the agent to review capacity after the window completes.
+The model's `status.scale_up` shows `demand`, `required_demand`, the pending
+`eligible_at` time when applicable, and whether a new replica is `eligible`.
+The agent decides what to rent within the model and account limits.
 
 ### Check scale-down after a burst
 

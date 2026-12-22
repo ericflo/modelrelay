@@ -109,7 +109,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
             "type": "vllm",
             "source": "Qwen/Qwen2.5-Coder-7B-Instruct",
             "constraints": { "min_vram_gb": 24 },
-            "scaling": { "cold_start_timeout_secs": 300 }
+            "scaling": { "cold_start_timeout_secs": 300, "max_instances": 3, "scale_up_at_concurrency": 12, "scale_up_sustain_secs": 60 }
         }))
         .send()
         .await
@@ -304,7 +304,9 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .http
         .post(relay.url("/v1/fleet/instances"))
         .bearer_auth(&relay.key)
+        .header(INTERNAL_AGENT_HEADER, "1")
         .json(&LaunchInstanceRequest {
+            autoscale: false,
             model_id: "acme/coder".to_string(),
             cloud: Some(CloudKind::Runpod),
             gpu_models: None,
@@ -322,6 +324,20 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .await
         .expect("parse launched instance");
     assert_eq!(launched.model_id, "acme/coder");
+
+    // The agent's ordinary header opts in even on older agent versions and
+    // even if the request body claims otherwise. The cold start still worked.
+    let extra = relay
+        .http
+        .post(relay.url("/v1/fleet/instances"))
+        .bearer_auth(&relay.key)
+        .header(INTERNAL_AGENT_HEADER, "1")
+        .json(&json!({"model_id":"acme/coder","autoscale":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(extra.status(), reqwest::StatusCode::CONFLICT);
+    assert!(extra.text().await.unwrap().contains("sustained demand"));
     assert_eq!(launched.cloud, Some(CloudKind::Runpod));
 
     // Agent inspects the instance and then drains/ends it.
@@ -689,6 +705,7 @@ async fn fleet_http_reuse_endpoints_reallocate_standby_and_reload_report() {
         .post(relay.url("/v1/fleet/instances"))
         .bearer_auth(&relay.key)
         .json(&LaunchInstanceRequest {
+            autoscale: false,
             model_id: "acme/a".to_string(),
             cloud: Some(CloudKind::Runpod),
             gpu_models: None,

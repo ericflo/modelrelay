@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState, InstanceView,
-    ResourceConstraints,
+    OrchestratorMode, ResourceConstraints,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
@@ -256,6 +256,8 @@ pub struct Listing {
 pub trait Relay: Send + Sync {
     /// What is waiting and who is connected.
     async fn observe(&self) -> RelayView;
+    /// Wake the agent when a sustained threshold matures between requests.
+    async fn scale_up_ready(&self, _key: ModelKey) {}
     /// Time left on the earliest unexpired queued request for this model.
     async fn remaining_wait(&self, _key: &ModelKey) -> Option<Duration> {
         None
@@ -367,6 +369,30 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Carry observations across ticks and notify the agent once per sustained crossing.
+    fn record_outlooks(&mut self, outlooks: Vec<Outlook>) -> Vec<ModelKey> {
+        self.outlooks.clear();
+        let mut scale_ups = Vec::new();
+        for outlook in outlooks {
+            let note = self.notes.entry(outlook.key.clone()).or_default();
+            if outlook.status.scale_up.is_some_and(|up| up.eligible)
+                && !note.scale_up.is_some_and(|up| up.eligible)
+                && self
+                    .settings
+                    .get(&outlook.key.0)
+                    .is_some_and(|s| s.orchestrator_mode == OrchestratorMode::Agentic)
+            {
+                scale_ups.push(outlook.key.clone());
+            }
+            note.scale_up = outlook.status.scale_up;
+            note.surplus_since = outlook.surplus_since;
+            note.ready_surplus_since
+                .clone_from(&outlook.ready_surplus_since);
+            self.outlooks.insert(outlook.key.clone(), outlook);
+        }
+        scale_ups
+    }
+
     /// Takes in one stored record. A record that is not filed under the
     /// account it names is saved again where it belongs, and its old kind
     /// and key are returned for the caller to delete.
@@ -785,7 +811,10 @@ impl Inner {
             let wake_at_demand = scaling
                 .scale_up_at_concurrency
                 .filter(|_| {
-                    model.spec.enabled
+                    // Timed models notify the agent on maturity instead of
+                    // on every brief crossing of the threshold.
+                    scaling.scale_up_sustain_secs == 0
+                        && model.spec.enabled
                         && (1..scaling.max_instances).contains(&count)
                         && self.settings.get(&model.owner).is_none_or(|s| s.enabled)
                 })
@@ -849,6 +878,7 @@ fn system_now() -> u64 {
 /// Options for launching one GPU instance for a virtual model.
 #[derive(Debug, Clone)]
 pub(crate) struct LaunchOptions {
+    pub(crate) autoscale: bool,
     pub(crate) price_cap: f64,
     pub(crate) hedge_for: Option<String>,
     pub(crate) replaces: Option<String>,
@@ -1131,7 +1161,7 @@ impl Fleet {
 
         // Orient and decide.
         let halt = self.halt();
-        let (actions, strays) = self
+        let (actions, strays, scale_ups) = self
             .with(|inner| {
                 inner.prune_expired_leases(now);
                 inner.absorb_relay(&view, now);
@@ -1185,25 +1215,21 @@ impl Fleet {
                     driver_floors: &driver_floors,
                     leased_minimums: &leased_minimums,
                 });
-                inner.outlooks.clear();
-                for outlook in plan.outlooks {
-                    let note = inner.notes.entry(outlook.key.clone()).or_default();
-                    note.surplus_since = outlook.surplus_since;
-                    note.ready_surplus_since
-                        .clone_from(&outlook.ready_surplus_since);
-                    inner.outlooks.insert(outlook.key.clone(), outlook);
-                }
+                let scale_ups = inner.record_outlooks(plan.outlooks);
                 inner.notes.retain(|key, _| inner.models.contains_key(key));
                 inner
                     .cloud_strikes
                     .retain(|(key, _), _| inner.models.contains_key(key));
                 inner.forget_retired(now);
                 inner.prune_history();
-                (plan.actions, strays)
+                (plan.actions, strays, scale_ups)
             })
             .await;
 
         // Act.
+        for key in scale_ups {
+            self.relay.scale_up_ready(key).await;
+        }
         for action in actions {
             self.act(action).await;
         }
@@ -1268,7 +1294,10 @@ impl Fleet {
                 mode,
                 reason,
             } => {
-                if let Err(error) = self.repurpose(&instance_id, key, mode, &reason).await {
+                if let Err(error) = self
+                    .repurpose(&instance_id, key, mode, &reason, false)
+                    .await
+                {
                     tracing::warn!(instance = %instance_id, %error, "fleet: repurpose failed");
                 }
             }
@@ -1424,6 +1453,7 @@ impl Fleet {
         key: ModelKey,
         mode: ReuseMode,
         reason: &str,
+        autoscale: bool,
     ) -> Result<InstanceView, String> {
         struct ReimagePrep {
             owner: Scope,
@@ -1457,8 +1487,16 @@ impl Fleet {
         let new_worker_hash = sha256_hex(&new_worker_token);
         let new_worker_sealed = self.secrets.seal(&new_worker_token);
 
+        let fresh = if autoscale && target_model.spec.scaling.scale_up_sustain_secs > 0 {
+            Some(self.relay.observe().await)
+        } else {
+            None
+        };
         let prep: Result<(InstanceView, Option<ReimagePrep>), String> = self
             .with(|inner| {
+                if autoscale {
+                    inner.check_scale_up(&key, now, None, None, fresh.as_ref())?;
+                }
                 let Some(instance) = inner.instances.get_mut(instance_id) else {
                     return Err(format!("there is no instance {instance_id}"));
                 };
@@ -1860,6 +1898,7 @@ impl Fleet {
             .launch_with_options(
                 key,
                 LaunchOptions {
+                    autoscale: false,
                     price_cap,
                     hedge_for,
                     replaces,
@@ -1882,6 +1921,7 @@ impl Fleet {
         options: LaunchOptions,
     ) -> Result<InstanceView, String> {
         let LaunchOptions {
+            autoscale,
             price_cap,
             hedge_for,
             replaces,
@@ -2144,7 +2184,23 @@ impl Fleet {
             env: BTreeMap::new(),
             need: need.clone(),
         };
+        let fresh = if autoscale && spec.scaling.scale_up_sustain_secs > 0 {
+            Some(self.relay.observe().await)
+        } else {
+            None
+        };
         self.with(|inner| {
+            // Searching the marketplaces may take time. Recheck under the
+            // same lock that reserves capacity, including competing launches.
+            if autoscale {
+                inner.check_scale_up(
+                    &key,
+                    self.now(),
+                    hedge_for.as_deref(),
+                    replaces.as_deref(),
+                    fresh.as_ref(),
+                )?;
+            }
             let record = InstanceRecord {
                 id: instance_id.clone(),
                 owner: key.0.clone(),
@@ -2239,8 +2295,9 @@ impl Fleet {
                 .insert(record.token_hash.clone(), record.id.clone());
             inner.instances.insert(record.id.clone(), record);
             inner.save_instance(&instance_id);
+            Ok::<_, String>(())
         })
-        .await;
+        .await?;
 
         // A refresh can introduce the first choice between two machines.
         // Read startup history once, when there is a choice to make.

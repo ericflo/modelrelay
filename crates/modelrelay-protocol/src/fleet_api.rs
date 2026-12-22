@@ -400,6 +400,10 @@ pub struct ScalingPolicy {
     /// until demand exceeds the hard limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_up_at_concurrency: Option<u32>,
+    /// Seconds demand must stay high before adding each replica. Zero keeps
+    /// immediate scaling. Cold starts and minimums do not wait.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub scale_up_sustain_secs: u32,
     /// Seconds a request may wait in the queue for an instance to boot.
     /// Zero keeps the relay's ordinary queue timeout.
     #[serde(default = "default_cold_start_timeout_secs")]
@@ -431,6 +435,7 @@ impl Default for ScalingPolicy {
             idle_timeout_secs: default_idle_timeout_secs(),
             max_concurrency: None,
             scale_up_at_concurrency: None,
+            scale_up_sustain_secs: 0,
             cold_start_timeout_secs: default_cold_start_timeout_secs(),
             boot_timeout_secs: default_boot_timeout_secs(),
             hedge_after_secs: default_hedge_after_secs(),
@@ -564,6 +569,20 @@ pub enum VirtualModelState {
     Disabled,
 }
 
+/// Observed pressure for the next replica, shared by all IDs of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaleUpStatus {
+    /// Queued plus serving requests, excluding workers that are draining.
+    pub demand: u32,
+    /// Total demand required at the current number of ready and starting instances.
+    pub required_demand: u32,
+    /// Unix seconds when this observation period expires, absent below threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible_at: Option<u64>,
+    /// True only after the fleet has observed the full period.
+    pub eligible: bool,
+}
+
 /// Advice for the agent about surplus ready replicas. The last replica has
 /// its own idle policy and is never included here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +612,9 @@ pub struct VirtualModelStatus {
     pub waiting_for_slot: bool,
     /// Requests being served by this model's instances.
     pub in_flight_requests: u32,
+    /// Scale-up observation for a model with a nonzero sustain period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_up: Option<ScaleUpStatus>,
     /// Sustained spare capacity observed by the fleet in agentic mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_down: Option<ScaleDownStatus>,
@@ -898,6 +920,9 @@ impl Default for FleetSettings {
 /// instance for a virtual model (on demand or pre-emptively).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchInstanceRequest {
+    /// Automatic orchestrators set this to enforce the model's scale-up window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autoscale: bool,
     /// Registered virtual model ID to launch an instance for.
     pub model_id: String,
     /// Optional specific GPU cloud to rent from (must be allowed by the model
@@ -935,6 +960,9 @@ pub struct LaunchInstanceRequest {
 /// cloud rental.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReallocateInstanceRequest {
+    /// Apply the target's automatic scale-up window before moving a GPU.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autoscale: bool,
     /// Registered virtual model ID to assign to this instance.
     pub model_id: String,
     /// Allow replacing the container image in place on clouds that support it

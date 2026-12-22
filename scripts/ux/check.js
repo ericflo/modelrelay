@@ -266,7 +266,7 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
       && b.files['t.jinja'] === '{{ messages }}' && b.metadata.reasoning === true && b.context_length === 32768 && b.enabled === true, JSON.stringify(b));
     ok('form: constraints and scaling carry the units', b && b.constraints.gpu_count === 1 && b.constraints.min_vram_gb === 16 && b.constraints.max_hourly_usd === 0.5
       && b.constraints.disk_gb === 80 && b.scaling.idle_timeout_secs === 7200 && b.scaling.max_instances === 1 && b.scaling.hedge_after_secs === 420
-      && b.scaling.max_concurrency === undefined && b.scaling.scale_up_at_concurrency === undefined && b.dockerfile === undefined, JSON.stringify(b && [b.constraints, b.scaling]));
+      && b.scaling.max_concurrency === undefined && b.scaling.scale_up_at_concurrency === undefined && b.scaling.scale_up_sustain_secs === undefined && b.dockerfile === undefined, JSON.stringify(b && [b.constraints, b.scaling]));
 
     // Editing keeps what the form does not show.
     calls.length = 0;
@@ -281,11 +281,12 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
     await p.click('.dlg-foot [data-primary]');
     ok('edit: a threshold above the limit is rejected', /1 to 8/.test(await p.locator('.dlg-error').textContent()) && calls.length === 0);
     await p.fill('#vm-scale-up', '5');
+    await p.fill('#vm-sustain', '60');
     await p.click('.dlg-foot [data-primary]');
     await p.waitForSelector('.dlg', { state: 'detached' });
     const put = calls.find((c) => c.method === 'PUT');
     ok('edit: saves to the model, keeping the rest', put && put.path === '/virtual-models/acme/qwen3-coder' && put.body.scaling.max_instances === 5
-      && put.body.scaling.max_concurrency === 8 && put.body.scaling.scale_up_at_concurrency === 5
+      && put.body.scaling.max_concurrency === 8 && put.body.scaling.scale_up_at_concurrency === 5 && put.body.scaling.scale_up_sustain_secs === 60
       && put.body.scaling.boot_timeout_secs === 2400 && put.body.scaling.idle_timeout_secs === 900 && put.body.constraints.max_hourly_usd === 1.2
       && put.body.status === undefined && put.body.command === undefined, JSON.stringify(put));
 

@@ -96,13 +96,43 @@ function formatWindowLine(w: WindowedQueueStats): string {
     `timeout=${w.timed_out}, err=${w.failed}, cancel=${w.cancelled},`,
     `rej_noworker=${w.rejected_no_workers}, rej_qfull=${w.rejected_queue_full}`,
     `\n      queue_depth: ${fmtDist(w.queue_depth, 2)}`,
-    `\n      wait_time:   ${fmtDist(w.wait_time_ms, 0, "ms")}`,
   ].join(" ");
 }
 
 function truncateText(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+/** Keep per-ID percentiles separate. A percentile of pooled samples cannot
+ * be inferred from the individual percentiles. */
+function queueLatency(queues: ModelQueueSnapshot[]): string {
+  const waits: string[] = [];
+  for (const q of queues) {
+    const w = q.windows.find((window) => window.window_secs === 150)?.wait_time_ms;
+    if (w?.count && w.p95 !== undefined) waits.push(`${q.model_id}=${fmtNum(w.p95, 0)}ms`);
+  }
+  return `queue_wait_p95_150s[${waits.join(", ") || "no samples"}]`;
+}
+
+function scaleUpCue(vm: VirtualModelView, queues: ModelQueueSnapshot[], now: number): string {
+  const { instances_ready, instances_starting, scale_up: up } = vm.status;
+  const have = instances_ready + instances_starting;
+  if (!vm.enabled || !vm.scaling.scale_up_sustain_secs || !have || have >= vm.scaling.max_instances) return "";
+  if (have < vm.scaling.min_instances) return "";
+  if (!up) return " [WAIT for scale-up observation]";
+  const load = `demand=${up.demand}/${up.required_demand}`;
+  if (up.eligible) {
+    // Each served ID reports the same worker slots, but its own queue.
+    const busy = Math.max(0, ...queues.map((q) => q.in_flight));
+    const queued = queues.reduce((total, q) => total + q.queued_now, 0);
+    if (queues.length && busy + queued < up.required_demand) return " [WAIT for scale-up — demand fell]";
+    return ` [SCALE UP ONE — ${load} sustained for ${fmtDuration(vm.scaling.scale_up_sustain_secs)}]`;
+  }
+  const remaining = up.eligible_at === undefined
+    ? "below threshold"
+    : `recheck in ${fmtDuration(Math.max(0, up.eligible_at - now))}`;
+  return ` [WAIT for scale-up — ${load}, ${remaining}]`;
 }
 
 /** Give one recommendation per model. The same in-flight slots appear under
@@ -400,9 +430,9 @@ export function formatWorkloadBriefing(
     lines.push("  Credentials: none configured");
   }
 
-  // 3. System-Wide Queue Depth & Wait Time Distributions
+  // 3. Keep latency exclusively in the model-specific sections below.
   lines.push("");
-  lines.push("## 3. System-Wide Queue Depth, Wait Time & Throughput Distributions");
+  lines.push("## 3. System-Wide Queue Depth & Throughput (account totals only)");
   if (snapshot.system_windows.length === 0) {
     lines.push("  (no telemetry windows yet)");
   } else {
@@ -414,6 +444,7 @@ export function formatWorkloadBriefing(
   // 4. Per-Model Queues & Distributions
   lines.push("");
   lines.push("## 4. Per-Model Live Queue & Rolling Stats");
+  lines.push("Use only the target model and its served IDs for queue waits. Each wait distribution belongs to the named ID.");
   if (snapshot.model_queues.length === 0) {
     lines.push("  (no model traffic recorded yet)");
   } else {
@@ -512,7 +543,8 @@ export function formatWorkloadBriefing(
       const served = servedModelsByOwner.get(vm.model_id) ?? [vm.model_id];
       const servesBit = served.length > 1 ? ` serves=[${served.slice(1).join(",")}]` : "";
       const scaleUp = vm.scaling.scale_up_at_concurrency;
-      const scaleUpBit = scaleUp ? `, scale_up_at_concurrency=${scaleUp}` : "";
+      const scaleUpBit = (scaleUp ? `, scale_up_at_concurrency=${scaleUp}` : "")
+        + (vm.scaling.scale_up_sustain_secs ? `, scale_up_sustain_secs=${vm.scaling.scale_up_sustain_secs}` : "");
       const leaseInfo = leaseInfoByOwner.get(vm.model_id);
       const liveOrStarting = liveOrStartingByModel.get(vm.model_id) ?? 0;
       const leaseFloor = leaseInfo ? Math.min(leaseInfo.minInstances, vm.scaling.max_instances) : 0;
@@ -522,11 +554,14 @@ export function formatWorkloadBriefing(
             ? ` [ACTIVE WARM LEASE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left) — PRE-WARM NOW]${standbyCue}`
             : ` [WARM LEASE ACTIVE (min=${leaseFloor}, ${fmtDuration(leaseInfo.maxRemainingSecs)} left)]`
           : "";
+      const queues = queuesFor(vm.model_id);
+      const latency = liveOrStarting || vm.status.queued_requests ? ` | ${queueLatency(queues)}` : "";
+      const upCue = liveOrStarting >= leaseFloor ? scaleUpCue(vm, queues, nowUnix) : "";
       const downCue = vm.status.scale_down && readyByModel.get(vm.model_id) === vm.status.instances_ready
-        ? scaleDownCue(vm, queuesFor(vm.model_id), leaseFloor, nowUnix)
+        ? scaleDownCue(vm, queues, leaseFloor, nowUnix)
         : "";
       lines.push(
-        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"}${scaleUpBit})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${leaseCue}${downCue}`,
+        `  - ${vm.model_id} [${vm.enabled ? vm.status.state : "disabled"}] runtime=${vm.runtime}${imageBit}${servesBit} | ready=${vm.status.instances_ready} starting=${vm.status.instances_starting} queued=${vm.status.queued_requests} in_flight=${vm.status.in_flight_requests} | last_req=${fmtAge(nowUnix, vm.status.last_request_at)} | reqs=(${gpuSpec}, ram=${vm.constraints.min_ram_gb}GB, disk=${vm.constraints.disk_gb}GB, clouds=${cloudsSpec}, cap=${capSpec}/hr) | policy=(min=${vm.scaling.min_instances}, max=${vm.scaling.max_instances}, idle=${vm.scaling.idle_timeout_secs}s, conc=${vm.scaling.max_concurrency ?? "default"}${scaleUpBit})${noteBits.length > 0 ? ` | ${noteBits.join(" ")}` : ""}${latency}${leaseCue}${upCue}${downCue}`,
       );
     }
   }

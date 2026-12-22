@@ -751,6 +751,7 @@ const DOC_VIRTUAL: &str = r#"
     <tr><td><strong>Give back after idle for</strong></td><td>10 minutes</td><td>How long a machine with nothing to do is kept.</td></tr>
     <tr><td><strong>Requests at once per machine</strong></td><td>16 for vLLM and SGLang, 4 otherwise</td><td>How many requests one machine can serve at a time.</td></tr>
     <tr><td><strong>Start another machine at</strong></td><td>Wait for overflow</td><td>Set <code>scaling.scale_up_at_concurrency</code> to start another machine when queued and active requests reach this average per machine. With a limit of 16 and a threshold of 12, the second machine starts at 12 requests and the third at 24. Each can still serve 16 at once.</td></tr>
+    <tr><td><strong>Sustain demand for (seconds)</strong></td><td>0</td><td>Set <code>scaling.scale_up_sustain_secs</code> to require this many seconds of demand before each extra machine starts. A dip below the threshold resets the timer. Cold starts and minimums stay immediate.</td></tr>
   </tbody>
 </table></div>
 <p>CPU, system memory, disk, particular GPU models and particular clouds can be set too. Everything is a minimum except the price.</p>
