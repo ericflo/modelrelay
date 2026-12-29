@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { afterEach, describe, it } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { AgenticWorkloadManager } from "../manager.js";
+import { AgenticWorkloadManager, agentStreamPolicy } from "../manager.js";
 import { MultiAccountWorkloadManager } from "../multi-manager.js";
 import { INTERNAL_AGENT_HEADER } from "../relay-client.js";
 import type {
@@ -110,7 +110,7 @@ class MockRelayServer {
     }
   }
 
-  private buildSnapshot(accountId: string): WorkloadSnapshot {
+  buildSnapshot(accountId: string): WorkloadSnapshot {
     const nowUnix = Math.floor(Date.now() / 1000);
     const settings = this.settingsByAccount.get(accountId) ?? this.settings;
     return {
@@ -628,6 +628,21 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     }
   });
 
+  it("adds the selected virtual model's queue allowance only while it is cold or starting", () => {
+    const snapshot = new MockRelayServer().buildSnapshot("acct-test");
+    const model = snapshot.virtual_models[0]!;
+    const normal = { timeoutMs: 180_000, maxRetries: 2 };
+    assert.deepEqual(agentStreamPolicy("local-brain", snapshot), normal);
+    assert.deepEqual(agentStreamPolicy(model.model_id, snapshot), {
+      timeoutMs: 1_080_000, maxRetries: 0,
+    });
+    model.status.state = "starting";
+    model.scaling.cold_start_timeout_secs = 2700;
+    assert.equal(agentStreamPolicy(model.model_id, snapshot).timeoutMs, 2_880_000);
+    model.status.state = "ready";
+    assert.deepEqual(agentStreamPolicy(model.model_id, snapshot), normal);
+  });
+
   it("executes tools on poll, reacts immediately to SSE on-demand unfitted requests, persists across restarts in Postgres, compacts, and hot-swaps models", async () => {
     const db = new PGlite();
     dbs.push(db);
@@ -858,6 +873,21 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     assert.match(String(postCompactUser?.content ?? ""), /Restored After Compaction/);
     assert.match(String(postCompactUser?.content ?? ""), /runpod-preference/);
     assert.match(String(postCompactUser?.content ?? ""), /Updated policy: prefer Vast/);
+
+    // Inspect the deadline that reached the HTTP client after a live
+    // switch from a warm pool to an agent that needs its own rental.
+    assert.equal(postCompactChat.headers["x-stainless-timeout"], "180");
+    relay.settings.agentic!.model_id = "acme/chat";
+    relay.chatScript.push({ text: "Cold agent online." });
+    const coldTurn = await reopened.runTurn({
+      kind: "poll",
+      intervalSecs: 150,
+      scheduledAtMs: Date.now(),
+    });
+    assert.ok(coldTurn);
+    assert.equal(coldTurn.error, undefined);
+    assert.equal(relay.chatRequests.at(-1)?.body.model, "acme/chat");
+    assert.equal(relay.chatRequests.at(-1)?.headers["x-stainless-timeout"], "1080");
   });
 
   it("runs multi-account hosted mode over /admin/* + shared Postgres with dynamic live toggles and K8s probes", async () => {

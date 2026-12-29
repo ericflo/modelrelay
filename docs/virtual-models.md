@@ -632,6 +632,16 @@ It waits up to `cold_start_timeout_secs`. A cold start is as long as the
 cloud takes to hand over a machine plus the download and load of the weights:
 often a few minutes, more for large models.
 
+When the hosted orchestrator selects a cold or starting virtual model, it
+adds that model's queue timeout to its usual three-minute inference deadline.
+The relay can try another host during that wait. The next turn on a ready
+model uses the usual deadline.
+
+For direct file downloads, the boot status shows how many MiB have arrived.
+A connection that delivers less than 1 KiB/s for a minute times out. The
+bootstrap tries the transfer up to four times, resuming a partial download
+when the source supports it. These retries share the machine's boot timeout.
+
 Many clients give up before that. Nothing is lost: the machine keeps booting,
 and stays for the idle timeout once it is up, so the retry is answered. When
 the relay itself gives up waiting it answers `503` with `Retry-After: 30` and

@@ -78,6 +78,22 @@ const DEFAULT_BURST_COALESCE_MS = 400;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_TOOL_ROUNDS = 12;
 const MAX_RECENT_TURNS = 25;
+const INFERENCE_TIMEOUT_MS = 180_000;
+
+// The relay queues a cold agent request while it rents and starts its worker.
+// Keep that request alive for the queue budget plus normal inference time.
+export function agentStreamPolicy(modelId: string | undefined, snapshot: WorkloadSnapshot) {
+  const model = snapshot.virtual_models.find((entry) => entry.model_id === modelId);
+  if (model?.enabled && (model.status.state === "cold" || model.status.state === "starting")) {
+    const waitSeconds = model.scaling.cold_start_timeout_secs;
+    if (Number.isFinite(waitSeconds) && waitSeconds > 0) {
+      // Durable retries still handle failures. Avoid multiplying a long
+      // queue wait by another layer of HTTP retries inside each attempt.
+      return { timeoutMs: INFERENCE_TIMEOUT_MS + Math.min(waitSeconds, 7200) * 1000, maxRetries: 0 };
+    }
+  }
+  return { timeoutMs: INFERENCE_TIMEOUT_MS, maxRetries: 2 };
+}
 
 const DEFAULT_COMPACTION_GUIDANCE = [
   "Summarize earlier workload orchestration turns while preserving:",
@@ -306,6 +322,7 @@ export class AgenticWorkloadManager {
   private state: AgentStateKind = "starting";
   private lastError: string | undefined;
   private activeModelId: string | undefined;
+  private streamPolicy = { timeoutMs: INFERENCE_TIMEOUT_MS, maxRetries: 2 };
   private activeThinkingLevel: ModelThinkingLevel = "off";
   private activeInstructions: string | undefined;
   private activePollIntervalSecs: number = DEFAULT_POLL_INTERVAL_SECS;
@@ -440,8 +457,7 @@ export class AgenticWorkloadManager {
           toolExecution: "sequential",
           afterFailedRun: "withdraw",
           stream: {
-            timeoutMs: 180_000,
-            maxRetries: 2,
+            ...this.streamPolicy,
             headers: {
               "X-ModelRelay-Internal-Agent": "1",
             },
@@ -1138,6 +1154,7 @@ export class AgenticWorkloadManager {
     });
 
     this.activeModelId = desiredModelId;
+    this.streamPolicy = agentStreamPolicy(desiredModelId, snapshot);
     this.activeThinkingLevel = desiredThinking;
 
     if (!this.root || !desiredModelId) {

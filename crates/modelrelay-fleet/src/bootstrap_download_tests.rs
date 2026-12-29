@@ -17,6 +17,7 @@ enum Reply {
     Body(Vec<u8>),
     Moved(String),
     Raw(String),
+    Stall(&'static str),
 }
 
 // Every route answers with an `Option`; this keeps each of its arms to a line.
@@ -99,6 +100,14 @@ fn host_with_headers(
                     )
                     .into_bytes(),
                     Some(Reply::Raw(response)) => response.into_bytes(),
+                    Some(Reply::Stall(response)) => {
+                        stream.write_all(response.as_bytes()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        // A client that waited for EOF instead of timing out
+                        // would accept this suffix without ever resuming.
+                        let _ = stream.write_all(b"late");
+                        return;
+                    }
                     None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
                         .to_vec(),
                 };
@@ -283,6 +292,74 @@ const FIRST_DROP: &str = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nGG
 const SECOND_DROP: &str = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 4-11/12\r\nContent-Length: 8\r\n\r\nabcd";
 const LAST_RANGE: &str = "206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\n\r\nefgh";
 const WHOLE: &str = "200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nGGUFabcdefgh";
+
+#[test]
+fn boot_heartbeats_report_single_file_progress_without_exposing_the_cache_path() {
+    let from = STAGE2.find("mr_phase() {").unwrap();
+    let to = STAGE2.find("mr_die() {").unwrap();
+    let got = prepare_with(
+        STAGE2,
+        &format!(
+            r#"{}
+mkdir -p "$MR_DATA"
+MR_STATE="$MR_DATA/phase"
+MR_LOG="$MR_DATA/log"
+MR_MODEL_PATH="$MR_DATA/report"
+mr_report() {{ echo "$1 $2" >> "$MR_MODEL_PATH"; }}
+mr_deadman() {{ :; }}
+partial="$MR_DATA/private path.part"
+mr_phase downloading weights.gguf "$partial"
+mr_beat
+truncate -s 3M "$partial"
+mr_beat
+mr_phase loading "starting the model server"
+mr_beat"#,
+            &STAGE2[from..to]
+        ),
+    );
+    assert_eq!(
+        std::fs::read_to_string(got.data.join("report")).unwrap(),
+        "downloading weights.gguf\ndownloading weights.gguf (3 MiB received)\nloading starting the model server\n"
+    );
+}
+
+#[test]
+fn a_connected_but_stalled_download_resumes_even_after_a_gateway_error() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let web = host_with_headers(move |_, _, request| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(request.to_owned());
+        match seen.len() {
+            1 => Some(Reply::Stall(
+                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 12\r\n\r\nGGUFabcd",
+            )),
+            2 => Some(Reply::Raw(
+                "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_string(),
+            )),
+            3 => Some(Reply::Raw(format!("HTTP/1.1 {LAST_RANGE}"))),
+            _ => None,
+        }
+    });
+    let got = prepare_with(
+        &STAGE2.replace("--speed-time 60", "--speed-time 1"),
+        &format!(
+            "sleep() {{ :; }}\nmr_download_model '{}/weights.gguf'",
+            web.url
+        ),
+    );
+    assert!(got.outcome.is_ok(), "{:?}", got.outcome);
+    assert_eq!(
+        std::fs::read(got.data.join("download/weights.gguf")).unwrap(),
+        b"GGUFabcdefgh"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for retry in &requests[1..] {
+        assert_eq!(header(retry, "range"), Some("bytes=8-"));
+        assert_eq!(header(retry, "if-range"), Some("\"v1\""));
+    }
+}
 
 #[test]
 fn interrupted_and_capped_transfers_resume_from_the_last_byte_written() {

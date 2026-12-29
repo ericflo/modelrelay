@@ -28,7 +28,8 @@
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-durable": "1.10.0",
     "@earendil-works/pi-schema": "1.10.0",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "undici": "7.30.5"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3",

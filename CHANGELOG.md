@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Virtual models can now use Basalt for native `.basalt` packs on RTX Blackwell GPUs and NVIDIA TensorRT-LLM for supported model repositories and directories. Both are available in the dashboard and fleet API.
 
+### Fixed
+
+- The hosted orchestrator now allows time for its own virtual model to start before timing out. Boot reports show progress for single-file downloads, and a stalled connection triggers a bounded retry from the last saved byte when the source supports resuming.
+
 ## [0.1.20] — 2026-12-11
 
 ### Changed

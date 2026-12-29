@@ -547,14 +547,20 @@ mr_report() {
 
 # Records the step the instance is on. Safe to call from the server's subshell.
 mr_phase() {
-  printf '%s\n%s\n' "$1" "${2:-}" > "$MR_STATE"
+  printf '%s\n%s\n%s\n' "$1" "${2:-}" "${3:-}" > "$MR_STATE"
   mr_log "$1: ${2:-}"
 }
 
 # Reports the step last recorded, and checks the dead man's switch.
 mr_beat() {
-  local phase="" detail=""
-  { read -r phase && read -r detail; } < "$MR_STATE" 2>/dev/null
+  local phase="" detail="" partial="" bytes
+  { IFS= read -r phase && IFS= read -r detail && IFS= read -r partial; } < "$MR_STATE" 2>/dev/null
+  # The server's subshell is busy in curl. Sample the file here so a slow
+  # transfer and a stalled connection are distinguishable in the dashboard.
+  if [ "$phase" = downloading ] && [ -f "$partial" ]; then
+    bytes=$(stat -c %s "$partial" 2>/dev/null)
+    if [[ "$bytes" =~ ^[0-9]+$ ]]; then detail="$detail ($((bytes / 1048576)) MiB received)"; fi
+  fi
   mr_report "${phase:-boot}" "$detail" "$MR_LOG"
   mr_deadman
 }
@@ -598,7 +604,9 @@ mr_fetch() {
     conditional=()
     if [ "$offset" -gt 0 ] && [ -n "$etag" ]; then conditional=(-H "If-Range: $etag"); fi
     rc=0
-    reply=$(curl -fLsS --retry 3 --retry-delay 5 -C - ${auth[@]+"${auth[@]}"} \
+    # A connected peer can stop sending without closing the socket. Let
+    # this loop retry from disk: curl's own timeout retries rewind the body.
+    reply=$(curl -fLsS --connect-timeout 30 --speed-limit 1024 --speed-time 60 -C - ${auth[@]+"${auth[@]}"} \
       ${conditional[@]+"${conditional[@]}"} -D - -o "$dest.part" -w '\n%{http_code} %{url_effective}' "$url") || rc=$?
     result="${reply##*$'\n'}"
     code="${result%% *}"
@@ -610,7 +618,7 @@ mr_fetch() {
         ;;
     esac
     tag=""
-    if [ "$offset" -gt 0 ] || [ "$rc" = 18 ] || [ "$rc" = 56 ]; then
+    if [ "$offset" -gt 0 ] || [ "$rc" = 18 ] || [ "$rc" = 28 ] || [ "$rc" = 56 ]; then
       tag=$(mr_fetch_header etag <<< "$reply")
     fi
     etag_changed=0
@@ -626,7 +634,7 @@ mr_fetch() {
           rc=33
         fi
         ;;
-      206:0 | 206:18 | 206:56)
+      206:0 | 206:18 | 206:28 | 206:56)
         range=$(mr_fetch_header content-range <<< "$reply")
         total="${range##*/}"
         if [ "$total" = '*' ]; then total="$expected"; fi
@@ -675,7 +683,7 @@ mr_fetch() {
     # Resume immediately only after a response body made progress. HTTP
     # throttling and failures with no new bytes keep their normal backoff.
     case "$code:$rc" in
-      200:18 | 206:18 | 200:56 | 206:56)
+      200:18 | 206:18 | 200:28 | 206:28 | 200:56 | 206:56)
         if [ "$range_supported" = 1 ] && [ -s "$dest.part" ] && [ "$(wc -c < "$dest.part")" -gt "$offset" ]; then
           if [ -n "$tag" ]; then etag="$tag"; fi
           if [ "$code" = 200 ]; then total=$(mr_fetch_header content-length <<< "$reply"); fi
@@ -684,7 +692,9 @@ mr_fetch() {
         fi
         ;;
     esac
-    if [ "$try" -ge 2 ]; then rm -f "$dest.part"; etag=""; fi
+    # A connect timeout or transient HTTP error doesn't invalidate the
+    # prior partial file. A refused range or changed object did so above.
+    if [ "$try" -ge 2 ] && [ -z "$etag" ]; then rm -f "$dest.part"; fi
     sleep $((try * 5))
   done
   return 1
@@ -1211,7 +1221,7 @@ mr_download_model() {
       else
         file="$MR_DATA/download/$name"
       fi
-      mr_phase downloading "$name"
+      mr_phase downloading "$name" "$file.part"
       mr_fetch "$url" "$file"
       case $? in
         0) ;;

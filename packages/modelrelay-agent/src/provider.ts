@@ -9,6 +9,7 @@
  *     keeps the everlasting `pi-durable` session warm on the same KV-cache host.
  */
 
+import { Agent } from "undici";
 import {
   createModels,
   createProvider,
@@ -17,6 +18,7 @@ import {
   type MutableModels,
   type OpenAICompletionsCompat,
   type Provider,
+  type ProviderStreams,
   type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import {
@@ -31,6 +33,20 @@ export const MODELRELAY_PROVIDER_ID = "modelrelay";
 
 const DEFAULT_CONTEXT_WINDOW = 65_536;
 const DEFAULT_MAX_TOKENS = 8_192;
+
+// Node's default HTTP dispatcher gives up on response headers after five
+// minutes, even when the SDK has a longer, abortable cold-start deadline.
+// Scope this pool to long inference requests, leaving all other fetches alone.
+// @types/node and the runtime ship different versions of undici's types.
+const coldStartPool = new Agent({ headersTimeout: 0 }) as unknown as RequestInit["dispatcher"];
+const coldStartFetch: typeof fetch = (input, init) =>
+  fetch(input, { ...init, dispatcher: coldStartPool });
+
+function withColdStartTransport<T extends { timeoutMs?: number; fetch?: typeof fetch }>(options?: T) {
+  return options && !options.fetch && (options.timeoutMs ?? 0) > 300_000
+    ? { ...options, fetch: coldStartFetch }
+    : options;
+}
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const BINARY_THINKING_MAP: ThinkingLevelMap = {
@@ -351,9 +367,14 @@ export function createModelRelayModels(
       : normalizeRelayV1BaseUrl(options.baseUrl);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const models = createModels();
-  const openAiCompletionsApi = lazyApi(() =>
-    import("@earendil-works/pi-ai/api/openai-completions"),
-  );
+  const openAiCompletionsApi = lazyApi(async () => {
+    const api: ProviderStreams = await import("@earendil-works/pi-ai/api/openai-completions");
+    return {
+      stream: (model, context, opts) => api.stream(model, context, withColdStartTransport(opts)),
+      streamSimple: (model, context, opts) =>
+        api.streamSimple(model, context, withColdStartTransport(opts)),
+    };
+  });
 
   const authHeaders: Record<string, string> = {
     [INTERNAL_AGENT_HEADER]: "1",
