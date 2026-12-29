@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Virtual models can now use Basalt for native `.basalt` packs on RTX Blackwell GPUs and NVIDIA TensorRT-LLM for supported model repositories and directories. Both are available in the dashboard and fleet API.
+
 ## [0.1.20] — 2026-12-11
 
 ### Changed

@@ -1449,6 +1449,25 @@ fn a_directory_of_checkpoints_is_refused_and_a_directory_of_one_is_that_one() {
 }
 
 #[test]
+fn basalt_checks_the_pack_header_and_skips_directory_detection() {
+    let files = host(|path, _| match path {
+        "/model.basalt" => body("BASALTMF\u{1}<html> in a tokenizer"),
+        "/other.basalt" => body("GGUF\u{3}wrong model"),
+        _ => None,
+    });
+    let got = download(
+        &format!("{}/model.basalt?download=1", files.url),
+        "mr_require_basalt",
+    );
+    assert_eq!(got.outcome.as_deref(), Ok("download/model.basalt"));
+    let wrong = download(&format!("{}/other.basalt", files.url), "mr_require_basalt");
+    assert_eq!(
+        wrong.outcome.as_ref().expect_err("refused"),
+        "the model's source is not a Basalt pack"
+    );
+}
+
+#[test]
 fn a_single_file_and_an_archive_download_as_before() {
     let files = host(|path, _| match path {
         "/models/small.gguf" => body("GGUF\u{3}the rest of the file"),

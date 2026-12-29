@@ -25,21 +25,35 @@ pub enum RuntimeKind {
     /// llama.cpp's `llama-server`, for GGUF files and quantizations.
     #[serde(alias = "llamacpp", alias = "llama.cpp")]
     LlamaCpp,
+    /// Basalt for single-file packs on Blackwell RTX GPUs.
+    Basalt,
+    /// NVIDIA TensorRT-LLM's OpenAI-compatible server.
+    #[serde(rename = "tensorrt_llm", alias = "tensorrt-llm", alias = "trtllm")]
+    TensorRtLlm,
     /// A user-supplied Dockerfile, replayed at boot inside its base image.
     Dockerfile,
 }
 
 impl RuntimeKind {
     /// Every runtime, in display order.
-    pub const ALL: [Self; 4] = [Self::Vllm, Self::Sglang, Self::LlamaCpp, Self::Dockerfile];
+    pub const ALL: [Self; 6] = [
+        Self::Vllm,
+        Self::Sglang,
+        Self::LlamaCpp,
+        Self::Basalt,
+        Self::TensorRtLlm,
+        Self::Dockerfile,
+    ];
 
-    /// The wire name (`"vllm"`, `"sglang"`, `"llama_cpp"`, `"dockerfile"`).
+    /// The wire name used by the fleet API.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Vllm => "vllm",
             Self::Sglang => "sglang",
             Self::LlamaCpp => "llama_cpp",
+            Self::Basalt => "basalt",
+            Self::TensorRtLlm => "tensorrt_llm",
             Self::Dockerfile => "dockerfile",
         }
     }
@@ -51,6 +65,8 @@ impl RuntimeKind {
             Self::Vllm => "vLLM",
             Self::Sglang => "SGLang",
             Self::LlamaCpp => "llama.cpp",
+            Self::Basalt => "Basalt",
+            Self::TensorRtLlm => "TensorRT-LLM",
             Self::Dockerfile => "Dockerfile",
         }
     }
@@ -1436,6 +1452,26 @@ mod tests {
                 .is_none()
         );
         assert!(spec.enabled);
+    }
+
+    #[test]
+    fn runtime_wire_names_round_trip() {
+        for runtime in RuntimeKind::ALL {
+            let wire = serde_json::json!(runtime);
+            assert_eq!(wire, runtime.as_str());
+            assert_eq!(
+                serde_json::from_value::<RuntimeKind>(wire).unwrap(),
+                runtime
+            );
+            assert_ne!(runtime.title(), "");
+        }
+        for raw in ["tensorrt-llm", "trtllm"] {
+            let value = serde_json::json!(raw);
+            assert_eq!(
+                serde_json::from_value::<RuntimeKind>(value).unwrap(),
+                RuntimeKind::TensorRtLlm
+            );
+        }
     }
 
     #[test]

@@ -76,13 +76,14 @@ const DISK_FULL: [&str; 1] = ["No space left on device"];
 /// How the boot script begins a failure that lies in the model's source:
 /// nothing is at the URL, or what is there is not a model the runtime can
 /// load. Another machine would find the same.
-pub(crate) const SOURCE_PROBLEMS: [&str; 6] = [
+pub(crate) const SOURCE_PROBLEMS: [&str; 7] = [
     "could not download the model from its source URL: its host answered",
     "nothing could be listed at the model's source URL",
     "the model's source directory holds no files of its own",
     "the model's source directory has a config.json but none of the weights",
     "the source must be a directory of model files",
     "the model's source holds no .gguf file",
+    "the model's source is not a Basalt pack",
 ];
 
 /// How llama.cpp begins the line that refuses its command line.

@@ -1234,8 +1234,8 @@ mr_download_model() {
   if [ -n "${file:-}" ]; then
     magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
     MR_MODEL_PATH="$file"
-    if [ "$magic" = 47475546 ]; then
-      : # A GGUF file is used as it is.
+    if [ "$magic" = 47475546 ] || mr_is_basalt_pack; then
+      : # Single-file GGUF and Basalt packs are used as they are.
     elif [ "$magic" = 504b0304 ]; then
       mr_phase unpacking "$name"
       mkdir -p "$dir"
@@ -1293,6 +1293,14 @@ mr_require_model_dir() {
     return 0
   fi
   mr_fail "the source must be a directory of model files, or a tar or zip archive of one"
+}
+
+mr_is_basalt_pack() {
+  [ -f "$MR_MODEL_PATH" ] && [ "$(head -c 8 "$MR_MODEL_PATH" | od -An -tx1 | tr -d ' \n')" = 424153414c544d46 ]
+}
+
+mr_require_basalt() {
+  mr_is_basalt_pack || mr_fail "the model's source is not a Basalt pack"
 }
 
 # For llama.cpp: of an archive or a directory, serve the largest GGUF file.
@@ -1585,6 +1593,9 @@ mod tests {
             spec(RuntimeKind::Sglang, "org/model@rev"),
             spec(RuntimeKind::LlamaCpp, "org/repo-GGUF:Q4_K_M"),
             spec(RuntimeKind::LlamaCpp, "https://example.com/model.gguf"),
+            spec(RuntimeKind::Basalt, "org/model/file.basalt@v1"),
+            spec(RuntimeKind::TensorRtLlm, "https://example.com/model/"),
+            spec(RuntimeKind::TensorRtLlm, "org/model@v2"),
             docker,
         ];
         for spec in specs {

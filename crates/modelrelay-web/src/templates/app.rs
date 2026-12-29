@@ -604,6 +604,8 @@ mod tests {
             "'vllm'",
             "'sglang'",
             "'llama_cpp'",
+            "'basalt'",
+            "'tensorrt_llm'",
             "'dockerfile'",
             "'runpod'",
             "'vast'",

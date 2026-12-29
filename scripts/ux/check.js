@@ -155,7 +155,7 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
   await f.waitForTimeout(300);
   ok('ending a machine asks, then does it', calls.length === 1 && calls[0].method === 'DELETE' && calls[0].path.startsWith('/fleet/instances/'), JSON.stringify(calls));
   await f.locator('#pg-machines .seg-btn', { hasText: 'Failed' }).click();
-  ok('history can be narrowed to failures', (await f.locator('#pg-machines .panel').nth(2).locator('tbody tr').count()) === 2);
+  ok('history can be narrowed to failures', (await f.locator('#pg-machines .panel', { hasText: 'Rental history' }).locator('tbody tr').count()) === 2);
   await fctx.close();
 
   // Nothing yet: the overview says how to begin.
@@ -226,6 +226,23 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
     await p.click('.dlg-foot [data-primary]');
     ok('form: a model needs an ID', /ID/.test(await p.locator('.dlg-error').textContent()));
     await p.fill('#vm-id', 'acme/new-chat');
+    await p.click('#vm-runtime .seg-btn:has-text("Basalt")');
+    ok('form: Basalt suggests a pack and defaults to one request on Blackwell',
+      (await p.locator('#vm-source').getAttribute('placeholder')).endsWith('.basalt') &&
+      (await p.locator('#vm-conc').getAttribute('placeholder')).startsWith('1 ') &&
+      (await p.locator('#vm-gpu-models').getAttribute('placeholder')).includes('Blackwell'));
+    await p.click('text=See what this would rent');
+    await p.waitForSelector('.model-form .offers .row');
+    const basaltOffer = calls.find((c) => c.path === '/fleet/offers');
+    ok('form: Basalt previews only RTX Blackwell with CUDA 13',
+      basaltOffer && basaltOffer.body.min_cuda_version === '13.0' &&
+      basaltOffer.body.gpu_models.includes('RTX 5090') && !basaltOffer.body.gpu_models.includes('RTX 4090'));
+    calls.length = 0;
+    await p.click('#vm-runtime .seg-btn:has-text("TensorRT-LLM")');
+    ok('form: TensorRT-LLM suggests a repo and permits batching',
+      (await p.locator('#vm-source').getAttribute('placeholder')).includes('Qwen/') &&
+      (await p.locator('#vm-conc').getAttribute('placeholder')).startsWith('16 ') &&
+      (await p.locator('#vm-min-cuda').getAttribute('placeholder')).startsWith('13.0'));
     await p.click('#vm-runtime .seg-btn:has-text("llama.cpp")');
     ok('form: the hint follows the server', (await p.locator('#vm-source').getAttribute('placeholder')).includes('GGUF'));
     await p.fill('#vm-source', 'bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M');

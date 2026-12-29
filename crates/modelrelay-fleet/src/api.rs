@@ -494,6 +494,7 @@ impl Fleet {
     ) -> Result<VirtualModelView, ApiError> {
         spec.model_id = spec.model_id.trim().to_string();
         spec.source = spec.source.trim().to_string();
+        runtime::apply_machine_defaults(&mut spec);
         spec.additional_models = spec
             .additional_models
             .into_iter()

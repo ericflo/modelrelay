@@ -122,6 +122,8 @@ path. A link copied from a Hugging Face page is turned back into its path.
 | `vllm` | `vllm/vllm-openai:latest` | A repo, `org/model`, or `org/model@revision` to pin one; or a URL to a directory of model files or an archive of one. |
 | `sglang` | `lmsysorg/sglang:latest` | The same. |
 | `llama_cpp` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | A GGUF repo with a quant, `org/model-GGUF:Q4_K_M`; a path to one file in a repo; or a URL to a `.gguf` file, or to a directory or archive that holds one. |
+| `basalt` | Basalt 0.11.0 on `nvidia/cuda:13.0.2-runtime-ubuntu24.04` | One native pack, such as `org/repo/model.basalt@revision`, or a direct URL ending in `.basalt`. |
+| `tensorrt_llm` | `nvcr.io/nvidia/tensorrt-llm/release:1.3.0` | A supported Hugging Face repository, optionally pinned with `@revision`, or a URL to a model directory or an archive of one. |
 | `dockerfile` | The image named by `FROM` | Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as `$MR_MODEL_PATH`; a Hugging Face path is given as `$MR_MODEL_REPO` (with `$MR_MODEL_REVISION` or `$MR_MODEL_QUANT` when present). |
 
 The Dockerfile type is for everything else: an embeddings server, an image or
@@ -159,6 +161,56 @@ ModelScope setting use a full local snapshot. Tuned launches also keep the
 local snapshot when the owner configures external SGLang packages, plugins
 or `PYTHONPATH`.
 [SGLang server arguments](https://docs.sglang.io/docs/advanced_features/server_arguments)
+
+### Basalt
+
+Use a [Basalt pack](https://github.com/jesdga95/basalt) that includes the
+model and tokenizer. ModelRelay verifies the file header before launching
+the server. Keep GGUF weights on `llama_cpp`. The fleet does no conversion.
+
+```json
+{
+  "model_id": "acme/basalt",
+  "type": "basalt",
+  "source": "jesdga/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt",
+  "constraints": { "min_vram_gb": 32 },
+  "context_length": 8192
+}
+```
+
+The [Linux x86-64 release](https://github.com/jesdga95/basalt/blob/main/docs/platforms.md)
+requires RTX Blackwell (compute capability 12.0) and CUDA 13. The relay
+defaults to those GPUs, checks the reported capability at boot and installs
+the checksum-pinned release and its locked Python dependencies. A custom
+`image` must supply `basalt` on PATH. The server listens on port 8080
+and returns HTTP 503 on `/health` until it can accept work.
+
+One request runs by default. On packs that support batching, set
+`scaling.max_concurrency` up to 64 to set `--max-running`. The default KV
+pool grows with demand. For a full window reserved for each slot at startup,
+set `args` to `"--kv-pool full"` and allow enough GPU memory. Multiple GPUs
+default to `--gpu-mode split`. Use `source` for the pack and leave
+`--model` and `--config` out of the arguments.
+
+### TensorRT-LLM
+
+```json
+{
+  "model_id": "acme/trt",
+  "type": "tensorrt_llm",
+  "source": "Qwen/Qwen3-8B",
+  "context_length": 8192,
+  "scaling": { "max_concurrency": 4 }
+}
+```
+
+Choose a GPU supported by the checkpoint and allow disk space for the
+NVIDIA image as well as the weights. The stock image defaults to a CUDA
+13.0 driver floor. A custom image needs `trtllm-serve` on PATH.
+The relay uses port 8000, passes pinned repository revisions through
+`--hf_revision`, sets `--max_seq_len` per request and sets `--max_batch_size`
+from the concurrency limit. On multiple GPUs, `--tp_size` defaults to the
+number of GPUs. Native flags in `args` override these defaults.
 
 ### A model at a URL
 
@@ -233,7 +285,7 @@ a changed file. A refused range starts a fresh download. Failures that
 transfer no data retain their retry backoff.
 
 A source with no model behind it (nothing at the URL, a directory with no
-weights, a file that is neither a GGUF nor an archive) stops the model as
+weights, or an invalid Basalt pack) stops the model as
 `blocked` with the reason, and nothing more is rented until it is saved again.
 
 Optional fields for any type:
@@ -255,7 +307,9 @@ instances as `HF_TOKEN`, for gated and private repos.
 `args`, `env` and `files` reach the model server as they are given. Nothing is
 checked against a list of known options, so anything
 [vLLM](https://docs.vllm.ai/en/latest/cli/serve/),
-[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments) or
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments),
+[Basalt](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md),
+[TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve/trtllm-serve.html) or
 [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 accepts can be set, and a Dockerfile's own server is treated the same.
 
@@ -510,7 +564,7 @@ the fleet can try new stock and still give a previously listed fallback a turn.
 |---|---|---|
 | `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
 | `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits. |
-| `max_concurrency` | 16 for vLLM and SGLang, 4 otherwise | Hard limit on simultaneous requests per machine. |
+| `max_concurrency` | 1 for Basalt, 4 for llama.cpp and Dockerfile, 16 for vLLM, SGLang and TensorRT-LLM | Hard limit on simultaneous requests per machine. |
 | `scale_up_at_concurrency` | Unset | Start another machine when queued and in-flight requests reach this average per machine. Accepts a whole number from 1 through `max_concurrency`. Leave it unset to wait until demand exceeds capacity. |
 | `scale_up_sustain_secs` | 0 | Seconds of continuous demand required for each additional replica (0–7200). Zero starts immediately. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |
@@ -633,7 +687,8 @@ things, the later over the earlier:
 2. **The context length the model is configured with**, as `context_length`,
    when nothing above gives one: the `context_length` setting, or the
    server's own option for it in `args` (`--max-model-len`,
-   `--context-length`, or llama.cpp's `--ctx-size` divided among its slots)
+   `--context-length`, `--max-context`, `--max_seq_len`, or llama.cpp's
+   `--ctx-size` divided among its slots)
    when that is a plain number. This is all a model has to say before its
    first machine. A model left to find its own context has none to list
    until a machine has served it, and a client then falls back on its own

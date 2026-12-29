@@ -8,21 +8,30 @@
   if (!MR || !L) return;
   var el = MR.el, fmt = MR.fmt;
 
-  var RUNTIMES = ['vllm', 'sglang', 'llama_cpp', 'dockerfile'];
+  var RUNTIMES = ['vllm', 'sglang', 'llama_cpp', 'basalt', 'tensorrt_llm', 'dockerfile'];
+  // Preview the same machines that runtime::apply_machine_defaults will select.
+  var BASALT_GPUS = ['RTX 5090', 'RTX 5080', 'RTX 5070', 'RTX 5060', 'RTX 5050',
+    'RTX PRO 6000 Blackwell', 'RTX PRO 5000 Blackwell', 'RTX PRO 4500 Blackwell', 'RTX PRO 4000 Blackwell'];
   var CLOUDS = ['runpod', 'vast', 'lium', 'salad', 'clore'];
   var SOURCE_HELP = {
+    basalt: 'A single .basalt pack in a Hugging Face repo or at a direct URL. Requires an RTX Blackwell GPU and CUDA 13. GGUF files cannot be used here.',
+    tensorrt_llm: 'A supported Hugging Face repository (optionally pinned with @revision), or a URL to a model directory or archive. The default image uses CUDA 13.',
     vllm: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL to a directory of model files or an archive of one.',
     sglang: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL to a directory of model files or an archive of one.',
     llama_cpp: 'A GGUF repo with a quant, such as bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M, a path to one file in a repo, or an http(s) URL to a .gguf file or to a directory that holds one.',
     dockerfile: 'Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as $MR_MODEL_PATH; a Hugging Face path is given as $MR_MODEL_REPO.'
   };
   var SOURCE_HINT = {
+    basalt: 'jesdga/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt',
+    tensorrt_llm: 'Qwen/Qwen3-8B',
     vllm: 'Qwen/Qwen2.5-7B-Instruct', sglang: 'Qwen/Qwen2.5-7B-Instruct',
     llama_cpp: 'bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M', dockerfile: 'Optional'
   };
   // Where each server documents its options, an example of setting some,
   // and one that takes a file.
   var OPTIONS = {
+    basalt: { url: 'https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md', example: '--kv-pool full' },
+    tensorrt_llm: { url: 'https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve/trtllm-serve.html', example: '--max_num_tokens 8192', file: '--config' },
     vllm: { url: 'https://docs.vllm.ai/en/latest/cli/serve/', example: '--enable-auto-tool-choice --tool-call-parser hermes\n--gpu-memory-utilization 0.92', file: '--chat-template' },
     sglang: { url: 'https://docs.sglang.io/docs/advanced_features/server_arguments', example: '--tool-call-parser qwen3_coder\n--mem-fraction-static 0.85', file: '--chat-template' },
     llama_cpp: { url: 'https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md', example: '--jinja\n--flash-attn on', file: '--chat-template-file' },
@@ -96,7 +105,7 @@
     var seg = el('div', 'seg');
     seg.id = 'vm-runtime';
     RUNTIMES.forEach(function(r) {
-      var b = MR.button(L.runtime(r), 'seg-btn', function() { runtime = r; syncRuntime(); });
+      var b = MR.button(L.runtime(r), 'seg-btn', function() { runtime = r; MR.clear(offers); syncRuntime(); });
       b.__v = r;
       seg.appendChild(b);
     });
@@ -146,7 +155,7 @@
     moreGrid.appendChild(L.field('Disk', disk, 'Room for the weights and the image.'));
     moreGrid.appendChild(L.field('Minimum CUDA', minCuda, 'Optional host driver floor such as 12.8 or 13.0. Older hosts are skipped before weights download.'));
     var gpuModels = L.input((c.gpu_models || []).join(', '), { placeholder: 'Any — or RTX 4090, A6000', id: 'vm-gpu-models' });
-    hwMore.body.appendChild(L.field('Only these GPUs', gpuModels, 'Names separated by commas. Empty takes any GPU with enough memory.'));
+    hwMore.body.appendChild(L.field('Only these GPUs', gpuModels, 'Names separated by commas. Leave blank to use the server’s GPU defaults.'));
     var regions = L.input((c.regions || []).join(', '), { placeholder: 'Any region', id: 'vm-regions' });
     hwMore.body.appendChild(L.field('Only these regions', regions, 'Exact cloud region labels separated by commas, such as US, CA. A region filter excludes machines with unknown locations.'));
     var cloudsField = el('div', 'field');
@@ -193,7 +202,8 @@
     limits.appendChild(L.field('Start another machine at', scaleUp, scaleHelp));
     limits.appendChild(L.field('Sustain demand for (seconds)', sustain, 'Demand must stay high this long before each extra machine starts. A dip resets the timer. Leave blank for immediate scaling.'));
     function defaultConcurrency() {
-      return runtime === 'vllm' || runtime === 'sglang' ? 16 : 4;
+      if (runtime === 'basalt') return 1;
+      return runtime === 'vllm' || runtime === 'sglang' || runtime === 'tensorrt_llm' ? 16 : 4;
     }
     function syncScaling() {
       var limit = or(L.num(conc), defaultConcurrency());
@@ -302,8 +312,17 @@
     var meta = L.textarea(listed, { rows: 3, placeholder: '{"reasoning": true, "input_modalities": ["text", "image"]}', id: 'vm-meta' });
     adv.body.appendChild(L.field('Fields in the model list', meta, 'A JSON object added to this model’s entry in /v1/models, for what its server cannot say for itself: that it reasons, that it takes images. Clients such as Pi set themselves up from the list. Changing these restarts nothing.'));
 
+    function defaultCuda() {
+      return runtime === 'basalt' || (runtime === 'tensorrt_llm' && !image.value.trim()) ? '13.0' : '';
+    }
+    function syncCudaHint() {
+      minCuda.placeholder = defaultCuda() ? '13.0 (server default)' : 'Any — or 12.8';
+    }
+    image.addEventListener('input', syncCudaHint);
     function syncRuntime() {
       syncScaling();
+      syncCudaHint();
+      gpuModels.placeholder = runtime === 'basalt' ? 'RTX Blackwell (server default)' : 'Any — or RTX 4090, A6000';
       var o = OPTIONS[runtime] || OPTIONS.dockerfile;
       Array.prototype.forEach.call(seg.children, function(b) { b.setAttribute('aria-pressed', b.__v === runtime ? 'true' : 'false'); });
       servedHelp.textContent = runtime === 'dockerfile'
@@ -325,7 +344,8 @@
       } else {
         argsHelp.appendChild(document.createTextNode('Added to the end of the Dockerfile’s start command, typed as on a command line; quotes work as in a shell.'));
       }
-      filesHelp.textContent = 'Text files for options that take one, written to ' + FILES_DIR + ' on the machine before the server starts. Point an option at one by its path, as in ' + o.file + ' ' + FILES_DIR + '/NAME';
+      filesHelp.textContent = 'Text files for options that take one, written to ' + FILES_DIR + ' on the machine before the server starts.' +
+        (o.file ? ' Point an option at one by its path, as in ' + o.file + ' ' + FILES_DIR + '/NAME' : '');
     }
     syncRuntime();
 
@@ -359,7 +379,8 @@
       });
       var cap = L.num(price);
       if (cap === null) delete out.max_hourly_usd; else out.max_hourly_usd = cap;
-      var cuda = minCuda.value.trim();
+      if (runtime === 'basalt' && !out.gpu_models.length) out.gpu_models = BASALT_GPUS.slice();
+      var cuda = minCuda.value.trim() || defaultCuda();
       if (cuda) {
         var cm = /^(\d+)(?:\.(\d{1,2}))?$/.exec(cuda);
         var maj = cm ? Number(cm[1]) : 0;
@@ -367,6 +388,7 @@
         if (!cm || maj < 10 || maj > 25 || minVer > 9) {
           throw fault(minCuda, '“' + cuda + '” is not a valid minimum CUDA version (use e.g. 12.8 or 13.0).');
         }
+        if (runtime === 'basalt' && maj < 13) throw fault(minCuda, 'Basalt needs CUDA 13.0 or newer.');
         out.min_cuda_version = cuda;
       } else {
         delete out.min_cuda_version;
@@ -399,8 +421,9 @@
         boot_hedge_after_secs: bootHedge.__secs()
       });
       var each = L.num(conc);
-      if (each !== null && (!Number.isInteger(each) || each < 1 || each > 4096)) {
-        throw fault(conc, 'Requests at once per machine must be a whole number from 1 to 4096.');
+      var cap = runtime === 'basalt' ? 64 : 4096;
+      if (each !== null && (!Number.isInteger(each) || each < 1 || each > cap)) {
+        throw fault(conc, 'Requests at once per machine must be a whole number from 1 to ' + cap + '.');
       }
       if (each === null) delete spec.scaling.max_concurrency; else spec.scaling.max_concurrency = each;
       var threshold = L.num(scaleUp);

@@ -1,4 +1,4 @@
-//! The four runtimes: what image each needs, how its model is fetched, and
+//! The runtimes: what image each needs, how its model is fetched, and
 //! the command that serves it.
 //!
 //! Everything here is pure. A [`RuntimePlan`] is the part of the boot script
@@ -34,13 +34,43 @@ pub const SGLANG_IMAGE: &str = "lmsysorg/sglang:latest";
 /// Default image for llama.cpp.
 pub const LLAMA_CPP_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-cuda";
 
-/// Requests a runtime's server is sent at once when the owner sets no limit.
-/// vLLM and `SGLang` batch; llama.cpp has a fixed number of slots; nothing is
-/// known about a Dockerfile's server.
+/// CUDA base for Basalt's Linux release.
+pub const BASALT_IMAGE: &str = "nvidia/cuda:13.0.2-runtime-ubuntu24.04";
+/// NVIDIA's release image includes the `trtllm-serve` command.
+pub const TENSORRT_LLM_IMAGE: &str = "nvcr.io/nvidia/tensorrt-llm/release:1.3.0";
+
+/// Store the defaults so placement, manual launches and warm reuse all
+/// see the same constraints as the model owner.
+pub(crate) fn apply_machine_defaults(spec: &mut VirtualModelSpec) {
+    let need = &mut spec.constraints;
+    if spec.runtime == RuntimeKind::Basalt
+        || (spec.runtime == RuntimeKind::TensorRtLlm && spec.image.is_none())
+    {
+        need.min_cuda_version.get_or_insert_with(|| "13.0".into());
+    }
+    if spec.runtime == RuntimeKind::Basalt && need.gpu_models.is_empty() {
+        need.gpu_models = [
+            "RTX 5090",
+            "RTX 5080",
+            "RTX 5070",
+            "RTX 5060",
+            "RTX 5050",
+            "RTX PRO 6000 Blackwell",
+            "RTX PRO 5000 Blackwell",
+            "RTX PRO 4500 Blackwell",
+            "RTX PRO 4000 Blackwell",
+        ]
+        .map(String::from)
+        .into();
+    }
+}
+
+/// Requests a runtime is sent at once when the owner sets no limit.
 #[must_use]
 pub const fn default_concurrency(runtime: RuntimeKind) -> u32 {
     match runtime {
-        RuntimeKind::Vllm | RuntimeKind::Sglang => 16,
+        RuntimeKind::Vllm | RuntimeKind::Sglang | RuntimeKind::TensorRtLlm => 16,
+        RuntimeKind::Basalt => 1,
         RuntimeKind::LlamaCpp | RuntimeKind::Dockerfile => 4,
     }
 }
@@ -92,6 +122,8 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         RuntimeKind::Vllm => vllm(spec, &source)?,
         RuntimeKind::Sglang => sglang(spec, &source)?,
         RuntimeKind::LlamaCpp => llama_cpp(spec, &source)?,
+        RuntimeKind::Basalt => basalt(spec, &source)?,
+        RuntimeKind::TensorRtLlm => tensorrt_llm(spec, &source)?,
         RuntimeKind::Dockerfile => dockerfile(spec, &source)?,
     };
     if let ModelSource::HuggingFace {
@@ -120,6 +152,7 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         }
         let name = match spec.runtime {
             RuntimeKind::LlamaCpp => ["--alias", "-a"].as_slice(),
+            RuntimeKind::Basalt => ["--alias"].as_slice(),
             _ => ["--served-model-name"].as_slice(),
         };
         if owner_sets(spec, name) {
@@ -158,7 +191,10 @@ fn owner_value<'a>(spec: &'a VirtualModelSpec, flags: &[&str]) -> Option<&'a str
         } else {
             name.to_string()
         };
-        if flags.contains(&name.as_str()) {
+        if flags
+            .iter()
+            .any(|flag| *flag == name || (flag.contains('_') && flag.replace('_', "-") == name))
+        {
             // The last one given is the one the server goes by.
             found = Some(inline.unwrap_or_else(|| {
                 spec.args
@@ -198,6 +234,8 @@ pub fn configured_context(spec: &VirtualModelSpec) -> Option<u32> {
         RuntimeKind::Vllm => &["--max-model-len"],
         RuntimeKind::Sglang => &["--context-length"],
         RuntimeKind::LlamaCpp => &["--ctx-size", "-c"],
+        RuntimeKind::Basalt => &["--max-context"],
+        RuntimeKind::TensorRtLlm => &["--max-seq-len"],
         RuntimeKind::Dockerfile => &[],
     };
     let Some(given) = owner_value(spec, flags) else {
@@ -563,7 +601,10 @@ fn download(spec: &VirtualModelSpec, source: &ModelSource) -> String {
         && match spec.runtime {
             RuntimeKind::Vllm => spec.image.is_none() && spec.args.is_empty(),
             RuntimeKind::Sglang => sglang_builtin_loader(spec),
-            RuntimeKind::LlamaCpp | RuntimeKind::Dockerfile => false,
+            RuntimeKind::LlamaCpp
+            | RuntimeKind::Dockerfile
+            | RuntimeKind::Basalt
+            | RuntimeKind::TensorRtLlm => false,
         }
     {
         return format!("mr_download_model {url} '' safetensors-export\n");
@@ -919,6 +960,160 @@ fn llama_cpp(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePla
     Ok(plan)
 }
 
+// The upstream Basalt image is built locally. Install its pinned release
+// and locked Python environment on the CUDA runtime image instead.
+const BASALT_SETUP: &str = r#"
+mr_phase installing "installing Basalt 0.11.0"
+mr_basalt_install() {
+    local name="$1" url="$2" hash="$3"
+    mr_fetch "$url" "$MR_DATA/$name.tar.gz" &&
+        echo "$hash  $MR_DATA/$name.tar.gz" | sha256sum -c - &&
+        tar -xzf "$MR_DATA/$name.tar.gz" -C "$MR_DATA"
+}
+mr_basalt_install basalt-0.11.0 https://github.com/jesdga95/basalt/releases/download/v0.11.0/basalt-v0.11.0-linux-x64.tar.gz 393250d0c20e77e64867fb1edc11b9703d5d31d4ea129343b500070515854fdc ||
+    mr_fail "could not install the verified Basalt release"
+mr_basalt_install uv-0.14.0 https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ||
+    mr_fail "could not install uv for Basalt"
+cd "$MR_DATA/basalt-v0.11.0-linux-x64" &&
+    "$MR_DATA/uv-x86_64-unknown-linux-gnu/uv" sync --frozen --no-dev --python 3.12 ||
+    mr_fail "could not install Basalt's Python environment"
+export PATH="$PWD/bin:$PATH"
+"#;
+
+fn basalt(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
+    let mut plan = empty_plan(spec, BASALT_IMAGE, 8080);
+    let url = source.download_url().filter(|url| {
+        url.split(['?', '#']).next().is_some_and(|path| path.ends_with(".basalt"))
+    }).ok_or("Basalt needs a single .basalt pack: org/repo/model.basalt@revision or an HTTPS file URL")?;
+    if spec
+        .constraints
+        .min_cuda_version
+        .as_deref()
+        .and_then(modelrelay_protocol::fleet_api::parse_cuda_version)
+        .is_some_and(|v| v < (13, 0))
+    {
+        return Err("Basalt requires CUDA 13.0 or newer on an RTX Blackwell GPU".into());
+    }
+    if plan.max_concurrency > 64 {
+        return Err("Basalt supports at most 64 concurrent requests".into());
+    }
+    if owner_sets(spec, &["--config", "--model"]) {
+        return Err("Basalt uses the pack in source. Leave --config and --model unset".into());
+    }
+    plan.prepare = format!(
+        r#"if command -v nvidia-smi >/dev/null 2>&1; then
+    mr_caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits)
+    if echo "$mr_caps" | grep -qvE '^12[.]0[[:space:]]*$'; then
+        mr_fail "Basalt requires an RTX Blackwell GPU (compute capability 12.0)"
+    fi
+fi
+mr_download_model {}
+mr_require_basalt
+"#,
+        quote(&url)
+    );
+    if spec.image.is_none() {
+        BASALT_SETUP.clone_into(&mut plan.setup);
+    }
+    let command = &mut plan.command;
+    *command = r#"basalt serve --model "$MR_MODEL_PATH""#.to_string();
+    relay_flag(command, spec, &["--alias"], &quote(&spec.model_id));
+    relay_flag(command, spec, &["--host"], "127.0.0.1");
+    relay_flag(command, spec, &["--port"], &plan.port.to_string());
+    // Basalt otherwise returns HTTP 200 even before weights have loaded.
+    relay_flag(command, spec, &["--health-loading"], "503");
+    if let Some(context) = spec.context_length {
+        relay_flag(command, spec, &["--max-context"], &context.to_string());
+    }
+    if plan.max_concurrency > 1 {
+        relay_flag(
+            command,
+            spec,
+            &["--max-running"],
+            &plan.max_concurrency.to_string(),
+        );
+    }
+    if spec.constraints.gpu_count > 1 {
+        let devices = (0..spec.constraints.gpu_count)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !owner_sets(spec, &["--gpu"]) {
+            relay_flag(command, spec, &["--gpu"], &devices);
+            relay_flag(command, spec, &["--gpu-mode"], "split");
+        }
+    }
+    Ok(plan)
+}
+
+fn tensorrt_llm(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
+    let mut plan = empty_plan(spec, TENSORRT_LLM_IMAGE, 8000);
+    let (model, revision) =
+        match source {
+            ModelSource::HuggingFace {
+                repo,
+                revision,
+                file: None,
+                quant: None,
+            } => (quote(repo), revision.as_deref()),
+            ModelSource::Url(_) | ModelSource::HuggingFace { file: Some(_), .. } => {
+                if source.download_url().is_some_and(|url| {
+                    url.split(['?', '#'])
+                        .next()
+                        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".gguf"))
+                }) {
+                    return Err("TensorRT-LLM needs a model directory, not a GGUF file".into());
+                }
+                plan.prepare = download(spec, source);
+                plan.prepare.push_str("mr_require_model_dir\n");
+                (r#""$MR_MODEL_PATH""#.to_string(), None)
+            }
+            _ => return Err(
+                "TensorRT-LLM needs a Hugging Face repo or a URL to a model directory or archive"
+                    .into(),
+            ),
+        };
+    let command = &mut plan.command;
+    *command = format!("trtllm-serve serve {model}");
+    if !owner_sets(spec, &["--telemetry", "--no-telemetry"]) {
+        command.push_str(" --no-telemetry");
+    }
+    relay_flag(
+        command,
+        spec,
+        &["--served_model_name"],
+        &quote(&spec.model_id),
+    );
+    relay_flag(command, spec, &["--host"], "127.0.0.1");
+    relay_flag(command, spec, &["--port"], &plan.port.to_string());
+    if let Some(revision) = revision {
+        relay_flag(
+            command,
+            spec,
+            &["--hf_revision", "--revision"],
+            &quote(revision),
+        );
+    }
+    if let Some(context) = spec.context_length {
+        relay_flag(command, spec, &["--max_seq_len"], &context.to_string());
+    }
+    relay_flag(
+        command,
+        spec,
+        &["--max_batch_size"],
+        &plan.max_concurrency.to_string(),
+    );
+    if spec.constraints.gpu_count > 1 {
+        relay_flag(
+            command,
+            spec,
+            &["--tp_size", "--tensor_parallel_size"],
+            &spec.constraints.gpu_count.to_string(),
+        );
+    }
+    Ok(plan)
+}
+
 fn dockerfile(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePlan, String> {
     let text = spec
         .dockerfile
@@ -977,6 +1172,144 @@ mod tests {
             "source": source,
         }))
         .expect("spec")
+    }
+
+    #[test]
+    fn basalt_serves_one_verified_pack_with_explicit_readiness() {
+        let mut model = spec(RuntimeKind::Basalt, "org/model/model.basalt@v1");
+        apply_machine_defaults(&mut model);
+        assert_eq!(model.constraints.min_cuda_version.as_deref(), Some("13.0"));
+        assert!(model.constraints.gpu_models.iter().any(|g| g == "RTX 5090"));
+        let basic = plan(&model).expect("valid Basalt pack");
+        assert_eq!(basic.max_concurrency, 1);
+        assert_eq!(basic.image, BASALT_IMAGE);
+        assert!(
+            basic
+                .prepare
+                .contains("https://huggingface.co/org/model/resolve/v1/model.basalt")
+        );
+        assert!(basic.prepare.contains("mr_require_basalt"));
+        assert!(basic.setup.contains("sha256sum -c"));
+        assert!(basic.setup.contains("sync --frozen"));
+        assert_eq!(basic.health_path, "/health");
+        assert!(!basic.health_lenient);
+        assert_eq!(
+            basic.command,
+            r#"basalt serve --model "$MR_MODEL_PATH" --alias 'acme/chat' --host 127.0.0.1 --port 8080 --health-loading 503"#
+        );
+
+        model.scaling.max_concurrency = Some(4);
+        model.context_length = Some(8192);
+        model.constraints.gpu_count = 2;
+        model.constraints.gpu_models = vec!["RTX 5080".into()];
+        model.constraints.min_cuda_version = Some("13.1".into());
+        model.image = Some("private/basalt:1".into());
+        apply_machine_defaults(&mut model);
+        assert_eq!(model.constraints.gpu_models, ["RTX 5080"]);
+        assert_eq!(model.constraints.min_cuda_version.as_deref(), Some("13.1"));
+        let custom = plan(&model).expect("custom Basalt");
+        assert_eq!(custom.image, "private/basalt:1");
+        assert_eq!(custom.setup, "");
+        assert!(
+            custom
+                .command
+                .ends_with("--max-context 8192 --max-running 4 --gpu 0,1 --gpu-mode split")
+        );
+        model.args = vec![
+            "--max-context=4096".into(),
+            "--gpu-mode".into(),
+            "pool".into(),
+        ];
+        let command = plan(&model).expect("owner flags").command;
+        assert_eq!(configured_context(&model), Some(4096));
+        assert_eq!(command.matches("--max-context").count(), 1);
+        assert_eq!(command.matches("--gpu-mode").count(), 1);
+    }
+
+    #[test]
+    fn basalt_refuses_invalid_sources_and_unsupported_limits_before_renting() {
+        for source in [
+            "",
+            "org/model",
+            "org/model:Q4_K_M",
+            "org/model/model.gguf",
+            "https://example.com/model/",
+        ] {
+            assert!(
+                plan(&spec(RuntimeKind::Basalt, source)).is_err(),
+                "{source}"
+            );
+        }
+        let mut model = spec(
+            RuntimeKind::Basalt,
+            "https://example.com/m.basalt?token=abc",
+        );
+        assert!(plan(&model).is_ok());
+        model.constraints.min_cuda_version = Some("12.8".into());
+        assert!(plan(&model).unwrap_err().contains("CUDA 13"));
+        model.constraints.min_cuda_version = None;
+        model.scaling.max_concurrency = Some(65);
+        assert!(plan(&model).unwrap_err().contains("64"));
+    }
+
+    #[test]
+    fn tensorrt_llm_uses_the_revision_batch_and_tensor_parallel_limits() {
+        let mut model = spec(RuntimeKind::TensorRtLlm, "org/chat@v2");
+        model.context_length = Some(32768);
+        model.constraints.gpu_count = 2;
+        apply_machine_defaults(&mut model);
+        assert_eq!(model.constraints.min_cuda_version.as_deref(), Some("13.0"));
+        let base = plan(&model).expect("valid model");
+        assert_eq!(base.image, TENSORRT_LLM_IMAGE);
+        assert_eq!(base.max_concurrency, 16);
+        assert_eq!(
+            base.command,
+            "trtllm-serve serve 'org/chat' --no-telemetry --served_model_name 'acme/chat' --host 127.0.0.1 --port 8000 --hf_revision 'v2' --max_seq_len 32768 --max_batch_size 16 --tp_size 2"
+        );
+        model.args = [
+            "--revision",
+            "v3",
+            "--tensor_parallel_size=1",
+            "--max_seq_len=8192",
+            "--max_batch_size",
+            "4",
+        ]
+        .map(String::from)
+        .into();
+        let command = plan(&model).expect("owner flags").command;
+        assert!(!command.contains("--tp_size"));
+        assert!(!command.contains("--hf_revision"));
+        assert_eq!(command.matches("--max_seq_len").count(), 1);
+        assert_eq!(command.matches("--max_batch_size").count(), 1);
+        assert_eq!(configured_context(&model), Some(8192));
+    }
+
+    #[test]
+    fn tensorrt_llm_accepts_downloads_that_produce_model_directories() {
+        for source in [
+            "",
+            "org/model:Q4_K_M",
+            "org/model/m.gguf",
+            "https://example.com/m.GGUF?key=42",
+        ] {
+            assert!(
+                plan(&spec(RuntimeKind::TensorRtLlm, source)).is_err(),
+                "{source}"
+            );
+        }
+        for source in ["https://example.com/export/", "org/model/weights.tar.gz@v3"] {
+            let mut model = spec(RuntimeKind::TensorRtLlm, source);
+            model.scaling.max_concurrency = Some(4);
+            model.port = Some(9090);
+            let runtime = plan(&model).expect("download");
+            assert!(runtime.prepare.ends_with("mr_require_model_dir\n"));
+            assert!(
+                runtime
+                    .command
+                    .starts_with(r#"trtllm-serve serve "$MR_MODEL_PATH""#)
+            );
+            assert!(runtime.command.ends_with("--port 9090 --max_batch_size 4"));
+        }
     }
 
     #[test]

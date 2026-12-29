@@ -279,6 +279,47 @@ async fn idle_fleet_starts_on_the_first_wake_and_coalesces_the_burst() {
 }
 
 #[tokio::test]
+async fn native_servers_place_compatible_gpus_and_pass_the_same_limit_to_the_worker() {
+    for (runtime, source, expected_gpu, command, limit) in [
+        (
+            RuntimeKind::Basalt,
+            "org/repo/chat.basalt@v1",
+            "blackwell",
+            "exec basalt serve",
+            "--max-running 4",
+        ),
+        (
+            RuntimeKind::TensorRtLlm,
+            "org/repo@v1",
+            "ada",
+            "exec trtllm-serve serve",
+            "--max_batch_size 4",
+        ),
+    ] {
+        let h = Harness::new().await;
+        let cloud = h.key(CloudKind::Runpod).await;
+        cloud.set_offers(vec![
+            cloud.offer("ada", "RTX 4090", 24, 0.22),
+            cloud.offer("blackwell", "GeForce RTX 5090", 32, 0.40),
+        ]);
+        let mut model = spec("chat");
+        model.runtime = runtime;
+        model.source = source.into();
+        model.scaling.max_concurrency = Some(4);
+        h.fleet.put_model(&home(), model, true).await.unwrap();
+        h.relay.queue("chat", 1);
+        h.fleet.tick().await;
+        let (offer, launch) = cloud.launches().remove(0);
+        assert_eq!(offer.id, expected_gpu);
+        assert_eq!(launch.need.effective_min_cuda(), Some((13, 0)));
+        let script = h.fleet.bootstrap(&token_of(&cloud, 0)).await.unwrap();
+        assert!(script.contains(command));
+        assert!(script.contains(limit));
+        assert!(script.contains("MR_CONCURRENCY=4"));
+    }
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_request_boots_an_instance_and_idleness_ends_it() {
     let h = Harness::new().await;

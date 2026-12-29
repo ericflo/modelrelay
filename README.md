@@ -356,7 +356,7 @@ Run `./extras/modelrelay-llamafile help` for full usage, or `./extras/modelrelay
 - **Model catalog refresh** — workers can update their model list without reconnecting
 - **Auth cooldown recovery** — workers recover gracefully from authentication failures
 - **Accounts** — every API key, worker, model and setting belongs to one account, and no account sees another's
-- **Virtual models** — register a model ID with nothing behind it; the first request rents a GPU (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp or your Dockerfile there, attaches a worker, and gives the machine back when idle. See [Virtual models](docs/virtual-models.md)
+- **Virtual models** — register a model ID with nothing behind it; the first request rents a GPU (RunPod, Vast.ai, Lium, SaladCloud, Clore.ai), boots vLLM, SGLang, llama.cpp, Basalt, TensorRT-LLM or your Dockerfile there, attaches a worker, and gives the machine back when idle. See [Virtual models](docs/virtual-models.md)
 
 ## Configuration
 
