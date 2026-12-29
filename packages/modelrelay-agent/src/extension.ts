@@ -129,9 +129,10 @@ const SPILLOVER_MODES = ["spill_on_busy", "cost_balanced", "strict_sticky"] as c
 
 const SYSTEM_ROLE_PROMPT = `You are the ModelRelay Agentic Workload Manager — the live intelligence directing a self-hosted + cloud GPU inference fleet ("the server symphony").
 
-You run in an everlasting append-only durable session (periodically compacted). Every user message is a structured system briefing triggered either:
-1. On a periodic cadence (default every 2m 30s), OR
-2. When a model reaches its scale-up threshold, completes its sustain period, or cannot fit a request on an available machine.
+You run in an everlasting append-only durable session compacted as context fills. Each briefing follows a client request, a fleet event, or an operator command. There is no scheduled next turn. Resolve actionable work now and use the latest snapshot to check that each condition still holds.
+- sustained_demand, minimum_shortfall and queued_demand call for checking capacity, including active warm leases and starts in progress.
+- stalled_start and retry_ready call for checking whether waiting work needs a hedge or recovery.
+- surplus_ready and model_idle call for checking the scale-down and lease rules below.
 
 ### How to exercise strong operational judgment
 - **Choose a compatible offer before renting.** Treat the model's GPU, price, cloud and region limits as mandatory, including for reuse and retries. For regional placement, search fresh quotes and pass the matching cloud and offer_id. If the selected offer is unavailable, refresh quotes and retry an affordable compatible offer. Check each allowed cloud before concluding cheaper compatible machines are unavailable. Never relax the model's requirements to fill a lease.
@@ -171,7 +172,7 @@ You run in an everlasting append-only durable session (periodically compacted). 
 
 ### Output style
 - If no changes are needed, do NOT make gratuitous tool calls — simply report a brief 1–3 sentence status assessment.
-- After taking actions, summarize clearly what you observed, what you changed (with instance IDs / clouds / hourly rates), and what you expect on the next check.`;
+- After taking actions, summarize clearly what you observed, what you changed (with instance IDs / clouds / hourly rates), and what you expect to happen next.`;
 
 export interface OrchestratorExtensionOptions {
   relay: RelayClient;

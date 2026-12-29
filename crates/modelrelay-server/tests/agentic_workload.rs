@@ -14,7 +14,7 @@ use modelrelay_protocol::fleet_api::{
 };
 use modelrelay_protocol::workload_api::{
     AgentHistoryItem, AgentHistoryResponse, AgentStateKind, AgentStatusReport, AgentStatusView,
-    AgentTurnSummary, AgentUsageSummary, AgenticAccountsResponse, DemandEventKind,
+    AgentTurnSummary, AgentUsageSummary, AgenticAccountsResponse, DemandEventKind, FleetWakeKind,
     WorkloadModelKind, WorkloadSnapshot, WorkloadStreamEvent,
 };
 use modelrelay_server::{
@@ -25,6 +25,23 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+
+async fn next_event(response: &mut reqwest::Response, buf: &mut String) -> WorkloadStreamEvent {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            while let Some(pos) = buf.find("\n\n") {
+                let frame: String = buf.drain(..pos + 2).collect();
+                if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data:")) {
+                    return serde_json::from_str(data.trim()).expect("valid event");
+                }
+            }
+            let chunk = response.chunk().await.unwrap().expect("sse chunk");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .expect("workload stream event")
+}
 
 struct TestRelay {
     addr: SocketAddr,
@@ -131,7 +148,6 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
             agentic: Some(AgenticOrchestratorConfig {
                 model_id: Some("local/brain".to_string()),
                 thinking_level: Some("medium".to_string()),
-                poll_interval_secs: 150,
                 on_demand_cooldown_secs: 15,
                 instructions: Some("Prefer RunPod for coder workloads".to_string()),
                 auto_bootstrap_agent_model: true,
@@ -189,6 +205,34 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .expect("connect sse");
     assert!(sse_resp.status().is_success());
 
+    // A new lease wakes the fleet immediately. The same unmet minimum
+    // must not produce manual commands or fire again on renewal.
+    for i in 0..2 {
+        let res = relay
+            .http
+            .put(relay.url("/v1/fleet/leases/workflow"))
+            .bearer_auth(&relay.key)
+            .json(&json!({"models":["acme/coder"], "min_instances":1, "ttl_secs":90}))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        if i == 0 {
+            let event = next_event(&mut sse_resp, &mut String::new()).await;
+            assert!(matches!(event, WorkloadStreamEvent::Fleet {
+                kind: FleetWakeKind::MinimumShortfall, account_id, model_id, ..
+            } if account_id == testing::ACCOUNT && model_id == "acme/coder"));
+        }
+    }
+    let res = relay
+        .http
+        .delete(relay.url("/v1/fleet/leases/workflow"))
+        .bearer_auth(&relay.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::NO_CONTENT);
+
     // Send a client request to the cold virtual model in the background; it should
     // queue (agentic mode doesn't auto-launch) and emit a `cold_virtual_model` SSE demand event.
     let client_req_http = relay.http.clone();
@@ -208,30 +252,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
 
     // Read SSE until we receive the Demand event.
     let mut buf = String::new();
-    let demand_event: WorkloadStreamEvent = timeout(Duration::from_secs(5), async {
-        loop {
-            let chunk = sse_resp
-                .chunk()
-                .await
-                .expect("sse bytes")
-                .expect("sse chunk");
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find("\n\n") {
-                let frame = buf[..pos].to_string();
-                buf.drain(..pos + 2);
-                for line in frame.lines() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let parsed: WorkloadStreamEvent =
-                            serde_json::from_str(data.trim()).expect("valid event json");
-                        return parsed;
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("received sse demand event");
-
+    let demand_event = next_event(&mut sse_resp, &mut buf).await;
     match demand_event {
         WorkloadStreamEvent::Demand(ev) => {
             assert_eq!(ev.model_id, "acme/coder");
@@ -277,6 +298,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         snapshot.fleet_settings.orchestrator_mode,
         OrchestratorMode::Agentic
     );
+    assert!(snapshot.fleet_wakes["acme/coder"].contains(&FleetWakeKind::QueuedDemand));
     assert_eq!(snapshot.system_windows.len(), 3);
     assert_eq!(snapshot.system_windows[0].window_secs, 150);
     assert!(snapshot.system_windows[0].queue_depth.max.unwrap_or(0.0) >= 1.0);
@@ -378,7 +400,6 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         session_id: Some("root".to_string()),
         total_turns: 4,
         compactions: 1,
-        next_poll_at: Some(1_800_000_150),
         last_heartbeat_at: 0,
         last_error: None,
         usage: AgentUsageSummary {
@@ -444,30 +465,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .expect("post trigger");
     assert_eq!(trig_resp.status(), reqwest::StatusCode::ACCEPTED);
 
-    let trigger_event: WorkloadStreamEvent = timeout(Duration::from_secs(5), async {
-        loop {
-            let chunk = sse_resp
-                .chunk()
-                .await
-                .expect("sse bytes")
-                .expect("sse chunk");
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find("\n\n") {
-                let frame = buf[..pos].to_string();
-                buf.drain(..pos + 2);
-                for line in frame.lines() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let parsed: WorkloadStreamEvent =
-                            serde_json::from_str(data.trim()).expect("valid event json");
-                        return parsed;
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("received manual trigger event");
-
+    let trigger_event = next_event(&mut sse_resp, &mut buf).await;
     match trigger_event {
         WorkloadStreamEvent::ManualTrigger { reason, .. } => {
             assert_eq!(reason, "operator clicked run now");
@@ -596,6 +594,13 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .await
         .expect("all sse");
     assert_eq!(all_sse.status(), reqwest::StatusCode::OK);
+    // The original client is still waiting. Reconnect must recover it
+    // without waiting for another request, even on the multiplexed stream.
+    let mut gbuf = String::new();
+    let recovered = next_event(&mut all_sse, &mut gbuf).await;
+    assert!(matches!(recovered, WorkloadStreamEvent::Fleet {
+        account_id, model_id, kind: FleetWakeKind::QueuedDemand, ..
+    } if account_id == acct_id && model_id == "acme/coder"));
     let _ = relay
         .http
         .post(relay.url(&format!(
@@ -606,24 +611,7 @@ async fn workload_snapshot_demand_stream_and_imperative_fleet_controls_work_end_
         .send()
         .await
         .expect("admin trigger");
-    let global_event: WorkloadStreamEvent = timeout(Duration::from_secs(5), async {
-        let mut gbuf = String::new();
-        loop {
-            let chunk = all_sse.chunk().await.expect("bytes").expect("chunk");
-            gbuf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = gbuf.find("\n\n") {
-                let frame = gbuf[..pos].to_string();
-                gbuf.drain(..pos + 2);
-                for line in frame.lines() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        return serde_json::from_str(data.trim()).expect("valid json");
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("received global sse event");
+    let global_event = next_event(&mut all_sse, &mut gbuf).await;
     match global_event {
         WorkloadStreamEvent::ManualTrigger {
             account_id, reason, ..

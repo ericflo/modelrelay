@@ -50,7 +50,7 @@ Three temporal liveness properties are checked under weak fairness (`FairSpec`) 
 | `AllWedgedWorkersReaped` | Every connected wedged worker is eventually disconnected by heartbeat timeout. |
 | `AllDrainingWorkersExit` | Every connected draining worker eventually disconnects once in-flight work finishes. |
 
-Run the full default model check (all positive configurations, liveness, and all 14 negative controls):
+Run `scripts/check-model.sh` to check safety, liveness, 14 protocol negative controls and four scheduler negative controls.
 
 ```sh
 scripts/check-model.sh        # ~2 minutes locally; capped at 2 GiB heap, 4 workers, and 10 minutes per configuration
@@ -110,6 +110,28 @@ Every protocol rule is controlled by a `BOOLEAN` constant in `spec/ModelRelay.tl
 - **Model-name matching and tie-breaking heuristics.** Routing models provider names (`only`, `ignore`, `allow_fallbacks`), tenant ownership, and concurrency load, not per-model string matching or worker selection tie-breaking.
 - **Small finite bounds.** The default configurations check 1–2 workers, 1–2 providers, 1–2 tenants, and 1–2 requests. Interactions that require 3+ workers or deeper queue chains are outside those bounds.
 - **No mechanical refinement link to Rust.** Nothing formally proves that `crates/modelrelay-server` and `crates/modelrelay-worker` refine `spec/ModelRelay.tla`; confidence in the implementation rests on direct code correspondence and the tests below.
+
+## Event-driven orchestration
+
+[`AgentWake.tla`](../spec/AgentWake.tla) models one enabled account and
+one model with up to three ready replicas. Demand, ready capacity and
+the effective warm minimum can change between observations. Two eligible
+observations stand in for a deadline. A queue resets surplus timers and
+returning demand resets the timers for the replicas it needs.
+
+Run `scripts/check-model.sh AgentWake` for the positive configuration.
+TLC checked 2,072 distinct states (205,108 generated). It checks that
+each turn has a cause, unchanged conditions stay quiet, and accepted
+events survive a busy turn. With weak fairness for starting and finishing
+turns, pending decisions are eventually served. The model assumes delivery
+of accepted events after cooldown. Transport, real time, provider behavior
+and the agent's decisions are outside this proof.
+
+The default suite also requires TLC to find counterexamples for
+`UnsafeAgentPoll`, `UnsafeAgentDropBusy`, `UnsafeAgentRepeat` and
+`UnsafeAgentCountOnly`. The last case catches a new timer maturing as
+another replica becomes needed again. The eligible count stays constant,
+so the planner compares individual timer positions.
 
 ## Tests of the implementation
 

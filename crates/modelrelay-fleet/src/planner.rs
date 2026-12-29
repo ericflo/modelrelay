@@ -11,6 +11,7 @@ use modelrelay_protocol::fleet_api::{
     CloudKind, FleetSettings, InstanceState, OrchestratorMode, ScaleDownStatus, ScaleUpStatus,
     VirtualModelState, VirtualModelStatus,
 };
+use modelrelay_protocol::workload_api::FleetWakeKind;
 
 use crate::cloud::RentalState;
 use crate::diagnose::diagnose;
@@ -185,16 +186,16 @@ fn observe_ready_surplus(
     keep_ready: u32,
     now: u64,
     timeout: u64,
+    matured: &mut Vec<usize>,
 ) -> (Vec<Option<u64>>, ScaleDownStatus) {
     let mut since = vec![None; ready as usize];
-    let mut eligible = 0;
     let mut next_at = None;
     for (index, slot) in since.iter_mut().enumerate().skip(keep_ready as usize) {
         let start = previous.get(index).copied().flatten().unwrap_or(now);
         *slot = Some(start);
         let due = start.saturating_add(timeout);
         if due <= now {
-            eligible += 1;
+            matured.push(index);
         } else {
             next_at = Some(next_at.unwrap_or(due).min(due));
         }
@@ -203,10 +204,42 @@ fn observe_ready_surplus(
         since,
         ScaleDownStatus {
             keep_ready,
-            eligible,
+            eligible: u32::try_from(matured.len()).unwrap_or(u32::MAX),
             next_at,
         },
     )
+}
+
+/// Decision points that are currently actionable. Track the same ordinal
+/// slots as the idle timers: a different spare can mature just as demand
+/// reclaims another, leaving the total number eligible unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AgentAdvice {
+    shortfall: u32,
+    matured: Vec<usize>,
+    signals: Vec<FleetWakeKind>,
+}
+
+impl AgentAdvice {
+    pub(crate) fn wakes_since(&self, previous: &Self) -> Vec<FleetWakeKind> {
+        let mut wakes = Vec::new();
+        if self.shortfall > previous.shortfall {
+            wakes.push(FleetWakeKind::MinimumShortfall);
+        }
+        if self
+            .matured
+            .iter()
+            .any(|slot| previous.matured.binary_search(slot).is_err())
+        {
+            wakes.push(FleetWakeKind::SurplusReady);
+        }
+        for kind in &self.signals {
+            if !previous.signals.contains(kind) {
+                wakes.push(*kind);
+            }
+        }
+        wakes
+    }
 }
 
 /// One thing to do.
@@ -299,6 +332,7 @@ pub struct Outlook {
     pub key: ModelKey,
     /// Its status, for the API.
     pub status: VirtualModelStatus,
+    pub(crate) agent: AgentAdvice,
     /// Since when it has had more instances than it needs.
     pub surplus_since: Option<u64>,
     /// Per-replica surplus timers for the agent's next observation.
@@ -1143,6 +1177,69 @@ fn take_donor<'a>(
     Some((picked, mode))
 }
 
+/// A stall has the same meaning for deterministic hedging and agent advice.
+fn stalled_start<'a>(
+    world: &World<'_>,
+    model: &ModelRecord,
+    capacity: &[&'a InstanceRecord],
+) -> Option<&'a InstanceRecord> {
+    let spec = &model.spec;
+    let now = world.now;
+    let wait = spec.scaling.hedge_after_secs;
+    let boot_wait = spec.scaling.boot_hedge_after_secs;
+    let rented_for = |instance: &InstanceRecord| {
+        instance
+            .assignment_started_at()
+            .map(|at| now.saturating_sub(at.max(world.started_at)))
+    };
+    let provisioning_stalled = wait > 0
+        && capacity
+            .iter()
+            .filter(|instance| instance.state != InstanceState::Ready)
+            .all(|instance| {
+                instance.state == InstanceState::Provisioning
+                    && instance.contact_at.is_none()
+                    && rented_for(instance).is_some_and(|secs| secs >= wait)
+            });
+    let booting_stalled = boot_wait > 0
+        && capacity
+            .iter()
+            .filter(|instance| instance.state != InstanceState::Ready)
+            .all(|instance| {
+                matches!(
+                    instance.state,
+                    InstanceState::Provisioning | InstanceState::Booting
+                ) && rented_for(instance).is_some_and(|secs| secs >= boot_wait)
+            });
+    let slowest = capacity
+        .iter()
+        .filter(|instance| {
+            if booting_stalled {
+                matches!(
+                    instance.state,
+                    InstanceState::Provisioning | InstanceState::Booting
+                )
+            } else {
+                instance.state == InstanceState::Provisioning
+            }
+        })
+        .min_by_key(|instance| instance.assignment_started_at());
+    slowest
+        .copied()
+        .filter(|_| provisioning_stalled || booting_stalled)
+}
+
+/// Match the last-replica wind-down policy in the agent briefing. Spare
+/// replicas use their own (shorter) timers. A zero timeout still has the
+/// one-hour dormant safeguard.
+fn idle_deadline_secs(timeout: u64) -> u64 {
+    if timeout == 0 {
+        3600
+    } else {
+        timeout.saturating_mul(2).clamp(900, 1800)
+    }
+}
+
 /// The scaling rules: how many instances one model should have.
 #[allow(clippy::too_many_lines)]
 fn scale<'a>(
@@ -1202,14 +1299,21 @@ fn scale<'a>(
         .filter_map(|instance| instance.worker.as_ref())
         .map(|worker| worker.in_flight)
         .sum::<u32>();
-    // Requests on an instance that is draining are already being seen to.
+    // Exclude draining instances and the agent's own inference from scaling
+    // advice. Preserve actual load for dispatch, bootstrap and status.
+    let agentic = settings.orchestrator_mode == OrchestratorMode::Agentic;
     let load = capacity
         .iter()
         .filter_map(|instance| instance.worker.as_ref())
-        .map(|worker| worker.in_flight)
+        .map(|worker| worker.scaling_load(agentic))
         .sum::<u32>();
     let queued = world.queued.get(&key).copied().unwrap_or(0);
-    let demand = queued.saturating_add(load);
+    let waiting = if agentic {
+        queued.saturating_sub(note.agent_queued)
+    } else {
+        queued
+    };
+    let demand = waiting.saturating_add(load);
     // Switched off, by the model's own switch or the account's: nothing new
     // is rented, requests are refused, and what runs is wound down at once.
     let off = if !spec.enabled {
@@ -1404,22 +1508,60 @@ fn scale<'a>(
     let mut surplus_since = None;
     let mut ready_surplus_since = Vec::new();
     let mut scale_down = None;
-    let agentic = settings.orchestrator_mode == OrchestratorMode::Agentic;
+    let mut agent = AgentAdvice::default();
     if agentic {
         // Only connected replicas of the current configuration can cover
         // demand. A boot or an incoming reassignment cannot yet take over.
         // The agent considers the last replica separately on model-wide idle.
         let keep_ready = desired.max(1);
-        if off.is_none() && queued == 0 && current_ready > keep_ready {
+        if off.is_none() && waiting == 0 && current_ready > keep_ready {
             let (since, advice) = observe_ready_surplus(
                 &note.ready_surplus_since,
                 current_ready,
                 keep_ready,
                 now,
                 spec.scaling.idle_timeout_secs,
+                &mut agent.matured,
             );
             ready_surplus_since = since;
             scale_down = Some(advice);
+        }
+        if off.is_none()
+            && effective_min == 0
+            && ready == 1
+            && have == 1
+            && waiting == 0
+            && mine
+                .iter()
+                .filter_map(|i| i.worker.as_ref())
+                .all(|w| w.scaling_load(agentic) == 0)
+            && let Some(last) = capacity.first()
+        {
+            let since = last
+                .ready_at
+                .unwrap_or(last.created_at)
+                .max(note.last_request_at.unwrap_or(0));
+            if now.saturating_sub(since) >= idle_deadline_secs(spec.scaling.idle_timeout_secs) {
+                agent.signals.push(FleetWakeKind::ModelIdle);
+            }
+        }
+        if off.is_none() && hard.is_none() && !pause && now >= note.retry_at {
+            if have < effective_min {
+                agent.shortfall = effective_min - have;
+            } else if scale_up.is_some_and(|up| up.eligible) {
+                agent.signals.push(FleetWakeKind::SustainedDemand);
+            } else if waiting > 0 && have < desired && note.failures > 0 {
+                agent.signals.push(FleetWakeKind::RetryReady);
+            }
+            if ready == 0
+                && incoming == 0
+                && racing == 0
+                && (waiting > 0 || world.leased_minimums.contains_key(&key))
+                && no_room(settings, per_instance, *usage, 0.0).is_none()
+                && stalled_start(world, model, &capacity).is_some()
+            {
+                agent.signals.push(FleetWakeKind::StalledStart);
+            }
         }
         // In agentic mode, the external `pi-durable` orchestrator decides when
         // to spin up, hedge, or spin down instances. The relay still enforces
@@ -1807,49 +1949,9 @@ fn scale<'a>(
         // or the opt-in post-contact `boot_hedge_after_secs` window (e.g. a
         // slow weight download). A second is rented on another host, and
         // whichever serves first is kept.
-        let wait = spec.scaling.hedge_after_secs;
-        let boot_wait = spec.scaling.boot_hedge_after_secs;
         let demand_waiting =
             queued > 0 || world.leased_minimums.get(&key).copied().unwrap_or(0) > 0;
-        let rented_for = |instance: &InstanceRecord| {
-            instance
-                .assignment_started_at()
-                .map(|at| now.saturating_sub(at.max(world.started_at)))
-        };
-        let provisioning_stalled = wait > 0
-            && capacity
-                .iter()
-                .filter(|instance| instance.state != InstanceState::Ready)
-                .all(|instance| {
-                    instance.state == InstanceState::Provisioning
-                        && instance.contact_at.is_none()
-                        && rented_for(instance).is_some_and(|secs| secs >= wait)
-                });
-        let booting_stalled = boot_wait > 0
-            && capacity
-                .iter()
-                .filter(|instance| instance.state != InstanceState::Ready)
-                .all(|instance| {
-                    matches!(
-                        instance.state,
-                        InstanceState::Provisioning | InstanceState::Booting
-                    ) && rented_for(instance).is_some_and(|secs| secs >= boot_wait)
-                });
-        let slowest = capacity
-            .iter()
-            .filter(|instance| {
-                if booting_stalled {
-                    matches!(
-                        instance.state,
-                        InstanceState::Provisioning | InstanceState::Booting
-                    )
-                } else {
-                    instance.state == InstanceState::Provisioning
-                }
-            })
-            .min_by_key(|instance| instance.assignment_started_at());
-        if (provisioning_stalled || booting_stalled)
-            && off.is_none()
+        if off.is_none()
             && ready == 0
             && incoming == 0
             && demand_waiting
@@ -1858,7 +1960,7 @@ fn scale<'a>(
             && no_room(settings, per_instance, *usage, 0.0).is_none()
             && !pause
             && now >= note.retry_at
-            && let Some(slow) = slowest
+            && let Some(slow) = stalled_start(world, model, &capacity)
         {
             let price_cap = per_instance.min(settings.max_hourly_usd - usage.1);
             usage.0 += 1;
@@ -2012,6 +2114,7 @@ fn scale<'a>(
             last_request_at: note.last_request_at,
         },
         key,
+        agent,
         surplus_since,
         ready_surplus_since,
         block,
@@ -2076,6 +2179,8 @@ mod tests {
         WorkerLoad {
             worker_id: "worker-1".to_string(),
             in_flight,
+            agent_in_flight: 0,
+            last_client_at: None,
             draining: false,
             listing: None,
         }
@@ -3402,6 +3507,20 @@ mod tests {
             &fixture.plan().actions[0],
             Action::End { failed: true, .. }
         ));
+    }
+
+    #[test]
+    fn a_new_spare_can_mature_without_changing_the_eligible_count() {
+        // UnsafeAgentCountOnly: #2 matures first. Then demand needs #2
+        // again just as #3 completes its own observation period.
+        let mut second = AgentAdvice::default();
+        let (since, before) =
+            observe_ready_surplus(&[None, Some(0)], 3, 1, 600, 600, &mut second.matured);
+        let mut third = AgentAdvice::default();
+        let (_, after) = observe_ready_surplus(&since, 3, 2, 1200, 600, &mut third.matured);
+        assert_eq!((before.eligible, after.eligible), (1, 1));
+        assert_eq!(third.wakes_since(&second), [FleetWakeKind::SurplusReady]);
+        assert_eq!(third.wakes_since(&third), []);
     }
 
     #[test]

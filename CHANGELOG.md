@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The agentic orchestrator now runs on client demand, fleet decisions and manual triggers. The relay signals idle deadlines, warm capacity shortfalls and recovery opportunities even when no new requests arrive. The periodic and startup turns and polling controls have been removed.
+
 ### Added
 
 - Virtual models can serve native `.ninfer` files with NInfer-all. The Muse Glimmer 1.5 preset builds a verified pack from Unsloth UD-IQ4_XS with vision and DFlash2 for four concurrent requests on one RTX 4090.

@@ -151,12 +151,46 @@ pub struct DemandEvent {
     pub queue_timeout_secs: Option<u64>,
 }
 
+/// A change in the fleet that needs an orchestration decision. No synthetic
+/// request ID or client queue metadata is attached to these events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetWakeKind {
+    /// A scale-up sustain period completed.
+    SustainedDemand,
+    /// Configured or leased minimum exceeds present and incoming capacity.
+    MinimumShortfall,
+    /// Another spare replica completed its idle period.
+    SurplusReady,
+    /// The final unpinned replica reached the idle wind-down threshold.
+    ModelIdle,
+    /// A waiting request or lease has a start eligible for hedging.
+    StalledStart,
+    /// A failed start can be retried while demand is still waiting.
+    RetryReady,
+    /// A client is waiting after a disconnect or change of orchestrator.
+    QueuedDemand,
+}
+
 /// Event pushed over the SSE stream (`GET …/workload/events`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkloadStreamEvent {
     /// An incoming request signalled demand for capacity.
     Demand(DemandEvent),
+    /// A fleet decision became due independently of a new client arrival.
+    Fleet {
+        /// Monotonic stream sequence number.
+        seq: u64,
+        /// Unix seconds.
+        at: u64,
+        /// Owning account ID.
+        account_id: String,
+        /// Primary virtual model ID, or the requested ID for a waiting client.
+        model_id: String,
+        /// What has changed.
+        kind: FleetWakeKind,
+    },
     /// An operator or dashboard manually requested an immediate agent check.
     ManualTrigger {
         /// Monotonic stream sequence number.
@@ -330,6 +364,10 @@ pub struct WorkloadSnapshot {
     pub fleet_health: FleetHealth,
     /// Account spending limits and orchestrator configuration.
     pub fleet_settings: FleetSettings,
+    /// Current decision points by model, used to discard stale fleet events
+    /// before inference. Includes unserved client queues.
+    #[serde(default)]
+    pub fleet_wakes: std::collections::BTreeMap<String, Vec<FleetWakeKind>>,
     /// Account-wide queue depth, wait time, and throughput windows (2.5m, 15m, 60m).
     pub system_windows: Vec<WindowedQueueStats>,
     /// Per-model live queues and rolling windows.
@@ -370,7 +408,7 @@ pub enum AgentStateKind {
     /// Agent daemon is starting or opening durable storage.
     #[default]
     Starting,
-    /// Waiting for the next 2.5m poll or an on-demand unfitted-request event.
+    /// Waiting for demand, a fleet event or an operator trigger.
     Idle,
     /// Actively running a model turn / executing orchestration tools.
     Thinking,
@@ -405,7 +443,7 @@ pub struct AgentTurnSummary {
     pub started_at: u64,
     /// Unix seconds when the turn finished.
     pub finished_at: u64,
-    /// What triggered this turn (`"poll"`, `"on_demand"`, `"manual"`, `"resume"`).
+    /// What triggered this turn (`"on_demand"`, `"manual"`, legacy `"poll"`, `"resume"`).
     pub trigger_kind: String,
     /// Concise description of the trigger (e.g. model ID and reason on demand).
     pub trigger_summary: String,
@@ -473,9 +511,6 @@ pub struct AgentStatusReport {
     /// Number of compactions completed in the everlasting session.
     #[serde(default)]
     pub compactions: u64,
-    /// Unix seconds of the next scheduled periodic poll.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_poll_at: Option<u64>,
     /// Unix seconds when this report was produced.
     #[serde(default)]
     pub last_heartbeat_at: u64,
@@ -648,7 +683,7 @@ pub struct AgentHistoryItem {
     /// Unix timestamp in milliseconds when the last step finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
-    /// Trigger category (`"poll"`, `"on_demand"`, `"manual"`, or `"compaction"`).
+    /// Trigger category (`"on_demand"`, `"manual"`, legacy `"poll"`, or `"compaction"`).
     pub trigger_kind: String,
     /// Human-readable trigger summary.
     pub trigger_summary: String,
@@ -757,6 +792,21 @@ mod tests {
         let json = serde_json::to_string(&demand).expect("serialize");
         let parsed: WorkloadStreamEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, demand);
+    }
+
+    #[test]
+    fn legacy_poll_settings_are_accepted_and_retired() {
+        let config: AgenticOrchestratorConfig = serde_json::from_value(serde_json::json!({
+            "poll_interval_secs": 0, "on_demand_cooldown_secs": 8
+        }))
+        .unwrap();
+        assert_eq!(config.on_demand_cooldown_secs, 8);
+        assert!(
+            serde_json::to_value(config)
+                .unwrap()
+                .get("poll_interval_secs")
+                .is_none()
+        );
     }
 
     #[test]

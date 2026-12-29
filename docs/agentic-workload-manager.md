@@ -13,7 +13,7 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
                        │    (min/avg/max/stdev/p50/p95)       │
                        │  • Hard guardrails (caps, kill sw.)  │
                        │  • Imperative fleet APIs             │
-                       │  • SSE demand wake stream            │
+                       │  • SSE demand and fleet events       │
                        └───────▲──────────────────────┬───────┘
                                │                      │
        Tools + inference       │                      │ SSE wake stream
@@ -24,9 +24,8 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
                        │  modelrelay-agent (stateless pod)    │
                        │  • Multi-account `serve` mode OR     │
                        │    single-account `run` mode         │
-                       │  • 2m 30s periodic poll timer        │
-                       │  • Immediate on-demand wake + burst  │
-                       │    coalescing                        │
+                       │  • Burst coalescing (400 ms)         │
+                       │  • One active turn per account       │
                        │  • Market offer cache                │
                        │  • K8s /healthz & /readyz (:4190)    │
                        └──────────────────┬───────────────────┘
@@ -45,9 +44,9 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
 ### Core design properties
 
 1. **Everlasting append-only sessions in PostgreSQL**: `modelrelay-agent` implements a native PostgreSQL `Storage` driver (`PostgresStorage` in `packages/modelrelay-agent/src/postgres-storage.ts`), verified against the official `@earendil-works/pi-durable/testing` conformance suite (33/33 checks). Each account gets an isolated namespace (`namespace = account_id`) across 8 idempotently initialized tables prefixed `mr_agent_durable_*` in ModelRelay's existing PostgreSQL database. History is strictly append-only except automatic or manual compaction — sessions are never reset, survive crashes and restarts cleanly, pods run completely stateless with `readOnlyRootFilesystem: true`, and every session maintains a stable provider `sessionId` for high KV-cache prefix reuse on ModelRelay's `PrefixAware` router.
-2. **Uniform comprehensive briefing on every turn**: Every turn — whether scheduled or triggered on demand — sends the same structured user briefing containing:
+2. **Every turn gets a fresh briefing** with the following information.
    - Exact current UTC time, day of week, unix epoch, and relay uptime
-   - Trigger details (scheduled `2m 30s` poll vs. specific unfitted request(s), model ID, failure/queue reason, queue depth, remaining timeout)
+   - Trigger details including affected models, fleet decisions, operator requests and any request IDs, queue depths and remaining timeouts
    - Fleet guardrails, current hourly burn, daily/7d/30d spend, and cloud credential balances
    - System-wide and per-model **queue depth**, with **queue wait times** reported separately for each model ID across `2.5m (150s)`, `15m (900s)`, and `60m (3600s)` windows, plus arrival RPM and completion/timeout/error counts
    - Connected self-hosted & fleet-managed workers (slots, EWMA TTFT, warm prefixes, errors)
@@ -55,13 +54,52 @@ Instead of relying purely on fixed idle timers and rigid scaling rules — which
    - Recently refreshed **cloud costs & availability** per hardware constraint profile (with quote freshness age and exact `offer_id`s)
    - Recent **history of machine rental and expiry** (terminated/failed instances, boot times, active serving times, costs, end reasons), active host cooldowns, cloud strikes, and recent fleet events
    - Smart routing and verified prompt-cache hit telemetry
-3. **Two trigger paths**:
-   - **Periodic polling** every **2 minutes 30 seconds (`150s`)** by default (configurable `15s`–`3600s`).
-   - **Immediate on-demand trigger** via SSE (`GET /admin/workload/events?scope=all` in hosted multi-account mode or `GET /v1/workload/events` in single-account mode) whenever an incoming inference request cannot fit on any rented or routed machine (`cold_virtual_model`, `slots_full`, `no_compatible_workers`, `queue_full`, or `context_too_large`), with short burst coalescing and per-model cooldown (`15s` default).
-   - A virtual model with [early scaling](virtual-models.md#start-the-next-machine-early) and no sustain period also sends a `scale_up_threshold` event when a dispatched request reaches its configured threshold. The agent can start the next machine while the queue is still empty. The same coalescing and cooldown apply.
-4. **Live dynamic toggling from the dashboard**: Accounts can toggle between **Deterministic (built-in)** and **Agentic (pi-durable)**, change their chosen brain model, adjust poll/cooldown intervals, or edit operator instructions live on `/dashboard/orchestrator` without restarting any pods or losing session history. Switching back to deterministic immediately hibernates the account's active orchestrator loop while preserving its PostgreSQL session intact for whenever Agentic mode is turned back on.
+3. **Event-driven decisions**. A request that cannot fit, a fleet condition that needs a decision, or a manual trigger wakes the agent. Starting the process, enabling agentic mode and editing settings do not start an inference on their own.
+4. **Live dynamic toggling from the dashboard**: Accounts can toggle between **Deterministic (built-in)** and **Agentic (pi-durable)**, change their chosen brain model, adjust the on-demand cooldown, or edit operator instructions live on `/dashboard/orchestrator` without restarting any pods or losing session history. Switching back to deterministic immediately hibernates the account's active orchestrator loop while preserving its PostgreSQL session intact for whenever Agentic mode is turned back on.
 5. **Self-hosted brain (virtual, real, or grouped)**: Pick any model in your account — a self-hosted local worker model, a cloud-backed virtual model, or a `UnifiedPool` grouped model combining both. Every request the agent sends carries `X-ModelRelay-Internal-Agent: 1` so the agent's own inference never triggers recursive demand events.
    - **Self-bootstrap safeguard**: When `auto_bootstrap_agent_model` is enabled (the default) and the agent's own selected model is a cold virtual model with zero running instances, the relay automatically launches one instance so the agent can wake up without deadlocking.
+
+## When the agent runs
+
+The agent listens on `GET /v1/workload/events` or the hosted
+`GET /admin/workload/events?scope=all` stream. A `demand` event signals
+`cold_virtual_model`, `slots_full`, `no_compatible_workers`, `queue_full` or
+`context_too_large`. With [early scaling](virtual-models.md#start-the-next-machine-early)
+and zero sustain time, a dispatch reaching the threshold also signals
+`scale_up_threshold` before requests have to queue.
+
+The relay uses its existing fleet observations to send a `fleet` event
+when a decision becomes possible. The same condition staying true across
+observations produces no further events.
+
+| Event kind | Reason to reconsider capacity |
+| --- | --- |
+| `minimum_shortfall` | The gap between capacity and the higher of the configured and leased minimums opens or grows. |
+| `sustained_demand` | Demand qualifies for an additional replica after the sustain period. |
+| `stalled_start` | A pending boot qualifies for a hedge while a client or lease still needs capacity. |
+| `retry_ready` | A failed start's backoff ends with a client still waiting for capacity. |
+| `queued_demand` | A client is still waiting after failover, activation or stream recovery. |
+| `surplus_ready` | Another excess replica completes its idle timer. |
+| `model_idle` | The last unpinned replica reaches the model-wide idle deadline. |
+
+The agent batches a burst for 400 ms. Each model has a request cooldown
+(default 15 seconds, zero disables it). A queue that at least doubles to
+two or more requests bypasses the cooldown. Fleet transitions bypass it
+too. If a turn is busy, accepted events share a follow-up with the latest
+example per model and reason. Before inference the manager rechecks fleet conditions against the fresh
+snapshot. Resolved conditions drop out of the batch. **Run check now** requests a manual decision.
+Manual compaction is a separate command.
+
+On connection, including after a disconnect or stream overflow, the relay
+reports still-waiting clients and active fleet conditions. This can revisit
+an unresolved condition. It never replays manual commands. The daemon keeps
+sending liveness heartbeats while idle. They use cached status and add
+nothing to the conversation.
+
+Upgrade the relay first, then the agent, so both understand fleet events.
+Old saved `poll_interval_secs` values are ignored. Remove `--poll-secs`,
+`--no-initial-poll` and `MODELRELAY_AGENT_POLL_SECS` from launch scripts.
+Historical polling turns remain visible.
 
 ## Sustained scale-up
 
@@ -93,7 +131,15 @@ target (`keep_ready`), how many replicas have completed their timers
 (`eligible`), and the next expiry in Unix seconds (`next_at`, when pending).
 Section 5 of the briefing recommends how many replicas the agent can release.
 The agent checks current demand and operator policy and can drain busy workers
-gracefully. The last replica follows the separate idle rules in Section 7.
+gracefully. Renewing a lease at the same minimum stays quiet. A lease
+expiry can expose a spare or release the last replica from its minimum.
+
+For the last ready replica with no minimum, the relay signals once after
+twice `idle_timeout_secs`, bounded to 15–30 minutes. A zero timeout uses
+the one-hour dormant threshold. New client activity restarts this clock,
+including requests that start and finish between observations. The agent's
+own inference does not restart it. Section 7 of the briefing explains
+the idle policy.
 
 ## Safety guardrails (always enforced in Rust)
 
@@ -134,7 +180,7 @@ Switching an account to `orchestrator_mode: "agentic"` replaces only the determi
 Open **Orchestrator** (`/dashboard/orchestrator`):
 1. Switch **Workload manager** from **Deterministic (built-in)** to **Agentic (pi-durable)**.
 2. Choose your **ModelRelay-hosted model** (virtual, real, or grouped) from the dropdown or enter its exact ID.
-3. Optionally tune the periodic check interval (default `150s`), on-demand cooldown (default `15s`), thinking level, auto-bootstrap safeguard, and operator instructions.
+3. Optionally tune the on-demand cooldown (default `15s`), thinking level, auto-bootstrap safeguard, and operator instructions.
 4. Click **Save orchestrator settings**.
 
 When running on a deployment with the hosted multi-account `modelrelay-agent` service (e.g., Kubernetes / `epsilon` or `docker compose --profile agent`), no per-account daemon setup or API keys are needed — the dashboard automatically detects `hosted_agent_online: true` and activates your account's PostgreSQL session immediately on save.
@@ -154,7 +200,6 @@ curl -X PUT "$RELAY/v1/fleet/settings" \
     "agentic": {
       "model_id": "my-orchestrator-model",
       "thinking_level": "low",
-      "poll_interval_secs": 150,
       "on_demand_cooldown_secs": 15,
       "auto_bootstrap_agent_model": true,
       "instructions": "Prefer RunPod over Vast when prices are within 20%."
@@ -216,7 +261,7 @@ Per-account endpoints are mounted under `/v1/*` (authenticated by account API ke
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/workload/snapshot` | Full point-in-time `WorkloadSnapshot` (rolling stats, workers, instances, spend, history, routing) |
-| `GET /v1/workload/events` | Real-time SSE stream (`demand`, `manual_trigger`, `compact_requested`, `settings_changed`) |
+| `GET /v1/workload/events` | Real-time SSE stream (`demand`, `fleet`, `manual_trigger`, `compact_requested`, `settings_changed`) |
 | `GET /v1/workload/agent/status` | Active orchestrator mode, `hosted_agent_online`, connection state, session metrics, notes, and recent turns |
 | `POST /v1/workload/agent/report` | Heartbeat & turn summary posted by `modelrelay-agent` |
 | `POST /v1/workload/agent/trigger` | Emit a `manual_trigger` SSE event to wake the agent immediately |

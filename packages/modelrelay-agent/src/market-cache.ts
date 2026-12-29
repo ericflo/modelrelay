@@ -23,7 +23,7 @@ interface CacheEntry {
 }
 
 export interface MarketCacheOptions {
-  /** Maximum quote age before refreshing (default 90s — always fresh on every 2m30s poll). */
+  /** Maximum quote age before refreshing (default 90s). */
   ttlMs?: number;
   /** Maximum concurrent cloud offer queries during refresh (default 3). */
   maxConcurrency?: number;
@@ -66,7 +66,7 @@ export class MarketCache {
   }
 
   /**
-   * Refresh cloud quotes for virtual models (all enabled models on periodic polls,
+   * Refresh cloud quotes for virtual models (all enabled models on manual checks,
    * or a prioritized subset on on-demand wakes) and return snapshots with freshness age.
    */
   async getSnapshotsForModels(
@@ -102,6 +102,12 @@ export class MarketCache {
     }
 
     const focusSet = new Set(options?.focusModelIds ?? []);
+    for (const model of enabled) {
+      if (model.additional_models?.some((id) => focusSet.has(id)) ||
+          Object.keys(model.lora_modules ?? {}).some((id) => focusSet.has(id))) {
+        focusSet.add(model.model_id);
+      }
+    }
     const nowMs = this.now();
     const toFetch: Array<{ key: string; constraints: ResourceConstraints }> = [];
 

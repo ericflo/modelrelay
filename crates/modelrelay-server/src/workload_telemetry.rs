@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use modelrelay_protocol::fleet_api::{FleetSettings, OrchestratorMode};
 use modelrelay_protocol::workload_api::{
-    AgentStatusReport, AgentStatusView, DemandEvent, DistributionStats, WindowedQueueStats,
-    WorkloadStreamEvent,
+    AgentStatusReport, AgentStatusView, DemandEvent, DistributionStats, FleetWakeKind,
+    WindowedQueueStats, WorkloadStreamEvent,
 };
 use tokio::sync::broadcast;
 
@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 pub const INTERNAL_AGENT_HEADER: &str = "x-modelrelay-internal-agent";
 
 /// Rolling aggregation windows exposed in every workload snapshot:
-/// 2.5 minutes (matching the default polling cadence), 15 minutes, and 60 minutes.
+/// 2.5 minutes, 15 minutes, and 60 minutes.
 pub const ROLLING_WINDOWS_SECS: [u64; 3] = [150, 900, 3600];
 
 const MAX_RETENTION_MS: u64 = 3_600_000;
@@ -478,6 +478,24 @@ impl WorkloadHub {
     pub fn emit_demand(&self, mut event: DemandEvent) {
         event.seq = self.next_seq();
         let _ = self.sender.send(WorkloadStreamEvent::Demand(event));
+    }
+
+    pub(crate) fn fleet_event(
+        &self,
+        (account_id, model_id): modelrelay_fleet::ModelKey,
+        kind: FleetWakeKind,
+    ) -> WorkloadStreamEvent {
+        WorkloadStreamEvent::Fleet {
+            seq: self.next_seq(),
+            at: now_unix_secs(),
+            account_id,
+            model_id,
+            kind,
+        }
+    }
+
+    pub(crate) fn emit_fleet(&self, key: modelrelay_fleet::ModelKey, kind: FleetWakeKind) {
+        let _ = self.sender.send(self.fleet_event(key, kind));
     }
 
     /// Broadcast a manual operator trigger to wake the agent immediately.

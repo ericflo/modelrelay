@@ -479,24 +479,26 @@ export class RelayClient {
    * Stream real-time workload events for this account (`GET /v1/workload/events`
    * or `GET /admin/workload/events?account_id=...`).
    */
-  streamWorkloadEvents(signal: AbortSignal): AsyncGenerator<WorkloadStreamEvent> {
-    return this.streamEventsFromUrl(this.scopedUrl("/workload/events"), signal);
+  streamWorkloadEvents(signal: AbortSignal, onOpen?: () => Promise<void>): AsyncGenerator<WorkloadStreamEvent> {
+    return this.streamEventsFromUrl(this.scopedUrl("/workload/events"), signal, onOpen);
   }
 
   /**
    * Stream real-time workload events across ALL accounts (`GET /admin/workload/events?scope=all`).
    * Requires `internalSecret`.
    */
-  streamAllWorkloadEvents(signal: AbortSignal): AsyncGenerator<WorkloadStreamEvent> {
+  streamAllWorkloadEvents(signal: AbortSignal, onOpen?: () => Promise<void>): AsyncGenerator<WorkloadStreamEvent> {
     return this.streamEventsFromUrl(
       this.adminGlobalUrl("/workload/events", { scope: "all" }),
       signal,
+      onOpen,
     );
   }
 
   private async *streamEventsFromUrl(
     url: string,
     signal: AbortSignal,
+    onOpen?: () => Promise<void>,
   ): AsyncGenerator<WorkloadStreamEvent> {
     const res = await this.fetchImpl(url, {
       method: "GET",
@@ -522,14 +524,21 @@ export class RelayClient {
       const raw = dataLines.join("\n").trim();
       dataLines = [];
       if (!raw) return undefined;
+      let event;
       try {
-        return JSON.parse(raw) as WorkloadStreamEvent;
+        event = JSON.parse(raw);
       } catch {
         return undefined;
       }
+      // Re-subscription recovers current fleet decisions and waiting clients.
+      if (event?.type === "lagged") throw new Error("Workload event stream fell behind");
+      return event as WorkloadStreamEvent;
     };
 
     try {
+      // The relay has subscribed by this point. Settings changed during
+      // discovery are buffered on the stream and delivered afterwards.
+      await onOpen?.();
       while (!signal.aborted) {
         const { done, value } = await reader.read();
         if (done) break;

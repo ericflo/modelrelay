@@ -106,10 +106,12 @@ The desktop app uses the same `modelrelay-worker` library under the hood, so it 
 Don't want to run the infrastructure yourself? A fully-managed hosted version is available at [modelrelay.io](https://modelrelay.io) — no server setup, no infrastructure to manage. Just get an API key, point your workers at it, and start routing requests. Same open protocol, zero ops burden. It runs the same relay and dashboard you would run yourself.
 
 The hosted service's delivery path is repository-owned and cluster-run: a push
-to `main` enforces the TLA+ protocol model check (including all 14 negative
-controls), formatting, strict Clippy, every non-desktop workspace test,
-RustSec audit, and cargo-deny policy before building `modelrelay-server` plus
-`modelrelay-cloud` through `.woodpecker.yaml`. Other branches and pull requests
+to `main` checks the TLA+ protocol and agent scheduler models (including all 18
+negative controls), formatting, strict Clippy, every non-desktop workspace test,
+RustSec audit, and cargo-deny policy before publishing `modelrelay-server` and
+`modelrelay-cloud`. The same pipeline type-checks and tests the
+[event-driven orchestrator](docs/agentic-workload-manager.md#when-the-agent-runs)
+before publishing `modelrelay-agent`. Other branches and pull requests
 are tested locally and do not execute inside the production cluster. Epsilon
 records and rolls out only successful immutable image digests. Kubernetes
 manifests and runtime secrets live exclusively in Epsilon; this repository has
@@ -117,8 +119,8 @@ no cluster credential. GitHub-hosted workflows are retained only for Pages and
 tagged public/cross-platform distribution; they do not deploy or gate the
 hosted service.
 
-A hosted release is complete only after both signed Epsilon image promotions
-reconcile and `https://api.modelrelay.io/health` plus
+A hosted release is complete only after Epsilon reconciles signed promotions
+for all three images and `https://api.modelrelay.io/health` plus
 `https://modelrelay.io/health` return HTTP 200. Roll back by reverting the exact
 digests in Epsilon; never retag an image or deploy from here.
 If the Woodpecker quality gate fails, no internal image tags are published and

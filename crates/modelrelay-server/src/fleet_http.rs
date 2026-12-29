@@ -16,7 +16,7 @@
 //! names the account it acts for with `?account_id=`: the secret acts for
 //! no account of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ use modelrelay_protocol::fleet_api::{
 };
 use modelrelay_protocol::workload_api::{
     AgentCompactRequest, AgentStatusReport, AgentTriggerRequest, AgenticAccountsResponse,
-    WorkloadSnapshot, WorkloadStreamEvent,
+    FleetWakeKind, WorkloadSnapshot, WorkloadStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -73,11 +73,8 @@ impl CoreRelay {
 
 #[async_trait]
 impl Relay for CoreRelay {
-    async fn scale_up_ready(&self, (owner, model_id): modelrelay_fleet::ModelKey) {
-        self.core.lock().await.workload_hub().emit_manual_trigger(
-            owner,
-            format!("Sustained demand for {model_id}. Check current scale-up eligibility and this model's queues."),
-        );
+    async fn wake_agent(&self, key: modelrelay_fleet::ModelKey, kind: FleetWakeKind) {
+        self.core.lock().await.workload_hub().emit_fleet(key, kind);
     }
 
     async fn remaining_wait(&self, key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
@@ -89,7 +86,7 @@ impl Relay for CoreRelay {
 
     async fn observe(&self) -> RelayView {
         let core = self.core.lock().await;
-        RelayView {
+        let mut view = RelayView {
             queued: core
                 .on_demand_queue_depths()
                 .into_iter()
@@ -104,13 +101,29 @@ impl Relay for CoreRelay {
                         WorkerLoad {
                             worker_id: worker.worker_id,
                             in_flight: u32::try_from(worker.in_flight_count).unwrap_or(u32::MAX),
+                            agent_in_flight: u32::try_from(worker.agent_in_flight)
+                                .unwrap_or(u32::MAX),
+                            last_client_at: worker.last_client_at,
                             draining: worker.is_draining,
                             listing: worker.listing,
                         },
                     )
                 })
                 .collect(),
+            ..RelayView::default()
+        };
+        for request in core
+            .provider_queues
+            .values()
+            .flatten()
+            .filter(|r| r.is_internal_agent)
+        {
+            *view
+                .agent_queued
+                .entry((request.owner_key_id.clone(), request.model.clone()))
+                .or_default() += 1;
         }
+        view
     }
 
     async fn publish(&self, routes: Vec<Route>) {
@@ -624,10 +637,22 @@ async fn put_settings_handler(
         Ok(access) => access,
         Err(response) => return *response,
     };
+    let previous = state.fleet.settings(&access.owner).await;
     match state.fleet.put_settings(&access.owner, settings).await {
         Ok(saved) => {
             let hub = state.http.core.lock().await.workload_hub();
-            hub.emit_settings_changed(access.owner, saved.orchestrator_mode);
+            hub.emit_settings_changed(access.owner.clone(), saved.orchestrator_mode);
+            // A newly selected model can finally serve a decision that
+            // arrived while the account had no configured agent.
+            let model_changed = previous.agentic.as_ref().and_then(|a| a.model_id.as_ref())
+                != saved.agentic.as_ref().and_then(|a| a.model_id.as_ref());
+            if saved.orchestrator_mode == modelrelay_protocol::fleet_api::OrchestratorMode::Agentic
+                && (previous.orchestrator_mode != saved.orchestrator_mode || model_changed)
+            {
+                for (key, kind) in outstanding_work(&state, Some(&access.owner)).await {
+                    hub.emit_fleet(key, kind);
+                }
+            }
             Json(saved).into_response()
         }
         Err(error) => api_error(error),
@@ -907,20 +932,9 @@ async fn upsert_lease_handler(
         Err(response) => return *response,
     };
     match state.fleet.upsert_warm_lease(&access.owner, body).await {
-        Ok((view, cold_models)) => {
-            if !cold_models.is_empty() {
-                let hub = state.http.core.lock().await.workload_hub();
-                hub.emit_manual_trigger(
-                    access.owner,
-                    format!(
-                        "warm lease '{}' requested pre-warm for cold model(s): {}",
-                        view.lease_id,
-                        cold_models.join(", ")
-                    ),
-                );
-            }
-            Json(view).into_response()
-        }
+        // Upsert wakes the fleet immediately. Its minimum-shortfall edge
+        // covers new leases, increased floors and recovery without duplicates.
+        Ok((view, _)) => Json(view).into_response(),
         Err(error) => api_error(error),
     }
 }
@@ -938,20 +952,9 @@ async fn put_lease_handler(
     };
     body.lease_id = Some(lease_id);
     match state.fleet.upsert_warm_lease(&access.owner, body).await {
-        Ok((view, cold_models)) => {
-            if !cold_models.is_empty() {
-                let hub = state.http.core.lock().await.workload_hub();
-                hub.emit_manual_trigger(
-                    access.owner,
-                    format!(
-                        "warm lease '{}' requested pre-warm for cold model(s): {}",
-                        view.lease_id,
-                        cold_models.join(", ")
-                    ),
-                );
-            }
-            Json(view).into_response()
-        }
+        // Upsert wakes the fleet immediately. Its minimum-shortfall edge
+        // covers new leases, increased floors and recovery without duplicates.
+        Ok((view, _)) => Json(view).into_response(),
         Err(error) => api_error(error),
     }
 }
@@ -1008,7 +1011,12 @@ async fn workload_snapshot_handler(
     let model_notes = state.fleet.model_notes(&access.owner).await;
     let warm_leases = state.fleet.warm_leases_for(&access.owner).await;
 
+    let mut fleet_wakes = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for ((_, model), kind) in outstanding_work(&state, Some(&access.owner)).await {
+        fleet_wakes.entry(model).or_default().push(kind);
+    }
     let snapshot = WorkloadSnapshot {
+        fleet_wakes,
         account_id: access.owner,
         timestamp_unix: now_unix_secs(),
         timestamp_ms: now_unix_ms(),
@@ -1037,7 +1045,8 @@ async fn workload_snapshot_handler(
 fn stream_event_account(event: &WorkloadStreamEvent) -> &str {
     match event {
         WorkloadStreamEvent::Demand(demand) => &demand.account_id,
-        WorkloadStreamEvent::ManualTrigger { account_id, .. }
+        WorkloadStreamEvent::Fleet { account_id, .. }
+        | WorkloadStreamEvent::ManualTrigger { account_id, .. }
         | WorkloadStreamEvent::CompactRequested { account_id, .. }
         | WorkloadStreamEvent::SettingsChanged { account_id, .. } => account_id,
     }
@@ -1046,6 +1055,7 @@ fn stream_event_account(event: &WorkloadStreamEvent) -> &str {
 fn stream_event_name(event: &WorkloadStreamEvent) -> &'static str {
     match event {
         WorkloadStreamEvent::Demand(_) => "demand",
+        WorkloadStreamEvent::Fleet { .. } => "fleet",
         WorkloadStreamEvent::ManualTrigger { .. } => "manual_trigger",
         WorkloadStreamEvent::CompactRequested { .. } => "compact_requested",
         WorkloadStreamEvent::SettingsChanged { .. } => "settings_changed",
@@ -1069,6 +1079,42 @@ async fn daemon_heartbeat_handler(State(state): State<FleetState>, headers: Head
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn waiting_clients(
+    core: &ProxyServerCore,
+    owner: Option<&str>,
+) -> HashSet<modelrelay_fleet::ModelKey> {
+    core.provider_queues
+        .values()
+        .flatten()
+        .filter(|r| {
+            !r.is_internal_agent
+                && !r.is_internal_probe
+                && owner.is_none_or(|id| r.owner_key_id == id)
+        })
+        .map(|r| (r.owner_key_id.clone(), r.model.clone()))
+        .collect()
+}
+
+/// Subscribe before reading current conditions. This closes the gap between
+/// connecting and observing work, even after a disconnect or a lagged receiver.
+/// Only this subscriber sees the catch-up events.
+async fn outstanding_work(
+    state: &FleetState,
+    owner: Option<&str>,
+) -> Vec<(modelrelay_fleet::ModelKey, FleetWakeKind)> {
+    let scopes = owner.map_or(Scopes::All, |id| Scopes::One(id.to_owned()));
+    let pending = state.fleet.pending_agent_wakes(&scopes).await;
+    let core = state.http.core.lock().await;
+    pending
+        .into_iter()
+        .chain(
+            waiting_clients(&core, owner)
+                .into_iter()
+                .map(|key| (key, FleetWakeKind::QueuedDemand)),
+        )
+        .collect()
+}
+
 async fn workload_events_sse_handler(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -1086,32 +1132,44 @@ async fn workload_events_sse_handler(
             Err(response) => return *response,
         }
     };
-    let rx = state.http.core.lock().await.workload_hub().subscribe();
-    let stream =
-        futures_util::stream::unfold((rx, owner_filter), |(mut rx, owner_filter)| async move {
+    let hub = state.http.core.lock().await.workload_hub();
+    let rx = hub.subscribe();
+    let pending = outstanding_work(&state, owner_filter.as_deref())
+        .await
+        .into_iter()
+        .map(move |(key, kind)| hub.fleet_event(key, kind));
+    let stream = futures_util::stream::unfold(
+        (rx, owner_filter, pending),
+        |(mut rx, owner_filter, mut pending)| async move {
             loop {
-                match rx.recv().await {
-                    Ok(event)
-                        if owner_filter
-                            .as_deref()
-                            .is_none_or(|owner| stream_event_account(&event) == owner) =>
-                    {
-                        let kind = stream_event_name(&event);
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let sse_event = Event::default().event(kind).data(json);
-                            return Some((Ok::<Event, Infallible>(sse_event), (rx, owner_filter)));
+                let event = if let Some(event) = pending.next() {
+                    event
+                } else {
+                    match rx.recv().await {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            let payload =
+                                serde_json::json!({ "type": "lagged", "skipped": skipped });
+                            let event = Event::default().event("lagged").data(payload.to_string());
+                            return Some((
+                                Ok::<Event, Infallible>(event),
+                                (rx, owner_filter, pending),
+                            ));
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                     }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        let payload = serde_json::json!({ "type": "lagged", "skipped": skipped });
-                        let sse_event = Event::default().event("lagged").data(payload.to_string());
-                        return Some((Ok::<Event, Infallible>(sse_event), (rx, owner_filter)));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                };
+                if owner_filter
+                    .as_deref()
+                    .is_none_or(|owner| stream_event_account(&event) == owner)
+                    && let Ok(json) = serde_json::to_string(&event)
+                {
+                    let event = Event::default().event(stream_event_name(&event)).data(json);
+                    return Some((Ok::<Event, Infallible>(event), (rx, owner_filter, pending)));
                 }
             }
-        });
+        },
+    );
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()

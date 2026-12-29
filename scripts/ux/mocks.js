@@ -222,7 +222,7 @@ async function mockFleet(page, which, calls, extra = {}) {
       return json(route, {
         account_id: 'acct',
         orchestrator_mode: d.settings.orchestrator_mode || 'deterministic',
-        config: d.settings.agentic || { poll_interval_secs: 150, on_demand_cooldown_secs: 15, auto_bootstrap_agent_model: true },
+        config: d.settings.agentic || { on_demand_cooldown_secs: 15, auto_bootstrap_agent_model: true },
         connected: false,
         hosted_agent_online: true,
       });

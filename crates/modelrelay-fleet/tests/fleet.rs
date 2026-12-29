@@ -17,13 +17,15 @@ use modelrelay_protocol::fleet_api::{
     ResourceConstraints, RuntimeKind, VirtualModelSpec, VirtualModelState,
 };
 
+use modelrelay_protocol::workload_api::FleetWakeKind;
+
 const START: u64 = 1_800_000_000;
 
 #[derive(Default)]
 struct TestRelay {
     view: Mutex<RelayView>,
     observations: AtomicU64,
-    scale_ups: AtomicU64,
+    wakes: Mutex<Vec<(modelrelay_fleet::ModelKey, FleetWakeKind)>>,
     remaining_wait: Mutex<Option<Duration>>,
     routes: Mutex<Vec<Route>>,
     drained: Mutex<Vec<String>>,
@@ -49,10 +51,17 @@ impl TestRelay {
                 WorkerLoad {
                     worker_id: format!("worker-{instance_id}"),
                     in_flight,
+                    agent_in_flight: 0,
+                    last_client_at: None,
                     draining: false,
                     listing: None,
                 },
             );
+    }
+
+    fn serving_agent(&self, instance_id: &str) {
+        let mut view = self.view.lock().unwrap();
+        view.workers.get_mut(instance_id).unwrap().agent_in_flight = 1;
     }
 
     /// What the worker of `instance_id` says of its model from now on.
@@ -79,8 +88,8 @@ impl TestRelay {
 
 #[async_trait]
 impl Relay for TestRelay {
-    async fn scale_up_ready(&self, _key: modelrelay_fleet::ModelKey) {
-        self.scale_ups.fetch_add(1, Ordering::SeqCst);
+    async fn wake_agent(&self, key: modelrelay_fleet::ModelKey, kind: FleetWakeKind) {
+        self.wakes.lock().unwrap().push((key, kind));
     }
 
     async fn remaining_wait(&self, _key: &modelrelay_fleet::ModelKey) -> Option<Duration> {
@@ -186,6 +195,19 @@ impl Harness {
             .await
             .expect("credential");
         self.clouds.cloud(cloud)
+    }
+
+    async fn agentic(&self) {
+        self.fleet
+            .put_settings(
+                &home(),
+                FleetSettings {
+                    orchestrator_mode: modelrelay_protocol::fleet_api::OrchestratorMode::Agentic,
+                    ..FleetSettings::default()
+                },
+            )
+            .await
+            .unwrap();
     }
 
     async fn model(&self, id: &str) {
@@ -3273,24 +3295,13 @@ async fn a_new_vllm_model_uses_stored_image_timings_and_records_its_own_image() 
 
 #[tokio::test]
 async fn agent_needs_a_fresh_sustained_window_for_each_extra_replica() {
-    use modelrelay_protocol::fleet_api::OrchestratorMode;
-
     let h = Harness::new().await;
     let cloud = h.key(CloudKind::Runpod).await;
     cloud.set_offers(vec![
         cloud.offer("a", "RTX 4090", 24, 0.45),
         cloud.offer("b", "RTX 4090", 24, 0.45),
     ]);
-    h.fleet
-        .put_settings(
-            &home(),
-            FleetSettings {
-                orchestrator_mode: OrchestratorMode::Agentic,
-                ..FleetSettings::default()
-            },
-        )
-        .await
-        .unwrap();
+    h.agentic().await;
     let mut chat = spec("chat");
     chat.additional_models.push("alias".into());
     chat.scaling.max_instances = 3;
@@ -3335,14 +3346,21 @@ async fn agent_needs_a_fresh_sustained_window_for_each_extra_replica() {
     h.relay.connect(&first.id, 12);
     h.fleet.tick().await;
     assert_eq!(status().await.unwrap().eligible_at, Some(START + 120));
-    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 0);
+    assert_eq!(h.relay.wakes.lock().unwrap().len(), 0);
 
     h.advance(60);
     h.fleet.tick().await;
     h.fleet.tick().await;
     assert!(status().await.unwrap().eligible);
-    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *h.relay.wakes.lock().unwrap(),
+        [((home(), "chat".to_owned()), FleetWakeKind::SustainedDemand)]
+    );
     assert_eq!(cloud.launches().len(), 1, "the agent decides");
+    // One of the twelve requests now belongs to the manager. Its own
+    // inference must not qualify a launch between two observations.
+    h.relay.serving_agent(&first.id);
+    assert!(matches!(launch().await, Err(ApiError::Conflict(_))));
     // Demand fell after the agent received its briefing, before the next tick.
     h.relay.connect(&first.id, 11);
     assert!(
@@ -3402,29 +3420,150 @@ async fn sustained_demand_applies_to_overflow_and_preserves_immediate_minimums()
     h.advance(1);
     h.fleet.tick().await;
     assert_eq!(cloud.launches().len(), 2);
-    assert_eq!(h.relay.scale_ups.load(Ordering::SeqCst), 0);
+    assert_eq!(h.relay.wakes.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn agent_edges_cover_lease_floors_expiry_and_last_replica_idle() {
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![cloud.offer("a", "RTX 4090", 24, 0.45)]);
+    let mut chat = spec("chat");
+    chat.scaling.max_instances = 2;
+    chat.additional_models.push("alias".into());
+    h.fleet.put_model(&home(), chat, true).await.unwrap();
+    h.agentic().await;
+    let key = (home(), "chat".to_owned());
+    let signals = || h.relay.wakes.lock().unwrap().clone();
+    for _ in 0..5 {
+        h.advance(3600);
+        h.fleet.tick().await;
+    }
+    assert_eq!(signals(), []);
+    let lease = async |min| {
+        let body = serde_json::from_value(serde_json::json!({
+            "models": ["alias"], "min_instances": min, "ttl_secs": 1800, "lease_id": "a"
+        }))
+        .unwrap();
+        h.fleet.upsert_warm_lease(&home(), body).await.unwrap();
+        h.fleet.tick().await;
+    };
+    lease(1).await;
+    lease(1).await;
+    assert_eq!(signals(), [(key.clone(), FleetWakeKind::MinimumShortfall)]);
+    assert_eq!(
+        h.fleet
+            .pending_agent_wakes(&Scopes::One("other".into()))
+            .await,
+        []
+    );
+    assert_eq!(
+        h.fleet.pending_agent_wakes(&Scopes::One(home())).await,
+        signals()
+    );
+    lease(2).await;
+    assert_eq!(signals().len(), 2);
+    lease(1).await;
+    assert_eq!(signals().len(), 2);
+    let request = serde_json::from_value(serde_json::json!({"model_id":"chat"})).unwrap();
+    let instance = h.fleet.launch_manual(&home(), request).await.unwrap();
+    h.fleet.bootstrap(&token_of(&cloud, 0)).await.unwrap();
+    h.relay.connect(&instance.id, 0);
+    h.fleet.tick().await;
+    h.advance(1799);
+    h.fleet.tick().await;
+    assert_eq!(h.fleet.pending_agent_wakes(&Scopes::All).await, []);
+    assert_eq!(signals().len(), 2, "lease pins the only replica");
+    h.advance(1);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(&signals()[2..], [(key.clone(), FleetWakeKind::ModelIdle)]);
+
+    // Serving the decision itself must not arm another idle or scale-up wake.
+    h.relay.connect(&instance.id, 1);
+    h.relay.serving_agent(&instance.id);
+    h.fleet.tick().await;
+    h.relay.connect(&instance.id, 0);
+    h.advance(3600);
+    h.fleet.tick().await;
+    assert_eq!(signals().len(), 3);
+    // A real dispatch completed entirely between observations.
+    h.relay
+        .view
+        .lock()
+        .unwrap()
+        .workers
+        .get_mut(&instance.id)
+        .unwrap()
+        .last_client_at = Some(h.clock.load(Ordering::SeqCst));
+    h.fleet.tick().await;
+    h.advance(1199);
+    h.fleet.tick().await;
+    assert_eq!(signals().len(), 3);
+    h.advance(1);
+    h.fleet.tick().await;
+    assert_eq!(&signals()[3..], [(key, FleetWakeKind::ModelIdle)]);
+}
+
+#[tokio::test]
+async fn stalled_and_failed_boot_wake_only_with_waiting_demand() {
+    let h = Harness::new().await;
+    let cloud = h.key(CloudKind::Runpod).await;
+    cloud.set_offers(vec![cloud.offer("a", "RTX 4090", 24, 0.45)]);
+    h.model("m").await;
+    h.agentic().await;
+    let key = (home(), "m".to_owned());
+    let request = serde_json::from_value(serde_json::json!({"model_id":"m"})).unwrap();
+    let instance = h.fleet.launch_manual(&home(), request).await.unwrap();
+    h.relay.queue("m", 1);
+    h.advance(419);
+    h.fleet.tick().await;
+    h.advance(1);
+    h.relay
+        .view
+        .lock()
+        .unwrap()
+        .agent_queued
+        .insert(key.clone(), 1);
+    h.fleet.tick().await;
+    assert!(h.relay.wakes.lock().unwrap().is_empty());
+    h.relay.view.lock().unwrap().agent_queued.clear();
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(
+        *h.relay.wakes.lock().unwrap(),
+        [(key.clone(), FleetWakeKind::StalledStart)]
+    );
+    cloud.set_rental_state(
+        instance.cloud_instance_id.as_deref().unwrap(),
+        RentalState::Stopped,
+    );
+    h.fleet.tick().await;
+    h.advance(29);
+    h.fleet.tick().await;
+    assert_eq!(h.relay.wakes.lock().unwrap().len(), 1);
+    h.advance(1);
+    h.fleet.tick().await;
+    h.fleet.tick().await;
+    assert_eq!(
+        &h.relay.wakes.lock().unwrap()[1..],
+        [(key, FleetWakeKind::RetryReady)]
+    );
+    assert_eq!(cloud.launches().len(), 1);
+    h.relay.queue("m", 0);
+    h.fleet.tick().await;
+    assert_eq!(h.fleet.pending_agent_wakes(&Scopes::All).await, []);
 }
 
 #[tokio::test]
 async fn agent_sees_a_spare_after_a_full_timeout_below_the_concurrency_threshold() {
-    use modelrelay_protocol::fleet_api::OrchestratorMode;
-
     let h = Harness::new().await;
     let cloud = h.key(CloudKind::Runpod).await;
     cloud.set_offers(vec![
         cloud.offer("a", "RTX 4090", 24, 0.45),
         cloud.offer("b", "RTX 4090", 24, 0.45),
     ]);
-    h.fleet
-        .put_settings(
-            &home(),
-            FleetSettings {
-                orchestrator_mode: OrchestratorMode::Agentic,
-                ..FleetSettings::default()
-            },
-        )
-        .await
-        .unwrap();
+    h.agentic().await;
     let mut chat = spec("chat");
     chat.additional_models.push("alias".into());
     chat.scaling.max_instances = 2;
@@ -3465,6 +3604,11 @@ async fn agent_sees_a_spare_after_a_full_timeout_below_the_concurrency_threshold
         "the agent chooses when to drain"
     );
     assert_eq!(observed.scale_down.unwrap().eligible, 1);
+    h.fleet.tick().await;
+    assert_eq!(
+        *h.relay.wakes.lock().unwrap(),
+        [((home(), "chat".to_owned()), FleetWakeKind::SurplusReady)]
+    );
     h.fleet
         .drain_instance(&Scopes::One(home()), &ids[0], None)
         .await
@@ -3502,7 +3646,6 @@ async fn agentic_mode_uses_imperative_launch_and_drain_while_enforcing_limits() 
                 orchestrator_mode: OrchestratorMode::Agentic,
                 agentic: Some(AgenticOrchestratorConfig {
                     model_id: Some("local/orchestrator".to_string()),
-                    poll_interval_secs: 150,
                     ..AgenticOrchestratorConfig::default()
                 }),
                 ..FleetSettings::default()

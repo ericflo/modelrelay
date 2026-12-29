@@ -48,6 +48,9 @@ class MockRelayServer {
   chatRequests: ChatRequestLog[] = [];
   chatScript: MockTurnScript[] = [];
   offerCount = 1;
+  offerRequests = 0;
+  fleetWakes?: WorkloadSnapshot["fleet_wakes"];
+  failNextSnapshot = false;
 
   constructor(defaultSettings?: Partial<FleetSettings>) {
     this.settingsByAccount.set("acct-test", {
@@ -59,7 +62,6 @@ class MockRelayServer {
       agentic: {
         model_id: "local-brain",
         thinking_level: "off",
-        poll_interval_secs: 150,
         on_demand_cooldown_secs: 15,
         instructions: "Prefer RunPod over Vast when prices are within 20%.",
         auto_bootstrap_agent_model: true,
@@ -103,7 +105,7 @@ class MockRelayServer {
     }
   }
 
-  emitEvent(event: WorkloadStreamEvent): void {
+  emitEvent(event: WorkloadStreamEvent | { type: "lagged"; skipped: number }): void {
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     for (const res of this.sseClients) {
       res.write(payload);
@@ -115,6 +117,7 @@ class MockRelayServer {
     const settings = this.settingsByAccount.get(accountId) ?? this.settings;
     return {
       account_id: accountId,
+      fleet_wakes: this.fleetWakes,
       timestamp_unix: nowUnix,
       timestamp_ms: nowUnix * 1000,
       uptime_secs: 600,
@@ -376,6 +379,11 @@ class MockRelayServer {
       method === "GET" &&
       (path === "/v1/workload/snapshot" || path === "/admin/workload/snapshot")
     ) {
+      if (this.failNextSnapshot) {
+        this.failNextSnapshot = false;
+        sendJson(503, {});
+        return;
+      }
       sendJson(200, this.buildSnapshot(accountId));
       return;
     }
@@ -407,6 +415,7 @@ class MockRelayServer {
       method === "POST" &&
       (path === "/v1/fleet/offers" || path === "/admin/fleet/offers")
     ) {
+      this.offerRequests++;
       sendJson(200, {
         data: Array.from({ length: this.offerCount }, (_, i) => ({
           offer_id: `rp-4090-${i + 1}`,
@@ -643,7 +652,114 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     assert.deepEqual(agentStreamPolicy(model.model_id, snapshot), normal);
   });
 
-  it("executes tools on poll, reacts immediately to SSE on-demand unfitted requests, persists across restarts in Postgres, compacts, and hot-swaps models", async () => {
+  it("stays silent for an idle hour across legacy settings, heartbeats and mode changes", async (t) => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    Object.assign(relay.settings.agentic!, { poll_interval_secs: 15 });
+    relays.push(relay);
+    await relay.start();
+    const manager = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl, apiKey: "test", pgPool: pgliteAdapter(db, { ownsDb: false }),
+      manageSse: false, heartbeatIntervalMs: 3_600_000,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(manager);
+    const snapshots = t.mock.method(manager.relay, "getWorkloadSnapshot");
+    const reports = t.mock.method(manager.relay, "postAgentReport");
+    const offers = t.mock.method(manager.market, "getSnapshotsForModels");
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    try {
+      await manager.start();
+      t.mock.timers.tick(3_600_000);
+      assert.equal(reports.mock.callCount(), 2);
+      assert.equal(snapshots.mock.callCount(), 1);
+      assert.equal(offers.mock.callCount(), 0);
+      assert.equal(manager.getState(), "idle");
+      assert.ok(!("next_poll_at" in await manager.buildStatusReport()));
+    } finally {
+      t.mock.timers.reset();
+    }
+    for (const mode of ["deterministic", "agentic"] as const) {
+      relay.settings.orchestrator_mode = mode;
+      const count = relay.statusReports.length;
+      manager.handleIncomingEvent({
+        type: "settings_changed", seq: 1, at: 1, account_id: "acct-test", orchestrator_mode: mode,
+      });
+      await waitFor(() => relay.statusReports.length > count &&
+        relay.statusReports.at(-1)?.report.state === (mode === "agentic" ? "idle" : "paused"));
+    }
+    assert.equal(relay.chatRequests.length, 0);
+    assert.equal((await manager.buildStatusReport()).total_turns, 0);
+  });
+
+  it("rechecks deadlines before inference and can wind down without a price lookup", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    relays.push(relay);
+    await relay.start();
+    const manager = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl, apiKey: "test", pgPool: pgliteAdapter(db, { ownsDb: false }),
+      manageSse: false, logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(manager);
+    await manager.start();
+    const event = {
+      type: "fleet", kind: "model_idle", account_id: "acct-test", model_id: "acme/chat", seq: 1, at: 1,
+    } as const;
+    relay.fleetWakes = {};
+    await manager.runTurn({ kind: "on_demand", events: [event] });
+    assert.equal(relay.chatRequests.length, 0);
+    relay.fleetWakes = { "acme/chat": ["model_idle"] };
+    relay.failNextSnapshot = true;
+    await manager.runTurn({ kind: "on_demand", events: [event] });
+    assert.equal(relay.chatRequests.length, 1);
+    assert.equal(relay.offerRequests, 0);
+    assert.match(JSON.stringify(relay.chatRequests[0]?.body.messages.at(-1)), /fleet event=model_idle/);
+  });
+
+  it("batches fleet deadlines and operator input arriving during a turn without polling or overlap", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    relays.push(relay);
+    await relay.start();
+    const manager = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl, apiKey: "test", pgPool: pgliteAdapter(db, { ownsDb: false }),
+      manageSse: false, burstCoalesceMs: 10, logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(manager);
+    await manager.start();
+    const base = { account_id: "acct-test", model_id: "acme/chat", at: 1, seq: 1 };
+    const demand = {
+      ...base, type: "demand", kind: "slots_full", request_id: "a", at_ms: 1_000,
+      is_virtual_model: true, is_unified_pool: false, queue_depth_for_model: 1,
+      total_account_queue_depth: 1, ready_workers_for_model: 1, total_slots_for_model: 2,
+      busy_slots_for_model: 2,
+    } as const;
+    manager.handleIncomingEvent(demand);
+    await waitFor(() => relay.statusReports.at(-1)?.report.total_turns === 1);
+    manager.handleIncomingEvent({ ...demand, request_id: "b" }); // Same pressure, within cooldown.
+    manager.handleIncomingEvent({ ...demand, request_id: "c", kind: "scale_up_threshold" });
+    const current = manager.runTurn({ kind: "manual", reason: "check now" });
+    for (let seq = 2; seq <= 20; seq++) {
+      manager.handleIncomingEvent({ ...base, seq, type: "fleet", kind: "sustained_demand" });
+    }
+    manager.handleIncomingEvent({ ...base, type: "fleet", model_id: "other", kind: "surplus_ready" });
+    manager.handleIncomingEvent({ ...base, type: "manual_trigger", reason: "also check spares" });
+    await current;
+    await waitFor(() => relay.statusReports.at(-1)?.report.total_turns === 3);
+    assert.equal(relay.chatRequests.length, 3);
+    const last = JSON.stringify(relay.chatRequests[2]?.body.messages.at(-1));
+    assert.equal(last.match(/fleet event=sustained_demand/g)?.length, 1);
+    assert.match(last, /fleet event=surplus_ready/);
+    assert.match(last, /also check spares/);
+    assert.doesNotMatch(last, /req=[bc]/);
+    assert.equal(manager.getState(), "idle");
+  });
+
+  it("executes tools on request, reacts immediately to SSE on-demand unfitted requests, persists across restarts in Postgres, compacts, and hot-swaps models", async () => {
     const db = new PGlite();
     dbs.push(db);
     const pgPool = pgliteAdapter(db, { ownsDb: false });
@@ -688,7 +804,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       apiKey: "mr_live_integration",
       pgPool,
       pgNamespace: "acct-test",
-      pollOnStart: false,
       burstCoalesceMs: 50,
       controlPort: 0,
       logger: silentLogger,
@@ -696,11 +811,9 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     managers.push(manager);
     await manager.start();
 
-    // 1. Run periodic poll turn and verify tools + internal agent header + report.
+    // 1. Run an explicit turn and verify tools + internal agent header + report.
     const turn1 = await manager.runTurn({
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: Date.now(),
+      kind: "manual", reason: "review",
     });
     assert.ok(turn1);
     assert.equal(turn1.error, undefined);
@@ -788,7 +901,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       apiKey: "mr_live_integration",
       pgPool,
       pgNamespace: "acct-test",
-      pollOnStart: false,
       compactionOverride: { keepRecentTokens: 200 },
       logger: silentLogger,
     });
@@ -808,9 +920,7 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     });
 
     const turn3 = await reopened.runTurn({
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: Date.now(),
+      kind: "manual", reason: "review",
     });
     assert.ok(turn3);
     assert.equal(turn3.model_id, "unified-smart-pool");
@@ -860,9 +970,7 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     // in the user briefing while keeping messages[0] completely unchanged!
     relay.chatScript.push({ text: "Post-compaction turn confirmed." });
     const turn4 = await reopened.runTurn({
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: Date.now(),
+      kind: "manual", reason: "review",
     });
     assert.ok(turn4);
     const postCompactChat = relay.chatRequests.at(-1)!;
@@ -880,9 +988,7 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     relay.settings.agentic!.model_id = "acme/chat";
     relay.chatScript.push({ text: "Cold agent online." });
     const coldTurn = await reopened.runTurn({
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: Date.now(),
+      kind: "manual", reason: "review",
     });
     assert.ok(coldTurn);
     assert.equal(coldTurn.error, undefined);
@@ -905,7 +1011,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       agentic: {
         model_id: "local-brain",
         thinking_level: "off",
-        poll_interval_secs: 150,
         on_demand_cooldown_secs: 15,
         auto_bootstrap_agent_model: true,
       },
@@ -922,7 +1027,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       pgPool,
       listenHost: "127.0.0.1",
       listenPort: 0,
-      pollOnStart: true,
       burstCoalesceMs: 50,
       logger: silentLogger,
     });
@@ -937,6 +1041,10 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
 
     // 2. Only acct-beta is active initially; acct-test is still deterministic!
     assert.deepEqual(multi.getActiveAccountIds(), ["acct-beta"]);
+    assert.equal(relay.chatRequests.length, 0);
+    relay.emitEvent({
+      type: "manual_trigger", seq: 9, at: 1, account_id: "acct-beta", reason: "inspect",
+    });
     await waitFor(() => relay.chatRequests.length === 1);
     assert.equal(relay.chatRequests[0]?.path, "/admin/inference/acct-beta/v1/chat/completions");
 
@@ -951,9 +1059,16 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       orchestrator_mode: "agentic",
     });
 
+    // A fleet edge arrives before hydration finishes. Activation alone
+    // must not produce an extra turn or swallow the event.
+    relay.emitEvent({
+      type: "fleet", seq: 11, at: 2, account_id: "acct-test", model_id: "acme/chat",
+      kind: "minimum_shortfall",
+    });
     await waitFor(() => multi.getActiveAccountIds().includes("acct-test"));
     await waitFor(() => relay.chatRequests.length === 2);
     assert.equal(relay.chatRequests[1]?.path, "/admin/inference/acct-test/v1/chat/completions");
+    assert.match(JSON.stringify(relay.chatRequests[1]?.body.messages.at(-1)), /fleet event=minimum_shortfall/);
 
     // 4. Dynamically toggle acct-beta back to deterministic -> hibernates cleanly while Postgres keeps history!
     relay.settingsByAccount.set("acct-beta", {
@@ -969,6 +1084,17 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     });
     await waitFor(() => !multi.getActiveAccountIds().includes("acct-beta"));
     assert.deepEqual(multi.getActiveAccountIds(), ["acct-test"]);
+
+    // A missed mode change is recovered on reconnect, without roster polling.
+    relay.settingsByAccount.set("acct-beta", {
+      ...relay.settingsByAccount.get("acct-beta")!,
+      orchestrator_mode: "agentic",
+    });
+    relay.emitEvent({ type: "lagged", skipped: 1 });
+    const ready = async () => (await fetch(`http://${addr.host}:${addr.port}/readyz`)).status;
+    await waitFor(async () => (await ready()) === 503);
+    await waitFor(async () => multi.getActiveAccountIds().includes("acct-beta") && (await ready()) === 200);
+    assert.equal(relay.chatRequests.length, 2);
   });
 
   it("returns the entire bounded offer preview when a regional match ranks after 15", async () => {
@@ -985,7 +1111,7 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     const manager = new AgenticWorkloadManager({
       baseUrl: relay.baseUrl, apiKey: "mr_live_integration",
       pgPool: pgliteAdapter(db, { ownsDb: false }), pgNamespace: "acct-test",
-      pollOnStart: false, controlPort: 0, logger: { info() {}, warn() {}, error() {} },
+      controlPort: 0, logger: { info() {}, warn() {}, error() {} },
     });
     managers.push(manager);
     await manager.start();
@@ -1055,7 +1181,6 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
       apiKey: "test-key",
       pgPool,
       pgNamespace: "acct-test",
-      pollOnStart: false,
       burstCoalesceMs: 50,
       controlPort: 0,
       logger: { info() {}, warn() {}, error() {} },

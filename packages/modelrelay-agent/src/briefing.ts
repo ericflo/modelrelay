@@ -1,6 +1,6 @@
 /**
  * Formats the comprehensive system state briefing sent as the user message
- * on every periodic poll (every 2m 30s) and every on-demand wake.
+ * on each client, fleet or operator wake.
  */
 
 import type { OrchestratorNote } from "./extension.js";
@@ -210,8 +210,6 @@ function formatInstanceLine(
 
 /**
  * Render the complete briefing message for a single orchestration turn.
- * Both periodic polls (every 2m 30s) and immediate on-demand
- * wakes use this exact comprehensive structure.
  */
 export function formatWorkloadBriefing(
   snapshot: WorkloadSnapshot,
@@ -228,17 +226,13 @@ export function formatWorkloadBriefing(
   // 1. Trigger + Time Header
   if (trigger.kind === "on_demand") {
     const models = [...new Set(trigger.events.map((e) => e.model_id))];
-    const reason = trigger.events.some((e) => e.kind === "scale_up_threshold")
-      ? "SCALE-UP" : "UNFIT REQUEST";
+    const reason = trigger.events.some((e) => !("request_id" in e)) ? "FLEET"
+      : trigger.events.some((e) => e.kind === "scale_up_threshold") ? "SCALE-UP" : "UNFIT REQUEST";
     lines.push(
       `=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND ${reason}: ${models.join(", ")}] ===`,
     );
-  } else if (trigger.kind === "manual") {
-    lines.push(`=== MODELRELAY WORKLOAD BRIEFING [MANUAL TRIGGER: ${trigger.reason}] ===`);
   } else {
-    lines.push(
-      `=== MODELRELAY WORKLOAD BRIEFING [PERIODIC POLL (${fmtDuration(trigger.intervalSecs)})] ===`,
-    );
+    lines.push(`=== MODELRELAY WORKLOAD BRIEFING [MANUAL TRIGGER: ${trigger.reason}] ===`);
   }
 
   lines.push(
@@ -355,7 +349,12 @@ export function formatWorkloadBriefing(
   if (trigger.kind === "on_demand") {
     lines.push("");
     lines.push(`## 1. Demand events (${trigger.events.length})`);
+    if (trigger.manualReason) lines.push(`  Operator request: ${trigger.manualReason}`);
     for (const ev of trigger.events.slice(0, 15)) {
+      if (!("request_id" in ev)) {
+        lines.push(`  - model=${ev.model_id} fleet event=${ev.kind}. Recheck current state before acting.`);
+        continue;
+      }
       const ownerId = ownerByServedModel.get(ev.model_id) ?? ev.model_id;
       const viaOwner = ownerId !== ev.model_id ? ` (served by virtual model ${ownerId})` : "";
       const kindTag = ev.is_virtual_model
@@ -375,18 +374,14 @@ export function formatWorkloadBriefing(
       );
     }
     if (trigger.events.length > 15) {
-      lines.push(`  ... (${trigger.events.length - 15} more demand events coalesced)`);
+      // Keep one-shot fleet decisions visible even in a large request burst.
+      const remaining = trigger.events.slice(15).map((e) => `${e.model_id} (${e.kind})`);
+      lines.push(`  Other coalesced events: ${remaining.join(", ")}`);
     }
-  } else if (trigger.kind === "manual") {
-    lines.push("");
-    lines.push("## 1. Trigger Details");
-    lines.push(`  Operator/API requested an immediate orchestration check: ${trigger.reason}`);
   } else {
     lines.push("");
     lines.push("## 1. Trigger Details");
-    lines.push(
-      `  Scheduled periodic check (cadence ${fmtDuration(trigger.intervalSecs)}). Review queue waves, linger/idle instances, stalled boots, cloud price shifts, and pre-emptive scaling opportunities.`,
-    );
+    lines.push(`  Operator/API requested an immediate orchestration check: ${trigger.reason}`);
   }
 
   // 2. Fleet Guardrails, Health & Budget

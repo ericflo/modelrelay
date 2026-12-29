@@ -13,7 +13,7 @@ use modelrelay_protocol::fleet_api::{
     VirtualModelsResponse, WarmLeaseRequest, WarmLeaseView, WarmLeasesResponse,
 };
 use modelrelay_protocol::workload_api::{
-    AgenticAccountEntry, CloudStrikeView, HostCooldownView, ModelNoteView,
+    AgenticAccountEntry, CloudStrikeView, FleetWakeKind, HostCooldownView, ModelNoteView,
 };
 
 use crate::cloud::{Need, caps_of};
@@ -157,6 +157,10 @@ impl Inner {
         }
         let mut have = 0;
         let mut busy = 0_u32;
+        let agentic = self
+            .settings
+            .get(&key.0)
+            .is_some_and(|s| s.orchestrator_mode == OrchestratorMode::Agentic);
         let mut racing_boot = false;
         for i in self.live().filter(|i| i.owner == key.0) {
             if i.model_id == key.1 && i.state.is_capacity() {
@@ -164,7 +168,7 @@ impl Inner {
                 if let Some(worker) = fresh.and_then(|view| view.workers.get(&i.id))
                     && !worker.draining
                 {
-                    busy = busy.saturating_add(worker.in_flight);
+                    busy = busy.saturating_add(worker.scaling_load(agentic));
                 }
                 if replaces == Some(&i.id) && i.fingerprint != runtime::fingerprint(&model.spec) {
                     return Ok(());
@@ -202,8 +206,15 @@ impl Inner {
                     .spec
                     .served_models()
                     .into_iter()
-                    .filter_map(|id| view.queued.get(&(key.0.clone(), id)))
-                    .copied()
+                    .map(|id| {
+                        let served = (key.0.clone(), id);
+                        let all = view.queued.get(&served).copied().unwrap_or(0);
+                        if agentic {
+                            all.saturating_sub(view.agent_queued.get(&served).copied().unwrap_or(0))
+                        } else {
+                            all
+                        }
+                    })
                     .fold(0_u32, u32::saturating_add);
                 if queued.saturating_add(busy) < up.required_demand {
                     return Err(format!(
@@ -1039,6 +1050,29 @@ impl Fleet {
         self.state.lock().await.settings_for(owner)
     }
 
+    /// Recover current fleet decisions on SSE subscription or overflow. Old
+    /// manual commands and already resolved decisions must never be replayed.
+    pub async fn pending_agent_wakes(&self, scopes: &Scopes) -> Vec<(ModelKey, FleetWakeKind)> {
+        let inner = self.state.lock().await;
+        inner
+            .outlooks
+            .iter()
+            .filter(|((owner, _), _)| {
+                scopes.covers(owner)
+                    && inner.settings.get(owner).is_some_and(|s| {
+                        s.enabled && s.orchestrator_mode == OrchestratorMode::Agentic
+                    })
+            })
+            .flat_map(|(key, outlook)| {
+                outlook
+                    .agent
+                    .wakes_since(&crate::planner::AgentAdvice::default())
+                    .into_iter()
+                    .map(|kind| (key.clone(), kind))
+            })
+            .collect()
+    }
+
     /// Lists every account currently configured in [`OrchestratorMode::Agentic`],
     /// used by the multi-account hosted `modelrelay-agent` service to hydrate
     /// active Postgres-backed `pi-durable` sessions on startup.
@@ -1100,11 +1134,6 @@ impl Fleet {
             agentic.thinking_level =
                 clean(agentic.thinking_level.take()).map(|lvl| lvl.to_ascii_lowercase());
             agentic.instructions = clean(agentic.instructions.take());
-            if !(10..=3600).contains(&agentic.poll_interval_secs) {
-                return Err(ApiError::BadRequest(
-                    "agentic poll_interval_secs must be between 10 and 3600 seconds".to_string(),
-                ));
-            }
             if agentic.on_demand_cooldown_secs > 3600 {
                 return Err(ApiError::BadRequest(
                     "agentic on_demand_cooldown_secs must be at most 3600 seconds".to_string(),

@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use futures_util::future::{FutureExt, join_all};
 use modelrelay_protocol::fleet_api::{
     CloudKind, CredentialCheck, CredentialProvider, FleetSettings, InstanceState, InstanceView,
-    OrchestratorMode, ResourceConstraints,
+    ResourceConstraints,
 };
+use modelrelay_protocol::workload_api::FleetWakeKind;
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
@@ -209,6 +210,8 @@ pub struct RelayView {
     pub queued: HashMap<ModelKey, u32>,
     /// Connected managed workers, by instance ID.
     pub workers: HashMap<String, WorkerLoad>,
+    /// Subset of the queue attributable to the orchestrator itself.
+    pub agent_queued: HashMap<ModelKey, u32>,
 }
 
 /// How the relay should treat requests for one virtual model.
@@ -256,8 +259,8 @@ pub struct Listing {
 pub trait Relay: Send + Sync {
     /// What is waiting and who is connected.
     async fn observe(&self) -> RelayView;
-    /// Wake the agent when a sustained threshold matures between requests.
-    async fn scale_up_ready(&self, _key: ModelKey) {}
+    /// A fleet decision became due between requests.
+    async fn wake_agent(&self, _key: ModelKey, _kind: FleetWakeKind) {}
     /// Time left on the earliest unexpired queued request for this model.
     async fn remaining_wait(&self, _key: &ModelKey) -> Option<Duration> {
         None
@@ -369,28 +372,29 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    /// Carry observations across ticks and notify the agent once per sustained crossing.
-    fn record_outlooks(&mut self, outlooks: Vec<Outlook>) -> Vec<ModelKey> {
-        self.outlooks.clear();
-        let mut scale_ups = Vec::new();
+    /// Emit an edge once, rearming when the condition clears. A larger
+    /// shortfall or another matured replica is a new decision.
+    fn record_outlooks(&mut self, outlooks: Vec<Outlook>) -> Vec<(ModelKey, FleetWakeKind)> {
+        let mut next = HashMap::with_capacity(outlooks.len());
+        let mut wakes = Vec::new();
+        let empty = planner::AgentAdvice::default();
         for outlook in outlooks {
-            let note = self.notes.entry(outlook.key.clone()).or_default();
-            if outlook.status.scale_up.is_some_and(|up| up.eligible)
-                && !note.scale_up.is_some_and(|up| up.eligible)
-                && self
-                    .settings
-                    .get(&outlook.key.0)
-                    .is_some_and(|s| s.orchestrator_mode == OrchestratorMode::Agentic)
-            {
-                scale_ups.push(outlook.key.clone());
+            let previous = self
+                .outlooks
+                .get(&outlook.key)
+                .map_or(&empty, |old| &old.agent);
+            for kind in outlook.agent.wakes_since(previous) {
+                wakes.push((outlook.key.clone(), kind));
             }
+            let note = self.notes.entry(outlook.key.clone()).or_default();
             note.scale_up = outlook.status.scale_up;
             note.surplus_since = outlook.surplus_since;
             note.ready_surplus_since
                 .clone_from(&outlook.ready_surplus_since);
-            self.outlooks.insert(outlook.key.clone(), outlook);
+            next.insert(outlook.key.clone(), outlook);
         }
-        scale_ups
+        self.outlooks = next;
+        wakes
     }
 
     /// Takes in one stored record. A record that is not filed under the
@@ -1161,7 +1165,7 @@ impl Fleet {
 
         // Orient and decide.
         let halt = self.halt();
-        let (actions, strays, scale_ups) = self
+        let (actions, strays, wakes) = self
             .with(|inner| {
                 inner.prune_expired_leases(now);
                 inner.absorb_relay(&view, now);
@@ -1215,20 +1219,20 @@ impl Fleet {
                     driver_floors: &driver_floors,
                     leased_minimums: &leased_minimums,
                 });
-                let scale_ups = inner.record_outlooks(plan.outlooks);
+                let wakes = inner.record_outlooks(plan.outlooks);
                 inner.notes.retain(|key, _| inner.models.contains_key(key));
                 inner
                     .cloud_strikes
                     .retain(|(key, _), _| inner.models.contains_key(key));
                 inner.forget_retired(now);
                 inner.prune_history();
-                (plan.actions, strays, scale_ups)
+                (plan.actions, strays, wakes)
             })
             .await;
 
         // Act.
-        for key in scale_ups {
-            self.relay.scale_up_ready(key).await;
+        for (key, kind) in wakes {
+            self.relay.wake_agent(key, kind).await;
         }
         for action in actions {
             self.act(action).await;
@@ -2904,6 +2908,15 @@ impl Inner {
             *entry = entry.saturating_add(*waiting);
         }
         self.queued = aggregated;
+        for note in self.notes.values_mut() {
+            note.agent_queued = 0;
+        }
+        for ((owner, id), count) in &view.agent_queued {
+            if let Some(key) = self.resolve_model_key(owner, id) {
+                let note = self.notes.entry(key).or_default();
+                note.agent_queued = note.agent_queued.saturating_add(*count);
+            }
+        }
         let mut said = Vec::new();
         for instance in self.instances.values_mut() {
             if instance.state == InstanceState::Terminated {
@@ -2918,15 +2931,15 @@ impl Inner {
             } else if instance.state == InstanceState::Ready {
                 instance.worker_lost_at.get_or_insert(now);
             }
-            let busy = instance
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.in_flight > 0);
-            if busy && !instance.model_id.is_empty() {
-                self.notes
-                    .entry(instance.model_key())
-                    .or_default()
-                    .last_request_at = Some(now);
+            if let Some(worker) = &instance.worker
+                && !instance.model_id.is_empty()
+            {
+                let note = self.notes.entry(instance.model_key()).or_default();
+                if worker.in_flight > worker.agent_in_flight {
+                    note.last_request_at = Some(now);
+                } else if let Some(at) = worker.last_client_at {
+                    note.last_request_at = note.last_request_at.max(Some(at));
+                }
             }
         }
         let mut learned = Vec::new();
@@ -2941,7 +2954,9 @@ impl Inner {
             self.save_model(&key);
         }
         for (key, waiting) in &self.queued {
-            if *waiting > 0 && self.models.contains_key(key) {
+            if *waiting > self.notes.get(key).map_or(0, |n| n.agent_queued)
+                && self.models.contains_key(key)
+            {
                 self.notes.entry(key.clone()).or_default().last_request_at = Some(now);
             }
         }

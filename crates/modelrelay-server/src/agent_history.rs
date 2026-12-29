@@ -824,6 +824,7 @@ fn parse_briefing_trigger(briefing: &str) -> (String, String) {
         if let Some(rest) = tag
             .strip_prefix("ON-DEMAND UNFIT REQUEST:")
             .or_else(|| tag.strip_prefix("ON-DEMAND SCALE-UP:"))
+            .or_else(|| tag.strip_prefix("ON-DEMAND FLEET:"))
         {
             return (
                 "on_demand".to_string(),
@@ -1055,6 +1056,16 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fleet_events_appear_in_on_demand_history() {
+        assert_eq!(
+            parse_briefing_trigger(
+                "=== MODELRELAY WORKLOAD BRIEFING [ON-DEMAND FLEET: acme/chat] ==="
+            ),
+            ("on_demand".into(), "On-demand: acme/chat".into())
+        );
+    }
 
     fn sample_rows() -> Vec<(i64, String)> {
         vec![

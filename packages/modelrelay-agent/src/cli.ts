@@ -89,14 +89,12 @@ Options (or env vars):
   --account <id>             Account ID / Postgres namespace (MODELRELAY_AGENT_ACCOUNT)
   --model <id>               Override ModelRelay model ID (MODELRELAY_AGENT_MODEL)
   --thinking <level>         Thinking level: off|minimal|low|medium|high|xhigh (MODELRELAY_AGENT_THINKING)
-  --poll-secs <n>            Periodic polling cadence in seconds (MODELRELAY_AGENT_POLL_SECS, default 150)
   --cooldown-secs <n>        On-demand per-model cooldown in seconds (MODELRELAY_AGENT_COOLDOWN_SECS, default 15)
   --control-port <port>      HTTP probe/control server port (MODELRELAY_AGENT_CONTROL_PORT, default 4190 in serve)
   --control-host <host>      HTTP probe/control server host (MODELRELAY_AGENT_CONTROL_HOST)
   --instructions <text>      Extra operator instructions or compaction focus
   --reason <text>            Reason for manual trigger
   --force                    Run actively even if server settings are still in deterministic mode
-  --no-initial-poll          Wait for first interval/SSE demand instead of polling immediately on startup
   --help                     Show this help
 `);
 }
@@ -200,7 +198,6 @@ async function main(): Promise<void> {
       databaseUrl,
       listenHost: flagStr(flags, "control-host", "MODELRELAY_AGENT_CONTROL_HOST") ?? "0.0.0.0",
       listenPort: flagInt(flags, "control-port", "MODELRELAY_AGENT_CONTROL_PORT") ?? 4190,
-      pollOnStart: !flags["no-initial-poll"],
     });
 
     const shutdown = async (signalName: string) => {
@@ -236,13 +233,11 @@ async function main(): Promise<void> {
     pgNamespace: accountId ?? "default",
     modelIdOverride: flagStr(flags, "model", "MODELRELAY_AGENT_MODEL"),
     thinkingLevelOverride: flagStr(flags, "thinking", "MODELRELAY_AGENT_THINKING"),
-    pollIntervalSecsOverride: flagInt(flags, "poll-secs", "MODELRELAY_AGENT_POLL_SECS"),
     onDemandCooldownSecsOverride: flagInt(flags, "cooldown-secs", "MODELRELAY_AGENT_COOLDOWN_SECS"),
     instructionsOverride: flagStr(flags, "instructions", "MODELRELAY_AGENT_INSTRUCTIONS"),
     controlPort: flagInt(flags, "control-port", "MODELRELAY_AGENT_CONTROL_PORT"),
     controlHost: flagStr(flags, "control-host", "MODELRELAY_AGENT_CONTROL_HOST") ?? "127.0.0.1",
     forceActive: Boolean(flags.force || process.env.MODELRELAY_AGENT_FORCE === "1"),
-    pollOnStart: !flags["no-initial-poll"],
   });
 
   const shutdown = async (signalName: string) => {

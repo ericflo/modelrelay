@@ -22,7 +22,6 @@ function sampleSnapshot(): WorkloadSnapshot {
       agentic: {
         model_id: "brain-group",
         thinking_level: "low",
-        poll_interval_secs: 150,
         on_demand_cooldown_secs: 15,
         auto_bootstrap_agent_model: true,
       },
@@ -396,19 +395,17 @@ describe("formatWorkloadBriefing", () => {
     market[0]!.constraints = us;
     snap.virtual_models[0]!.constraints = us;
     const text = formatWorkloadBriefing(snap, market, {
-      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+      kind: "manual", reason: "review",
     });
     assert.equal(text.match(/regions=\[US\]/g)?.length, 2);
   });
 
-  it("formats periodic 2.5m poll with full distribution stats, market freshness, and rental history", () => {
+  it("formats manual review with full distribution stats, market freshness, and rental history", () => {
     const text = formatWorkloadBriefing(sampleSnapshot(), sampleMarket(), {
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: 1_760_000_000_000,
+      kind: "manual", reason: "review",
     });
 
-    assert.match(text, /PERIODIC POLL \(2m30s\)/);
+    assert.match(text, /MANUAL TRIGGER: review/);
     assert.match(text, /Current Time: 2025-10-09T/);
     assert.match(text, /min=0\.00 avg=1\.40 max=5\.00 stdev=1\.25 p50=1\.00 p95=4\.00/);
     assert.match(text, /wait\(cur=4200ms min=120ms avg=1850ms max=6400ms stdev=1410ms/);
@@ -460,7 +457,7 @@ describe("formatWorkloadBriefing", () => {
     const vm = snap.virtual_models[0]!;
     const primary = snap.model_queues[0]!;
     const render = () => formatWorkloadBriefing(snap, sampleMarket(), {
-      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+      kind: "manual", reason: "review",
     });
     vm.scaling.scale_up_at_concurrency = 3;
     vm.scaling.scale_up_sustain_secs = 60;
@@ -561,7 +558,7 @@ describe("formatWorkloadBriefing", () => {
     const text = formatWorkloadBriefing(
       snap,
       sampleMarket(),
-      { kind: "poll", intervalSecs: 150, scheduledAtMs: 1_760_000_000_000 },
+      { kind: "manual", reason: "review"},
       {
         reason: "post_compaction",
         operatorInstructions: "Prefer RunPod within 20%.",
@@ -677,7 +674,7 @@ describe("formatWorkloadBriefing", () => {
     const text = formatWorkloadBriefing(
       snap,
       sampleMarket(),
-      { kind: "poll", intervalSecs: 150, scheduledAtMs: now * 1000 },
+      { kind: "manual", reason: "review"},
       {
         reason: "updated",
         pruneNotice: "Pruned 12 stale hold-forever policy notes.",
@@ -713,7 +710,7 @@ describe("formatWorkloadBriefing", () => {
       ttl_secs: 900, created_at: now, updated_at: now, expires_at: now + 900, remaining_secs: 900,
     }];
     const render = () => formatWorkloadBriefing(snap, [], {
-      kind: "poll", intervalSecs: 150, scheduledAtMs: snap.timestamp_ms,
+      kind: "manual", reason: "review",
     });
     assert.match(render(), /next surplus check in 30s/);
     assert.doesNotMatch(render(), /SCALE DOWN/);
@@ -851,9 +848,7 @@ describe("formatWorkloadBriefing", () => {
     ];
 
     const text = formatWorkloadBriefing(snap, sampleMarket(), {
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: now * 1000,
+      kind: "manual", reason: "review",
     });
 
     assert.match(text, /GPU Reuse & Warm Spares: reuse=ON \| standby=2\/2 \| standby_ttl=5m/);
@@ -932,9 +927,7 @@ describe("formatWorkloadBriefing", () => {
     ];
 
     const text = formatWorkloadBriefing(snap, sampleMarket(), {
-      kind: "poll",
-      intervalSecs: 150,
-      scheduledAtMs: now * 1000,
+      kind: "manual", reason: "review",
     });
 
     assert.match(text, /aex-studio-inkling.*serves=\[aex-director-v3,aex-scene-craft-v5\]/);

@@ -684,8 +684,9 @@ In agentic mode, open **Models** and expand the model. With two ready machines
 and the policy above, demand below 12 concurrent requests with an empty queue
 starts the second machine's idle timer. Requests can still run on both machines.
 If demand stays below 12 for the full timeout, the dashboard shows one machine
-eligible for scale-down. The agent reviews this on its next turn. Internal
-metadata probes do not count as demand.
+eligible for scale-down. The relay wakes the agent once when the timer
+expires, even if no more requests arrive. Internal metadata probes and
+the agent's own inference do not count as client demand.
 
 The fleet keeps enough ready machines for the higher of `min_instances` and
 the active warm lease minimum. Returning the last machine requires the model

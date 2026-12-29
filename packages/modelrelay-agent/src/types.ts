@@ -93,7 +93,20 @@ export interface DemandEvent {
   queue_timeout_secs?: number;
 }
 
+export interface FleetWake {
+  type: "fleet";
+  seq: number;
+  at: number;
+  account_id: string;
+  model_id: string;
+  kind: "sustained_demand" | "minimum_shortfall" | "surplus_ready" | "model_idle"
+    | "stalled_start" | "retry_ready" | "queued_demand";
+}
+
+export type WakeEvent = DemandEvent | FleetWake;
+
 export type WorkloadStreamEvent =
+  | FleetWake
   | ({ type: "demand" } & DemandEvent)
   | {
       type: "manual_trigger";
@@ -201,7 +214,6 @@ export interface FleetHealth {
 export interface AgenticOrchestratorConfig {
   model_id?: string;
   thinking_level?: string;
-  poll_interval_secs: number;
   on_demand_cooldown_secs: number;
   instructions?: string;
   auto_bootstrap_agent_model: boolean;
@@ -547,6 +559,8 @@ export interface WorkloadSnapshot {
   uptime_secs: number;
   fleet_health: FleetHealth;
   fleet_settings: FleetSettings;
+  /** Absent on relays predating fleet events. */
+  fleet_wakes?: Record<string, FleetWake["kind"][]>;
   system_windows: WindowedQueueStats[];
   model_queues: ModelQueueSnapshot[];
   model_catalog: WorkloadModelCatalogEntry[];
@@ -605,7 +619,6 @@ export interface AgentStatusReport {
   session_id?: string;
   total_turns: number;
   compactions: number;
-  next_poll_at?: number;
   last_heartbeat_at: number;
   last_error?: string;
   usage: AgentUsageSummary;
@@ -646,13 +659,9 @@ export interface MarketOfferSnapshot {
 /** What woke the agentic workload manager for this turn. */
 export type TriggerContext =
   | {
-      kind: "poll";
-      intervalSecs: number;
-      scheduledAtMs: number;
-    }
-  | {
       kind: "on_demand";
-      events: DemandEvent[];
+      events: WakeEvent[];
+      manualReason?: string;
     }
   | {
       kind: "manual";

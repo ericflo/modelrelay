@@ -32,7 +32,6 @@ import {
 import { RelayClient } from "./relay-client.js";
 import type { WorkloadStreamEvent } from "./types.js";
 
-const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
 const DEFAULT_DAEMON_HEARTBEAT_MS = 30_000;
 
 export interface MultiAccountWorkloadManagerOptions {
@@ -50,14 +49,10 @@ export interface MultiAccountWorkloadManagerOptions {
   listenHost?: string;
   /** Probe & status HTTP listen port (default `4190`, set `undefined` to disable). */
   listenPort?: number;
-  /** Reconcile cadence for checking `GET /admin/workload/accounts` in ms (default 60_000). */
-  reconcileIntervalMs?: number;
   /** Hosted daemon heartbeat cadence in ms (default 30_000). */
   daemonHeartbeatIntervalMs?: number;
   /** Coalesce window for per-account on-demand bursts in ms (default 400). */
   burstCoalesceMs?: number;
-  /** Whether newly hydrated accounts run an immediate initial poll turn (default true). */
-  pollOnStart?: boolean;
   /** Custom `fetch` implementation for tests. */
   fetchImpl?: typeof globalThis.fetch;
   /** Optional custom logger. */
@@ -78,7 +73,6 @@ export class MultiAccountWorkloadManager {
   private ready = false;
   private stopController: AbortController | undefined;
   private sseLoopPromise: Promise<void> | undefined;
-  private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private httpServer: Server | undefined;
   private listenAddress: { host: string; port: number } | undefined;
@@ -136,19 +130,13 @@ export class MultiAccountWorkloadManager {
       await this.startHttpServer(this.options.listenHost ?? "0.0.0.0", this.options.listenPort);
     }
 
-    // Start global all-accounts SSE stream before reconciling so no toggle is missed.
-    this.sseLoopPromise = this.runGlobalSseLoop(this.stopController.signal);
+    // Discover accounts once per connection. A failed connection retries
+    // with backoff, while healthy streams carry all further mode changes.
+    await new Promise<void>((resolve) => {
+      this.sseLoopPromise = this.runGlobalSseLoop(this.stopController!.signal, resolve);
+    });
 
-    await this.reconcileAccounts();
-    await this.sendDaemonHeartbeat();
-    this.ready = true;
-
-    const reconcileMs = Math.max(5_000, this.options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcileAccounts();
-    }, reconcileMs);
-    this.reconcileTimer.unref?.();
-
+    if (this.stopController?.signal.aborted) return;
     const hbMs = Math.max(5_000, this.options.daemonHeartbeatIntervalMs ?? DEFAULT_DAEMON_HEARTBEAT_MS);
     this.heartbeatTimer = setInterval(() => {
       void this.sendDaemonHeartbeat();
@@ -158,10 +146,6 @@ export class MultiAccountWorkloadManager {
 
   async stop(): Promise<void> {
     this.ready = false;
-    if (this.reconcileTimer) {
-      clearInterval(this.reconcileTimer);
-      this.reconcileTimer = undefined;
-    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -199,34 +183,21 @@ export class MultiAccountWorkloadManager {
   /** Sync active per-account orchestrators with `GET /admin/workload/accounts`. */
   async reconcileAccounts(): Promise<void> {
     if (this.stopController?.signal.aborted) return;
-    try {
-      const entries = await this.adminRelay.listAgenticAccounts(this.stopController?.signal);
-      const activeSet = new Set(entries.map((e) => e.account_id));
-
-      for (const entry of entries) {
-        if (!this.accounts.has(entry.account_id) && !this.startingAccounts.has(entry.account_id)) {
-          await this.ensureAccountRunning(entry.account_id, this.options.pollOnStart ?? true);
-        }
-      }
-
-      // Hibernate any account that was switched back to deterministic mode.
-      for (const accountId of [...this.accounts.keys()]) {
-        if (!activeSet.has(accountId)) {
-          await this.stopAccount(accountId);
-        }
-      }
-    } catch (err) {
-      if (!this.stopController?.signal.aborted) {
-        this.logger.warn("Failed to reconcile agentic accounts from relay", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+    const entries = await this.adminRelay.listAgenticAccounts(this.stopController?.signal);
+    const activeSet = new Set(entries.map((e) => e.account_id));
+    for (const accountId of activeSet) {
+      if (this.stopController?.signal.aborted) return;
+      const existing = this.accounts.get(accountId);
+      if (existing) await existing.refreshAndReport();
+      else await this.ensureAccountRunning(accountId);
+    }
+    for (const accountId of [...this.accounts.keys()]) {
+      if (!activeSet.has(accountId)) await this.stopAccount(accountId);
     }
   }
 
   private async ensureAccountRunning(
     accountId: string,
-    pollOnStart: boolean,
   ): Promise<AgenticWorkloadManager> {
     const existing = this.accounts.get(accountId);
     if (existing) return existing;
@@ -246,7 +217,6 @@ export class MultiAccountWorkloadManager {
         pgNamespace: accountId,
         pgTablePrefix: this.options.pgTablePrefix,
         manageSse: false,
-        pollOnStart,
         burstCoalesceMs: this.options.burstCoalesceMs,
         fetchImpl: this.options.fetchImpl,
         logger: this.logger,
@@ -271,7 +241,7 @@ export class MultiAccountWorkloadManager {
   }
 
   private async stopAccount(accountId: string): Promise<void> {
-    const mgr = this.accounts.get(accountId);
+    const mgr = this.accounts.get(accountId) ?? await this.startingAccounts.get(accountId);
     if (!mgr) return;
     this.accounts.delete(accountId);
     await mgr.stop();
@@ -290,8 +260,7 @@ export class MultiAccountWorkloadManager {
         if (existing) {
           existing.handleIncomingEvent(event);
         } else {
-          // Immediately spin up and run an initial check for this newly enabled account!
-          await this.ensureAccountRunning(accountId, true);
+          await this.ensureAccountRunning(accountId);
         }
       } else {
         // Switched back to deterministic: hibernate in-memory Harness (Postgres session preserved).
@@ -300,45 +269,53 @@ export class MultiAccountWorkloadManager {
       return;
     }
 
-    const mgr = this.accounts.get(accountId);
-    if (mgr) {
-      mgr.handleIncomingEvent(event);
-    } else if (event.type === "manual_trigger" || event.type === "compact_requested") {
-      // Check if account is agentic and lazily activate it.
-      try {
-        const settings = await this.adminRelay
-          .forAccount(accountId)
-          .getFleetSettings(this.stopController?.signal);
-        if (settings.orchestrator_mode === "agentic") {
-          const started = await this.ensureAccountRunning(accountId, false);
-          started.handleIncomingEvent(event);
-        }
-      } catch {
-        // Ignore transient lookup errors.
-      }
-    }
+    // The first demand may race discovery or a settings change. Join the
+    // in-flight start instead of discarding the only wake for this account.
+    const mgr = this.accounts.get(accountId) ?? await this.startingAccounts.get(accountId);
+    mgr?.handleIncomingEvent(event);
   }
 
-  private async runGlobalSseLoop(signal: AbortSignal): Promise<void> {
+  private async runGlobalSseLoop(signal: AbortSignal, firstAttempt: () => void): Promise<void> {
+    const discover = async () => {
+      await this.reconcileAccounts();
+      if (signal.aborted) return;
+      this.ready = true;
+      await this.sendDaemonHeartbeat();
+      firstAttempt();
+    };
+    // Preserve ordering across rapid enable/disable transitions. A slow
+    // session open must not hold up events for other accounts.
+    const deliveries = new Map<string, Promise<void>>();
     let backoffMs = 1_000;
     while (!signal.aborted) {
       try {
-        for await (const event of this.adminRelay.streamAllWorkloadEvents(signal)) {
+        for await (const event of this.adminRelay.streamAllWorkloadEvents(signal, discover)) {
           backoffMs = 1_000;
-          void this.handleGlobalEvent(event).catch((err) => {
+          const id = event.account_id;
+          const previous = deliveries.get(id) ?? Promise.resolve();
+          const next = previous.then(async () => {
+            if (!signal.aborted) await this.handleGlobalEvent(event);
+          }).catch((err) => {
             this.logger.warn("Error handling workload stream event", {
               eventType: event.type,
-              accountId: event.account_id,
+              accountId: id,
               error: err instanceof Error ? err.message : String(err),
             });
+          }).finally(() => {
+            if (deliveries.get(id) === next) deliveries.delete(id);
           });
+          deliveries.set(id, next);
         }
       } catch (err) {
+        firstAttempt();
         if (signal.aborted) break;
         this.logger.warn("Global workload SSE stream disconnected; reconnecting", {
           backoffMs,
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        this.ready = false;
+        await Promise.allSettled(deliveries.values());
       }
       if (signal.aborted) break;
       await sleepAbortable(backoffMs, signal);
@@ -347,7 +324,7 @@ export class MultiAccountWorkloadManager {
   }
 
   private async sendDaemonHeartbeat(): Promise<void> {
-    if (this.stopController?.signal.aborted) return;
+    if (!this.ready || this.stopController?.signal.aborted) return;
     try {
       await this.adminRelay.postHostedDaemonHeartbeat(this.stopController?.signal);
     } catch (err) {

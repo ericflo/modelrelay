@@ -786,10 +786,6 @@ const fn default_max_instance_hourly_usd() -> f64 {
     4.0
 }
 
-const fn default_agent_poll_interval_secs() -> u64 {
-    150
-}
-
 const fn default_agent_on_demand_cooldown_secs() -> u64 {
     15
 }
@@ -848,9 +844,6 @@ pub struct AgenticOrchestratorConfig {
     /// (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    /// Periodic polling cadence in seconds (default 150 = 2m 30s).
-    #[serde(default = "default_agent_poll_interval_secs")]
-    pub poll_interval_secs: u64,
     /// Minimum seconds between repeated on-demand triggers for the same model
     /// so request bursts coalesce cleanly (default 15s).
     #[serde(default = "default_agent_on_demand_cooldown_secs")]
@@ -871,7 +864,6 @@ impl Default for AgenticOrchestratorConfig {
         Self {
             model_id: None,
             thinking_level: None,
-            poll_interval_secs: default_agent_poll_interval_secs(),
             on_demand_cooldown_secs: default_agent_on_demand_cooldown_secs(),
             instructions: None,
             auto_bootstrap_agent_model: true,

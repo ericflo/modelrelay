@@ -2,11 +2,8 @@
  * Everlasting `pi-durable` Agentic Workload Manager ("ghost in the machine").
  *
  * Maintains one append-only durable conversation in PostgreSQL (`PostgresStorage`,
- * compacted automatically or on request, never reset). Wakes on:
- *   1. Periodic polling cadence (default every 2 minutes 30 seconds = 150s)
- *   2. Real-time SSE `Demand` events for scale-up thresholds and requests
- *      that cannot fit on a rented or routed worker.
- *   3. Manual trigger / compaction / settings-change events over SSE or HTTP control API.
+ * compacted automatically or on request, never reset). Only client demand,
+ * fleet decisions and explicit operator triggers start an orchestration turn.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -55,7 +52,7 @@ import type {
   AgentToolCallSummary,
   AgentTurnSummary,
   AgentUsageSummary,
-  DemandEvent,
+  WakeEvent,
   FleetSettings,
   TriggerContext,
   WorkloadSnapshot,
@@ -72,7 +69,6 @@ const VALID_THINKING_LEVELS = new Set<ModelThinkingLevel>([
   "max",
 ]);
 
-const DEFAULT_POLL_INTERVAL_SECS = 150;
 const DEFAULT_ON_DEMAND_COOLDOWN_SECS = 15;
 const DEFAULT_BURST_COALESCE_MS = 400;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -102,7 +98,7 @@ const DEFAULT_COMPACTION_GUIDANCE = [
   "3. Currently live rented instances, why they were launched, and any pending scale-up or drain intentions.",
   "4. Operator configuration changes made (virtual model updates, routing policy changes, cleared holds).",
   "Do NOT carry forward self-authored policy overrides — neither 'never trim / hold idle GPUs forever' nor 'never launch / unrescuable / reactive launch futile / don't re-evaluate' boycotts. Cold virtual models with queued demand MUST be launched, and idle scale-down follows idle_timeout_secs and explicit Operator Policy.",
-  "Drop verbatim historical polling tables once their trends are captured.",
+  "Drop verbatim historical briefing tables once their trends are captured.",
 ].join("\n");
 
 export interface Logger {
@@ -150,8 +146,6 @@ export interface AgenticWorkloadManagerOptions {
   modelIdOverride?: string;
   /** Optional thinking level override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). */
   thinkingLevelOverride?: string;
-  /** Optional poll interval override in seconds (falls back to `FleetSettings.agentic.poll_interval_secs`, default 150s). */
-  pollIntervalSecsOverride?: number;
   /** Optional on-demand per-model cooldown override in seconds (default 15s). */
   onDemandCooldownSecsOverride?: number;
   /** Optional operator instructions override/addendum. */
@@ -166,8 +160,6 @@ export interface AgenticWorkloadManagerOptions {
   maxTurnsPerRun?: number;
   /** Optional override for `pi-durable` compaction thresholds. */
   compactionOverride?: Partial<CompactionPolicy>;
-  /** Run an immediate initial poll turn on start when in agentic mode (default true). */
-  pollOnStart?: boolean;
   /** Force active orchestration even if server settings still say `deterministic` (default false). */
   forceActive?: boolean;
   /** Optional local HTTP control/status server port (`0` for ephemeral port, omit to disable). */
@@ -315,7 +307,7 @@ export class AgenticWorkloadManager {
 
   private stopController: AbortController | undefined;
   private sseLoopPromise: Promise<void> | undefined;
-  private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastReport: AgentStatusReport | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private burstTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -325,16 +317,15 @@ export class AgenticWorkloadManager {
   private streamPolicy = { timeoutMs: INFERENCE_TIMEOUT_MS, maxRetries: 2 };
   private activeThinkingLevel: ModelThinkingLevel = "off";
   private activeInstructions: string | undefined;
-  private activePollIntervalSecs: number = DEFAULT_POLL_INTERVAL_SECS;
   private activeOnDemandCooldownSecs: number = DEFAULT_ON_DEMAND_COOLDOWN_SECS;
   private lastAppliedAgentConfigKey = "";
-  private nextPollAtMs: number | undefined;
   private sessionId: string | undefined;
 
   private turnInFlight = false;
   private currentTurnTools: AgentToolCallSummary[] = [];
-  private bufferedDemandEvents: DemandEvent[] = [];
-  private pendingDemandWhileBusy: DemandEvent[] = [];
+  // Keep one representative per model and reason even during a long cold boot.
+  private pending = new Map<string, WakeEvent>();
+  private pendingManual = new Set<string>();
   private lastDemandWakeByModel = new Map<string, { atMs: number; queueDepth: number }>();
 
   constructor(options: AgenticWorkloadManagerOptions) {
@@ -398,7 +389,7 @@ export class AgenticWorkloadManager {
 
   /**
    * Open durable PostgreSQL storage, resume the everlasting `pi-durable` session, start SSE
-   * demand streaming (if `manageSse !== false`), periodic 2.5m polling, heartbeat reporting,
+   * event streaming (if `manageSse !== false`), heartbeat reporting,
    * and optional HTTP control server.
    */
   async start(): Promise<void> {
@@ -501,52 +492,31 @@ export class AgenticWorkloadManager {
       await this.startControlServer(this.options.controlHost ?? "127.0.0.1", this.options.controlPort);
     }
 
+    await this.refreshSettings();
     if (this.options.manageSse ?? true) {
       this.sseLoopPromise = this.runSseLoop(this.stopController.signal);
-    }
-
-    const initialSnap = await this.safeFetchSnapshot();
-    if (initialSnap) {
-      await this.syncSettingsFromSnapshot(initialSnap);
-      if (this.isOrchestrationEnabled(initialSnap.fleet_settings)) {
-        if (this.options.pollOnStart ?? true) {
-          void this.runTurn({
-            kind: "poll",
-            intervalSecs: this.activePollIntervalSecs,
-            scheduledAtMs: this.now(),
-          });
-        } else {
-          this.state = "idle";
-          this.scheduleNextPoll();
-        }
-      } else {
-        this.state = "paused";
-        this.nextPollAtMs = undefined;
-      }
-    } else {
-      this.state = "error";
-      this.scheduleNextPoll(15);
     }
 
     await this.postHeartbeat().catch(() => {});
 
     const hbMs = Math.max(5_000, this.options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
     this.heartbeatTimer = setInterval(() => {
-      void this.postHeartbeat().catch(() => {});
+      // Liveness needs only a fresh timestamp. Do not scan a growing
+      // PostgreSQL transcript or request a workload snapshot while idle.
+      if (this.lastReport) {
+        const report = { ...this.lastReport, last_heartbeat_at: Math.floor(this.now() / 1000) };
+        void this.relay.postAgentReport(report, this.ctx.abortSignal).catch(() => {});
+      } else {
+        void this.postHeartbeat().catch(() => {});
+      }
     }, hbMs);
     this.heartbeatTimer.unref?.();
   }
 
   /** Gracefully stop timers, SSE stream, control HTTP server, and close `pi-durable` Harness. */
   async stop(): Promise<void> {
-    if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = undefined;
-    }
-    if (this.burstTimer) {
-      clearTimeout(this.burstTimer);
-      this.burstTimer = undefined;
-    }
+    this.clearPending();
+    this.lastReport = undefined;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -626,7 +596,6 @@ export class AgenticWorkloadManager {
       ...(this.sessionId ? { session_id: this.sessionId } : {}),
       total_turns: totalTurns,
       compactions,
-      ...(this.nextPollAtMs ? { next_poll_at: Math.floor(this.nextPollAtMs / 1000) } : {}),
       last_heartbeat_at: Math.floor(this.now() / 1000),
       ...(this.lastError ? { last_error: this.lastError } : {}),
       usage,
@@ -692,14 +661,17 @@ export class AgenticWorkloadManager {
     };
   }
 
-  /** Run an immediate orchestration turn (used by periodic timer, on-demand SSE, manual trigger, and tests). */
+  /** Run a single turn. Events arriving during inference share one follow-up. */
   async runTurn(trigger: TriggerContext): Promise<AgentTurnSummary | undefined> {
     if (!this.harness || !this.root) {
       throw new Error("AgenticWorkloadManager is not started");
     }
     if (this.turnInFlight) {
       if (trigger.kind === "on_demand") {
-        this.pendingDemandWhileBusy.push(...trigger.events);
+        for (const event of trigger.events) this.buffer(event);
+        if (trigger.manualReason) this.pendingManual.add(trigger.manualReason);
+      } else {
+        this.pendingManual.add(trigger.reason);
       }
       return undefined;
     }
@@ -709,20 +681,33 @@ export class AgenticWorkloadManager {
     const startedAt = Math.floor(this.now() / 1000);
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
 
-    if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = undefined;
-    }
-
     let summary: AgentTurnSummary | undefined;
 
     try {
-      const snapshot = await this.relay.getWorkloadSnapshot(this.ctx.abortSignal);
+      // An edge may be the only notification. Allow a transient snapshot
+      // failure to recover before submitting anything to the durable session.
+      const signal = this.ctx.abortSignal;
+      const snapshot = await this.relay.getWorkloadSnapshot(signal).catch(async (err) => {
+        if (!signal || signal.aborted) throw err;
+        await sleepAbortable(1_000, signal);
+        if (signal.aborted) throw err;
+        return this.relay.getWorkloadSnapshot(signal);
+      });
+      const wakes = snapshot.fleet_wakes;
+      if (trigger.kind === "on_demand" && wakes) {
+        // A preceding turn or returning traffic may have resolved a deadline.
+        // Preserve client requests, including rejections that never queued.
+        const events = trigger.events.filter((e) => "request_id" in e ||
+          (Object.hasOwn(wakes, e.model_id) && wakes[e.model_id]?.includes(e.kind)));
+        if (!events.length && !trigger.manualReason) return undefined;
+        trigger = events.length
+          ? { ...trigger, events }
+          : { kind: "manual", reason: trigger.manualReason! };
+      }
       await this.syncSettingsFromSnapshot(snapshot);
 
       if (!this.isOrchestrationEnabled(snapshot.fleet_settings) && trigger.kind !== "manual") {
         this.state = "paused";
-        this.nextPollAtMs = undefined;
         this.lastError = undefined;
         await this.postHeartbeat().catch(() => {});
         return undefined;
@@ -733,7 +718,6 @@ export class AgenticWorkloadManager {
         this.lastError =
           "No ModelRelay model selected for the agentic workload manager. Pick a model in Dashboard -> Orchestrator.";
         this.logger.warn(this.lastError, this.accountId ? { accountId: this.accountId } : undefined);
-        this.scheduleNextPoll();
         await this.postHeartbeat().catch(() => {});
         return undefined;
       }
@@ -744,7 +728,11 @@ export class AgenticWorkloadManager {
 
       const focusModels =
         trigger.kind === "on_demand"
-          ? [...new Set(trigger.events.map((e) => e.model_id))]
+          ? trigger.events.flatMap((e) => {
+              if ("request_id" in e) return [e.model_id, ...(e.pool_member_models ?? [])];
+              // A wind-down decision can use cached prices.
+              return e.kind === "model_idle" || e.kind === "surplus_ready" ? [] : [e.model_id];
+            })
           : undefined;
       const marketQuotes = await this.market.getSnapshotsForModels(snapshot.virtual_models, {
         focusModelIds: focusModels,
@@ -870,10 +858,8 @@ export class AgenticWorkloadManager {
 
       const triggerSummary =
         trigger.kind === "on_demand"
-          ? `Demand for ${[...new Set(trigger.events.map((e) => e.model_id))].join(", ")} (${trigger.events[0]?.kind ?? "demand"})`
-          : trigger.kind === "manual"
-            ? trigger.reason
-            : `Periodic ${this.activePollIntervalSecs}s check`;
+          ? [...new Set(trigger.events.map((e) => `${e.model_id} (${e.kind})`))].join(", ")
+          : trigger.reason;
 
       summary = {
         turn_id: turnId,
@@ -937,14 +923,9 @@ export class AgenticWorkloadManager {
       this.turnInFlight = false;
       this.currentTurnTools = [];
 
-      if (this.pendingDemandWhileBusy.length > 0 && !this.stopController?.signal.aborted) {
-        const queued = this.pendingDemandWhileBusy.splice(0);
-        void this.runTurn({ kind: "on_demand", events: queued });
-      } else if (!this.stopController?.signal.aborted) {
-        if (this.state !== "paused") {
-          this.scheduleNextPoll();
-        }
-        await this.postHeartbeat().catch(() => {});
+      if (this.stopController && !this.stopController.signal.aborted) {
+        this.flushPending();
+        if (!this.turnInFlight) await this.postHeartbeat().catch(() => {});
       }
     }
 
@@ -1118,12 +1099,8 @@ export class AgenticWorkloadManager {
 
   private async syncSettingsFromSnapshot(snapshot: WorkloadSnapshot): Promise<void> {
     const cfg = snapshot.fleet_settings.agentic;
-    this.activePollIntervalSecs = Math.max(
-      15,
-      this.options.pollIntervalSecsOverride ?? cfg?.poll_interval_secs ?? DEFAULT_POLL_INTERVAL_SECS,
-    );
     this.activeOnDemandCooldownSecs = Math.max(
-      1,
+      0,
       this.options.onDemandCooldownSecsOverride ??
         cfg?.on_demand_cooldown_secs ??
         DEFAULT_ON_DEMAND_COOLDOWN_SECS,
@@ -1194,32 +1171,10 @@ export class AgenticWorkloadManager {
     }
   }
 
-  private scheduleNextPoll(delaySecsOverride?: number): void {
-    if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = undefined;
-    }
-    if (this.stopController?.signal.aborted) {
-      this.nextPollAtMs = undefined;
-      return;
-    }
-    const delaySecs = delaySecsOverride ?? this.activePollIntervalSecs;
-    const delayMs = Math.max(1_000, delaySecs * 1_000);
-    this.nextPollAtMs = this.now() + delayMs;
-    this.pollTimer = setTimeout(() => {
-      this.pollTimer = undefined;
-      void this.runTurn({
-        kind: "poll",
-        intervalSecs: this.activePollIntervalSecs,
-        scheduledAtMs: this.now(),
-      });
-    }, delayMs);
-    this.pollTimer.unref?.();
-  }
-
   private handleStreamEvent(event: WorkloadStreamEvent): void {
-    if (event.type === "demand") {
-      this.enqueueDemandEvent(event);
+    if (!this.stopController || this.stopController.signal.aborted) return;
+    if (event.type === "demand" || event.type === "fleet") {
+      this.enqueue(event);
     } else if (event.type === "manual_trigger") {
       this.logger.info("Received manual trigger from ModelRelay", {
         ...(this.accountId ? { accountId: this.accountId } : {}),
@@ -1241,87 +1196,106 @@ export class AgenticWorkloadManager {
         ...(this.accountId ? { accountId: this.accountId } : {}),
         mode: event.orchestrator_mode,
       });
-      void this.handleSettingsChanged();
-    }
-  }
-
-  private async handleSettingsChanged(): Promise<void> {
-    const snap = await this.safeFetchSnapshot();
-    if (!snap) return;
-    const prevPollSecs = this.activePollIntervalSecs;
-    await this.syncSettingsFromSnapshot(snap);
-    if (this.isOrchestrationEnabled(snap.fleet_settings)) {
-      if (this.state === "paused") {
+      if (event.orchestrator_mode === "deterministic" && !this.options.forceActive) {
+        this.clearPending();
+        this.state = "paused";
+      } else if (this.state === "paused") {
+        // Accept demand arriving immediately after the mode change.
         this.state = "idle";
-        void this.runTurn({
-          kind: "manual",
-          reason: "Orchestrator switched to agentic mode / settings updated",
-        });
-      } else {
-        if (this.activePollIntervalSecs !== prevPollSecs && !this.turnInFlight) {
-          this.scheduleNextPoll();
-        }
-        await this.postHeartbeat().catch(() => {});
       }
-    } else {
-      if (this.pollTimer) {
-        clearTimeout(this.pollTimer);
-        this.pollTimer = undefined;
-      }
-      this.nextPollAtMs = undefined;
-      this.state = "paused";
-      this.lastError = undefined;
-      await this.postHeartbeat().catch(() => {});
+      void this.refreshAndReport().catch((err) => {
+        this.logger.warn("Could not refresh orchestrator settings", { error: String(err) });
+      });
     }
   }
 
-  private enqueueDemandEvent(event: DemandEvent): void {
-    if (this.state === "paused" && !this.options.forceActive) {
+  /** Reconcile settings after resubscription without requesting a decision. */
+  async refreshAndReport(): Promise<void> {
+    await this.refreshSettings();
+    await this.postHeartbeat().catch(() => {});
+  }
+
+  private async refreshSettings(): Promise<void> {
+    const snap = await this.safeFetchSnapshot();
+    if (!snap) {
+      if (!this.turnInFlight) this.state = "error";
       return;
     }
+    await this.syncSettingsFromSnapshot(snap);
+    this.lastError = undefined;
+    if (!this.isOrchestrationEnabled(snap.fleet_settings)) {
+      this.clearPending();
+      this.state = "paused";
+    } else if (!this.turnInFlight) {
+      this.state = "idle";
+    }
+  }
 
-    const nowMs = this.now();
-    const cooldownMs = this.activeOnDemandCooldownSecs * 1_000;
-    const prev = this.lastDemandWakeByModel.get(event.model_id);
-    if (
-      prev &&
-      nowMs - prev.atMs < cooldownMs &&
-      event.queue_depth_for_model < Math.max(2, prev.queueDepth * 2)
-    ) {
-      return;
+  private clearPending(): void {
+    if (this.burstTimer) clearTimeout(this.burstTimer);
+    this.burstTimer = undefined;
+    this.pending.clear();
+    this.pendingManual.clear();
+    this.lastDemandWakeByModel.clear();
+  }
+
+  private buffer(event: WakeEvent): void {
+    this.pending.set(JSON.stringify([event.model_id, event.kind]), event);
+  }
+
+  private enqueue(event: WakeEvent): void {
+    if (this.state === "paused" && !this.options.forceActive) return;
+
+    // Fleet edges are already deduplicated by the planner. A unique threshold
+    // or deadline must not disappear behind an earlier request's cooldown.
+    if ("request_id" in event) {
+      const prev = this.lastDemandWakeByModel.get(event.model_id);
+      if (prev && this.now() - prev.atMs < this.activeOnDemandCooldownSecs * 1_000
+          && event.queue_depth_for_model < Math.max(2, prev.queueDepth * 2)) {
+        return;
+      }
     }
 
-    this.bufferedDemandEvents.push(event);
-
-    if (this.turnInFlight) {
-      this.pendingDemandWhileBusy.push(...this.bufferedDemandEvents.splice(0));
-      return;
+    this.buffer(event);
+    if (!this.turnInFlight && !this.burstTimer) {
+      const delay = Math.max(0, this.options.burstCoalesceMs ?? DEFAULT_BURST_COALESCE_MS);
+      this.burstTimer = setTimeout(() => this.flushPending(), delay);
+      this.burstTimer.unref?.();
     }
+  }
 
-    if (!this.burstTimer) {
-      const coalesceMs = Math.max(0, this.options.burstCoalesceMs ?? DEFAULT_BURST_COALESCE_MS);
-      this.burstTimer = setTimeout(() => {
-        this.burstTimer = undefined;
-        const events = this.bufferedDemandEvents.splice(0);
-        if (events.length === 0) return;
-        const wakeMs = this.now();
-        for (const ev of events) {
-          this.lastDemandWakeByModel.set(ev.model_id, {
-            atMs: wakeMs,
-            queueDepth: ev.queue_depth_for_model,
+  private flushPending(): void {
+    if (this.burstTimer) clearTimeout(this.burstTimer);
+    this.burstTimer = undefined;
+    if (this.turnInFlight || !this.stopController || this.stopController.signal.aborted) return;
+    const events = [...this.pending.values()];
+    const manualReason = [...this.pendingManual].join(" / ");
+    this.pending.clear();
+    this.pendingManual.clear();
+    if (events.length > 0) {
+      const atMs = this.now();
+      for (const event of events) {
+        if ("request_id" in event) {
+          this.lastDemandWakeByModel.set(event.model_id, {
+            atMs, queueDepth: event.queue_depth_for_model,
           });
         }
-        void this.runTurn({ kind: "on_demand", events });
-      }, coalesceMs);
-      this.burstTimer.unref?.();
+      }
+      void this.runTurn({ kind: "on_demand", events, manualReason });
+    } else if (manualReason) {
+      void this.runTurn({ kind: "manual", reason: manualReason });
     }
   }
 
   private async runSseLoop(signal: AbortSignal): Promise<void> {
     let backoffMs = 1_000;
+    let reconnecting = false;
     while (!signal.aborted) {
       try {
-        for await (const event of this.relay.streamWorkloadEvents(signal)) {
+        const onOpen = async () => {
+          if (reconnecting || this.state === "paused") await this.refreshAndReport();
+        };
+        for await (const event of this.relay.streamWorkloadEvents(signal, onOpen)) {
           backoffMs = 1_000;
           this.handleStreamEvent(event);
         }
@@ -1333,6 +1307,7 @@ export class AgenticWorkloadManager {
         });
       }
       if (signal.aborted) break;
+      reconnecting = true;
       await sleepAbortable(backoffMs, signal);
       backoffMs = Math.min(30_000, backoffMs * 2);
     }
@@ -1340,6 +1315,7 @@ export class AgenticWorkloadManager {
 
   private async postHeartbeat(): Promise<void> {
     const report = await this.buildStatusReport();
+    this.lastReport = report;
     await this.relay.postAgentReport(report, this.ctx.abortSignal);
   }
 

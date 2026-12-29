@@ -24,7 +24,7 @@ use modelrelay_protocol::admin_api::{
     RoutingWorkerSummary, TenantRoutingConfig,
 };
 use modelrelay_protocol::workload_api::{
-    DemandEvent, DemandEventKind, ModelQueueSnapshot, WindowedQueueStats,
+    DemandEvent, DemandEventKind, FleetWakeKind, ModelQueueSnapshot, WindowedQueueStats,
     WorkloadModelCatalogEntry, WorkloadModelKind, WorkloadWorkerView,
 };
 use modelrelay_protocol::{
@@ -445,10 +445,16 @@ impl ProxyServerCore {
     }
 
     fn count_account_queue_depths(&self, account: &str, model: &str) -> (u32, u32) {
-        self.queue_depths_for_models(account, |id| id == model)
+        let (model, total, _) = self.queue_depths_for_models(account, |id| id == model);
+        (model, total)
     }
 
-    fn queue_depths_for_models(&self, account: &str, matches: impl Fn(&str) -> bool) -> (u32, u32) {
+    fn queue_depths_for_models(
+        &self,
+        account: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> (u32, u32, u32) {
+        let mut agent_depth = 0_u32;
         let mut model_depth = 0_u32;
         let mut account_depth = 0_u32;
         for req in self.provider_queues.values().flatten() {
@@ -456,10 +462,11 @@ impl ProxyServerCore {
                 account_depth = account_depth.saturating_add(1);
                 if matches(&req.model) {
                     model_depth = model_depth.saturating_add(1);
+                    agent_depth = agent_depth.saturating_add(u32::from(req.is_internal_agent));
                 }
             }
         }
-        (model_depth, account_depth)
+        (model_depth, account_depth, agent_depth)
     }
 
     fn model_capacity_summary(
@@ -907,13 +914,7 @@ impl ProxyServerCore {
 
     /// An immediate dispatch can cross a model's scale-up threshold without
     /// touching the queue. The fleet still makes the actual scaling decision.
-    fn notify_scale_up(
-        &self,
-        worker_id: &str,
-        request: &RequestRecord,
-        now_ms: u64,
-        is_internal_agent: bool,
-    ) {
+    fn notify_scale_up(&self, worker_id: &str, request: &RequestRecord, now_ms: u64) {
         let owner = &request.owner_key_id;
         let Some(thresholds) = self.scale_up_thresholds.get(owner) else {
             return;
@@ -933,7 +934,7 @@ impl ProxyServerCore {
         let Some(&threshold) = thresholds.get(primary) else {
             return;
         };
-        let (mut ready, mut slots, mut busy) = (0, 0, 0);
+        let (mut ready, mut slots, mut busy, mut agent) = (0, 0, 0, 0);
         for w in self.workers.values() {
             if w.managed_instance.is_some()
                 && !w.is_draining
@@ -943,17 +944,20 @@ impl ProxyServerCore {
                 ready += 1;
                 slots += w.max_concurrent;
                 busy += w.workload_in_flight();
+                agent += w.in_flight_agent;
             }
         }
-        let (model_q, acct_q) = self
+        let (model_q, acct_q, agent_q) = self
             .queue_depths_for_models(owner, |id| worker.models.iter().any(|served| served == id));
-        if busy + model_q as usize != threshold as usize {
-            return;
-        }
-        if let Some(notify) = &self.demand_notifier {
+        let total = busy + model_q as usize;
+        // Deterministic scaling sees every occupied slot. The agent must
+        // neither create nor mask a threshold crossing for real clients.
+        if total == threshold as usize
+            && let Some(notify) = &self.demand_notifier
+        {
             notify.notify_one();
         }
-        if !is_internal_agent {
+        if !request.is_internal_agent && total - agent - agent_q as usize == threshold as usize {
             self.workload_hub.emit_demand(DemandEvent {
                 seq: 0,
                 at: now_ms / 1000,
@@ -1055,6 +1059,8 @@ impl ProxyServerCore {
                     instance_id: worker.managed_instance.clone()?,
                     worker_id: worker_id.clone(),
                     in_flight_count: worker.workload_in_flight(),
+                    agent_in_flight: worker.in_flight_agent,
+                    last_client_at: worker.last_client_at,
                     is_draining: worker.is_draining,
                     listing: worker
                         .models
@@ -1331,6 +1337,8 @@ impl ProxyServerCore {
                 reported_load: current_load,
                 in_flight_requests: Vec::new(),
                 in_flight_probes: 0,
+                in_flight_agent: 0,
+                last_client_at: None,
                 is_draining: false,
                 graceful_shutdown_deadline: None,
                 managed_instance: self.pending_managed_instance.clone(),
@@ -1599,6 +1607,7 @@ impl ProxyServerCore {
             cold_output,
             queue_timeout,
             is_internal_probe: false,
+            is_internal_agent,
         };
         self.active_requests.insert(
             request.request_id.clone(),
@@ -1626,7 +1635,7 @@ impl ProxyServerCore {
                 "request dispatched"
             );
             self.assign_to_worker_with_decision(&worker_id, request.clone(), Some(decision), now);
-            self.notify_scale_up(&worker_id, &request, now_ms, is_internal_agent);
+            self.notify_scale_up(&worker_id, &request, now_ms);
             return SubmissionOutcome::Dispatched(DispatchAssignment {
                 request_id: request.request_id,
                 worker_id,
@@ -1837,6 +1846,9 @@ impl ProxyServerCore {
         if let Some(ActiveRequestState::InFlight { request, .. }) =
             self.active_requests.remove(request_id)
         {
+            if request.is_internal_agent {
+                worker.in_flight_agent -= 1;
+            }
             if request.is_internal_probe {
                 worker.in_flight_probes -= 1;
             } else if record_completed {
@@ -2452,7 +2464,7 @@ impl ProxyServerCore {
                 message = %message,
                 "worker reported pre-stream backend_error; failing over to healthy peer"
             );
-            self.release_worker_slot_without_dropping_sender(worker_id, request_id);
+            self.release_worker_slot_without_dropping_sender(worker_id, &request);
             request.requeue_count = request.requeue_count.saturating_add(1);
             self.assign_to_worker_with_decision(&failover_worker_id, request, Some(decision), now);
             self.dispatch_all_available();
@@ -3180,6 +3192,25 @@ impl ProxyServerCore {
         if !requeued_request_ids.is_empty() {
             self.dispatch_all_available();
         }
+        // A disconnected worker can leave previously fitted requests stranded
+        // without another arrival. Only signal work the other workers missed.
+        if !self.stopping {
+            let waiting: HashSet<_> = requeued_request_ids
+                .iter()
+                .filter_map(|id| match self.active_requests.get(id) {
+                    Some(ActiveRequestState::Queued { request })
+                        if !request.is_internal_agent && !request.is_internal_probe =>
+                    {
+                        Some((request.owner_key_id.clone(), request.model.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for key in waiting {
+                self.workload_hub
+                    .emit_fleet(key, FleetWakeKind::QueuedDemand);
+            }
+        }
         // A relay that is stopping keeps nothing waiting, this included.
         if self.stopping {
             let _ = self.answer_queued_requests(RequestFailureReason::ServerShuttingDown);
@@ -3678,6 +3709,7 @@ impl ProxyServerCore {
             cold_output: None,
             queue_timeout: None,
             is_internal_probe: true,
+            is_internal_agent: false,
         };
         let (tx, rx) = oneshot::channel();
         self.pending_http_response_senders
@@ -3967,7 +3999,12 @@ impl ProxyServerCore {
 
     /// Free a worker's in-flight slot for `request_id` without removing the client's
     /// pending HTTP response sender (used during transparent pre-stream failover).
-    fn release_worker_slot_without_dropping_sender(&mut self, worker_id: &str, request_id: &str) {
+    fn release_worker_slot_without_dropping_sender(
+        &mut self,
+        worker_id: &str,
+        request: &RequestRecord,
+    ) {
+        let request_id = &request.request_id;
         let should_disconnect_after_finish = if let Some(worker) = self.workers.get_mut(worker_id) {
             if let Some(pos) = worker
                 .in_flight_requests
@@ -3975,6 +4012,9 @@ impl ProxyServerCore {
                 .position(|id| id == request_id)
             {
                 worker.in_flight_requests.remove(pos);
+                if request.is_internal_agent {
+                    worker.in_flight_agent -= 1;
+                }
                 worker.reported_load = worker.reported_load.saturating_sub(1);
             }
             worker.is_draining && worker.in_flight_requests.is_empty()
@@ -4202,6 +4242,10 @@ impl ProxyServerCore {
             worker.in_flight_requests.push(request.request_id.clone());
             if request.is_internal_probe {
                 worker.in_flight_probes += 1;
+            } else if request.is_internal_agent {
+                worker.in_flight_agent += 1;
+            } else if worker.managed_instance.is_some() {
+                worker.last_client_at = Some(workload_telemetry::now_unix_secs());
             }
             worker.reported_load = worker.reported_load.saturating_add(1);
             let resolved = resolve_worker_native_model(
@@ -4647,6 +4691,10 @@ pub struct ManagedWorkerInfo {
     pub worker_id: String,
     /// Requests it is serving.
     pub in_flight_count: usize,
+    /// Subset of in-flight requests from the orchestrator.
+    pub agent_in_flight: usize,
+    /// Unix seconds of the latest external client dispatch.
+    pub last_client_at: Option<u64>,
     /// Whether it has been told to finish and stop.
     pub is_draining: bool,
     /// What it says of the model it serves: the model's entry in its
@@ -4825,6 +4873,8 @@ struct WorkerState {
     in_flight_requests: Vec<String>,
     /// Subset of in-flight requests sent by the relay to learn worker metadata.
     in_flight_probes: usize,
+    in_flight_agent: usize,
+    last_client_at: Option<u64>,
     is_draining: bool,
     graceful_shutdown_deadline: Option<Instant>,
     /// The fleet instance this worker runs on, when the fleet started it.
@@ -4908,6 +4958,8 @@ struct RequestRecord {
     /// True for internal server metadata probes (`GET /v1/models`) so they do
     /// not pollute client `workload_telemetry` completion/failure counters.
     is_internal_probe: bool,
+    /// Kept after stripping the header, including through requeues.
+    is_internal_agent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5203,15 +5255,15 @@ mod tests {
             [(super::INTERNAL_AGENT_HEADER.into(), "1".into())].into(),
         );
         assert!(events.try_recv().is_err());
-        core.finish_request(&agent.worker_id, &agent.request_id);
         submit(&mut core, ACCOUNT, HeaderMap::new());
+        core.finish_request(&agent.worker_id, &agent.request_id);
         let WorkloadStreamEvent::Demand(event) = events.try_recv().unwrap() else {
             panic!("expected demand");
         };
         assert_eq!(event.kind, DemandEventKind::ScaleUpThreshold);
         assert_eq!(event.account_id, ACCOUNT);
         assert_eq!(event.ready_workers_for_model, 2);
-        assert_eq!(event.busy_slots_for_model, 3);
+        assert_eq!(event.busy_slots_for_model, 4, "status includes agent load");
     }
 
     #[test]
@@ -5865,6 +5917,7 @@ mod tests {
     #[test]
     fn disconnecting_only_worker_queues_request_until_replacement_registers() {
         let mut core = ProxyServerCore::new();
+        let mut events = core.workload_hub().subscribe();
         let first = core
             .register_worker(
                 "openai",
@@ -5893,6 +5946,10 @@ mod tests {
             vec!["request-1".to_string()]
         );
 
+        assert!(matches!(events.try_recv().unwrap(),
+            modelrelay_protocol::workload_api::WorkloadStreamEvent::Fleet {
+                kind: super::FleetWakeKind::QueuedDemand, model_id, ..
+            } if model_id == "llama-3.1-70b"));
         // Registering a new compatible worker immediately drains the queued request.
         let second = core
             .register_worker(

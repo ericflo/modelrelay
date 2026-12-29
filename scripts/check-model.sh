@@ -30,9 +30,13 @@ fi
 
 run() {
   name=$1
+  case "$name" in
+    AgentWake|UnsafeAgent*) module=AgentWake ;;
+    *) module=ModelRelay ;;
+  esac
   log="$repo/.tools/model-$name.log"
   set +e
-  tlc -deadlock -lncheck final -workers "$workers" -metadir "../.tools/tlc-$name" -config "$name.cfg" ModelRelay.tla > "$log" 2>&1
+  tlc -deadlock -lncheck final -workers "$workers" -metadir "../.tools/tlc-$name" -config "$name.cfg" "$module.tla" > "$log" 2>&1
   status=$?
   set -e
   # Always remove TLC state dirs immediately; interrupted runs can leave gigabytes on disk.

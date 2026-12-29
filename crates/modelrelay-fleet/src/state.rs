@@ -202,11 +202,25 @@ pub struct WorkerLoad {
     pub worker_id: String,
     /// Requests it is serving.
     pub in_flight: u32,
+    /// Subset of in-flight requests from the orchestrator.
+    pub agent_in_flight: u32,
+    /// Latest client dispatch even if it finished between observations.
+    pub last_client_at: Option<u64>,
     /// Whether the relay has stopped sending it new requests.
     pub draining: bool,
     /// What it says of the model it serves: the model's entry in its
     /// server's own model list, when the server has one.
     pub listing: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl WorkerLoad {
+    pub(crate) fn scaling_load(&self, agentic: bool) -> u32 {
+        if agentic {
+            self.in_flight.saturating_sub(self.agent_in_flight)
+        } else {
+            self.in_flight
+        }
+    }
 }
 
 /// Container image and capacity requested from the scheduler before the container starts.
@@ -838,6 +852,9 @@ impl WarmLeaseRecord {
 /// restart it starts fresh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelNote {
+    /// Internal inference still needs a slot and can bootstrap a cold brain,
+    /// but cannot create further agent decisions.
+    pub agent_queued: u32,
     /// Last tick's observation of demand for one more replica.
     pub scale_up: Option<ScaleUpStatus>,
     /// Unix seconds when a request last waited on or ran on the model.

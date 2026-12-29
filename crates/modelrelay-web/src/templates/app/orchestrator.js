@@ -198,7 +198,7 @@
       ['all', 'All'],
       ['actions', 'With actions'],
       ['on_demand', 'On-demand'],
-      ['poll', 'Polls'],
+      ['manual', 'Manual'],
       ['compaction', 'Compactions']
     ].forEach(function(pair) {
       var btn = MR.button(pair[1], 'seg-btn' + (hist.filter === pair[0] ? ' is-active' : ''), function() {
@@ -336,7 +336,7 @@
     if (kind === 'on_demand') return ['on-demand', 'warn'];
     if (kind === 'manual') return ['manual', 'ok'];
     if (kind === 'compaction') return ['compaction', 'accent'];
-    return ['poll', ''];
+    return [kind === 'poll' ? 'legacy poll' : 'turn', ''];
   }
 
   function copyButton(label, text) {
@@ -572,10 +572,10 @@
       var emptyMsg = (hist.filter !== 'all' || (hist.q || '').trim())
         ? 'No orchestration turns match the current filter.'
         : connected
-          ? 'No completed turns yet. Click "Run check now" or wait for the next periodic poll or demand event.'
+          ? 'No completed turns yet. The agent listens for requests and fleet events. Click "Run check now" for a manual review.'
           : hostedOnline
             ? (isAgentic
-                ? 'Hosted orchestrator is waking up your session — turns will appear here shortly.'
+                ? 'The hosted orchestrator is opening your session. The first event will start a turn.'
                 : 'Switch to Agentic mode below and pick a model to activate the hosted orchestrator.')
             : 'Start the modelrelay-agent daemon to begin orchestration turns.';
       histListWrap.appendChild(L.empty(null, emptyMsg));
@@ -830,23 +830,6 @@
     thinkField.appendChild(el('div', 'field-help', 'Applied if the chosen model advertises reasoning support.'));
     tuningGrid.appendChild(thinkField);
 
-    var pollField = el('div', 'field');
-    var pollLab = el('label', null, 'Periodic check interval');
-    pollLab.htmlFor = 'orch-poll';
-    pollField.appendChild(pollLab);
-    var pollBox = el('div', 'input-unit');
-    var pollInput = el('input', 'input num');
-    pollInput.id = 'orch-poll';
-    pollInput.type = 'number';
-    pollInput.min = '15';
-    pollInput.max = '3600';
-    pollInput.value = String(ag.poll_interval_secs || 150);
-    pollBox.appendChild(pollInput);
-    pollBox.appendChild(el('span', null, 'sec'));
-    pollField.appendChild(pollBox);
-    pollField.appendChild(el('div', 'field-help', 'Default 150s (2m 30s). Reaching a scale-up threshold or receiving a request that cannot fit also wakes the agent.'));
-    tuningGrid.appendChild(pollField);
-
     var cdField = el('div', 'field');
     var cdLab = el('label', null, 'On-demand cooldown');
     cdLab.htmlFor = 'orch-cooldown';
@@ -855,16 +838,17 @@
     var cdInput = el('input', 'input num');
     cdInput.id = 'orch-cooldown';
     cdInput.type = 'number';
-    cdInput.min = '1';
-    cdInput.max = '600';
-    cdInput.value = String(ag.on_demand_cooldown_secs || 15);
+    cdInput.min = '0';
+    cdInput.max = '3600';
+    cdInput.value = String(ag.on_demand_cooldown_secs == null ? 15 : ag.on_demand_cooldown_secs);
     cdBox.appendChild(cdInput);
     cdBox.appendChild(el('span', null, 'sec'));
     cdField.appendChild(cdBox);
-    cdField.appendChild(el('div', 'field-help', 'Groups repeated demand events for each model.'));
+    cdField.appendChild(el('div', 'field-help', 'Groups repeat requests for each model. Fleet deadlines and manual checks bypass this delay.'));
     tuningGrid.appendChild(cdField);
 
     agenticFields.appendChild(tuningGrid);
+    agenticFields.appendChild(el('div', 'field-help', 'The agent runs when a request needs capacity, a scaling or recovery decision is due, or you request a check. It stays idle between events.'));
 
     // Self-bootstrap checkbox
     var bootWrap = el('div', 'field');
@@ -928,17 +912,10 @@
     form.addEventListener('submit', function(e) {
       e.preventDefault();
       var current = MR.data('settings') || settings || {};
-      var pollSecs = Number(pollInput.value.trim() || 150);
       var cdSecs = Number(cdInput.value.trim() || 15);
       if (selectedMode === 'agentic') {
-        if (!isFinite(pollSecs) || pollSecs < 15 || pollSecs > 3600) {
-          formNote.textContent = 'Periodic check interval must be between 15 and 3600 seconds.';
-          formNote.classList.add('err');
-          pollInput.focus();
-          return;
-        }
-        if (!isFinite(cdSecs) || cdSecs < 1 || cdSecs > 600) {
-          formNote.textContent = 'On-demand cooldown must be between 1 and 600 seconds.';
+        if (!isFinite(cdSecs) || cdSecs < 0 || cdSecs > 3600) {
+          formNote.textContent = 'On-demand cooldown must be between 0 and 3600 seconds.';
           formNote.classList.add('err');
           cdInput.focus();
           return;
@@ -947,7 +924,6 @@
       var agenticPayload = {
         model_id: modelInput.value.trim() || undefined,
         thinking_level: thinkSel.value || 'off',
-        poll_interval_secs: Math.floor(pollSecs),
         on_demand_cooldown_secs: Math.floor(cdSecs),
         instructions: instrArea.value.trim() || undefined,
         auto_bootstrap_agent_model: !!bootInput.checked
@@ -1067,15 +1043,13 @@
     });
 
     // ── Summary tiles ──
-    var nextPollSub = report && report.next_poll_at
-      ? 'next poll ' + fmt.clock(report.next_poll_at)
-      : isAgentic ? 'wakes on demand & every ' + fmt.duration((settings && settings.agentic && settings.agentic.poll_interval_secs) || 150) : 'built-in scaler';
+    var wakeSub = isAgentic ? 'listens for demand and fleet events' : 'built-in scaler';
     var daemonVal = connected
       ? ((report && report.state) ? report.state.charAt(0).toUpperCase() + report.state.slice(1) : 'Online')
       : hostedOnline ? (isAgentic ? 'Activating' : 'Ready (hosted)') : 'Offline';
     var daemonSub = report && report.last_heartbeat_at
       ? 'heartbeat ' + fmt.ago(report.last_heartbeat_at)
-      : hostedOnline && !isAgentic ? 'toggle Agentic mode below to activate' : nextPollSub;
+      : hostedOnline && !isAgentic ? 'toggle Agentic mode below to activate' : wakeSub;
 
     // Compute prefix cache hit rate from Postgres cache_summary (most accurate) or heartbeat usage
     var cs = hist.cacheSummary;
