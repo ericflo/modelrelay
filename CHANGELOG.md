@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Virtual models can serve native `.ninfer` files with NInfer-all. The Muse Glimmer 1.5 preset builds a verified pack from Unsloth UD-IQ4_XS with vision and DFlash2 for four concurrent requests on one RTX 4090.
 - Virtual models can now use Basalt for native `.basalt` packs on RTX Blackwell GPUs and NVIDIA TensorRT-LLM for supported model repositories and directories. Both are available in the dashboard and fleet API.
 
 ### Fixed

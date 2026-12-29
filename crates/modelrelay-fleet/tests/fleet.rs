@@ -282,6 +282,13 @@ async fn idle_fleet_starts_on_the_first_wake_and_coalesces_the_burst() {
 async fn native_servers_place_compatible_gpus_and_pass_the_same_limit_to_the_worker() {
     for (runtime, source, expected_gpu, command, limit) in [
         (
+            RuntimeKind::Ninfer,
+            "org/repo/chat.ninfer@v1",
+            "ada",
+            "exec /opt/ninfer/multi/ninfer-serve",
+            "--max-concurrency 4",
+        ),
+        (
             RuntimeKind::Basalt,
             "org/repo/chat.basalt@v1",
             "blackwell",

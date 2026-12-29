@@ -285,6 +285,32 @@ const ok = (name, cond, extra) => { results.push([cond ? 'PASS' : 'FAIL', name, 
       && b.constraints.disk_gb === 80 && b.scaling.idle_timeout_secs === 7200 && b.scaling.max_instances === 1 && b.scaling.hedge_after_secs === 420
       && b.scaling.max_concurrency === undefined && b.scaling.scale_up_at_concurrency === undefined && b.scaling.scale_up_sustain_secs === undefined && b.dockerfile === undefined, JSON.stringify(b && [b.constraints, b.scaling]));
 
+    calls.length = 0;
+    await p.click('[data-action="new-model"]');
+    await p.fill('#vm-price', '0.47');
+    await p.click('#vm-runtime .seg-btn:has-text("NInfer")');
+    ok('form: NInfer offers a native file or a Muse recipe',
+      (await p.locator('#vm-source').getAttribute('placeholder')).includes('.ninfer') &&
+      (await p.locator('#vm-conc').getAttribute('placeholder')).startsWith('1 '));
+    await p.click('button:has-text("Use Muse Glimmer")');
+    ok('form: applying the preset does not create a model', !calls.some(c => c.path === '/virtual-models'));
+    await p.click('text=See what this would rent');
+    await p.waitForSelector('.model-form .offers .row');
+    const preview4090 = calls.find(c => c.path === '/fleet/offers').body;
+    ok('form: Muse previews a single 4090 and preserves the price ceiling',
+      preview4090.gpu_count === 1 && preview4090.gpu_models.join() === 'RTX 4090' && preview4090.min_cuda_version === '13.0' &&
+      preview4090.min_ram_gb === 32 && preview4090.disk_gb === 64 && preview4090.max_hourly_usd === 0.47);
+    await p.click('.dlg-foot [data-primary]');
+    await p.waitForSelector('.dlg', { state: 'detached' });
+    const muse = calls.find(c => c.method === 'POST' && c.path === '/virtual-models').body;
+    ok('form: Muse uses the pinned Unsloth input, four shared slots and vision',
+      muse.runtime === 'ninfer' && muse.source.endsWith('UD-IQ4_XS.gguf@3fd47b689ebdc2e160b537717cae869a85e1811a') &&
+      muse.args.includes('--kv-page-budget 3640') && muse.args.includes('--vision-residency overlay --vision') &&
+      muse.args.includes('--spec dflash2 --draft-tokens 7') && muse.metadata.reasoning &&
+      muse.context_length === 262144 && muse.scaling.max_concurrency === 4 && muse.scaling.min_instances === 0 &&
+      muse.scaling.max_instances === 1 && muse.scaling.cold_start_timeout_secs === 2400 &&
+      muse.scaling.hedge_after_secs === 0 && muse.scaling.boot_hedge_after_secs === 0, JSON.stringify(muse));
+
     // Editing keeps what the form does not show.
     calls.length = 0;
     await p.locator('.mrow', { hasText: 'acme/qwen3-coder' }).locator('.kebab').click();

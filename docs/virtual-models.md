@@ -122,6 +122,7 @@ path. A link copied from a Hugging Face page is turned back into its path.
 | `vllm` | `vllm/vllm-openai:latest` | A repo, `org/model`, or `org/model@revision` to pin one; or a URL to a directory of model files or an archive of one. |
 | `sglang` | `lmsysorg/sglang:latest` | The same. |
 | `llama_cpp` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | A GGUF repo with a quant, `org/model-GGUF:Q4_K_M`; a path to one file in a repo; or a URL to a `.gguf` file, or to a directory or archive that holds one. |
+| `ninfer` | `ghcr.io/iamwavecut/ninfer-all` pinned to revision `3e1c3bce02b5` | One file such as `org/repo/model.ninfer@revision`, a direct URL ending in `.ninfer`, or the [Muse Glimmer preset](#muse-glimmer-15-30b-on-an-rtx-4090). |
 | `basalt` | Basalt 0.11.0 on `nvidia/cuda:13.0.2-runtime-ubuntu24.04` | One native pack, such as `org/repo/model.basalt@revision`, or a direct URL ending in `.basalt`. |
 | `tensorrt_llm` | `nvcr.io/nvidia/tensorrt-llm/release:1.3.0` | A supported Hugging Face repository, optionally pinned with `@revision`, or a URL to a model directory or an archive of one. |
 | `dockerfile` | The image named by `FROM` | Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as `$MR_MODEL_PATH`; a Hugging Face path is given as `$MR_MODEL_REPO` (with `$MR_MODEL_REVISION` or `$MR_MODEL_QUANT` when present). |
@@ -161,6 +162,74 @@ ModelScope setting use a full local snapshot. Tuned launches also keep the
 local snapshot when the owner configures external SGLang packages, plugins
 or `PYTHONPATH`.
 [SGLang server arguments](https://docs.sglang.io/docs/advanced_features/server_arguments)
+
+### NInfer
+
+Choose **NInfer** on **Models → New virtual model** or set `"runtime": "ninfer"`.
+For a prebuilt model, supply one v3 or v4 `.ninfer` file. The relay checks
+the header before starting the server. To verify the whole file, set
+`env.NINFER_SHA256` to its 64-digit SHA-256. Use `HF_TOKEN` for a private
+Hugging Face file. Split artifacts require a different setup.
+
+The default [NInfer-all image](https://github.com/iamwavecut/ninfer-all/tree/3e1c3bce02b592423dfd287536be1f324d9f87e2)
+is pinned by digest. It needs Linux x86-64, a CUDA 13 capable driver and
+compute capability 7.5, 8.0, 8.6, 8.9 or 12.0. A custom image must provide
+`ninfer-serve` on PATH. The relay supplies the artifact, model ID, loopback
+address, port (8080 by default) and concurrency, and waits for HTTP 200
+on `/health`. Use the corresponding model fields to change those settings.
+For multiple GPUs, the relay supplies `--devices 0,1,…` in order unless
+you specify an order. Up to eight GPUs can form a pipeline.
+
+`context_length` is the per-request `--max-context`. An explicit
+`--max-context` in `args` takes precedence. `scaling.max_concurrency` sets
+the worker and server limits together and defaults to one request. For
+more than eight simultaneous requests, set `--spec none` or `--spec mtp`
+on a compatible model. The overall limit is 64. Check the
+[server options](https://github.com/iamwavecut/ninfer-all/blob/3e1c3bce02b592423dfd287536be1f324d9f87e2/docs/server-options.md)
+for memory and speculative decoding settings.
+
+#### Muse Glimmer 1.5 30B on an RTX 4090
+
+Select **Use Muse Glimmer 1.5 · RTX 4090** to fill in this configuration.
+Choose **See what this would rent** to check current prices before saving.
+
+```json
+{
+  "model_id": "muse-glimmer-1.5-30b-4090",
+  "runtime": "ninfer",
+  "source": "unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf@3fd47b689ebdc2e160b537717cae869a85e1811a",
+  "context_length": 262144,
+  "constraints": {
+    "gpu_count": 1, "gpu_models": ["RTX 4090"], "min_vram_gb": 24,
+    "min_cuda_version": "13.0", "min_cpu_cores": 4, "min_ram_gb": 32, "disk_gb": 64
+  },
+  "scaling": {
+    "min_instances": 0, "max_instances": 1, "max_concurrency": 4,
+    "cold_start_timeout_secs": 2400, "hedge_after_secs": 0, "boot_hedge_after_secs": 0
+  },
+  "args": "--prefill-chunk 512 --kv-dtype int8 --embedding-residency host --kv-page-budget 3640 --vision-residency overlay --vision --spec dflash2 --draft-tokens 7 --lookup-ngram 8 --lookup-draft-tokens 15",
+  "metadata": {
+    "reasoning": true, "supported_reasoning_efforts": ["low", "medium", "high", "xhigh"],
+    "input_modalities": ["text", "image", "video"], "max_output_tokens": 262144
+  }
+}
+```
+
+Four requests share a 3,640 MiB int8 KV page budget. Each can reach
+262,144 tokens including the answer. Several large prompts may queue
+for free pages. Embeddings and the vision overlay use host RAM. The
+preset leaves disk KV caching off.
+
+The exact pinned GGUF above selects a special build in the stock image.
+The rented host downloads the Unsloth language weights, Meta vision
+shard, metadata and DFlash2 assistant, verifies their hashes, then runs
+the NInfer CPU converter. It preserves the GGUF block encodings. Allow
+at least 48 GB of disk during conversion. The host keeps the verified
+pack and removes temporary inputs. A new rental pays for this startup
+time again. To skip conversion, point the same configuration at a
+prebuilt `.ninfer` file accessible to the host. Each conversion writes a new file-set UUID. ModelRelay verifies the
+stable v4 model identity and every object digest, then saves the file's
+own SHA-256 for reuse on that host.
 
 ### Basalt
 
@@ -285,7 +354,7 @@ a changed file. A refused range starts a fresh download. Failures that
 transfer no data retain their retry backoff.
 
 A source with no model behind it (nothing at the URL, a directory with no
-weights, or an invalid Basalt pack) stops the model as
+weights, or an invalid NInfer or Basalt pack) stops the model as
 `blocked` with the reason, and nothing more is rented until it is saved again.
 
 Optional fields for any type:
@@ -308,6 +377,7 @@ instances as `HF_TOKEN`, for gated and private repos.
 checked against a list of known options, so anything
 [vLLM](https://docs.vllm.ai/en/latest/cli/serve/),
 [SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments),
+[NInfer](https://github.com/iamwavecut/ninfer-all/blob/3e1c3bce02b592423dfd287536be1f324d9f87e2/docs/server-options.md),
 [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md),
 [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve/trtllm-serve.html) or
 [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
@@ -564,7 +634,7 @@ the fleet can try new stock and still give a previously listed fallback a turn.
 |---|---|---|
 | `min_instances` | 0 | Machines kept rented with no requests. Above 0 costs money around the clock. |
 | `max_instances` | 1 | The most machines at once. A second rented beside a slow one (`hedge_after_secs`) is not counted here, nor is one that takes over from a machine started before the model changed; both are counted against the account's limits. |
-| `max_concurrency` | 1 for Basalt, 4 for llama.cpp and Dockerfile, 16 for vLLM, SGLang and TensorRT-LLM | Hard limit on simultaneous requests per machine. |
+| `max_concurrency` | 1 for NInfer and Basalt, 4 for llama.cpp and Dockerfile, 16 for vLLM, SGLang and TensorRT-LLM | Hard limit on simultaneous requests per machine. |
 | `scale_up_at_concurrency` | Unset | Start another machine when queued and in-flight requests reach this average per machine. Accepts a whole number from 1 through `max_concurrency`. Leave it unset to wait until demand exceeds capacity. |
 | `scale_up_sustain_secs` | 0 | Seconds of continuous demand required for each additional replica (0–7200). Zero starts immediately. |
 | `idle_timeout_secs` | 600 | How long a machine with nothing to do is kept. |

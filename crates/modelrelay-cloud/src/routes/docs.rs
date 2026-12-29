@@ -712,10 +712,11 @@ const DOC_VIRTUAL: &str = r#"
   <thead><tr><th>Field</th><th>What it is</th></tr></thead>
   <tbody>
     <tr><td><strong>Model ID</strong></td><td>The name clients send as <code>model</code>, such as <code>acme/chat</code>.</td></tr>
-    <tr><td><strong>Served&nbsp;by</strong></td><td>vLLM, SGLang, llama.cpp, Basalt, TensorRT-LLM, or a Dockerfile of your own.</td></tr>
-    <tr><td><strong>Weights</strong></td><td>A Hugging Face path (<code>org/model</code>, or <code>org/model-GGUF:Q4_K_M</code> for llama.cpp), or a URL to the files. Basalt needs a single <code>.basalt</code> pack and an RTX Blackwell GPU. TensorRT-LLM takes a supported model repository or directory. A Dockerfile need not have any.</td></tr>
+    <tr><td><strong>Served&nbsp;by</strong></td><td>vLLM, SGLang, llama.cpp, NInfer, Basalt, TensorRT-LLM, or a Dockerfile of your own.</td></tr>
+    <tr><td><strong>Weights</strong></td><td>A Hugging Face path (<code>org/model</code>, or <code>org/model-GGUF:Q4_K_M</code> for llama.cpp), or a URL to the files. NInfer takes one <code>.ninfer</code> file or the Muse preset below. Basalt needs a single <code>.basalt</code> pack and an RTX Blackwell GPU. TensorRT-LLM takes a supported model repository or directory. A Dockerfile need not have any.</td></tr>
   </tbody>
 </table></div>
+<p>For Muse Glimmer, choose <strong>NInfer</strong> and then <strong>Use Muse Glimmer 1.5 · RTX 4090</strong>. The rented machine builds a verified pack from Unsloth UD-IQ4_XS with vision and DFlash2. Four slots share 3,640 MiB of int8 KV cache. Each request can reach 262,144 tokens, though large prompts may queue. Supply a prebuilt <code>.ninfer</code> file to skip conversion on a new machine.</p>
 <p><strong>See what this would rent</strong> lists the machines that match right now, cheapest first, without renting anything. <strong>Server options</strong> takes any argument, environment variable or file for the model server, exactly as you type it.</p>
 <p>The same with an API key:</p>
 <div class="code-shell">
@@ -749,7 +750,7 @@ const DOC_VIRTUAL: &str = r#"
     <tr><td><strong>Always keep</strong></td><td>0</td><td>Machines kept rented with no requests. Above 0 costs money around the clock.</td></tr>
     <tr><td><strong>Rent at most</strong></td><td>1</td><td>The most machines at once. Set this above 1 to allow scaling up.</td></tr>
     <tr><td><strong>Give back after idle for</strong></td><td>10 minutes</td><td>How long a machine with nothing to do is kept.</td></tr>
-    <tr><td><strong>Requests at once per machine</strong></td><td>1 for Basalt, 4 for llama.cpp and Dockerfile, 16 for vLLM, SGLang and TensorRT-LLM</td><td>How many requests one machine can serve at a time.</td></tr>
+    <tr><td><strong>Requests at once per machine</strong></td><td>1 for NInfer and Basalt, 4 for llama.cpp and Dockerfile, 16 for vLLM, SGLang and TensorRT-LLM</td><td>How many requests one machine can serve at a time.</td></tr>
     <tr><td><strong>Start another machine at</strong></td><td>Wait for overflow</td><td>Set <code>scaling.scale_up_at_concurrency</code> to start another machine when queued and active requests reach this average per machine. With a limit of 16 and a threshold of 12, the second machine starts at 12 requests and the third at 24. Each can still serve 16 at once.</td></tr>
     <tr><td><strong>Sustain demand for (seconds)</strong></td><td>0</td><td>Set <code>scaling.scale_up_sustain_secs</code> to require this many seconds of demand before each extra machine starts. A dip below the threshold resets the timer. Cold starts and minimums stay immediate.</td></tr>
   </tbody>

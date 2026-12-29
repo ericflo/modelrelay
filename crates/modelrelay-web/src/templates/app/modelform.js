@@ -8,12 +8,14 @@
   if (!MR || !L) return;
   var el = MR.el, fmt = MR.fmt;
 
-  var RUNTIMES = ['vllm', 'sglang', 'llama_cpp', 'basalt', 'tensorrt_llm', 'dockerfile'];
+  var RUNTIMES = ['vllm', 'sglang', 'llama_cpp', 'ninfer', 'basalt', 'tensorrt_llm', 'dockerfile'];
   // Preview the same machines that runtime::apply_machine_defaults will select.
   var BASALT_GPUS = ['RTX 5090', 'RTX 5080', 'RTX 5070', 'RTX 5060', 'RTX 5050',
     'RTX PRO 6000 Blackwell', 'RTX PRO 5000 Blackwell', 'RTX PRO 4500 Blackwell', 'RTX PRO 4000 Blackwell'];
   var CLOUDS = ['runpod', 'vast', 'lium', 'salad', 'clore'];
+  var MUSE_GGUF = 'unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf@3fd47b689ebdc2e160b537717cae869a85e1811a';
   var SOURCE_HELP = {
+    ninfer: 'A single .ninfer artifact on Hugging Face or at a direct URL. The stock image needs CUDA 13. Set NINFER_SHA256 in Environment to check a prebuilt file.',
     basalt: 'A single .basalt pack in a Hugging Face repo or at a direct URL. Requires an RTX Blackwell GPU and CUDA 13. GGUF files cannot be used here.',
     tensorrt_llm: 'A supported Hugging Face repository (optionally pinned with @revision), or a URL to a model directory or archive. The default image uses CUDA 13.',
     vllm: 'A Hugging Face repo such as Qwen/Qwen2.5-7B-Instruct (add @revision to pin one), or an http(s) URL to a directory of model files or an archive of one.',
@@ -22,6 +24,7 @@
     dockerfile: 'Optional. A URL to a file, an archive or a directory is downloaded and its path given to your server as $MR_MODEL_PATH; a Hugging Face path is given as $MR_MODEL_REPO.'
   };
   var SOURCE_HINT = {
+    ninfer: 'org/repo/model.ninfer@revision',
     basalt: 'jesdga/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt',
     tensorrt_llm: 'Qwen/Qwen3-8B',
     vllm: 'Qwen/Qwen2.5-7B-Instruct', sglang: 'Qwen/Qwen2.5-7B-Instruct',
@@ -30,6 +33,7 @@
   // Where each server documents its options, an example of setting some,
   // and one that takes a file.
   var OPTIONS = {
+    ninfer: { url: 'https://github.com/iamwavecut/ninfer-all/blob/3e1c3bce02b592423dfd287536be1f324d9f87e2/docs/server-options.md', example: '--prefill-chunk 512 --kv-dtype int8' },
     basalt: { url: 'https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md', example: '--kv-pool full' },
     tensorrt_llm: { url: 'https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve/trtllm-serve.html', example: '--max_num_tokens 8192', file: '--config' },
     vllm: { url: 'https://docs.vllm.ai/en/latest/cli/serve/', example: '--enable-auto-tool-choice --tool-call-parser hermes\n--gpu-memory-utilization 0.92', file: '--chat-template' },
@@ -118,6 +122,44 @@
     var sourceHelp = el('div', 'field-help');
     var sourceField = L.field('Weights', source, sourceHelp);
     basics.appendChild(sourceField);
+    var muse = el('div', 'field');
+    var preset = MR.button('Use Muse Glimmer 1.5 · RTX 4090', 'btn btn-sm btn-secondary', applyMuse);
+    muse.appendChild(preset);
+    muse.appendChild(el('div', 'field-help', 'Builds a verified pack from Unsloth UD-IQ4_XS with vision and DFlash2 on the rented host. The first start takes longer. Four slots share 3,640 MiB of int8 KV cache. Each request can reach 262,144 tokens, but long prompts may queue.'));
+    basics.appendChild(muse);
+    function syncMuse() {
+      var selected = runtime === 'ninfer' && source.value.trim() === MUSE_GGUF;
+      preset.hidden = !!model || selected;
+      muse.hidden = runtime !== 'ninfer' || (!!model && !selected);
+    }
+    source.addEventListener('input', syncMuse);
+    function applyMuse() {
+      if (!id.value.trim()) id.value = 'muse-glimmer-1.5-30b-4090';
+      source.value = MUSE_GGUF;
+      image.value = port.value = health.value = '';
+      ctx.value = '262144';
+      args.value = '--prefill-chunk 512 --kv-dtype int8 --embedding-residency host\n' +
+        '--kv-page-budget 3640 --vision-residency overlay --vision\n' +
+        '--spec dflash2 --draft-tokens 7 --lookup-ngram 8 --lookup-draft-tokens 15';
+      meta.value = JSON.stringify({ reasoning: true, supported_reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        input_modalities: ['text', 'image', 'video'], max_output_tokens: 262144 }, null, 2);
+      gpus.value = '1';
+      gpuModels.value = 'RTX 4090';
+      vram.value = '24';
+      cpu.value = '4';
+      ram.value = '32';
+      disk.value = '64';
+      minCuda.value = '13.0';
+      min.value = hedge.value = bootHedge.value = '0';
+      max.value = '1';
+      conc.value = '4';
+      scaleUp.value = sustain.value = '';
+      cold.__wrap.querySelector('select').value = '1';
+      cold.value = '40';
+      hwMore.node.open = scMore.node.open = so.node.open = adv.node.open = true;
+      MR.clear(offers);
+      syncRuntime();
+    }
     var docker = L.textarea(m.dockerfile, { rows: 6, placeholder: DOCKERFILE_EXAMPLE, id: 'vm-dockerfile' });
     var dockerField = L.field('Dockerfile', docker, 'The relay takes the image from FROM and replays ENV, WORKDIR, RUN, EXPOSE and the start command on the rented machine. Nothing is built, so COPY from a build context and multi-stage builds are not supported.');
     basics.appendChild(dockerField);
@@ -202,7 +244,7 @@
     limits.appendChild(L.field('Start another machine at', scaleUp, scaleHelp));
     limits.appendChild(L.field('Sustain demand for (seconds)', sustain, 'Demand must stay high this long before each extra machine starts. A dip resets the timer. Leave blank for immediate scaling.'));
     function defaultConcurrency() {
-      if (runtime === 'basalt') return 1;
+      if (runtime === 'basalt' || runtime === 'ninfer') return 1;
       return runtime === 'vllm' || runtime === 'sglang' || runtime === 'tensorrt_llm' ? 16 : 4;
     }
     function syncScaling() {
@@ -313,13 +355,14 @@
     adv.body.appendChild(L.field('Fields in the model list', meta, 'A JSON object added to this model’s entry in /v1/models, for what its server cannot say for itself: that it reasons, that it takes images. Clients such as Pi set themselves up from the list. Changing these restarts nothing.'));
 
     function defaultCuda() {
-      return runtime === 'basalt' || (runtime === 'tensorrt_llm' && !image.value.trim()) ? '13.0' : '';
+      return runtime === 'basalt' || ((runtime === 'tensorrt_llm' || runtime === 'ninfer') && !image.value.trim()) ? '13.0' : '';
     }
     function syncCudaHint() {
       minCuda.placeholder = defaultCuda() ? '13.0 (server default)' : 'Any — or 12.8';
     }
     image.addEventListener('input', syncCudaHint);
     function syncRuntime() {
+      syncMuse();
       syncScaling();
       syncCudaHint();
       gpuModels.placeholder = runtime === 'basalt' ? 'RTX Blackwell (server default)' : 'Any — or RTX 4090, A6000';
@@ -340,7 +383,9 @@
         link.target = '_blank';
         link.rel = 'noopener';
         argsHelp.appendChild(link);
-        argsHelp.appendChild(document.createTextNode(', typed as on a command line; quotes work as in a shell. One the relay sets itself, such as the port or the context length, is left to you when you set it here.'));
+        argsHelp.appendChild(document.createTextNode(runtime === 'ninfer'
+          ? ', typed as on a command line. Set the model, port and concurrency in their own fields. Above eight slots, set --spec none or --spec mtp.'
+          : ', typed as on a command line; quotes work as in a shell. One the relay sets itself, such as the port or the context length, is left to you when you set it here.'));
       } else {
         argsHelp.appendChild(document.createTextNode('Added to the end of the Dockerfile’s start command, typed as on a command line; quotes work as in a shell.'));
       }
@@ -389,6 +434,7 @@
           throw fault(minCuda, '“' + cuda + '” is not a valid minimum CUDA version (use e.g. 12.8 or 13.0).');
         }
         if (runtime === 'basalt' && maj < 13) throw fault(minCuda, 'Basalt needs CUDA 13.0 or newer.');
+        if (runtime === 'ninfer' && !image.value.trim() && maj < 13) throw fault(minCuda, 'The stock NInfer image needs CUDA 13.0 or newer.');
         out.min_cuda_version = cuda;
       } else {
         delete out.min_cuda_version;
@@ -421,7 +467,7 @@
         boot_hedge_after_secs: bootHedge.__secs()
       });
       var each = L.num(conc);
-      var cap = runtime === 'basalt' ? 64 : 4096;
+      var cap = runtime === 'basalt' || runtime === 'ninfer' ? 64 : 4096;
       if (each !== null && (!Number.isInteger(each) || each < 1 || each > cap)) {
         throw fault(conc, 'Requests at once per machine must be a whole number from 1 to ' + cap + '.');
       }

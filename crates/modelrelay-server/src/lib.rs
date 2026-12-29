@@ -5015,13 +5015,20 @@ fn sanitize_model_metadata(
     let allow_all = allowed.contains("*");
     let mut cleaned = ModelMetadataMap::new();
 
-    for (raw_id, obj) in metadata {
+    for (raw_id, mut obj) in metadata {
         if cleaned.len() >= MAX_MODEL_METADATA_ENTRIES {
             break;
         }
         let id = raw_id.trim();
         if id.is_empty() || (!allow_all && !allowed.contains(id)) {
             continue;
+        }
+        // NInfer puts the server command in status.args, and on an unloaded
+        // model it can include a local path and the last startup error.
+        // Strip those before metadata is published or cached by the fleet.
+        if obj.get("owned_by").and_then(serde_json::Value::as_str) == Some("ninfer") {
+            obj.remove("status");
+            obj.remove("path");
         }
         if serde_json::to_string(&obj)
             .is_ok_and(|serialized| serialized.len() <= MAX_MODEL_METADATA_BYTES)
@@ -5058,6 +5065,22 @@ mod tests {
         HeaderMap, ModelMetadataMap, ModelsUpdateMessage, ProviderRouting, RegisterMessage,
     };
     use std::time::Duration;
+
+    #[test]
+    fn ninfer_listing_keeps_capabilities_and_omits_launcher_details() {
+        let metadata: ModelMetadataMap = serde_json::from_value(serde_json::json!({
+            "muse": {"owned_by":"ninfer", "context_window":262_144, "modalities":{"vision":true},
+                     "status":{"args":["--admin-token","secret"]}, "path":"/private/model.ninfer"},
+            "other": {"owned_by":"other", "status":"ready"}
+        }))
+        .unwrap();
+        let clean = super::sanitize_model_metadata(metadata, &["muse".into(), "other".into()]);
+        assert!(!clean["muse"].contains_key("status"));
+        assert!(!clean["muse"].contains_key("path"));
+        assert_eq!(clean["muse"]["context_window"], 262_144);
+        assert_eq!(clean["muse"]["modalities"]["vision"], true);
+        assert_eq!(clean["other"]["status"], "ready");
+    }
 
     fn register_message(
         worker_name: &str,

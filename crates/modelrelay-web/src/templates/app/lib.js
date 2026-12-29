@@ -7,7 +7,7 @@
   var el = MR.el, clear = MR.clear, fmt = MR.fmt;
   var L = MR.lib = {};
 
-  var RUNTIMES = { vllm: 'vLLM', sglang: 'SGLang', llama_cpp: 'llama.cpp', basalt: 'Basalt', tensorrt_llm: 'TensorRT-LLM', dockerfile: 'Dockerfile' };
+  var RUNTIMES = { vllm: 'vLLM', sglang: 'SGLang', llama_cpp: 'llama.cpp', ninfer: 'NInfer', basalt: 'Basalt', tensorrt_llm: 'TensorRT-LLM', dockerfile: 'Dockerfile' };
   var CLOUDS = { runpod: 'RunPod', vast: 'Vast.ai', lium: 'Lium', salad: 'SaladCloud', clore: 'Clore.ai', huggingface: 'Hugging Face' };
   L.RUNTIMES = RUNTIMES;
   L.CLOUDS = CLOUDS;

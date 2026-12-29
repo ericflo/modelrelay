@@ -604,6 +604,7 @@ mod tests {
             "'vllm'",
             "'sglang'",
             "'llama_cpp'",
+            "'ninfer'",
             "'basalt'",
             "'tensorrt_llm'",
             "'dockerfile'",

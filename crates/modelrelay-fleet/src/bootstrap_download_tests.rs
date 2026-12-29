@@ -1526,6 +1526,71 @@ fn a_directory_of_checkpoints_is_refused_and_a_directory_of_one_is_that_one() {
 }
 
 #[test]
+fn ninfer_accepts_v3_and_v4_but_refuses_sidecars_and_other_weights() {
+    let files = host(|path, _| match path {
+        "/v3.ninfer" => body("NINFER\0\u{3}<html> in a tokenizer"),
+        "/v4.ninfer" => body("NINFER\0\u{4}data"),
+        "/part.ninfer" => body("NINPRT\0\u{3}part"),
+        "/bad.ninfer" => body("GGUF\u{3}other weights"),
+        _ => None,
+    });
+    for version in ["v3", "v4"] {
+        let got = download(
+            &format!("{}/{version}.ninfer?download=1", files.url),
+            "mr_require_ninfer",
+        );
+        assert_eq!(
+            got.outcome.as_ref().unwrap(),
+            &format!("download/{version}.ninfer")
+        );
+    }
+    let mismatch = download(
+        &format!("{}/v4.ninfer", files.url),
+        &format!("NINFER_SHA256={} mr_require_ninfer", "0".repeat(64)),
+    );
+    assert_eq!(
+        mismatch.outcome.as_ref().unwrap_err(),
+        "the NInfer artifact does not match NINFER_SHA256"
+    );
+    for file in ["part", "bad"] {
+        let got = download(&format!("{}/{file}.ninfer", files.url), "mr_require_ninfer");
+        assert_eq!(
+            got.outcome.as_ref().unwrap_err(),
+            "the model's source is not a single NInfer v3 or v4 artifact"
+        );
+    }
+}
+
+#[test]
+fn muse_reuses_a_verified_pack_and_rebuilds_a_corrupt_one() {
+    let recipe = include_str!("runtime/ninfer_muse.sh");
+    let setup = r#"
+        dir=$(mr_model_dir)
+        mkdir -p "$dir"
+        cached="$dir/muse-3e1c3bce02b5.ninfer"
+        printf 'NINFER\0\4test' > "$cached"
+        sha256sum "$cached" | cut -d' ' -f1 > "$cached.sha256"
+        mr_fetch() { mr_fail "tried to download $1"; }
+    "#;
+    let reused = prepare_with(STAGE2, &format!("{setup}\n{recipe}\nmr_require_ninfer"));
+    assert_eq!(
+        reused.outcome.as_deref(),
+        Ok("model/muse-3e1c3bce02b5.ninfer")
+    );
+    let rebuild = prepare_with(
+        STAGE2,
+        &format!("{setup}\necho bad >> \"$cached\"\n{recipe}"),
+    );
+    assert!(
+        rebuild
+            .outcome
+            .as_ref()
+            .unwrap_err()
+            .starts_with("tried to download https://github.com/astral-sh/uv/")
+    );
+}
+
+#[test]
 fn basalt_checks_the_pack_header_and_skips_directory_detection() {
     let files = host(|path, _| match path {
         "/model.basalt" => body("BASALTMF\u{1}<html> in a tokenizer"),

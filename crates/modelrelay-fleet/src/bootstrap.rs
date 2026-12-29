@@ -1244,8 +1244,8 @@ mr_download_model() {
   if [ -n "${file:-}" ]; then
     magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
     MR_MODEL_PATH="$file"
-    if [ "$magic" = 47475546 ] || mr_is_basalt_pack; then
-      : # Single-file GGUF and Basalt packs are used as they are.
+    if [ "$magic" = 47475546 ] || mr_is_basalt_pack || mr_is_ninfer; then
+      : # Single-file GGUF, Basalt and NInfer weights are used as they are.
     elif [ "$magic" = 504b0304 ]; then
       mr_phase unpacking "$name"
       mkdir -p "$dir"
@@ -1303,6 +1303,24 @@ mr_require_model_dir() {
     return 0
   fi
   mr_fail "the source must be a directory of model files, or a tar or zip archive of one"
+}
+
+# The first eight bytes identify an NInfer v3 or v4 artifact. Exclude
+# auxiliary shards, which cannot be loaded as the main model.
+mr_is_ninfer() {
+  [ -f "$MR_MODEL_PATH" ] || return 1
+  case "$(head -c 8 "$MR_MODEL_PATH" | od -An -tx1 | tr -d ' \n')" in
+    4e494e4645520003|4e494e4645520004) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+mr_require_ninfer() {
+  mr_is_ninfer || mr_fail "the model's source is not a single NInfer v3 or v4 artifact"
+  if [ -n "${NINFER_SHA256:-}" ]; then
+    printf '%s  %s\n' "$NINFER_SHA256" "$MR_MODEL_PATH" | sha256sum -c - ||
+      mr_fail "the NInfer artifact does not match NINFER_SHA256"
+  fi
 }
 
 mr_is_basalt_pack() {
@@ -1603,6 +1621,11 @@ mod tests {
             spec(RuntimeKind::Sglang, "org/model@rev"),
             spec(RuntimeKind::LlamaCpp, "org/repo-GGUF:Q4_K_M"),
             spec(RuntimeKind::LlamaCpp, "https://example.com/model.gguf"),
+            spec(RuntimeKind::Ninfer, "org/model/file.ninfer@v1"),
+            spec(
+                RuntimeKind::Ninfer,
+                "unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf@3fd47b689ebdc2e160b537717cae869a85e1811a",
+            ),
             spec(RuntimeKind::Basalt, "org/model/file.basalt@v1"),
             spec(RuntimeKind::TensorRtLlm, "https://example.com/model/"),
             spec(RuntimeKind::TensorRtLlm, "org/model@v2"),

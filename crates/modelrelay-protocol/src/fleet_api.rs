@@ -25,6 +25,8 @@ pub enum RuntimeKind {
     /// llama.cpp's `llama-server`, for GGUF files and quantizations.
     #[serde(alias = "llamacpp", alias = "llama.cpp")]
     LlamaCpp,
+    /// NInfer-all's native OpenAI-compatible server.
+    Ninfer,
     /// Basalt for single-file packs on Blackwell RTX GPUs.
     Basalt,
     /// NVIDIA TensorRT-LLM's OpenAI-compatible server.
@@ -36,10 +38,11 @@ pub enum RuntimeKind {
 
 impl RuntimeKind {
     /// Every runtime, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Vllm,
         Self::Sglang,
         Self::LlamaCpp,
+        Self::Ninfer,
         Self::Basalt,
         Self::TensorRtLlm,
         Self::Dockerfile,
@@ -52,6 +55,7 @@ impl RuntimeKind {
             Self::Vllm => "vllm",
             Self::Sglang => "sglang",
             Self::LlamaCpp => "llama_cpp",
+            Self::Ninfer => "ninfer",
             Self::Basalt => "basalt",
             Self::TensorRtLlm => "tensorrt_llm",
             Self::Dockerfile => "dockerfile",
@@ -65,6 +69,7 @@ impl RuntimeKind {
             Self::Vllm => "vLLM",
             Self::Sglang => "SGLang",
             Self::LlamaCpp => "llama.cpp",
+            Self::Ninfer => "NInfer",
             Self::Basalt => "Basalt",
             Self::TensorRtLlm => "TensorRT-LLM",
             Self::Dockerfile => "Dockerfile",

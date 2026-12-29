@@ -652,7 +652,7 @@ curl -N {relay_url}/v1/chat/completions \
         <div class="cap-card">
           <div class="cap-tag">GPUs rented on demand</div>
           <h3>Virtual models</h3>
-          <p>Give a model an ID and say what it needs. The first request rents a GPU from your own RunPod, Vast.ai, Lium, SaladCloud or Clore.ai account, starts vLLM, SGLang, llama.cpp, Basalt, TensorRT-LLM or your Dockerfile on it, and gives the machine back when it has been idle.</p>
+          <p>Give a model an ID and say what it needs. The first request rents a GPU from your own RunPod, Vast.ai, Lium, SaladCloud or Clore.ai account, starts vLLM, SGLang, llama.cpp, NInfer, Basalt, TensorRT-LLM or your Dockerfile on it, and gives the machine back when it has been idle.</p>
           <ul>
             <li>Nothing is rented, and nothing is spent, until a request arrives</li>
             <li>The cheapest machine that fits, and more of them under load</li>

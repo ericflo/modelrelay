@@ -7,7 +7,7 @@ export type CloudKind = "runpod" | "vast" | "lium" | "salad" | "clore";
 
 export type CredentialProvider = CloudKind | "huggingface";
 
-export type RuntimeKind = "vllm" | "sglang" | "llama_cpp" | "basalt" | "tensorrt_llm" | "dockerfile";
+export type RuntimeKind = "vllm" | "sglang" | "llama_cpp" | "ninfer" | "basalt" | "tensorrt_llm" | "dockerfile";
 
 export type OrchestratorMode = "deterministic" | "agentic";
 

@@ -34,6 +34,8 @@ pub const SGLANG_IMAGE: &str = "lmsysorg/sglang:latest";
 /// Default image for llama.cpp.
 pub const LLAMA_CPP_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-cuda";
 
+/// NInfer-all CUDA 13.4, Linux amd64, upstream revision 3e1c3bce02b5.
+pub const NINFER_IMAGE: &str = "ghcr.io/iamwavecut/ninfer-all@sha256:91bc6507b775cdb515a730f0bdef4ad3f0ed7fdd50eb473b1a32642f527b13d2";
 /// CUDA base for Basalt's Linux release.
 pub const BASALT_IMAGE: &str = "nvidia/cuda:13.0.2-runtime-ubuntu24.04";
 /// NVIDIA's release image includes the `trtllm-serve` command.
@@ -44,7 +46,8 @@ pub const TENSORRT_LLM_IMAGE: &str = "nvcr.io/nvidia/tensorrt-llm/release:1.3.0"
 pub(crate) fn apply_machine_defaults(spec: &mut VirtualModelSpec) {
     let need = &mut spec.constraints;
     if spec.runtime == RuntimeKind::Basalt
-        || (spec.runtime == RuntimeKind::TensorRtLlm && spec.image.is_none())
+        || (matches!(spec.runtime, RuntimeKind::TensorRtLlm | RuntimeKind::Ninfer)
+            && spec.image.is_none())
     {
         need.min_cuda_version.get_or_insert_with(|| "13.0".into());
     }
@@ -70,7 +73,7 @@ pub(crate) fn apply_machine_defaults(spec: &mut VirtualModelSpec) {
 pub const fn default_concurrency(runtime: RuntimeKind) -> u32 {
     match runtime {
         RuntimeKind::Vllm | RuntimeKind::Sglang | RuntimeKind::TensorRtLlm => 16,
-        RuntimeKind::Basalt => 1,
+        RuntimeKind::Basalt | RuntimeKind::Ninfer => 1,
         RuntimeKind::LlamaCpp | RuntimeKind::Dockerfile => 4,
     }
 }
@@ -122,6 +125,7 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         RuntimeKind::Vllm => vllm(spec, &source)?,
         RuntimeKind::Sglang => sglang(spec, &source)?,
         RuntimeKind::LlamaCpp => llama_cpp(spec, &source)?,
+        RuntimeKind::Ninfer => ninfer::plan(spec, &source)?,
         RuntimeKind::Basalt => basalt(spec, &source)?,
         RuntimeKind::TensorRtLlm => tensorrt_llm(spec, &source)?,
         RuntimeKind::Dockerfile => dockerfile(spec, &source)?,
@@ -152,6 +156,7 @@ pub fn plan(spec: &VirtualModelSpec) -> Result<RuntimePlan, String> {
         }
         let name = match spec.runtime {
             RuntimeKind::LlamaCpp => ["--alias", "-a"].as_slice(),
+            RuntimeKind::Ninfer => ["--model-id"].as_slice(),
             RuntimeKind::Basalt => ["--alias"].as_slice(),
             _ => ["--served-model-name"].as_slice(),
         };
@@ -234,7 +239,7 @@ pub fn configured_context(spec: &VirtualModelSpec) -> Option<u32> {
         RuntimeKind::Vllm => &["--max-model-len"],
         RuntimeKind::Sglang => &["--context-length"],
         RuntimeKind::LlamaCpp => &["--ctx-size", "-c"],
-        RuntimeKind::Basalt => &["--max-context"],
+        RuntimeKind::Basalt | RuntimeKind::Ninfer => &["--max-context"],
         RuntimeKind::TensorRtLlm => &["--max-seq-len"],
         RuntimeKind::Dockerfile => &[],
     };
@@ -604,6 +609,7 @@ fn download(spec: &VirtualModelSpec, source: &ModelSource) -> String {
             RuntimeKind::LlamaCpp
             | RuntimeKind::Dockerfile
             | RuntimeKind::Basalt
+            | RuntimeKind::Ninfer
             | RuntimeKind::TensorRtLlm => false,
         }
     {
@@ -959,6 +965,8 @@ fn llama_cpp(spec: &VirtualModelSpec, source: &ModelSource) -> Result<RuntimePla
     }
     Ok(plan)
 }
+
+mod ninfer;
 
 // The upstream Basalt image is built locally. Install its pinned release
 // and locked Python environment on the CUDA runtime image instead.
