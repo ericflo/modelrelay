@@ -83,6 +83,43 @@ describe("PostgresStorage — official @earendil-works/pi-durable Storage confor
     });
   }
 
+  it("counts all root compactions past 2,000 entries and advances once per new head", async () => {
+    const pool = pgliteAdapter(sharedPg, { ownsDb: false });
+    const namespace = "ledger";
+    const storage = await PostgresStorage.open(pool, { namespace });
+    const harness = await Harness.open(
+      storage, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT,
+    );
+    const root = await harness.root(BACKGROUND_CONTEXT);
+    const read = () => storage.inspectRootLedger(root.id);
+    assert.equal((await read()).compactionCount, 0);
+    // Only the first two head markers are compactions. A reset is a different kind.
+    await pool.query(
+      `INSERT INTO mr_agent_durable_entries (namespace, id, conversation_id, head, commit_seq, record)
+       SELECT $1, n, $2, CASE WHEN n <= 12 THEN n-1 END, n,
+         CASE WHEN n <= 11 THEN '{"kind":"pi.compaction"}'
+              WHEN n = 12 THEN '{"kind":"pi.reset"}' ELSE '{"kind":"pi.user"}' END
+       FROM generate_series(10, 2030) n`,
+      [namespace, root.id],
+    );
+    const initial = { latestEntryId: 2030, latestCompactionId: 11, compactionCount: 2 };
+    assert.deepEqual(await read(), initial);
+    assert.deepEqual(await read(), initial);
+    await pool.query(
+      `INSERT INTO mr_agent_durable_entries (namespace, id, conversation_id, head, commit_seq, record)
+       VALUES ($1, 2031, $2, 2020, 2031, '{"kind":"pi.compaction"}'),
+              ($1, 2032, $3, 2020, 2032, '{"kind":"pi.compaction"}'),
+              ('other-ledger', 2033, $2, 2020, 2033, '{"kind":"pi.compaction"}')`,
+      [namespace, root.id, root.id + 1],
+    );
+    const advanced = { latestEntryId: 2031, latestCompactionId: 2031, compactionCount: 3 };
+    assert.deepEqual(await Promise.all([read(), read()]), [advanced, advanced]);
+    await harness.close(BACKGROUND_CONTEXT);
+    const reopened = await PostgresStorage.open(pool, { namespace });
+    assert.deepEqual(await reopened.inspectRootLedger(root.id), advanced);
+    await reopened.close(BACKGROUND_CONTEXT);
+  });
+
   it("isolates multiple accounts in shared Postgres tables and persists across reopen", async () => {
     const pool = pgliteAdapter(sharedPg, { ownsDb: false });
     const storageA = await PostgresStorage.open(pool, { namespace: "acct-alpha" });

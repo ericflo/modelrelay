@@ -1078,11 +1078,14 @@ export class AgenticWorkloadManager {
     if (!this.root) {
       return { latestEntryId: 0, latestCompactionId: 0, compactionCount: 0 };
     }
+    if (this.storage instanceof PostgresStorage) {
+      return this.storage.inspectRootLedger(this.root.id);
+    }
     let latestEntryId = 0;
     let latestCompactionId = 0;
     let compactionCount = 0;
     let cursor: Record<string, any> | undefined;
-    for (let pages = 0; pages < 20; pages++) {
+    for (;;) {
       const page = await this.root.entries({ order: "descending" }, 100, cursor, BACKGROUND_CONTEXT);
       for (const entry of page.items) {
         if (latestEntryId === 0) {

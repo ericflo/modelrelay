@@ -14,6 +14,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { apply, type Op } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
+  CompactionEntry,
   StorageRequestError,
   type CommitResult,
   type ConversationId,
@@ -1022,6 +1023,13 @@ export class PostgresStorage implements Storage {
   private readsDrained: (() => void) | undefined;
   private commitQueue: Promise<unknown> = Promise.resolve();
 
+  private rootLedger?: {
+    conversationId: ConversationId;
+    latestEntryId: number;
+    latestCompactionId: number;
+    compactionCount: number;
+  };
+
   private constructor(
     pool: PgPoolLike,
     tables: PgTables,
@@ -1252,6 +1260,41 @@ export class PostgresStorage implements Storage {
     context?: Context,
   ): Promise<{ readonly entry: EntryRecord; readonly commitSeq: Seq } | undefined> {
     return this.admitRead(() => this.readEntry(idOrConversationId, idOrContext, context));
+  }
+
+  /**
+   * The root conversation has no inherited entries. Read its tail and count
+   * only compaction heads in the same snapshot. After the first read, the
+   * append-only entry IDs let us skip everything already counted.
+   */
+  inspectRootLedger(conversationId: ConversationId) {
+    return this.admitRead(async () => {
+      const previous = this.rootLedger?.conversationId === conversationId ? this.rootLedger : undefined;
+      const { rows } = await this.pool.query<{
+        tail: string | null;
+        latest: string | null;
+        added: string;
+      }>(
+        `SELECT (SELECT max(id) FROM ${this.tables.entries}
+                 WHERE namespace = $1 AND conversation_id = $2) AS tail,
+                max(id) AS latest, count(*) AS added
+         FROM ${this.tables.entries}
+         WHERE namespace = $1 AND conversation_id = $2 AND head IS NOT NULL
+           AND id > $3 AND record::json->>'kind' = $4`,
+        [this.namespace, conversationId, previous?.latestEntryId ?? 0, CompactionEntry.kind],
+      );
+      const row = rows[0]!;
+      const ledger = {
+        latestEntryId: Number(row.tail ?? 0),
+        latestCompactionId: Number(row.latest ?? previous?.latestCompactionId ?? 0),
+        compactionCount: (previous?.compactionCount ?? 0) + Number(row.added),
+      };
+      // Concurrent reports can finish out of order.
+      if (!this.rootLedger || ledger.latestEntryId >= this.rootLedger.latestEntryId) {
+        this.rootLedger = { conversationId, ...ledger };
+      }
+      return ledger;
+    });
   }
 
   findLatestHeadMarker(
