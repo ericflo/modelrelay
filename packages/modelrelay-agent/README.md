@@ -11,6 +11,24 @@ An optional LLM-in-the-loop workload manager for [ModelRelay](../../README.md) p
 - **Tools**: Inspect live state/logs/history/events/offers, spin up instances on demand or pre-emptively (with optional cloud/GPU/offer pinning or hedging), gracefully drain or immediately terminate instances, adjust virtual model or smart-routing configs, clear holds, and persist durable operational memory notes across compactions.
 - **Server-enforced safety**: Account spending caps (`max_instances`, `max_hourly_usd`, `max_instance_hourly_usd`, `daily_budget_usd`), kill switches, stray cleanup, and optional self-bootstrap of a cold virtual brain model remain hard-enforced inside the Rust relay server.
 
+## Session compaction
+
+Routine compaction and the dashboard's **Compact session** action run locally.
+The agent records a bounded history of decisions and fleet changes in a
+`pi.compaction` entry. Recent messages stay in context, and PostgreSQL keeps
+the full transcript, session ID and saved notes. Automatic compaction also
+restores current operator instructions and notes for the request that crossed
+the threshold.
+
+Use `compact --instructions "Preserve boot-time trends"` for a model-written
+summary with a specific focus. The agent reserves 20% of the context window
+(with a 1,024-token minimum). The summarizer can use 80% of that reserve,
+subject to the model's output limit. If generation fails or truncates,
+the agent discards the incomplete text and uses a local summary instead.
+
+When an idle session reopens with a recorded compaction failure, the agent
+attempts local recovery once. It never resubmits past requests or fleet actions.
+
 ## Quick start
 
 ### Hosted multi-account mode (`serve`)

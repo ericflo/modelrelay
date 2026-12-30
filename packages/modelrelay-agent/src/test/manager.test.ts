@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { afterEach, describe, it } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { LiveDoc } from "@earendil-works/pi-durable";
 import { PGlite } from "@electric-sql/pglite";
 import { AgenticWorkloadManager, agentStreamPolicy } from "../manager.js";
 import { MultiAccountWorkloadManager } from "../multi-manager.js";
@@ -23,10 +25,14 @@ interface ChatRequestLog {
     model: string;
     messages: Array<{ role: string; content: unknown; tool_calls?: unknown[] }>;
     tools?: unknown[];
+    max_tokens?: number;
+    max_completion_tokens?: number;
   };
 }
 
 interface MockTurnScript {
+  promptTokens?: number;
+  stopReason?: "length" | "stop";
   thinking?: string;
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   text?: string;
@@ -51,6 +57,8 @@ class MockRelayServer {
   offerRequests = 0;
   fleetWakes?: WorkloadSnapshot["fleet_wakes"];
   failNextSnapshot = false;
+  truncateSummaries = false;
+  brainWindow = 32_768;
 
   constructor(defaultSettings?: Partial<FleetSettings>) {
     this.settingsByAccount.set("acct-test", {
@@ -403,7 +411,7 @@ class MockRelayServer {
       sendJson(200, {
         object: "list",
         data: [
-          { id: "local-brain", object: "model", context_window: 32768 },
+          { id: "local-brain", object: "model", context_window: this.brainWindow, max_output_tokens: this.brainWindow },
           { id: "acme/chat", object: "model", context_window: 32768 },
           { id: "unified-smart-pool", object: "model", context_window: 32768 },
         ],
@@ -533,7 +541,9 @@ class MockRelayServer {
         headers: req.headers,
         body: jsonBody as ChatRequestLog["body"],
       });
-      const next = this.chatScript.shift() ?? { text: "All queues healthy; no action required." };
+      const next: MockTurnScript = this.truncateSummaries && !jsonBody.tools?.length
+        ? { text: "truncated output", stopReason: "length" }
+        : this.chatScript.shift() ?? { text: "All queues healthy; no action required." };
       this.streamOpenAiResponse(res, jsonBody.model ?? "local-brain", next);
       return;
     }
@@ -585,7 +595,7 @@ class MockRelayServer {
       writeChunk({}, "tool_calls");
     } else {
       writeChunk({ role: "assistant", content: script.text ?? "No action needed." });
-      writeChunk({}, "stop");
+      writeChunk({}, script.stopReason ?? "stop");
     }
 
     res.write(
@@ -596,9 +606,9 @@ class MockRelayServer {
         model,
         choices: [],
         usage: {
-          prompt_tokens: 420,
+          prompt_tokens: script.promptTokens ?? 420,
           completion_tokens: 48,
-          total_tokens: 468,
+          total_tokens: (script.promptTokens ?? 420) + 48,
           prompt_tokens_details: { cached_tokens: 300 },
           ...(script.thinking
             ? { completion_tokens_details: { reasoning_tokens: 30 } }
@@ -757,6 +767,108 @@ describe("AgenticWorkloadManager & MultiAccountWorkloadManager (pi-durable + Pos
     assert.match(last, /also check spares/);
     assert.doesNotMatch(last, /req=[bc]/);
     assert.equal(manager.getState(), "idle");
+  });
+
+  it("answers the triggering request when blocking compaction would exhaust the summary limit", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    relays.push(relay);
+    await relay.start();
+    const manager = new AgenticWorkloadManager({
+      baseUrl: relay.baseUrl, apiKey: "test", pgPool: pgliteAdapter(db, { ownsDb: false }),
+      manageSse: false, compactionOverride: { keepRecentTokens: 200 },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    managers.push(manager);
+    await manager.start();
+    relay.chatScript.push(
+      { toolCalls: [{ id: "save", name: "save_orchestrator_note", arguments: {
+        action: "upsert", id: "boot", category: "boot_times", text: "Boot took 72 seconds.",
+      } }] },
+      { text: "Observed successful boot.", thinking: "private scratch", promptTokens: 32_000 },
+    );
+    const first = await manager.runTurn({ kind: "manual", reason: "baseline" });
+    assert.equal(first?.error, undefined);
+    assert.equal((await manager.buildStatusReport()).notes.length, 1);
+    relay.truncateSummaries = true;
+    relay.chatScript.push({ text: "Handled current request." });
+    const next = await manager.runTurn({ kind: "manual", reason: "check capacity" });
+    assert.equal(next?.error, undefined);
+    assert.equal(next?.decision_summary, "Handled current request.");
+    assert.equal(relay.chatRequests.length, 3, "no inference for automatic compaction");
+    const request = relay.chatRequests.at(-1)!.body;
+    assert.deepEqual(request.messages[0], relay.chatRequests[0]!.body.messages[0]);
+    const prompt = JSON.stringify(request.messages);
+    assert.match(prompt, /Observed successful boot/);
+    assert.match(prompt, /Boot took 72 seconds/);
+    assert.match(prompt, /Prefer RunPod/);
+    assert.match(prompt, /check capacity/);
+    assert.doesNotMatch(prompt, /private scratch|MANUAL TRIGGER: baseline|truncated output/);
+    assert.equal((await manager.buildStatusReport()).compactions, 1);
+  });
+
+  it("recovers an existing failed summary on reopen and falls back if focused compaction truncates", async () => {
+    const db = new PGlite();
+    dbs.push(db);
+    const relay = new MockRelayServer();
+    relay.brainWindow = 262_144;
+    relay.truncateSummaries = true;
+    relays.push(relay);
+    await relay.start();
+    const options = {
+      baseUrl: relay.baseUrl, apiKey: "test", pgPool: pgliteAdapter(db, { ownsDb: false }),
+      manageSse: false, compactionOverride: { keepRecentTokens: 200 },
+      logger: { info() {}, warn() {}, error() {} },
+    };
+    const manager = new AgenticWorkloadManager(options);
+    managers.push(manager);
+    await manager.start();
+    await manager.runTurn({ kind: "manual", reason: "older history" });
+    await manager.runTurn({ kind: "manual", reason: "kept tail" });
+    const before = await manager.buildStatusReport();
+    // Bypass the manager's fallback to persist the exact legacy failure in pi.live.
+    const root = manager.getRootConversation()!;
+    const harness = manager.getHarness()!;
+    const task = await root.compact("Model summary", BACKGROUND_CONTEXT);
+    const failed = await harness.waitForTask(task, BACKGROUND_CONTEXT);
+    assert.equal(failed.state.outcome.status, "failed");
+    assert.match(failed.state.outcome.error!.message, /hit the token limit/);
+    const body = relay.chatRequests.at(-1)!.body;
+    assert.equal(body.max_tokens ?? body.max_completion_tokens, 41_942);
+    const calls = relay.chatRequests.length;
+    await manager.stop();
+    managers.pop();
+
+    const reopened = new AgenticWorkloadManager(options);
+    managers.push(reopened);
+    await reopened.start();
+    assert.equal(relay.chatRequests.length, calls, "startup recovery is local");
+    const after = await reopened.buildStatusReport();
+    assert.equal(after.session_id, before.session_id);
+    assert.equal(after.total_turns, before.total_turns);
+    assert.equal(after.compactions, 1);
+    const live = () => reopened.getHarness()!.snapshot(
+      LiveDoc, reopened.getRootConversation()!.id, BACKGROUND_CONTEXT,
+    );
+    assert.equal((await live())?.compactionFailure, undefined);
+    const next = await reopened.runTurn({ kind: "manual", reason: "after recovery" });
+    assert.equal(next?.error, undefined);
+    const recovered = JSON.stringify(relay.chatRequests.at(-1)!.body.messages);
+    assert.match(recovered, /kept tail/);
+    assert.match(recovered, /Restored After Compaction/);
+    assert.doesNotMatch(recovered, /older history|truncated output/);
+    const compacted = await reopened.compactSession("Focus on boot latency");
+    assert.equal(compacted.compacted, true);
+    assert.equal((await live())?.compactionFailure, undefined);
+    assert.equal(relay.chatRequests.length, calls + 2, "one turn and one focused attempt");
+    assert.match(JSON.stringify(relay.chatRequests.at(-1)?.body.messages), /Focus on boot latency/);
+    assert.equal((await reopened.buildStatusReport()).compactions, 2);
+    const transcript = await reopened.readTranscript(100);
+    assert.ok(transcript.entries.some((e) => e.preview.includes("older history")));
+    assert.ok(!transcript.entries.some((e) => e.preview.includes("truncated output")));
+    assert.equal((await reopened.compactSession()).compacted, false, "no eligible prefix");
+    assert.equal(relay.chatRequests.length, calls + 2);
   });
 
   it("executes tools on request, reacts immediately to SSE on-demand unfitted requests, persists across restarts in Postgres, compacts, and hot-swaps models", async () => {

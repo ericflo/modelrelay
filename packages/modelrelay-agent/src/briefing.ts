@@ -31,6 +31,45 @@ export interface BriefingAnchorContext {
   pruneNotice?: string;
 }
 
+/** Shared by normal briefings and a compaction that interrupts a turn. */
+export function formatBriefingAnchors(anchors: BriefingAnchorContext): string[] {
+  const lines: string[] = [];
+  const showPolicy = Boolean(anchors.includeOperatorInstructions);
+  const showNotes = Boolean(anchors.includeNotes && anchors.notes && anchors.notes.length > 0);
+  const showPruneNotice = Boolean(anchors.pruneNotice?.trim());
+  if (showPolicy || showNotes || showPruneNotice) {
+    const reasonTag =
+      anchors.reason === "post_compaction"
+        ? "Restored After Compaction"
+        : anchors.reason === "updated"
+          ? "Updated"
+          : "Session Baseline";
+    lines.push("");
+    lines.push(`## 0. Operator Policy & Durable Memory (${reasonTag})`);
+    if (showPruneNotice) {
+      lines.push(`  Policy Hygiene Notice: ${anchors.pruneNotice!.trim()}`);
+    }
+    if (showPolicy) {
+      const policyText = anchors.operatorInstructions?.trim();
+      if (policyText) {
+        lines.push("  Operator Policy (always honor alongside hard server guardrails):");
+        for (const line of policyText.split("\n")) {
+          lines.push(`    ${line}`);
+        }
+      } else {
+        lines.push("  Operator Policy: (cleared — default guardrails and judgment apply)");
+      }
+    }
+    if (showNotes && anchors.notes) {
+      lines.push("  Durable Operational Memory (factual notes persisted in PostgreSQL across compactions):");
+      for (const n of anchors.notes) {
+        lines.push(`    - [${n.category}] (${n.id}): ${n.text}`);
+      }
+    }
+  }
+  return lines;
+}
+
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 function fmtNum(v: number | undefined, digits = 1): string {
@@ -239,42 +278,7 @@ export function formatWorkloadBriefing(
     `Current Time: ${nowDate.toISOString()} (${dow}, UTC hour ${String(nowDate.getUTCHours()).padStart(2, "0")}:${String(nowDate.getUTCMinutes()).padStart(2, "0")}, unix=${nowUnix}) | Relay Uptime: ${fmtDuration(snapshot.uptime_secs)} | Account: ${snapshot.account_id}`,
   );
 
-  // 0. Append-only Operator Policy & Durable Memory anchor (only when needed)
-  if (anchors) {
-    const showPolicy = Boolean(anchors.includeOperatorInstructions);
-    const showNotes = Boolean(anchors.includeNotes && anchors.notes && anchors.notes.length > 0);
-    const showPruneNotice = Boolean(anchors.pruneNotice?.trim());
-    if (showPolicy || showNotes || showPruneNotice) {
-      const reasonTag =
-        anchors.reason === "post_compaction"
-          ? "Restored After Compaction"
-          : anchors.reason === "updated"
-            ? "Updated"
-            : "Session Baseline";
-      lines.push("");
-      lines.push(`## 0. Operator Policy & Durable Memory (${reasonTag})`);
-      if (showPruneNotice) {
-        lines.push(`  Policy Hygiene Notice: ${anchors.pruneNotice!.trim()}`);
-      }
-      if (showPolicy) {
-        const policyText = anchors.operatorInstructions?.trim();
-        if (policyText) {
-          lines.push("  Operator Policy (always honor alongside hard server guardrails):");
-          for (const line of policyText.split("\n")) {
-            lines.push(`    ${line}`);
-          }
-        } else {
-          lines.push("  Operator Policy: (cleared — default guardrails and judgment apply)");
-        }
-      }
-      if (showNotes && anchors.notes) {
-        lines.push("  Durable Operational Memory (factual notes persisted in PostgreSQL across compactions):");
-        for (const n of anchors.notes) {
-          lines.push(`    - [${n.category}] (${n.id}): ${n.text}`);
-        }
-      }
-    }
-  }
+  if (anchors) lines.push(...formatBriefingAnchors(anchors));
 
   // Track enabled virtual models (including aliases & LoRA modules), active
   // warm leases, and active/starting instance counts for cold-demand cues.

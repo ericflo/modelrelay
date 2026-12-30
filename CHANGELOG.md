@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Automatic session compaction now preserves recent fleet decisions locally so a truncated model summary cannot block orchestration. Previously stuck sessions recover on reopen. Explicitly focused summaries use a context-scaled output budget with local fallback.
+
 - The hosted orchestrator now allows time for its own virtual model to start before timing out. Boot reports show progress for single-file downloads, and a stalled connection triggers a bounded retry from the last saved byte when the source supports resuming.
 
 ## [0.1.20] — 2026-12-11

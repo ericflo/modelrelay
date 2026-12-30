@@ -15,6 +15,7 @@ import {
   CompactionEntry,
   createRegistry,
   Harness,
+  LiveDoc,
   ProviderDoc,
   type CompactionPolicy,
   type Conversation,
@@ -92,7 +93,7 @@ export function agentStreamPolicy(modelId: string | undefined, snapshot: Workloa
 }
 
 const DEFAULT_COMPACTION_GUIDANCE = [
-  "Summarize earlier workload orchestration turns while preserving:",
+  "Keep the summary concise (under 800 words). Preserve the following operational facts.",
   "1. Observed traffic patterns, recurring wave schedules (with UTC times), and typical queue/wait baselines.",
   "2. Hardware/cloud reliability facts: boot durations per model and cloud, flaky hosts or regions, and price sweet spots.",
   "3. Currently live rented instances, why they were launched, and any pending scale-up or drain intentions.",
@@ -183,7 +184,9 @@ export interface AgenticWorkloadManagerOptions {
  */
 export function computeCompactionPolicy(contextWindow: number): CompactionPolicy {
   const ctx = Math.max(4_096, Math.floor(contextWindow));
-  const reserveTokens = Math.min(20_000, Math.max(1_024, Math.floor(ctx * 0.2)));
+  // pi-durable grants focused summaries 80% of this reserve, subject to
+  // model.maxTokens. Scale with the actual window instead of capping at 16k.
+  const reserveTokens = Math.max(1_024, Math.floor(ctx * 0.2));
   const keepRecentTokens = Math.min(12_000, Math.max(1_024, Math.floor(ctx * 0.2)));
   const usableBeforeBlock = Math.max(1_024, ctx - reserveTokens);
   const backgroundTokens = Math.min(
@@ -423,6 +426,10 @@ export class AgenticWorkloadManager {
     const extension = createOrchestratorExtension({
       relay: this.relay,
       market: this.market,
+      compactionContext: () => ({
+        instructions: this.activeInstructions,
+        contextWindow: this.modelsController.getModel(this.activeModelId ?? "")?.contextWindow ?? 65_536,
+      }),
       onToolExecuted: (summary) => {
         this.currentTurnTools.push({
           name: summary.name,
@@ -493,6 +500,22 @@ export class AgenticWorkloadManager {
     }
 
     await this.refreshSettings();
+    if (this.getState() === "idle" && this.activeModelId) {
+      // Earlier releases left a failed summary in pi.live and blocked every
+      // subsequent request. Repair only that idle session, without inference.
+      const live = await this.harness.snapshot(LiveDoc, this.root.id, BACKGROUND_CONTEXT);
+      if (live?.compactionFailure && !live.run && !live.compactions?.length) {
+        try {
+          const result = await this.compactSession();
+          this.logger.info("Session compaction recovery finished", {
+            trigger: live.compactionFailure.trigger, compacted: result.compacted,
+          });
+        } catch (err) {
+          // A failed repair must not keep the hosted stream from opening.
+          this.logger.warn("Could not recover session compaction", { error: String(err) });
+        }
+      }
+    }
     if (this.options.manageSse ?? true) {
       this.sseLoopPromise = this.runSseLoop(this.stopController.signal);
     }
@@ -937,11 +960,10 @@ export class AgenticWorkloadManager {
     if (!this.harness || !this.root) {
       throw new Error("AgenticWorkloadManager is not started");
     }
-    const notesDoc = await this.harness.snapshot(
-      OrchestratorNotesDoc,
-      this.root.id,
-      BACKGROUND_CONTEXT,
-    );
+    const focus = instructions?.trim();
+    const notesDoc = focus
+      ? await this.harness.snapshot(OrchestratorNotesDoc, this.root.id, BACKGROUND_CONTEXT)
+      : undefined;
     const parts = [DEFAULT_COMPACTION_GUIDANCE];
     if (this.activeInstructions?.trim()) {
       parts.push(`\nActive operator policy to preserve:\n${this.activeInstructions.trim()}`);
@@ -952,13 +974,17 @@ export class AgenticWorkloadManager {
         .join("\n");
       parts.push(`\nDurable operational notes already saved in PostgreSQL:\n${renderedNotes}`);
     }
-    if (instructions?.trim()) {
-      parts.push(`\nAdditional operator compaction focus:\n${instructions.trim()}`);
-    }
-    const mergedInstructions = parts.join("\n");
+    if (focus) parts.push(`\nAdditional operator compaction focus:\n${focus}`);
 
-    const taskId = await this.root.compact(mergedInstructions, this.ctx);
-    const settled = await this.harness.waitForTask(taskId, this.ctx);
+    const taskId = await this.root.compact(focus ? parts.join("\n") : undefined, this.ctx);
+    let settled = await this.harness.waitForTask(taskId, this.ctx);
+    if (focus && settled.state.outcome.status === "failed") {
+      // Never store a truncated answer. A fresh cut without model instructions
+      // uses the local summary and keeps pi-durable's stale-write protection.
+      this.logger.warn("Focused compaction failed, using local fleet history");
+      const fallback = await this.root.compact(undefined, this.ctx);
+      settled = await this.harness.waitForTask(fallback, this.ctx);
+    }
     const ledger = await this.inspectEntryLedger();
     await this.root.commit(async (tx) => {
       const meta = await tx.doc(OrchestratorMetaDoc, this.root!.id);

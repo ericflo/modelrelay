@@ -10,15 +10,19 @@
  */
 
 import {
+  CompactionTask,
   defineDoc,
   defineExtension,
   defineTool,
+  hook,
   section,
   type Extension,
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, nullable, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { formatBriefingAnchors } from "./briefing.js";
+import { summarizeFleetHistory } from "./compaction.js";
 import type { MarketCache } from "./market-cache.js";
 import type { RelayClient } from "./relay-client.js";
 import type {
@@ -177,6 +181,7 @@ You run in an everlasting append-only durable session compacted as context fills
 export interface OrchestratorExtensionOptions {
   relay: RelayClient;
   market: MarketCache;
+  compactionContext?: () => { instructions?: string; contextWindow: number };
   /** Optional callback invoked whenever a tool completes, for live dashboard telemetry. */
   onToolExecuted?: (summary: {
     name: string;
@@ -907,5 +912,30 @@ export function createOrchestratorExtension(
       saveOrchestratorNoteTool,
     ],
     sections: [roleSection],
+    hooks: [
+      hook(CompactionTask, {
+        async beforeCompact(input, api, ctx) {
+          // Only an explicitly focused manual request needs a model-written summary.
+          if (input.reason === "manual" && input.instructions?.trim()) return undefined;
+          const { instructions, contextWindow } = options.compactionContext?.() ?? { contextWindow: 65_536 };
+          const history = summarizeFleetHistory(input.messages, contextWindow, (text) =>
+            isStaleHoldPolicyNote({ category: "general", text }));
+          if (input.reason === "manual") return { kind: "summary", summary: history };
+
+          // Blocking threshold/overflow compaction happens AFTER the current
+          // briefing was submitted. Its original policy anchor may be cut away
+          // before this request gets an answer. Restore it in the new head.
+          const notes = await api.snapshot(OrchestratorNotesDoc, api.conversationId, ctx);
+          const anchors = formatBriefingAnchors({
+            reason: "post_compaction",
+            operatorInstructions: instructions,
+            includeOperatorInstructions: Boolean(instructions),
+            notes: notes?.notes,
+            includeNotes: true,
+          });
+          return { kind: "summary", summary: [history, ...anchors].join("\n") };
+        },
+      }),
+    ],
   });
 }
