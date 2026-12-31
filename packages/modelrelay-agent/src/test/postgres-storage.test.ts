@@ -8,8 +8,31 @@ import {
   createStorageConformance,
   type StorageConformanceAssertions,
 } from "@earendil-works/pi-durable/testing";
-import { PostgresStorage } from "../postgres-storage.js";
+import { Pool } from "pg";
+import { pgPoolAdapter, PostgresStorage } from "../postgres-storage.js";
 import { pgliteAdapter } from "./pglite-helper.js";
+
+describe("pgPoolAdapter", () => {
+  it("handles idle disconnects on an owned pool and propagates query failures", async () => {
+    const pool = new Pool();
+    const db = pgPoolAdapter(pool, { ownsPool: true });
+    try {
+      assert.doesNotThrow(() => pool.emit("error", new Error("idle disconnect")));
+      const failure = new Error("query failed");
+      Object.assign(pool, { query: async () => { throw failure; } });
+      await assert.rejects(db.query("SELECT 1"), failure);
+    } finally {
+      await db.close?.();
+    }
+  });
+
+  it("leaves idle error handling to the owner of a shared pool", async () => {
+    const pool = new Pool();
+    pgPoolAdapter(pool, { ownsPool: false });
+    assert.equal(pool.listenerCount("error"), 0);
+    await pool.end();
+  });
+});
 
 function partialMatch(actual: unknown, expected: unknown): boolean {
   if (expected === actual) return true;

@@ -195,6 +195,13 @@ async fn landing_explainer_loads_on_click_above_how_it_works() {
 // ─── Health endpoint ───────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn liveness_is_independent_of_the_database_and_session() {
+    let (status, body) = get("/livez").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
 async fn health_returns_503_when_db_unavailable() {
     let (status, body) = get("/health").await;
     // db: None → should return 503

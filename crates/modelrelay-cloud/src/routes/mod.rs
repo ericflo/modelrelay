@@ -117,6 +117,7 @@ pub fn router(state: Arc<CloudState>) -> Router {
         )
         .route("/docs", get(docs::index))
         .route("/docs/{slug}", get(docs::page))
+        .route("/livez", get(|| async { StatusCode::OK }))
         .route("/health", get(health))
         .route("/pricing", get(pricing::page))
         .route("/privacy", get(legal::privacy_page))
@@ -456,6 +457,7 @@ const SESSION_EXEMPT_ROUTES: &[&str] = &[
     "/docs",
     "/setup",
     "/integrate",
+    "/livez",
     "/health",
     "/robots.txt",
     "/sitemap.xml",

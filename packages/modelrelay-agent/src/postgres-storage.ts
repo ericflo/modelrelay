@@ -90,6 +90,13 @@ const SAFE_PREFIX_RE = /^[a-z_][a-z0-9_]*$/;
 /** Wrap a standard `pg.Pool` into a `PgPoolLike`. */
 export function pgPoolAdapter(pool: Pool, options?: { ownsPool?: boolean }): PgPoolLike {
   const owns = options?.ownsPool ?? true;
+  if (owns) {
+    // pg evicts disconnected idle clients before emitting this event. Without a
+    // listener, Node treats this as fatal. Active queries still reject normally.
+    pool.on("error", () => {
+      console.warn("PostgreSQL pool lost an idle connection");
+    });
+  }
   return {
     async query<R extends Record<string, any> = Record<string, any>>(
       sql: string,
