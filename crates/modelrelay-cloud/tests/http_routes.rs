@@ -197,8 +197,7 @@ async fn landing_explainer_loads_on_click_above_how_it_works() {
 #[tokio::test]
 async fn liveness_is_independent_of_the_database_and_session() {
     let (status, body) = get("/livez").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body.is_empty());
+    assert_eq!((status, body), (StatusCode::OK, String::new()));
 }
 
 #[tokio::test]
