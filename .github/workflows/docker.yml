@@ -9,10 +9,12 @@ env:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-and-push:
+    permissions:
+      contents: read
+      packages: write
     name: ${{ matrix.image }}
     runs-on: ubuntu-latest
     strategy:
@@ -29,6 +31,8 @@ jobs:
             dockerfile: Dockerfile.agent
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -57,5 +61,3 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
