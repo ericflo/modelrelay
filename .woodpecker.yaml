@@ -1,4 +1,35 @@
 steps:
+  - name: check-handbook
+    image: localhost:32000/epsilon-ci-buildpack:main-20270102011932-3de463d54b82@sha256:263dded41ee1bcd00c31b472aca179eb72dbd87ced535c89915bc104aaafb841
+    when:
+      - event: [push, manual]
+        branch: main
+    commands:
+      - |-
+        set -eu
+        export HOME=/tmp/mdbook-check
+        mkdir -p "$HOME"
+        cd "$HOME"
+        curl -fsSL --retry 3 https://github.com/rust-lang/mdBook/releases/download/v0.4.40/mdbook-v0.4.40-x86_64-unknown-linux-gnu.tar.gz -o mdbook.tgz
+        echo "9ef07fd288ba58ff3b99d1c94e6d414d431c9a61fdb20348e5beb74b823d546b  mdbook.tgz" | sha256sum -c -
+        tar -xzf mdbook.tgz mdbook
+        cd -
+        "$HOME/mdbook" build --dest-dir "$HOME/book"
+        test -s "$HOME/book/index.html"
+    backend_options:
+      kubernetes:
+        resources:
+          requests: {cpu: 150m, memory: 256Mi, ephemeral-storage: 256Mi}
+          limits: {cpu: "2", memory: 3Gi, ephemeral-storage: 5Gi}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          seccompProfile: {type: RuntimeDefault}
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+
   - name: npm-tools
     image: localhost:32000/epsilon-ci-node24-bookworm:main-20270101100148-fab7177a311a@sha256:93ebf0c1ccfe08a60bce5c295c5aac38a474a2722e62665467018cc912a29afc
     when:
@@ -84,3 +115,6 @@ steps:
 when:
   - event: push
     evaluate: 'CI_COMMIT_BRANCH == CI_REPO_DEFAULT_BRANCH'
+  # Manual runs validate the book in isolation. Both image steps require a push.
+  - event: manual
+    branch: main

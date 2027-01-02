@@ -3,6 +3,12 @@ name: Docs
 on:
   push:
     branches: [main]
+    # Woodpecker checks the book on every main revision. Keep the Pages
+    # token here and publish only when a book input changed.
+    paths:
+      - 'book.toml'
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 permissions:
