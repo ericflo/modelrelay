@@ -10,6 +10,10 @@ permissions:
 
 jobs:
   build:
+    # The release environment allows only desktop-v* tags. Keep signing keys out of build checks.
+    environment:
+      name: desktop-signing
+      deployment: false
     permissions:
       contents: write
     name: Build desktop (${{ matrix.os }})

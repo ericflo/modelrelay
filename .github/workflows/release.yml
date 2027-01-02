@@ -102,6 +102,10 @@ jobs:
           path: dist/
 
   publish:
+    # The release environment allows only v* tags. Keep signing keys out of build checks.
+    environment:
+      name: crates-publishing
+      deployment: false
     name: Publish to crates.io
     needs: [build, release]
     runs-on: ubuntu-latest
