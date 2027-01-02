@@ -1,4 +1,24 @@
 steps:
+  - name: npm-tools
+    image: localhost:32000/epsilon-ci-node24-bookworm:main-20270101100148-fab7177a311a@sha256:93ebf0c1ccfe08a60bce5c295c5aac38a474a2722e62665467018cc912a29afc
+    when:
+      - evaluate: 'CI_PIPELINE_EVENT == "push" && CI_COMMIT_BRANCH == CI_REPO_DEFAULT_BRANCH'
+    commands:
+      - tar -cf .ci-npm.tar -C / usr/local/lib/node_modules/npm
+    backend_options:
+      kubernetes:
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: "1", memory: 512Mi}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+
   - name: publish-immutable-images
     image: localhost:32000/epsilon-buildkit:main-20261220193849-d7eab3cb15ad@sha256:04a3e3fb5e47453dcea987e48d0b2e99f560a311063db8c3f14345a2d9292926
     when:
@@ -6,6 +26,11 @@ steps:
     commands:
       - |-
         set -eu
+        npm_dir="$$(mktemp -d)"
+        trap 'rm -rf "$$npm_dir"' EXIT
+        tar -xf .ci-npm.tar -C "$$npm_dir"
+        rm .ci-npm.tar
+        test -f "$$npm_dir/usr/local/lib/node_modules/npm/bin/npm-cli.js"
         buildkit_addr=tcp://buildkit.ci-build.svc.cluster.local:1234
         attempt=0
         until buildctl --addr "$${buildkit_addr}" debug workers >/dev/null 2>&1; do
@@ -24,6 +49,9 @@ steps:
           registry=registry.clouderic.svc.cluster.local:5000
           cache_ref="$${registry}/$${cache_repo}:main"
           buildctl --addr "$${buildkit_addr}" build \
+            --local "npm-source-files=$$npm_dir" \
+            --opt context:ci-npm=local:npm-source-files \
+            --opt build-arg:NPM_SOURCE=ci-npm \
             --frontend dockerfile.v0 --local context=. --local dockerfile=. \
             --opt "filename=$${dockerfile}" --opt "target=$${target}" --opt platform=linux/amd64 \
             --opt "label:org.opencontainers.image.source=$${CI_REPO_URL}" \
